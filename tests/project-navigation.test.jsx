@@ -3,7 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
-import { projectChatId } from '../src/shared/chats'
+import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcrossNodes'
 
@@ -20,16 +20,16 @@ vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBa
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
-vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
+vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky }) => <button data-open-sparky onClick={onSparky}>Sparky</button> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden }) => {
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden, desk }) => {
   boardRenders++
-  return <div data-board={project.id} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{!chatHidden && chat}</div>
+  return <div data-board={project.id} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{!chatHidden && chat}{desk?.ask?.open === 'sparky' && desk.sparky(() => {})}</div>
 }, readChatHidden: () => true, saveChatHidden: () => null }))
-vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice }) => <>
-  <div data-project-history>{history.map(message => message.content).join(' | ')}</div>
+vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
+  <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
   <output data-live={live?.text} data-status={live?.status} data-tool={live?.tools?.[0]?.state} data-approval={live?.approvals?.[0]?.state} />
   <div data-project-notice>{notice}</div>
 </> }))
@@ -610,13 +610,43 @@ it('keeps a project reply streaming when another turn posts a note or fails', as
   expect(liveText()).toBeUndefined()
 })
 
+it('keeps Sparky answering when a card carries the running turn id', async () => {
+  team = [agent('sparky', 'Sparky', { avatar: 'sparky' })]
+  await start({ id: 'p', orgId: 'perkos' })
+  window.perkos.projects.sparky = { history: vi.fn(async () => []), read: vi.fn(async () => {}) }
+  window.perkos.coordination = { get: vi.fn(async () => ({ messages: [] })) }
+  await openProjectChat()
+  await act(async () => { container.querySelector('[data-open-sparky]').click() })
+  const turn = (type, fields) => projectTurn(type, { chatId: sparkyChatId('p'), ...fields })
+  const panel = container.querySelector('.sparky-panel')
+  const sparkyHistory = () => panel.querySelector('[data-conversation]').textContent
+  const sparkyLive = () => panel.querySelector('output').dataset.live
+  const answering = () => container.querySelector('[data-project-history]').dataset.sparkyAnswering
+
+  await publish(turn('start', { source: 'Local' }), turn('text', { delta: 'Still ' }))
+  expect(answering()).toBe('true')
+  await publish(turn('done', {
+    message: { ...said('Status card')[0], card: { kind: 'status', status: { at: 1, groups: [], merged: [], running: [] } } },
+  }))
+  expect(sparkyHistory()).toBe('Status card')
+  expect(sparkyLive()).toBe('Still ')
+  expect(answering()).toBe('true')
+
+  await publish(turn('text', { delta: 'answering' }))
+  expect(sparkyLive()).toBe('Still answering')
+  await publish(turn('done', { message: said('Finished')[0] }))
+  expect(sparkyHistory()).toBe('Status card | Finished')
+  expect(sparkyLive()).toBeUndefined()
+  expect(answering()).toBe('false')
+})
+
 it('streams chat updates and progress from three runs without rendering the board', async () => {
   const actual = await vi.importActual('../src/renderer/src/work/useProjectsAcrossNodes')
   await useProjectsAcrossNodes.withImplementation(actual.useProjectsAcrossNodes, async () => {
     await start({ id: 'p', orgId: 'perkos' })
     await openProjectChat()
     const runs = ['sparky', 'ada', 'mia'].map((agentId, index) => ({ taskId: `task-${index}`, projectId: 'p', agentId, state: 'working', text: '' }))
-    await publish({ type: 'work', work: runs }, projectTurn('start', { source: 'Local' }), projectTurn('start', { chatId: 'ada', turnId: 'other', source: 'Local' }))
+    await publish({ type: 'work', work: runs, assignmentsChanged: true }, projectTurn('start', { source: 'Local' }), projectTurn('start', { chatId: 'ada', turnId: 'other', source: 'Local' }))
     await act(async () => { vi.advanceTimersByTime(401) })
     const before = boardRenders
     const reads = window.perkos.projects.overview.mock.calls.length
@@ -631,7 +661,7 @@ it('streams chat updates and progress from three runs without rendering the boar
         projectTurn('status', { text: `Step ${round}` }),
         projectTurn('tool', { tool: { id: 'tool', name: 'read', title: 'Read a file', state } }),
         projectTurn('approval', { approval: { id: 'approval', tool: 'read', reason: 'Read a file', state: approval } }),
-        { type: 'work', work: runs.map(run => ({ ...run, text: `Progress ${round}`, activityAt: round })) },
+        { type: 'work', assignmentsChanged: false, work: runs.map(run => ({ ...run, text: `Progress ${round}`, activityAt: round })) },
       )
       await act(async () => { vi.advanceTimersByTime(401) })
       expect(live().live).toBe('.'.repeat(round))
@@ -640,7 +670,8 @@ it('streams chat updates and progress from three runs without rendering the boar
       expect(live().approval).toBe(approval)
       expect(boardRenders).toBe(before)
     }
-    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads)
+    // Approval changes still refresh the waiting count, once per round.
+    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads + 25)
   })
 })
 

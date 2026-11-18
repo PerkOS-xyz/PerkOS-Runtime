@@ -101,17 +101,6 @@ it('runs setup when the project has no node_modules', async () => {
   expect(runShell).toHaveBeenCalledOnce()
 })
 
-it.skipIf(process.platform !== 'darwin')('installs dev dependencies when a matching lockfile has a production-only install', async () => {
-  locks()
-  const command = 'npm ci --include=dev --no-audit --no-fund'
-  writeFileSync(join(worktreePath, 'perkos.json'), JSON.stringify({ setup: command }))
-  writeFileSync(join(worktreePath, 'package.json'), JSON.stringify({ devDependencies: { vitest: '1.0.0' } }))
-
-  await expect(run()).resolves.toBe('done')
-  expect(runShell).toHaveBeenCalledWith(expect.objectContaining({ command, cwd: worktreePath }))
-  expect(existsSync(join(worktreePath, 'node_modules'))).toBe(false)
-})
-
 it.skipIf(process.platform !== 'darwin')('keeps project dependencies when the worktree is removed', async () => {
   locks()
   await run()

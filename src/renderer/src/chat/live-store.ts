@@ -37,6 +37,8 @@ export class LiveStore extends KeyedStore<LiveTurn> {
         break
       case 'turn/done':
       case 'turn/error':
+        // Sparky cards are history messages and can share the running turn's id.
+        if (event.type === 'turn/done' && event.message.card !== undefined) return false
         this.set(chatId, undefined)
         return true
     }
