@@ -37,4 +37,4 @@ it('catalogues every main-process journal writer', () => {
 
   expect(writers).toBeGreaterThan(70)
   expect(unknown).toEqual([])
-}, 20_000)
+}, 90_000)

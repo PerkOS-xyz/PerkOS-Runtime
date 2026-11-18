@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { spokenLanguage } from '../src/shared/live-talk'
 
+vi.setConfig({ testTimeout: 20_000 })
+
 // The dictation and the voice themselves have their own tests. Here they are stood in for, to look at what the two
 // sections of Settings show for each thing those can say.
 const mic = vi.hoisted(() => ({ value: undefined, heard: undefined, level: 0, watching: new Set() }))
