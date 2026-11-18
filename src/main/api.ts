@@ -851,6 +851,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const shared = sharedScope(scope)
       return { report: ctx.oplog.apply(shared, Array.isArray(ops) ? ops : []), vector: ctx.oplog.vector(shared) }
     },
+    'nodes.updateNow': () => {
+      if (!host.local) throw new Error('Update on this computer.')
+      return ctx.nodes.updateNow()
+    },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)
