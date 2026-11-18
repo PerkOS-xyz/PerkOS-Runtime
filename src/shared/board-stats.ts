@@ -73,3 +73,9 @@ export function statLines(stats: BoardStats): string[] {
     ...(total === 0 ? [] : [`${total} ${total === 1 ? 'review' : 'reviews'}: ${parts.join(', ')}.`]),
   ]
 }
+
+/** Tasks that entered Done on the current local calendar day. */
+export function doneToday(tasks: readonly Pick<Task, 'status' | 'statusAt'>[], now = Date.now()): number {
+  const midnight = new Date(now).setHours(0, 0, 0, 0)
+  return tasks.filter(task => task.status === 'Done' && task.statusAt !== undefined && task.statusAt >= midnight && task.statusAt <= now).length
+}

@@ -102,7 +102,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     }
     for (const project of projects) {
       known.add(project.id)
-      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit })
+      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit, merger: project.merger })
       if (value.notice === undefined) waiting.delete(project.id)
       else waiting.set(project.id, value)
       remind(project.id, value, startup)

@@ -2371,7 +2371,7 @@ export function reviewDiffWasCut(prompt: string): boolean {
 
 /** Hash submitted work separately from the task text supplied to the reviewer. */
 export function reviewSource(task: Task): string {
-  // Only the work and the task text count, so writing lookAfterMerge never cancels a review or a merge.
+  // Only the work and the task text count, so writing lookAfterMerge, statusAt or createdOn never cancels a review or a merge.
   const work = createHash('sha256').update(JSON.stringify([task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
   const text = createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.splitFrom])).digest('hex')
   return `${work}:${text}`

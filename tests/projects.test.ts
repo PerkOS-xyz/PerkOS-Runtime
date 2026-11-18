@@ -334,3 +334,24 @@ it('backfills Cycle 1 once, assigns new tasks and rolls unfinished work forward'
   expect(ctx.projects.project(p.id)?.cycles).toHaveLength(2)
   await ctx.fiber.dispose()
 })
+
+it('records statusAt only when a task enters a different column', async () => {
+  const ctx = await core()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(100)
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Task' })
+    expect(task.statusAt).toBe(100)
+    now.mockReturnValue(200)
+    expect(ctx.projects.updateTask(task.id, { status: 'In progress' }).statusAt).toBe(200)
+    now.mockReturnValue(300)
+    expect(ctx.projects.updateTask(task.id, { status: 'In progress', name: 'Renamed' }).statusAt).toBe(200)
+    expect(ctx.projects.record(task.id, { status: 'Review' }).statusAt).toBe(300)
+    now.mockReturnValue(400)
+    expect(ctx.projects.record(task.id, { result: 'Ready' }).statusAt).toBe(300)
+    expect(ctx.projects.decide(task.id, { status: 'Done' }).statusAt).toBe(400)
+  } finally {
+    now.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})

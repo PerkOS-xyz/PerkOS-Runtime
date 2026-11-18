@@ -1,3 +1,4 @@
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
@@ -262,6 +263,10 @@ export interface Task {
   /** What the agent should do. */
   prompt: string
   status: TaskStatus
+  /** When the task entered its current column, in milliseconds. */
+  statusAt?: number
+  /** Used to attribute an unassigned task to one computer. */
+  createdOn?: string
   priority: TaskPriority
   /** The agent, on the owner computer. */
   agentId?: string
@@ -465,6 +470,7 @@ export interface ProjectOverview {
   working: number
   /** What waits for the person: approvals its agents asked for, and finished work in Review. */
   waiting: number
+  waitingSince?: number
   /** Its conversations, the ones with something happening first, then the newest. */
   threads: ProjectThread[]
   updatedAt: number
@@ -635,6 +641,7 @@ export interface ProjectProgress {
   name: string
   total: number
   done: number
+  doneToday: number
   review: number
   working: number
   /** The agents with tasks on the board. */
@@ -660,7 +667,7 @@ export interface HomeSummary {
   projects: ProjectProgress[]
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
-  review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
+  review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 
@@ -1190,7 +1197,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1369,6 +1377,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>

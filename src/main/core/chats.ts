@@ -25,6 +25,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A turn started, streamed, finished or failed. */
     'turn/event'(event: CoreEvent): void
+    'chats/changed'(): void
   }
 }
 
@@ -177,7 +178,7 @@ export class Chats extends Service {
         partial: true,
         ...(shared && typeof botId === 'string' ? { botId } : {}),
       }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       closed += 1
     }
     if (entries.length > 0) writeJson(this.runningFile, {})
@@ -248,7 +249,7 @@ export class Chats extends Service {
   postOnce(chatId: string, message: ChatMessage & { id: string }): void {
     const history = this.history(chatId)
     if (history.some(previous => previous.id === message.id)) return
-    writeJson(this.fileOf(chatId), [...history, message])
+    this.saveHistory(chatId, [...history, message])
     this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
 
@@ -264,14 +265,20 @@ export class Chats extends Service {
   /** Append a notice from an agent without starting a model turn. */
   post(chatId: string, botId: string, content: string): void {
     const message: ChatMessage = { role: 'assistant', botId, content, at: Date.now() }
-    writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+    this.saveHistory(chatId, [...this.history(chatId), message])
     this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
+  }
+
+  private saveHistory(chatId: string, messages: ChatMessage[]): void {
+    writeJson(this.fileOf(chatId), messages)
+    this.ctx.emit('chats/changed')
   }
 
   /** @param chatId - conversation to delete. */
   clear(chatId: string): void {
     this.stop(chatId)
     rmSync(this.fileOf(chatId), { force: true })
+    this.ctx.emit('chats/changed')
     this.invalidateGitHub(chatId)
     void this.ctx.get('engine')?.forget(chatId)
   }
@@ -360,7 +367,7 @@ export class Chats extends Service {
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    writeJson(this.fileOf(thread.id), [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
+    this.saveHistory(thread.id, [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
     const controller = new AbortController()
     this.running.set(thread.id, controller)
     this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
@@ -522,7 +529,7 @@ export class Chats extends Service {
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
@@ -633,7 +640,7 @@ export class Chats extends Service {
     const partial = stopped || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
