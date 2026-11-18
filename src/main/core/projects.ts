@@ -653,14 +653,17 @@ export class Projects extends Service {
 
   /**
    * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
+   * @param sharedId - optional identity for a task that linked computers may create independently.
    * @returns the new task.
    */
-  createTask(draft: TaskDraft, by?: Initiator): Task {
+  createTask(draft: TaskDraft, by?: Initiator, sharedId?: string): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const existing = sharedId === undefined ? undefined : this.task(sharedId)
+    if (existing !== undefined) return existing
     const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
     const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
-    const id = randomUUID()
+    const id = sharedId ?? randomUUID()
     const now = Date.now()
     const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
