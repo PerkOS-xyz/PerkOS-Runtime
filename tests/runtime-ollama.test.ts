@@ -40,7 +40,7 @@ async function fakeOllama(models: string[], contextLength = 262144, calls: { sho
       request.on('end', () => {
         calls.chat.push(JSON.parse(body))
         const parsed = JSON.parse(body) as { model: string; messages: Array<{ role: string; content: string }>; think: boolean }
-        response.write(`${JSON.stringify({ message: { role: 'assistant', content: `[${parsed.model}] ` } })}\n`)
+        response.write(`${JSON.stringify({ model: parsed.model, message: { role: 'assistant', content: `[${parsed.model}] ` } })}\n`)
         response.write(`${JSON.stringify({ message: { role: 'assistant', content: `${parsed.messages[0]?.role}:${parsed.think}` } })}\n`)
         response.end(`${JSON.stringify({ done: true })}\n`)
       })
@@ -116,14 +116,14 @@ describe('runtime-ollama', () => {
     for (let turn = 0; turn < 2; turn++) {
       for await (const chunk of runtime.chat({ bot, model: 'test', messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal })) void chunk
     }
-    // One lookup of the window, however many chats; each chat also asks once whether its model exists.
-    expect(calls.show).toEqual(['test', 'test', 'test'])
+    // One lookup of the window, however many chats.
+    expect(calls.show).toEqual(['test'])
     expect(calls.chat.map(call => call.options.num_ctx)).toEqual([expected, expected])
     expect(log).toHaveBeenCalledTimes(2)
     expect(log).toHaveBeenCalledWith(`Ollama chat model=test num_ctx=${expected}`)
     log.mockRestore()
     await runtime.route?.('another')
-    expect(calls.show).toEqual(['test', 'test', 'test', 'another'])
+    expect(calls.show).toEqual(['test', 'another'])
   })
 
   it.each([8192, 262144])('rejects oversized review prompts including instructions with model window %i before sending chat', async contextLength => {
@@ -204,7 +204,7 @@ describe('runtime-ollama', () => {
 })
 
 
-it('reports the full Ollama tag confirmed by /api/show', async () => {
+it('reports the full Ollama tag named in the chat response', async () => {
   ctx = await boot(await fakeOllama(['qwen3-coder:30b']))
   const chunks = []
   for await (const chunk of ctx.runtimes.get('ollama')!.chat({

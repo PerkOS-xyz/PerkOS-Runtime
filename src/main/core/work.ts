@@ -22,7 +22,8 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
@@ -74,6 +75,8 @@ interface Run {
   /** Who had the task started, kept from the moment it was queued until its run begins. */
   by?: Initiator
 }
+
+type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
 
 const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 
@@ -921,7 +924,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -939,6 +942,15 @@ export class Work extends Service {
         picked = await this.ctx.chats.pick(agent)
       }
       if ('error' in picked) throw new Error(picked.error)
+      const selection = { model: picked.model, status: picked.status }
+      let identity = resolveRuntimeIdentity(selection)
+      const observe = (update?: RuntimeIdentity): void => {
+        identity = resolveRuntimeIdentity(selection, identity, update)
+        this.ctx.bots.observe(agent.id, identity)
+        onIdentity?.(identity)
+      }
+      if (signal.aborted) throw new Error('Review stopped.')
+      observe()
       const limit = this.ctx.get('usage')?.check(agent)
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
@@ -954,18 +966,17 @@ export class Work extends Service {
           prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
         }
         // The exact model is only known once the runtime reports it, so the notice does not guess one.
-        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
+        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for the runtime’s default model')
       }
-      this.ctx.bots.observe(agent.id, { model: 'default model' })
       const reviewParts = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
       ], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
       prompt = reviewParts[1]!
       if (!summaryOnly) this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
-      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
+      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (signal.aborted) throw new Error('Review stopped or timed out.')
-        if (chunk.type === 'identity') { this.ctx.bots.observe(agent.id, chunk.identity); onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? chunk.identity) }
+        if (chunk.type === 'identity') observe(chunk.identity)
         if (chunk.type === 'tool' || chunk.type === 'approval') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (chunk.type === 'usage') this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: chunk.route ?? picked.runtime.id, model: picked.model, prompt: chunk.prompt, output: chunk.output })
@@ -1307,7 +1318,7 @@ export class Work extends Service {
   }
 
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
-    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } }, REVIEWER)
+    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: '' } }, REVIEWER)
     const began = Date.now()
     let firstLine = false
     try {
@@ -1576,25 +1587,44 @@ export class Work extends Service {
     const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
     const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
     const runStarted = performance.now()
-    if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
-    void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
-      if (this.disposed) return
-      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
-      this.activity.forget(run.state.taskId)
-      this.runs.delete(run.state.taskId)
-      this.note()
-      this.push(true)
-      this.next(agentId)
-      void this.reviewTasks().catch(() => undefined)
-    })
+    let runtime: string | undefined
+    let identity: RuntimeIdentity = { model: '' }
+    try {
+      if (review !== undefined) {
+        await this.runReview(run, review)
+      } else {
+        const bot = this.ctx.bots.get(agentId)
+        const agent = bot === undefined ? undefined : { ...bot }
+        const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+        const ready = picked !== undefined && !('error' in picked) ? picked : undefined
+        runtime = ready?.runtime.id ?? agent?.runtime
+        if (runtime !== undefined) {
+          const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
+          identity = resolveRuntimeIdentity({ model, status: picked?.status })
+        }
+        this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
+        if (agent !== undefined && picked !== undefined) {
+          await this.work(run, agent, picked, update => { identity = update })
+        }
+      }
+    } finally {
+      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
+      if (!this.disposed) {
+        this.activity.forget(run.state.taskId)
+        this.runs.delete(run.state.taskId)
+        this.note()
+        this.push(true)
+        this.next(agentId)
+        void this.reviewTasks().catch(() => undefined)
+      }
+    }
   }
 
-  private async work(run: Run): Promise<void> {
+  private async work(run: Run, agent: Bot, picked: PickedRuntime, onIdentity: (identity: RuntimeIdentity) => void): Promise<void> {
     const { taskId } = run.state
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
-    const agent = task?.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-    if (task === undefined || project === undefined || agent === undefined) return
+    if (task === undefined || project === undefined) return
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
       const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id) ?? ''
@@ -1658,7 +1688,10 @@ export class Work extends Service {
         // A tool starting or ending is news, not streamed text: the board hears it at once.
         this.movement(run, activity)
         this.push(true)
-      }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }), context, taskId)
+      }, identity => {
+        onIdentity(identity)
+        this.ctx.projects.record(taskId, { observedRuntime: identity })
+      }, context, taskId, picked)
       const noted = this.ctx.projects.task(taskId)
       if (noted?.notes !== undefined) {
         this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
@@ -1737,8 +1770,8 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, context?: ContextPart[], taskId?: string): Promise<string> {
-    const picked = await this.ctx.chats.pick(agent)
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime): Promise<string> {
+    const picked = pickedRuntime ?? await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
     const limit = this.ctx.get('usage')?.check(agent)
     if (limit?.stop !== undefined) throw new Error(limit.stop)
@@ -1759,11 +1792,14 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const observe = (identity: import('../../shared/contract').RuntimeIdentity): void => {
+    const selection = { model: picked.model, status: picked.status }
+    let identity = resolveRuntimeIdentity(selection)
+    const observe = (update?: RuntimeIdentity): void => {
+      identity = resolveRuntimeIdentity(selection, identity, update)
       this.ctx.bots.observe(agent.id, identity)
-      onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? identity)
+      onIdentity?.(identity)
     }
-    observe({ model: 'default model' })
+    observe()
     const persona = workspace !== undefined && this.ctx.get('engine')?.serves(picked.runtime)
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
@@ -1783,7 +1819,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
-        onIdentity: model => observe({ model }),
+        onIdentity: model => observe({ model, modelSource: 'flag' }),
         onStatus: () => onActivity?.(THINKING),
         onText: add,
         onTool: showTool,
@@ -1795,7 +1831,7 @@ export class Work extends Service {
       return answer
     }
     const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
-    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
+    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'tool') {
