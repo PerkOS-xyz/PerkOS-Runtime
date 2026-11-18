@@ -18,6 +18,20 @@ import { Coordinator } from '../src/coordinator/client'
 
 afterEach(() => { peers.length = 0; vi.useRealTimers() })
 
+it('ends a pending wait when a linked computer cannot replay its history', async () => {
+  vi.useFakeTimers()
+  const client = new Coordinator()
+  const initial = client.connect()
+  await vi.advanceTimersByTimeAsync(0)
+  peers[0].emit('open')
+  await initial
+  const waiting = client.wait(['TASK-1'], ['finished'])
+  await vi.advanceTimersByTimeAsync(0)
+  peers[0].emit('message', JSON.stringify({ seq: 4, event: { type: 'node/reset', nodeId: 'linked' } }))
+  await expect(waiting).resolves.toBe('Event history expired. Read the board, then wait again.')
+  client.close()
+})
+
 it('backs off failed reconnects, caps at 30 seconds and resets on open', async () => {
   vi.useFakeTimers()
   const client = new Coordinator()

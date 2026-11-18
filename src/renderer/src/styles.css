@@ -1434,6 +1434,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* ── Agents and Projects tabs: the team and the projects at a glance ─ */
 
 .overview-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px 32px; }
+.agents-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.agents-filters button { border: 1px solid var(--line); border-radius: 999px; }
+.agents-filters button[aria-pressed='true'] { background: var(--surface); border-color: var(--line-strong); color: var(--text); }
+.agents-filters span, .agents-section h2 small { color: var(--text-muted); font-size: 12px; font-weight: 400; }
+.agents-section + .agents-section { margin-top: 24px; }
+.agents-section h2 { display: flex; align-items: baseline; gap: 10px; margin: 0 0 12px; font-size: 17px; }
+.agent-card[data-offline='true'] { filter: grayscale(1); }
 .overview-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); gap: 14px; }
 .overview-grid > li { display: flex; animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
 .overview-grid > li > * { flex: 1; min-width: 0; }
