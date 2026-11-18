@@ -269,11 +269,12 @@ console.log(JSON.stringify(value));
   expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
 }, 60_000)
 
-it.each(['empty', 'in main', 'real change', 'local branch'] as const)('Ships a reviewer approval with %s', async scenario => {
+it.each(['empty', 'in main', 'real change', 'local branch', 'missing destination'] as const)('Ships a reviewer approval with %s', async scenario => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-empty-approval-'))
   vi.stubEnv('TMPDIR', dir)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
   const local = scenario === 'local branch'
+  const missingDestination = scenario === 'missing destination'
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
   git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test')
@@ -301,7 +302,10 @@ it.each(['empty', 'in main', 'real change', 'local branch'] as const)('Ships a r
     git(upstream, 'push', '-q', 'origin', 'main')
     expect(git(upstream, 'rev-parse', 'HEAD')).not.toBe(head)
   }
-  if (!local) scratchPush(dir, origin)
+  if (!local) {
+    scratchPush(dir, origin)
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/a/b.git')
+  }
   const closedWith = join(dir, 'closed-with.json')
   writeFileSync(join(dir, 'gh'), `#!${process.execPath}
 import { writeFileSync } from 'node:fs';
@@ -328,11 +332,16 @@ else process.exit(1);
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shipping test' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature' })
   ctx.projects.record(task.id, { status: 'Review', reviewedBy: 'Reviewer', reviewedAt: Date.now(), worktree, branch: 'task',
-    ...(local ? {} : { pushRepo: 'a/b' }), ...(scenario === 'in main' ? { pr: pr.url } : {}) })
+    ...(local || missingDestination ? {} : { pushRepo: 'a/b' }), ...(scenario === 'in main' ? { pr: pr.url } : {}) })
 
   const result = await ctx.work.approve(task.id, true)
   const closed = (await ctx.log.query({ eventPrefix: 'task.closed_empty', taskId: task.id })).entries
-  if (scenario === 'real change') {
+  if (missingDestination) {
+    expect(result).toMatchObject({ status: 'Review', reviewNotice: 'Waiting for you: no GitHub destination' })
+    expect(result.pr).toBeUndefined()
+    expect(open).not.toHaveBeenCalled()
+    expect(closed).toEqual([])
+  } else if (scenario === 'real change') {
     expect(result).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url, approvedHead: head })
     expect(open).toHaveBeenCalledTimes(1)
     expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(head)

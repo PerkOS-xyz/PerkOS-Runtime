@@ -27,6 +27,8 @@ export type Shipped =
   | { kind: 'branch'; branch: string; head: string }
   /** There is no work left to merge. */
   | { kind: 'nothing' }
+  /** The reviewer approval changed while shipping was in progress. */
+  | { kind: 'stale' }
 
 /** @returns the commit message and pull request title: the task's name, on one line. */
 export function commitMessage(task: Pick<Task, 'name'>): string {
@@ -155,13 +157,13 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   const head = headResult.stdout.trim()
   const repo = task.pushRepo ?? status.github
   if (reviewerCurrent && status.base && status.files.length === 0 && (!task.branch || task.branch === status.branch)
-    && status.base !== status.branch && (!status.github || status.github.toLowerCase() === repo?.toLowerCase())
+    && status.base !== status.branch && status.github?.toLowerCase() === repo?.toLowerCase()
     && await gitChangesNothing(folder, status.base, head)) {
     const pr = repo && !task.pushRepo && status.branch ? await pullRequests.find(folder, { github: repo, branch: status.branch }) : existing
     if (await closeEmptyPullRequest(folder, status.base, head, repo, pr, pullRequests, reviewerCurrent)) return { kind: 'nothing' }
   }
-  if (reviewerCurrent && !reviewerCurrent()) throw new Error('The task changed after review.')
-  if (!reviewerCurrent && await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
+  if ((!reviewerCurrent || existing) && await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
+  if (reviewerCurrent && !reviewerCurrent()) return { kind: 'stale' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
   if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
   if (!task.branch) throw new Error('The task has no recorded branch.')

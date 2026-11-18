@@ -1098,6 +1098,12 @@ export class Work extends Service {
       return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
     }
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
+    const current = reviewer ? () => this.currentReviewerApproval(task) : undefined
+    if (current && task.pushRepo === undefined) {
+      const status = await gitStatus(worktree)
+      if (!status.repo || (status.github && !current())) return this.ctx.projects.task(taskId)!
+      if (status.github) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
+    }
     const agent = sparkyOf(this.ctx.bots.list())
     let window: number | undefined
     try {
@@ -1106,10 +1112,9 @@ export class Work extends Service {
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
-    const current = reviewer ? () => this.currentReviewerApproval(task) : undefined
     const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current)
     if (this.gone()) throw new Error('Work stopped.')
-    if (current && !current()) return this.ctx.projects.task(taskId)!
+    if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
       const comparison = await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree)
@@ -1178,7 +1183,7 @@ export class Work extends Service {
     return this.checkEmptyApproval(task)
   }
 
-  private async checkEmptyApproval(task: Task, requiredPR = false): Promise<boolean> {
+  private async checkEmptyApproval(task: Task, approvedPR?: string): Promise<boolean> {
     const folder = task.worktree
     const current = () => this.currentReviewerApproval(task) && !this.shipping.has(task.id)
     if (!folder || !current() || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return false
@@ -1186,11 +1191,12 @@ export class Work extends Service {
     const repo = task.pushRepo ?? status.github
     if (!status.repo || !status.base || (task.branch && task.branch !== status.branch) || status.base === status.branch
       || status.files.some(file => file.status !== 'untracked' || !/^(?:\.perkos|proof)\//.test(file.path))
-      || (status.github && status.github.toLowerCase() !== repo?.toLowerCase())) return false
+      || status.github?.toLowerCase() !== repo?.toLowerCase()) return false
     const head = await git(folder, ['rev-parse', 'HEAD'])
     if (head.code !== 0 || !await gitChangesNothing(folder, status.base, head.stdout.trim())) return false
-    const pr = repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
-    if (requiredPR && (!pr || pr.url !== task.pr || pr.headRefOid !== task.approvedHead)) return false
+    const pr = approvedPR ? await this.pullRequests.view(folder, approvedPR)
+      : repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
+    if (approvedPR && (!pr || pr.url !== approvedPR || pr.headRefOid !== task.approvedHead)) return false
     if (!await closeEmptyPullRequest(folder, status.base, head.stdout.trim(), repo, pr, this.pullRequests, current)) return false
     this.finishEmptyApproval(task)
     return true
@@ -1394,7 +1400,7 @@ export class Work extends Service {
 
   /** The reviewer's merge of a task this computer owns; the notice it ends with is recorded on the task. */
   private async reviewerMerge(project: Project, shipped: Task, record: TaskReview, history = this.reviewerMergeHistory(shipped, record), idle = false): Promise<string | undefined> {
-    if (await this.checkEmptyApproval(shipped, true)) return undefined
+    if (shipped.pr && await this.checkEmptyApproval(shipped, shipped.pr)) return undefined
     const taskId = shipped.id
     const { fields } = history
     const source = reviewSource(shipped)
@@ -1586,7 +1592,7 @@ export class Work extends Service {
     if (task === undefined || project === undefined || this.gone() || this.braked() || this.ctx.nodes.updater?.applying || this.ctx.nodes.updater?.draining) return false
     if (project.review !== 'reviewer' || !this.ctx.projects.owns(task) || task.status !== 'Review' || task.reviewedBy === undefined || task.reviewedAt === undefined
       || !(task.approvalBy === 'reviewer' || (task.approvalBy === undefined && task.dispatchState === undefined))
-      || task.worktree === undefined || task.reviewAttempt !== undefined
+      || task.worktree === undefined || task.pushRepo === undefined || task.reviewAttempt !== undefined
       || this.merging.has(taskId) || this.mergeBusy.has(taskId) || this.shipping.has(taskId)) return false
     const record = this.ctx.projects.reviewSummaries(project.id).filter(each => each.taskId === taskId && each.state === 'approved' && each.finishedAt !== undefined && each.finishedAt === task.reviewedAt).at(-1)
     if (record === undefined) return false
@@ -2221,6 +2227,10 @@ export class Work extends Service {
           if (look !== undefined) this.ctx.get('log')?.write('info', 'review.look_approved', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: look.note, data: { reviewId: record.id, look: look.note } })
           // Consume the attempt before any asynchronous work: only its owner ships it once.
           if (!task.worktree || this.merging.has(task.id)) continue
+          if (task.pushRepo === undefined) {
+            void this.approve(task.id, true).catch(this.caught('work.review', 'work.ts reviewer approval without push destination', undefined, { taskId: task.id }))
+            continue
+          }
           void this.shipAndMerge(project, task, record).catch(this.caught('work.review', 'work.ts reviewer ship and merge', undefined, { taskId: task.id }))
         } else if (record.finishedAt !== undefined && (
           (record.state === 'failed' && record.note === GIT_ONLY_REVIEW) ||

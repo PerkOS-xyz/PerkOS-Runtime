@@ -1380,14 +1380,22 @@ it('handles reviewer shipping failure after Work is disposed', async () => {
   expect(record).not.toHaveBeenCalled()
 })
 
-it('ships a reviewed branch without a GitHub destination', async () => {
+it.each([undefined, 'a/b'])('handles a reviewed branch without a recorded destination (origin: %s)', async github => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, files: [], ahead: 1, behind: 0, branch: 'local', ...(github ? { github } : {}) })
   const ship = vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir, branch: 'local' })
-  await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Done')
+  if (github) {
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: no GitHub destination')
+    await ctx.work.reviewTasks()
+    expect(ctx.projects.task(t.id)?.status).toBe('Review')
+    expect(ship).not.toHaveBeenCalled()
+  } else {
+    await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Done')
+    expect(ship).toHaveBeenCalledOnce()
+  }
   expect(ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
-  expect(ship).toHaveBeenCalledOnce()
 })
 
 it('merge gates do not block reconciliation and reviewer approval preserves the person decision', async () => {
@@ -1444,6 +1452,7 @@ it('records the owner captured tree in the review request', async () => {
 it('reviewer shipping without an origin finishes the task on its branch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
+  vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, files: [], ahead: 1, behind: 0, branch: 'local' })
   vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
   expect(ctx.projects.task(t.id)?.status).toBe('Done')
