@@ -460,7 +460,8 @@ button { cursor: pointer; }
 
 .msg .stamp { display: block; margin-top: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
 
-.notice { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; max-width: 100%; flex: none; align-self: flex-start; font-family: var(--font-mono); font-size: 12px; color: var(--warn); border-left: 2px solid var(--warn); padding: 2px 10px; }
+.notice { align-self: flex-start; font-family: var(--font-mono); font-size: 12px; color: var(--warn); border-left: 2px solid var(--warn); padding: 2px 10px; }
+.work-notice { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; max-width: 100%; flex: none; }
 
 .notice.error { color: var(--danger); border-color: var(--danger); }
 

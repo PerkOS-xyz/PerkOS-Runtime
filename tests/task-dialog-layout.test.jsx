@@ -196,9 +196,12 @@ it('a long reviewer notice is two lines high with its full text in the title, an
   const other = createRoot(holder)
   await act(async () => other.render(<WorkNotice text={long} />))
   expect(holder.querySelector('.notice').getAttribute('title')).toBe(long)
+  expect(holder.querySelector('.notice').classList.contains('work-notice')).toBe(true)
   act(() => other.unmount())
   holder.remove()
-  expect(readFileSync('src/renderer/src/styles.css', 'utf8')).toMatch(/\.notice \{[^}]*-webkit-line-clamp: 2/)
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
+  expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
 })
 
 it.each(['In progress', 'Review'])('shows the agent note controls and queued history in %s', async status => {
