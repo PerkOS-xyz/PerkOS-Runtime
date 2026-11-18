@@ -51,7 +51,7 @@ beforeEach(async () => {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir })
   await ctx.plugin(ProjectChat)
   ctx.effect(() => ctx.runtimes.add(coder))
 })

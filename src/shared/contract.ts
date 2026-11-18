@@ -2,6 +2,8 @@ import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
 
+export type BuilderLimit = 'auto' | number
+
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
@@ -120,6 +122,8 @@ export interface ReviewRecord {
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
+  /** On a send-back: reason categories, main reason first. Absent on older records. */
+  reasons?: string[]
   /** On an approval: what the person may look at after the merge, at most 600 characters. */
   look?: string
   /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
@@ -1127,7 +1131,7 @@ export interface AccountStatus {
 
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
-  | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
+  | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
@@ -1436,6 +1440,8 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
+    builderLimit(): Promise<BuilderLimit>
+    setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
