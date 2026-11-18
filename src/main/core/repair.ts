@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit } from '../../shared/review-exits'
+import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED } from '../../shared/sparky-notes'
@@ -58,14 +58,18 @@ export const PER_DAY = 20
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
 
-const CARD: Record<'retry' | 'another reviewer' | 'send back', string> = {
+type RepairKind = Exclude<ReviewExitKind, 'person' | 'none'>
+
+const CARD: Record<RepairKind, string> = {
   retry: 'Sparky reviews it again',
   'another reviewer': 'Sparky asks another reviewer',
+  'local reviewer': 'Sparky asks a reviewer on this computer',
   'send back': 'Sparky sent it back',
 }
-const EVENT: Record<'retry' | 'another reviewer' | 'send back', string> = {
+const EVENT: Record<RepairKind, string> = {
   retry: 'repair.retried',
   'another reviewer': 'repair.reviewer',
+  'local reviewer': 'repair.reviewer',
   'send back': 'repair.sent_back',
 }
 
@@ -160,17 +164,19 @@ export class Repair extends Service {
       const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
     }
-    if (this.act(project, task, exit as ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair, signature, now)) budget.today += 1
+    if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now)) budget.today += 1
   }
 
   /** @returns whether Sparky did something. */
-  private act(project: Project, task: Task, exit: ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair: TaskRepair, signature: string, now: number): boolean {
+  private act(project: Project, task: Task, exit: ReviewExit & { kind: RepairKind }, repair: TaskRepair, signature: string, now: number): boolean {
     const note = `${CARD[exit.kind]}: ${exit.reason}.`
     const next: TaskRepair = {
       ...repair, count: repair.count + 1, done: [...repair.done, signature].slice(-20), times: [...repair.times, now].filter(at => now - at < DAY).slice(-20), note,
       ...(exit.kind === 'another reviewer' && task.reviewRetry?.reviewer !== undefined ? { avoid: task.reviewRetry.reviewer } : {}),
     }
     if (exit.kind !== 'another reviewer') delete next.avoid
+    if (exit.kind === 'local reviewer') next.localReviewNotice = task.reviewNotice
+    else delete next.localReviewNotice
     if (exit.kind === 'send back' && exit.reason === 'the pull request has conflicts' && task.worktree !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
       this.ctx.projects.record(task.id, { repair: { ...next, note: 'Sparky is merging the latest main into it.' } })
       void this.mergeMain(project, task, next)
