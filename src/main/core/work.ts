@@ -1354,7 +1354,7 @@ export class Work extends Service {
   }
 
   /** Why this computer's copy of the task no longer matches a review record, and whether it may still catch up. */
-  private cancelReason(task: Task | undefined, project: Project, record: { id: string; source: string }, settling: boolean): { reason: string; wait: boolean; half?: 'work' | 'text' } {
+  private cancelReason(task: Task | undefined, project: Project, record: { id: string; source: string }): { reason: string; wait: boolean; half?: 'work' | 'text' } {
     if (task === undefined) return { reason: 'attempt mismatch', wait: true }
     if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || project.review !== 'reviewer') return { reason: 'left Review', wait: false }
     if (task.reviewAttempt != null && task.reviewAttempt !== record.id) return { reason: 'attempt mismatch', wait: false }
@@ -1362,8 +1362,8 @@ export class Work extends Service {
     const [work, text] = reviewSource(task).split(':')
     const [oldWork, oldText] = record.source.split(':')
     const half = work !== oldWork ? 'work' : text !== oldText ? 'text' : undefined
-    // Same source but the task is settling after an edit: nothing differs to wait for, so the review is cancelled as before.
-    if (half === undefined) return { reason: settling ? 'task edited, settling' : 'attempt mismatch', wait: false }
+    // Same source (the task is settling after an edit): nothing differs to wait for, so the review is cancelled as before.
+    if (half === undefined) return { reason: 'attempt mismatch', wait: false }
     return { reason: 'source mismatch', wait: true, half }
   }
 
@@ -1380,7 +1380,7 @@ export class Work extends Service {
         if (valid) this.reviewWaits.delete(record.id)
         if (record.nodeId === this.ctx.nodes.self().id && !valid) {
           const active = record.state === 'queued' || record.state === 'reviewing'
-          const why = active ? this.cancelReason(task, project, record, settling) : undefined
+          const why = active ? this.cancelReason(task, project, record) : undefined
           // A copy of the task that has not caught up yet is given up to 60 seconds before the review is cancelled.
           if (why?.wait === true && (task === undefined || !this.ctx.projects.owns(task))) {
             const since = this.reviewWaits.get(record.id) ?? Date.now()
