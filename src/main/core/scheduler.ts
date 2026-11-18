@@ -167,7 +167,7 @@ export class Scheduler extends Service {
     let free = capacity.limit - capacity.running - capacity.queued
     const slotAvailable = (task: Task): boolean => {
       const current = this.ctx.projects.task(task.id)
-      if (current?.ownerNode !== self) return false
+      if (current?.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self)) return false
       if (free > 0) return true
       if (current.waitNotice === undefined) {
         const occupied = capacity.running + capacity.queued + started.length
@@ -178,6 +178,16 @@ export class Scheduler extends Service {
     }
     const reserved = new Map<string, Set<string>>()
     for (const project of this.ctx.projects.list()) {
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (task.ownerNode !== self || task.pin === undefined || task.pin.nodeId === self
+          || !['Backlog', 'In progress'].includes(task.status) || this.ctx.work.states().some(run => run.taskId === task.id)) continue
+        const node = this.ctx.get('roster')?.list().find(each => each.nodeId === task.pin!.nodeId)
+        const from = { ownerNode: task.ownerNode, agentId: task.agentId }
+        const to = { ownerNode: task.pin.nodeId, ownerName: node?.name ?? task.ownerName ?? null,
+          ...(task.pin.agentId === undefined ? {} : { agentId: task.pin.agentId, agentName: node?.agents.find(each => each.id === task.pin!.agentId)?.name ?? task.agentName ?? null }) }
+        this.ctx.projects.returnToPin(task.id, to)
+        this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
+      }
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
       // Hold automatic starts when the review, merge, or person queue reaches its limit.

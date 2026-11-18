@@ -286,6 +286,8 @@ export interface Task {
   /** The computer whose agent does the task, and its name as last known. */
   ownerNode?: string
   ownerName?: string
+  /** Assignment explicitly pinned by a person or program. */
+  pin?: { nodeId: string; agentId?: string }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
@@ -628,7 +630,7 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>>
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>> & { pin?: boolean }
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
