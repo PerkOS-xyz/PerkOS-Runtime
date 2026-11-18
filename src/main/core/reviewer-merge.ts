@@ -1,5 +1,6 @@
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { coverage } from '../../shared/review-coverage'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -198,13 +199,25 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const ancestor = await command(['merge-base', base, head])
     const reviewDiff = await runGit(folder, ['diff', ancestor, head])
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
-    // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
-    const requested = review.diffLimit
-    const reviewerBudget = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= MAX_MERGE_MAX_DIFF
-      ? requested : REVIEW_DIFF_LIMIT
     const mergeMaxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
     const diffLength = diffCharacters(reviewDiff.stdout)
-    if (!acceptedHead && diffLength > reviewerBudget) wait('diff too large for the reviewer')
+    if (!acceptedHead) {
+      const evidence = coverage(review)
+      if (evidence === 'legacy') {
+        // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
+        const requested = review.diffLimit
+        const reviewerBudget = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= MAX_MERGE_MAX_DIFF
+          ? requested : REVIEW_DIFF_LIMIT
+        if (diffLength > reviewerBudget) wait('diff too large for the reviewer')
+      } else if (evidence === 'unproved') {
+        wait(`the reviewer did not confirm reading the whole diff (${review.read?.chars ?? 0} of ${review.covers?.chars ?? 0} characters)`)
+      } else if (review.covers) {
+        const covered = review.covers.chars
+        if (diffLength > covered + Math.max(2_000, covered * 0.02)) {
+          wait(`the change is larger than what the reviewer read (${diffLength} of ${covered} characters)`)
+        }
+      }
+    }
     if (!acceptedHead && diffLength > mergeMaxDiff) wait(`the diff has ${diffLength} characters, over the ${mergeMaxDiff}-character limit for automatic merge`)
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)

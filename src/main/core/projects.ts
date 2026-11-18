@@ -341,7 +341,9 @@ export class Projects extends Service {
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
-    const maxDiff = saved?.['mergeMaxDiff']
+    const savedMaxDiff = saved?.['mergeMaxDiff']
+    const maxDiff = typeof savedMaxDiff === 'number' && Number.isInteger(savedMaxDiff)
+      ? Math.min(savedMaxDiff, MAX_MERGE_MAX_DIFF) : savedMaxDiff
     return {
       mergeAfterApproval: saved?.['mergeAfterApproval'] === true,
       mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults,

@@ -19,7 +19,8 @@ export const diffCharacters = (diff: string): number => diff.length
 
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
-export const MAX_MERGE_MAX_DIFF = 1_000_000
+/** The most characters the app merges by itself after a reviewer's approval. This ceiling is never a setting. */
+export const MAX_MERGE_MAX_DIFF = 200_000
 
 export function isMergeMaxDiff(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_MERGE_MAX_DIFF && value <= MAX_MERGE_MAX_DIFF
