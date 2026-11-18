@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
-import type { Project, ReviewRecord, Task, TaskProof } from '../../shared/contract'
+import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { git, hostGithub } from './git'
 import { looksSecret } from './knowledge/note'
@@ -74,7 +74,7 @@ const PASSING: ReadonlyArray<{ match: RegExp; pauseMs: number; once?: true }> = 
  * anyone is asked.
  * @returns the notice for the task: merged, waiting for the person with the reason, or needing a manual merge.
  */
-export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
+export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
   const signal = options.checkTurn?.signal
   const pause = options.pause ?? ((ms: number) => new Promise<void>(resolve => {
     if (signal?.aborted) { resolve(); return }
@@ -120,7 +120,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge: it throws the gate that stopped it. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions): Promise<string> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   const command = async (args: string[], cwd = folder): Promise<string> => {
