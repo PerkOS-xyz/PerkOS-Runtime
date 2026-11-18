@@ -386,6 +386,9 @@ it('third reviewer round stays for the person', async () => {
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
+  expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
+    expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
+  ])
 })
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -551,9 +554,34 @@ it('reviewers from another business are excluded', async () => {
   expect(ctx.projects.task(t.id)?.reviews).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
 })
-it('prefers a free reviewer over one on a computer whose update waits', async () => {
+it('uses the shared business for an old default-business adoption and excludes other businesses', async () => {
+  const ctx = await machine()
+  const project = ctx.projects.adopt({ id: 'legacy-shared', name: 'Runtime' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  expect(project.orgId).toBe(ctx.orgs.defaultOrg().id)
+  const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+  const t = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: author.id })
+  const localWrong = reviewer(ctx, 'Default business reviewer')
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'remote', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'remote', name: 'Remote', busy: 0, agents: [
+    { id: 'wrong', name: 'Wrong', role: 'reviewer', runtime: 'builtin', business: 'Other business' },
+    { id: 'default', name: 'Default', role: 'reviewer', runtime: 'builtin', business: 'My business' },
+    { id: 'right', name: 'Right', role: 'reviewer', runtime: 'builtin', business: 'PerkOS', contextWindow: 60000 },
+  ] }])
+  // The original computer publishes its business after updating, and ordinary project sync delivers it.
+  const origin = await machine()
+  origin.oplog.write(`project:${project.id}`, 'project', project.id, { business: 'PerkOS' })
+  ctx.oplog.apply(`project:${project.id}`, origin.oplog.since(`project:${project.id}`, {}))
+  expect(ctx.projects.project(project.id)).toMatchObject({ orgId: project.orgId, sharedBusiness: 'PerkOS' })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
+  expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'remote', agentId: 'right' })
+  expect(ctx.projects.reviews(project.id).some(review => review.agentId === localWrong.id)).toBe(false)
+})
+it.each(['update', 'pressure'])('prefers a free reviewer over a computer with %s', async reason => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx)
-  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234' }) }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
   // On every other rule the waiting computer's reviewer would win: it runs on another runtime than the author.
   vi.spyOn(ctx.roster, 'list').mockReturnValue([
     { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] },
@@ -563,7 +591,7 @@ it('prefers a free reviewer over one on a computer whose update waits', async ()
   await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
   expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'free', agentId: 'f' })
   // A review no other reviewer can take still goes to the computer whose update waits.
-  list.mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }] as ReturnType<typeof ctx.nodes.list>)
+  list.mockReturnValue([{ id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234' }) }] as ReturnType<typeof ctx.nodes.list>)
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', prompt: 'Do the second change', agentId: author.id })
   ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(2)
@@ -738,6 +766,7 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   const approved = ctx.work.approve(t.id)
   await expect.poll(() => finishShip).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Person decided.')
   releaseReview('Redo it.\nVERDICT: send back')
   await ctx.work.reviewTasks()
   finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
@@ -1088,17 +1117,27 @@ it('failed attempts do not consume or exceed the send-back round count', async (
   expect(history.every(record => record.round === 1)).toBe(true)
 })
 
-it('third send-back notifies the lead for person escalation', async () => {
+it.each([[true, 3], [false, 3], [true, 4]] as const)('takes the round-limit path with Stuck work set to %s and a limit of %i', async (selfRepair, limit) => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const escalation = vi.fn()
+  const roundLimit = vi.fn(async () => undefined)
+  ctx.projects.setSelfRepair(t.projectId, selfRepair)
   class Lead extends Service {
-    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation }) }
+    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation, roundLimit }) }
   }
   await ctx.plugin(Lead)
   answer = async () => 'Still missing.\nVERDICT: send back'
-  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 2 })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: limit - 1, ...(limit === 3 ? {} : { reviewRoundLimit: limit }) })
   await settled(ctx, t.id)
-  expect(escalation).toHaveBeenCalledWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  if (selfRepair) {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe(`Sparky is rethinking this task after ${limit} send-backs.`)
+    expect(roundLimit).toHaveBeenCalledExactlyOnceWith(t.id)
+    expect(escalation).not.toHaveBeenCalled()
+  } else {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Stopped after 3 reviewer rounds. The person needs to review this task.')
+    expect(roundLimit).not.toHaveBeenCalled()
+    expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  }
 })
 
 it('person review cards preserve the original line only when a result exists', async () => {
@@ -2244,4 +2283,44 @@ it('restores reviewer order and drops retry guidance after a counted send-back a
   expect(builders[0]?.messages[0]?.content).not.toContain('Also open a PR.')
   expect(ctx.projects.task(t.id)).toMatchObject({ reviewRounds: 1, feedback: 'Add the missing test.' })
   expect(ctx.projects.task(t.id)?.uncountedReviews).toHaveLength(1)
+})
+
+it('queues another review after a person decision leaves the task unapproved in Review', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.', reviewRetry: { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' } })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  const createReview = vi.spyOn(ctx.projects, 'createReview')
+  const decided = ctx.projects.decide(t.id, {})
+  expect(decided.reviewNotice).toBeUndefined()
+  expect(decided.reviewRetry).toBeUndefined()
+  await ctx.work.reviewTasks()
+  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }))
+  await settled(ctx, t.id)
+})
+
+it('clears stale person decisions at startup only for owned Review tasks without a dispatch state', async () => {
+  const ctx = await machine()
+  const dir = machines.find(machine => machine.ctx === ctx)!.dir
+  await ctx.plugin(Log, { dataDir: dir })
+  const { task: t, project } = task(ctx)
+  const ids = [t.id, ...['remote', 'approved', 'backlog', 'held', 'other notice'].map(name =>
+    ctx.projects.createTask({ projectId: project.id, name }).id)]
+  const retry = { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' }
+  for (const id of ids) ctx.projects.record(id, { status: 'Review', reviewNotice: 'Person decided.', reviewRetry: retry })
+  ctx.oplog.write(`project:${project.id}`, 'task', ids[1]!, { ownerNode: 'remote' })
+  ctx.projects.record(ids[2]!, { dispatchState: 'awaiting_merge' })
+  ctx.projects.record(ids[3]!, { status: 'Backlog' })
+  ctx.projects.record(ids[4]!, { dispatchState: 'held' })
+  ctx.projects.record(ids[5]!, { reviewNotice: 'Review stopped.' })
+  ctx.work.recover()
+  for (const [index, id] of ids.entries()) {
+    const current = ctx.projects.task(id)!
+    expect(current.reviewRetry).toEqual(index === 0 ? undefined : retry)
+    expect(current.reviewNotice).toBe(index === 0 ? undefined : index === 5 ? 'Review stopped.' : 'Person decided.')
+  }
+  ctx.work.recover()
+  const entries = (await ctx.log.query({ eventPrefix: 'review.person_decided_cleared' })).entries
+  expect(entries).toEqual([expect.objectContaining({ taskId: t.id, taskCode: t.code })])
 })

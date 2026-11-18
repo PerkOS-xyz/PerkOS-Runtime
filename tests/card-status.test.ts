@@ -80,3 +80,25 @@ it('offers Review again only for a task stuck in Review that nobody is reviewing
   expect(canReviewAgain({ status: 'Done', reviewNotice: 'Reviewer timed out.' })).toBe(false)
 })
 
+
+it('offers Review again for an ended attached attempt unless another review is active', () => {
+  const attempt = { id: 'r1', taskId: 't1', projectId: 'p1', round: 1, agentId: 'a1', agentName: 'Reviewer', nodeId: 'n1', nodeName: 'Here', note: '', source: 'source', createdAt: 1 }
+  const task = { status: 'Review', reviewAttempt: 'r1' } as const
+  expect(canReviewAgain({ ...task, reviews: [{ ...attempt, state: 'failed' }] })).toBe(true)
+  expect(canReviewAgain({ ...task, reviews: [{ ...attempt, state: 'approved', finishedAt: 2 }] })).toBe(true)
+  expect(canReviewAgain({ ...task, reviews: [{ ...attempt, state: 'failed' }, { ...attempt, id: 'r2', state: 'queued' }] })).toBe(false)
+})
+
+it('offers Review again after five minutes idle in Review, except when awaiting a merge', () => {
+  const task = { status: 'Review', statusAt: 1_000 } as const
+  expect(canReviewAgain(task, 300_999)).toBe(false)
+  expect(canReviewAgain(task, 301_000)).toBe(true)
+  expect(canReviewAgain({ ...task, dispatchState: 'awaiting_merge' }, 301_000)).toBe(false)
+  expect(canReviewAgain({ ...task, mergeRequest: { id: 'm1', state: 'merged', head: 'head', pr: 'pr', reason: '', summary: '' } }, 301_000)).toBe(false)
+})
+
+it('shows the person what to do after a fourth reviewer round', () => {
+  const reviewNotice = 'Stopped after 4 reviewer rounds. The person needs to review this task.'
+  expect(noticeLine(reviewNotice)).toBe('The reviewer round limit was reached. Read the reviewer notes, then approve it, send it back with your note, or split it.')
+  expect(canReviewAgain({ status: 'Review', reviewNotice })).toBe(true)
+})
