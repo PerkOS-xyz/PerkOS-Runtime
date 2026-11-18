@@ -17,11 +17,15 @@ export type BuilderLimit = 'auto' | number
 /** The model used or expected for a turn, with the evidence for that name. */
 export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
-/** A bot the person created. Stored locally. */
+/** A runtime report about a command. */
 export type CommandOutcome = 'ran' | 'denied'
 
+/** A bot the person created. Stored locally. */
 export interface Bot {
-  commandOutcome?: CommandOutcome
+  /** Its latest build or chat reported a command ran. */
+  commandOutcome?: 'ran'
+  /** When the build exclusion expires for each affected project. */
+  commandDeniedUntil?: Record<string, number>
   id: string
   name: string
   /**
@@ -119,7 +123,16 @@ export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
 
+export interface TaskAttempt {
+  attemptId: string
+  runId: string
+  runNumber: number
+  agentId: string
+}
+
 export interface ReviewRecord {
+  attempt?: TaskAttempt
+  taskCode?: string
   observedRuntime?: RuntimeIdentity
   id: string
   projectId: string
@@ -162,8 +175,12 @@ export interface ReviewRecord {
   prompt: string
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
+  /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
+  covers?: { chars: number; sha: string } | null
+  /** Reviewer’s digest of the diff supplied to its model. */
+  read?: { chars: number; sha: string }
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
 }
@@ -275,7 +292,11 @@ export interface TaskNote {
 }
 
 export interface Task {
+  /** Identity of the notice left when no builder can take this task. */
+  commandBlockId?: string
+  /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
+  attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -305,8 +326,11 @@ export interface Task {
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
+  /** Automatic size recovery already attempted for this change. */
+  changeSize?: { chars: number; lines: number; files: number }
+  sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
-  splitFrom?: { name: string; prompt: string }
+  splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
@@ -320,6 +344,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** Builder run and time captured when this head was approved. */
+  mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
@@ -327,12 +353,14 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string
@@ -395,10 +423,16 @@ export interface Task {
 
 /** A task an agent is on now, or waiting for its turn. Gone once the run ends. */
 export interface WorkState {
+  attemptId?: string
+  runId?: string
   taskId: string
   projectId: string
   agentId: string
   state: 'queued' | 'working'
+  /** The task code, or its name for older tasks. */
+  taskLabel?: string
+  /** The kind of work, independent of the latest tool action. */
+  phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */
@@ -634,12 +668,14 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Forced update drain; relayed so indirect peers do not assign new reviews. */
+  updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; cannotRunCommands?: true }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; commandDeniedUntil?: Record<string, number> }>
   /** Tasks its agents work on now or wait to. */
   busy: number
 }
@@ -741,7 +777,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -973,10 +1009,36 @@ export interface HealthCrash {
   versions: number
 }
 
+/** An error the app survived (`error.caught` in the last 24 hours), one row per code and place. */
+export interface HealthError {
+  code: string
+  where: string
+  /** Times it happened, repeats counted. */
+  count: number
+  /** Codes of the tasks it touched. */
+  tasks: string[]
+  firstAt: number
+  lastAt: number
+  /** The last message, already redacted and cut. */
+  message: string
+}
+
+/** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowErrorReport {
+  code: 'window.render' | 'window.uncaught' | 'window.rejection'
+  /** The main view it happened in, such as `board`. */
+  view: string
+  message: string
+  /** Names of the components, with no props. */
+  components: string[]
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** This computer's survived errors of the last 24 hours, the latest first. */
+  errors?: HealthError[]
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
@@ -1568,7 +1630,11 @@ export interface PerkosApi {
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
-    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+    get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
+  }
+  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  diagnostics: {
+    report(report: WindowErrorReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

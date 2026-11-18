@@ -23,7 +23,7 @@ export const githubPullRequests: PullRequests = { open: gitOpenPullRequest, find
 export type Shipped =
   | { kind: 'pr'; pr: GitPullRequest; head: string; summary?: string }
   /** Committed on its branch; the repository has no GitHub origin to open a pull request on. */
-  | { kind: 'branch'; branch: string }
+  | { kind: 'branch'; branch: string; head: string }
   /** The agent changed no file. */
   | { kind: 'nothing' }
 
@@ -99,6 +99,7 @@ export async function pullRequestText(
     try {
       const reply = await Promise.race([
         (async () => {
+          // Silent: an unreadable diff only leaves it out of the description; the push itself reads it again and says its errors.
           const diff = typeof options.diff === 'function' ? await options.diff(() => expired).catch(() => '') : options.diff ?? ''
           if (expired) throw new Error('PR body timeout')
           return options.consult!(prBodyPrompt(task.name, task.prompt, diff))
@@ -138,7 +139,7 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   const head = headResult.stdout.trim()
   if (await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
-  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '' }
+  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
   if (!task.branch) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
   const [{ title, body, summary }] = await Promise.all([

@@ -77,11 +77,14 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   expect(api.setMergeAfterApproval).toHaveBeenCalledWith('p', true)
   await change(field('Sensitive paths'), 'private/**\n.env', true)
   expect(api.setMergePolicy).toHaveBeenCalledWith('p', ['private/**', '.env'], 600)
-  await change(field('Maximum changed lines'), '900', true)
+  const maxLines = field('Maximum changed lines')
+  expect(maxLines.max).toBe('5000')
+  expect(maxLines.parentElement.textContent).toContain('Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
+  await change(maxLines, '900', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 900)
   const maxDiff = field('Maximum diff size')
   expect(maxDiff.value).toBe('60000')
-  expect(maxDiff.parentElement.textContent).toContain('In characters. A reviewed change above this size waits for you.')
+  expect(maxDiff.parentElement.textContent).toContain('In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
   await change(maxDiff, '80000', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 600, 80_000)
   expect(field('Review limit').value).toBe('5')
@@ -151,7 +154,9 @@ it('shows the selected remote router on a paired device with the control disable
   </OnDevice.Provider>))
   expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
   expect(field('Who routes').disabled).toBe(true)
-  expect(field('Maximum diff size').disabled).toBe(true)
+  for (const label of ['Sensitive paths', 'Maximum changed lines', 'Maximum diff size']) {
+    expect(field(label).disabled).toBe(true)
+  }
 })
 
 it('warns once per unlinked task owner when this computer routes', async () => {

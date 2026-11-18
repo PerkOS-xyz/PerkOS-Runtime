@@ -1,6 +1,7 @@
 import { AppShell } from './AppShell'
 import { AgentsView } from './agents/AgentsView'
-import type { Bot, NodeView } from '../../shared/contract'
+import { shotActivity } from './shotActivity'
+import type { Bot, NodeView, PerkosApi } from '../../shared/contract'
 
 const noop = () => {}
 const nodes: NodeView[] = [
@@ -9,6 +10,13 @@ const nodes: NodeView[] = [
 ]
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
 
+if (new URLSearchParams(location.search).get('shot') === 'agents') {
+  window.perkos = {
+    stats: { get: async () => shotActivity(10) },
+    nodes: { call: async () => shotActivity(13, true) },
+  } as unknown as PerkosApi
+}
+
 export function ShotAgents() {
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="agents" onNavigate={noop} activeOrg={undefined} agentCount={3} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady>
@@ -16,7 +24,7 @@ export function ShotAgents() {
         local={{ agents: [{ ...agent, name: 'Codex 1' }], runtimes: [], activity: undefined }}
         nodes={nodes}
         teams={{
-          studio: { bots: [{ ...agent, name: 'Codex 2' }], runtimes: [] },
+          studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] },
           mini: { bots: [{ ...agent, name: 'Codex 3' }], runtimes: [] },
         }}
         activity={{

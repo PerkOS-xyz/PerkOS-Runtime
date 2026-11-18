@@ -18,7 +18,9 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
-import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
+import { isJournalEvent } from '../../shared/journal-events'
+import { ERROR_EVENT } from '../../shared/error-codes'
+import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
@@ -99,10 +101,10 @@ function reasonOf(entry: LogEntry): string {
 }
 
 /** The same failure with different numbers, ids or names is one cause. */
-export function causeOf(reason: string): string {
+export function causeOf(reason: string, unknownCause?: string): string {
   const exit = reviewExit(reason)
   if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
-  return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
+  return unknownCause ?? reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
 interface Failure {
@@ -202,7 +204,7 @@ export class Health extends Service {
     })
     const pending: LogEntry[] = []
     let replaying = true
-    this.ready = this.remember().catch(() => {}).then(() => {
+    this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
       replaying = false
       for (const entry of pending) {
         try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
@@ -221,7 +223,7 @@ export class Health extends Service {
       ctx.effect(() => () => clearInterval(timer))
     }
     if (config.everyMs !== 0) {
-      const timer = setInterval(() => { void this.watchComputers().catch(() => {}) }, 60_000)
+      const timer = setInterval(() => { void this.watchComputers().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts watchComputers', error, { expected: true }) }) }, 60_000)
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
@@ -384,11 +386,18 @@ export class Health extends Service {
     if (log === undefined) return
     const window = Math.max(...RULES.map(rule => this.window(rule)))
     let oldest = now
+    // Silent: the window read below fails the same way and its caller journals it; this only loses the restore notice.
     const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
     for (const entry of (await this.readWindow(now, window)).reverse()) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= window) continue
       oldest = Math.min(oldest, at)
+      // A line folded by the journal stands for the repeats it counted: they count as often as they happened.
+      if (entry.event.endsWith('.repeated')) {
+        const times = Math.min(200, Number((entry.data as { count?: unknown } | null)?.count) || 0)
+        for (let n = 0; n < times; n++) this.note({ ...entry, event: entry.event.slice(0, -'.repeated'.length), data: null }, false)
+        continue
+      }
       this.note(entry, false)
     }
     this.since = oldest
@@ -452,6 +461,7 @@ export class Health extends Service {
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
       day: await this.day(now),
       crashes: this.crashes(now),
+      errors: await this.errors(now),
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
@@ -464,14 +474,23 @@ export class Health extends Service {
   private async day(now: number): Promise<HealthDay> {
     const day: HealthDay = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0, causes: [] }
     const causes = new Map<string, { count: number; tasks: Set<string> }>()
-    const stopped = (entry: LogEntry): void => {
+    // A failure counts once per task and reason: the same one written again and again is still one failure.
+    const counted = new Set<string>()
+    /** @returns whether this line is a new failure, counted now. */
+    const stopped = (entry: LogEntry): boolean => {
       const data = entry.data as Record<string, unknown> | null
       const raw = [data?.['reason'], data?.['message'], entry.msg].find((each): each is string => typeof each === 'string' && each.trim() !== '') ?? 'No reason recorded'
       const text = causeOf(raw.replace(/^Waiting for you:\s*/i, ''))
+      if (entry.taskId) {
+        const key = `${entry.event}\0${entry.taskId}\0${text}`
+        if (counted.has(key)) return false
+        counted.add(key)
+      }
       const cause = causes.get(text) ?? { count: 0, tasks: new Set<string>() }
       cause.count += 1
       if (entry.taskId) cause.tasks.add(entry.taskId)
       causes.set(text, cause)
+      return true
     }
     // Moved and asked are counted as the self-repair score on Home counts them, so both views agree.
     const repairs: RepairStep[] = []
@@ -483,8 +502,8 @@ export class Health extends Service {
       if (entry.event === 'task.finished') day.finished += 1
       else if (entry.event === 'task.approved') day.approved += 1
       else if (entry.event === 'task.sent_back') day.sentBack += 1
-      else if (entry.event === 'review.failed') { day.reviewsFailed += 1; stopped(entry) }
-      else if (entry.event === 'merge.blocked') { day.mergesStopped += 1; stopped(entry) }
+      else if (entry.event === 'review.failed') { if (stopped(entry)) day.reviewsFailed += 1 }
+      else if (entry.event === 'merge.blocked') { if (stopped(entry)) day.mergesStopped += 1 }
     }
     const reviewers = new Set(this.ctx.projects.list().filter(project => project.review === 'reviewer').map(project => project.id))
     const totals = selfRepairTotals(repairs, reviewers)
@@ -494,19 +513,47 @@ export class Health extends Service {
     return day
   }
 
-  private async readWindow(now: number, window: number, cap = Infinity): Promise<LogEntry[]> {
+  private async readWindow(now: number, window: number, cap = Infinity, filter: { eventPrefix?: string } = {}): Promise<LogEntry[]> {
     const log = this.ctx.get('log')
     if (!log) return []
     const entries: LogEntry[] = []
     let cursor: string | null = null
     do {
       try {
-        const page = await log.query({ from: new Date(now - window).toISOString(), to: new Date(now).toISOString(), limit: Math.min(2000, cap - entries.length), cursor })
+        const page = await log.query({ from: new Date(now - window).toISOString(), to: new Date(now).toISOString(), limit: Math.min(2000, cap - entries.length), cursor, ...filter })
         entries.push(...page.entries)
         cursor = page.cursor
       } catch { break }
     } while (cursor && entries.length < cap)
     return entries
+  }
+
+  /**
+   * The errors this computer survived in the last 24 hours (`error.caught` lines), one row per code and place.
+   * A line folded into a `.repeated` line counts as often as it repeated.
+   */
+  async errors(now = Date.now()): Promise<HealthError[]> {
+    const rows = new Map<string, HealthError & { tasksSeen: Set<string> }>()
+    // Oldest first, so the last message of a row is the latest.
+    for (const entry of (await this.readWindow(now, DAY_MS, Infinity, { eventPrefix: ERROR_EVENT })).reverse()) {
+      const repeated = entry.event === `${ERROR_EVENT}.repeated`
+      if (entry.event !== ERROR_EVENT && !repeated) continue
+      const data = (entry.data ?? {}) as Record<string, unknown>
+      const at = Date.parse(entry.ts)
+      if (!Number.isFinite(at) || at > now || now - at >= DAY_MS || typeof data['code'] !== 'string' || typeof data['where'] !== 'string') continue
+      const key = `${data['code']}\0${data['where']}`
+      const row = rows.get(key) ?? { code: data['code'], where: data['where'], count: 0, tasks: [], firstAt: at, lastAt: at, message: '', tasksSeen: new Set<string>() }
+      const first = repeated && typeof data['firstAt'] === 'string' ? Date.parse(data['firstAt']) : at
+      const last = repeated && typeof data['lastAt'] === 'string' ? Date.parse(data['lastAt']) : at
+      row.count += repeated ? (typeof data['count'] === 'number' ? data['count'] : 0) : 1
+      row.firstAt = Math.min(row.firstAt, Number.isFinite(first) ? first : at)
+      if (!repeated && at >= row.lastAt) row.message = typeof data['message'] === 'string' ? data['message'] : ''
+      row.lastAt = Math.max(row.lastAt, Number.isFinite(last) ? last : at)
+      const task = entry.taskCode ?? entry.taskId
+      if (task) row.tasksSeen.add(task)
+      rows.set(key, row)
+    }
+    return [...rows.values()].map(({ tasksSeen, ...row }) => ({ ...row, tasks: [...tasksSeen].slice(0, 20) })).sort((a, b) => b.lastAt - a.lastAt).slice(0, 50)
   }
 
   /**
@@ -695,7 +742,8 @@ export class Health extends Service {
       }
     }
     if (!told) return
-    this.ctx.get('log')?.write('warn', `health.${rule.id}`, { msg: text, data: { cause, count, version } })
+    const event = `health.${rule.id}`
+    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: text, data: { cause, count, version } })
     try {
       const dir = join(this.config.dataDir, 'health')
       mkdirSync(dir, { recursive: true, mode: 0o700 })

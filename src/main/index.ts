@@ -9,7 +9,7 @@ import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
-import { CrashKeeper, guardProcess, guardWindow, reportWatchdogEvents, startCrashReporter } from './crashes'
+import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -21,8 +21,9 @@ import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
-import { startCore } from './core/app'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { noteStopping, startCore } from './core/app'
+import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import type { SecretBox } from './core/secrets'
 
@@ -38,6 +39,9 @@ declare const __PERKOS_VERSION__: string
 declare const __PERKOS_COMMIT__: string
 declare const __PERKOS_DATE__: string
 
+/** The crash keeper of `main`, shared so a start that failed can journal why before `app.exit(1)`. */
+let startKeeper: CrashKeeper | undefined
+
 async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
   mkdirSync(join(dataDir, 'electron'), { recursive: true })
@@ -45,6 +49,7 @@ async function main(): Promise<void> {
   // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
   const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
   try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
+  startKeeper = crashes
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const release = acquireInstanceLock(dataDir)
@@ -77,8 +82,12 @@ async function main(): Promise<void> {
       return { cpuPercent, memoryBytes }
     },
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })
   crashes.attach(ctx.log)
+  // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
+  journalProcessErrors(process, () => ctx.get('log'))
+  journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
   void remote.start()
   const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
@@ -201,7 +210,7 @@ async function main(): Promise<void> {
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, watchdog.stop)
+            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
           },
         })
         ctx.nodes.updater = updater
@@ -234,9 +243,11 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
     stopping: watchdog.stop,
     stopServer: shutdownBuiltinEngines,
     dispose: async () => {
+      noteStopping(ctx, 'quit')
       stopNotices()
       stopSpeech()
       disconnect()
@@ -248,6 +259,8 @@ async function main(): Promise<void> {
 
 void main().catch(async error => {
   console.error('PerkOS Runtime could not start:', error)
+  // Journalled and flushed (when the journal is up) before the exit, which skips the core's own dispose.
+  recordStartFailure(startKeeper, error)
   try {
     await shutdownBuiltinEngines()
   } finally {

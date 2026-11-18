@@ -92,7 +92,8 @@ export class KnowledgeSync extends Service {
     if (pending !== undefined) clearTimeout(pending)
     const timer = setTimeout(() => {
       this.timers.delete(nodeId)
-      void this.sync(nodeId).catch(() => undefined)
+      // A node that dropped is an expected failure: warn, not error.
+      void this.sync(nodeId).catch((error: unknown) => { this.ctx.get('log')?.error('sync.knowledge', 'knowledge-sync.ts sync', error, { expected: true }) })
     }, delay)
     timer.unref()
     this.timers.set(nodeId, timer)
@@ -106,8 +107,10 @@ export class KnowledgeSync extends Service {
   async sync(nodeId: string): Promise<SyncReport[]> {
     // One sync per node at a time; a sync asked for during one runs right after it, so it sees every change.
     const before = this.running.get(nodeId) ?? Promise.resolve([])
+    // Silent: the earlier sync says its own error; this one only waits for it to end.
     const run = before.catch(() => []).then(async () => this.syncNode(nodeId))
     this.running.set(nodeId, run)
+    // Silent: the caller of `sync` gets this error and journals it.
     void run.catch(() => undefined).finally(() => {
       if (this.running.get(nodeId) === run) this.running.delete(nodeId)
     })

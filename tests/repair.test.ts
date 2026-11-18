@@ -81,6 +81,65 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it.each([false, true])('asks immediately about the line limit, replacing an older question: %s', async older => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const lines: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event === 'repair.asked') lines.push(entry) })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedBy: 'Reviewer', reviewedOn: 'Desk' })
+  const old = older ? ctx.coordinator.ask(ctx.projects.task(task.id)!, 'Still stuck: the review was cancelled') : undefined
+  const notice = 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'
+  ctx.projects.record(task.id, { reviewNotice: notice })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
+  expect(questions(ctx, project.id)[0]).toMatchObject({ text: 'It is larger than the merge limit', detail: expect.stringContaining(notice) })
+  expect(questions(ctx, project.id)[0]?.detail).toContain('\nReviewed whole by Reviewer on Desk: approved.')
+  expect(questions(ctx, project.id)[0]?.detail).toContain('Project settings')
+  if (old) expect(ctx.coordinator.messages(project.id).find(message => message.id === old)).toMatchObject({ ok: true, answer: 'The cause changed.' })
+  expect(lines.at(-1)?.data).toMatchObject({ asked: true })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
+})
+
+it.each([
+  { notice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', oldLines: 1000, lowLines: 1200, raisedLines: 1500, oldDiff: 60_000, lowDiff: 60_000, raisedDiff: 60_000, ask: false },
+  { notice: 'Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge', oldLines: 1000, lowLines: 1000, raisedLines: 1000, oldDiff: 60_000, lowDiff: 80_000, raisedDiff: 100_000, ask: false },
+  { notice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', oldLines: 1000, lowLines: 1200, raisedLines: 1500, oldDiff: 60_000, lowDiff: 60_000, raisedDiff: 60_000, ask: true },
+])('retries after a sufficient raise (ask: $ask): $notice', async limits => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const retry = vi.spyOn(ctx.work, 'repairReview')
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const journal: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event === 'merge.retried') journal.push(entry) })
+  ctx.projects.setSelfRepair(project.id, !limits.ask)
+  ctx.projects.setMergePolicy(project.id, [], limits.oldLines, limits.oldDiff)
+  const repair = { version: ctx.nodes.self().version ?? 'unknown', count: 2, done: [], times: [Date.now()], note: '' }
+  ctx.projects.record(task.id, { status: 'Review', reviewNotice: limits.notice, repair })
+  const question = ctx.coordinator.ask(ctx.projects.task(task.id)!, 'It is larger than the merge limit')
+
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  ctx.projects.setMergePolicy(project.id, [], limits.lowLines, limits.lowDiff)
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(limits.notice)
+  expect(questions(ctx, project.id).map(message => message.id)).toContain(question)
+  expect(journal).toEqual([])
+
+  const beforeRetry = ctx.projects.task(task.id)?.repair
+  expect(beforeRetry?.count).toBe(2)
+  ctx.projects.setMergePolicy(project.id, [], limits.raisedLines, limits.raisedDiff)
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(retry).toHaveBeenCalledTimes(1)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBeUndefined()
+  expect(ctx.projects.task(task.id)?.repair).toEqual({ ...beforeRetry, note: 'The limit was raised: reviewing it again to merge.' })
+  expect(journal).toEqual([expect.objectContaining({ taskId: task.id, data: { reason: 'merge limits changed' } })])
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === question)).toMatchObject({ ok: true, answer: 'The limit was raised.' })
+})
+
 it.each(['tests', 'source', 'mixed', 'across added lines'] as const)('routes a refused task commit containing matches in %s', async scenario => {
   const ctx = await machine()
   vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
@@ -167,7 +226,7 @@ it('knows a way out of every notice the code writes', () => {
     'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
     'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
-    'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
+    'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
   ]

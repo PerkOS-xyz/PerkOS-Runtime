@@ -56,6 +56,7 @@ export async function startGitHubServer(options: GitHubOptions) {
     if (options.projectFolder && !options.git) {
       const result = await hardenedGit(options.projectFolder, ['rev-parse', '--git-common-dir'], 10000, signal)
       if (result.code !== 0) throw refuse('project git read failed')
+      // Silent: the path error is replaced by the refusal the caller says; the path itself is not shown to agents.
       projectCommon = await realpath(resolve(options.projectFolder, result.stdout.trim())).catch(() => { throw refuse('project git read failed') })
     }
     const folder = options.git ? resolve(options.cwd) : await realpath(options.cwd).catch(error => { if (options.task) throw new Error('GitHub identity unavailable: no folder right now.'); throw error })
@@ -67,6 +68,7 @@ export async function startGitHubServer(options: GitHubOptions) {
         const link = /^gitdir: (.+)\s*$/.exec(await readFile(expected, 'utf8'))
         if (link) expected = resolve(folder, link[1]!.trim())
       } catch { /* A directory .git is the ordinary repository layout. */ }
+      // Silent: a git folder that cannot be resolved does not match, so the folder is refused just below.
       if (!top || await realpath(top) !== folder || !dir || await realpath(dir) !== await realpath(expected).catch(() => '')) {
         return { repo: '', branch: '', commonDir: '', base: '', origin: '', folder }
       }
@@ -223,6 +225,7 @@ export async function startGitHubServer(options: GitHubOptions) {
       catch (error) { reply({ result: { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : 'GitHub read failed.' }] } }) }
     } else if (msg.id === undefined) res.writeHead(202).end()
     else reply({ error: { code: -32601, message: 'Method not found' } })
+  // Silent: a request that broke mid-way (the agent hung up) gets a 500; the agent's CLI says the failed tool call.
   })().catch(() => { if (!res.headersSent) res.writeHead(500); res.end() }) })
   server.unref()
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })

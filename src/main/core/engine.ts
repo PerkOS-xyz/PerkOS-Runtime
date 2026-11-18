@@ -76,6 +76,7 @@ export class Engine extends Service {
     super(ctx, 'engine')
     this.file = join(config.dataDir, 'engine', 'conversations.json')
     ctx.effect(() => () => {
+      // Silent: the engine is stopping; a kernel that failed to start said so to its caller, and one that cannot close is gone with the app.
       void this.kernel?.then(async kernel => kernel.dispose()).catch(() => undefined)
     })
   }
@@ -97,6 +98,7 @@ export class Engine extends Service {
     if (this.kernel === undefined) {
       onStatus('Starting the agent engine…')
       this.kernel = DshKernel.start(this.config.dataDir)
+      // Silent: the caller awaiting the kernel gets the error; this only lets the next run start it again.
       this.kernel.catch(() => {
         this.kernel = undefined
       })

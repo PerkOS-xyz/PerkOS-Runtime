@@ -60,8 +60,6 @@ const MOST_NOTES = 2000
 /** How much of a scope's notes an agent reads with every turn. */
 const BRIEF_CHARS = 1800
 
-const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
-
 /** A category as a folder name and a label: trimmed, first letter up. */
 function categoryOf(value: string | undefined): string {
   const clean = fileTitle(value ?? '').slice(0, 40)
@@ -574,7 +572,8 @@ export class Knowledge extends Service {
       this.learn(task)
     } catch (error) {
       // Such as a result that looks like it holds a key: the approval stands, the note is skipped.
-      console.warn(`[knowledge] could not keep "${task.name}": ${reasonOf(error)}`)
+      // Journalled, not printed: the packaged app loses the console. The task's name is left out; its id is kept.
+      this.ctx.get('log')?.error('knowledge.step', 'knowledge.ts tryLearn', error, { taskId: task.id, expected: true })
     }
   }
 

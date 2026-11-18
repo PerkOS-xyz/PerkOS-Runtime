@@ -30,6 +30,10 @@ function show(window: BrowserWindow, title: string, approval: ApprovalView): voi
   showNotice(window, title, approval.reason === '' ? approval.tool : `${approval.tool}: ${approval.reason}`.slice(0, 240))
 }
 
+let noticeFailed: (error: unknown) => void = () => undefined
+/** Send a notice that the system refused to the journal: the console is lost in the packaged app. */
+export function journalNoticeFailures(failed: (error: unknown) => void): void { noticeFailed = failed }
+
 /** Show and log a notice, including an explicit test while Settings is focused. */
 export function showNotice(window: BrowserWindow, title: string, body: string, open?: { projectId: string; taskIds: string[] }): void {
   if (!Notification.isSupported()) throw new Error('System notices are not supported on this computer.')
@@ -47,7 +51,7 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
     if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
   notice.on('close', release)
-  notice.on('failed', (_event, error) => { release(); console.error('[notice] Failed', { title, error }) })
+  notice.on('failed', (_event, error) => { release(); noticeFailed(typeof error === 'string' ? new Error(error) : error); console.error('[notice] Failed', { title, error }) })
   notice.show()
   console.info('[notice] Shown', { title, body })
 }

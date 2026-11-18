@@ -181,15 +181,26 @@ it('seeds merge limits and keeps edited policy in shared project settings', asyn
     ctx.projects.setMergeAfterApproval(plain.id, false)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(false)
     expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
-    for (const invalid of [999, 1_000_001, 1_000.5]) {
+    for (const invalid of [999, 200_001, 1_000.5]) {
       expect(() => ctx.projects.setMergePolicy(plain.id, [], 120, invalid)).toThrow('Diff size must be a whole number')
     }
-    for (const invalid of [null, '80000', 999, 1_000_001, 1_000.5]) {
+    ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: 500_000 })
+    expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(200_000)
+    for (const invalid of [null, '80000', 999, 500_000.5, 1_000.5]) {
       ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: invalid })
       expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(60_000)
     }
     expect(changed).toBeGreaterThan(0)
-    expect(() => ctx.projects.setMergePolicy(plain.id, [], -1)).toThrow('nonnegative integer')
+    for (const invalid of [-1, 1.5, 'x', 1e12]) {
+      ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxLines: invalid })
+      expect(ctx.projects.project(plain.id)?.mergeMaxLines).toBe(600)
+    }
+    for (const invalid of [-1, 5_001]) {
+      expect(() => ctx.projects.setMergePolicy(plain.id, [], invalid)).toThrow('Changed lines must be a whole number from 0 to 5,000.')
+    }
+    for (const valid of [0, 5_000]) {
+      expect(ctx.projects.setMergePolicy(plain.id, [], valid).mergeMaxLines).toBe(valid)
+    }
   } finally { await ctx.fiber.dispose() }
 })
 

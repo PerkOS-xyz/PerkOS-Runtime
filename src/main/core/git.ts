@@ -21,6 +21,7 @@ const LOCAL_MS = 20_000
 const NETWORK_MS = 120_000
 /** The most diff text sent to a window. */
 const MOST_DIFF = 200_000
+const REVIEW_DIFF_UNREADABLE = 'Waiting for you: diff: the change could not be read for review'
 
 interface Run {
   code: number | null
@@ -354,6 +355,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
       if (found === undefined && name !== 'packed-refs' && name !== 'shallow') continue
       // A folder is linked as a junction on Windows, which needs no special right there.
       await symlink(target, join(clean, name), found?.isDirectory() === true ? 'junction' : 'file').catch(async (error: unknown) => {
+        // Silent: a file the repository does not have yet needs no link; git writes its own.
         if (found === undefined) return
         if (found.isDirectory()) throw error
         await copyFile(target, join(clean, name))
@@ -462,7 +464,7 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
 }
 
 /** The branch work starts from: what origin calls its default, or main, or master. */
-async function baseBranch(folder: string): Promise<string | undefined> {
+export async function baseBranch(folder: string): Promise<string | undefined> {
   const remote = await git(folder, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
   if (remote.code === 0 && remote.stdout.trim() !== '') return remote.stdout.trim().replace(/^origin\//, '')
   for (const name of ['main', 'master']) {
@@ -475,21 +477,24 @@ async function baseBranch(folder: string): Promise<string | undefined> {
  * @param folder - a project's folder.
  * @param path - one file, or every change when absent.
  * @param from - the commit to compare with; the last one when absent.
+ * @param limit - the most diff characters to show, or Infinity for a complete read.
  * @returns the diff against that commit, new files included, shortened when it is long.
  */
-export async function gitDiff(folder: string, path?: string, from = 'HEAD'): Promise<string> {
+export async function gitDiff(folder: string, path?: string, from = 'HEAD', limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
   const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
   const tracked = await git(folder, hasHead ? ['diff', from, '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  if (limit === Infinity && tracked.code !== 0) throw new Error(REVIEW_DIFF_UNREADABLE)
   let text = tracked.stdout
   for (const file of untracked) {
     // A new file shows as all added lines.
     const added = await git(folder, ['diff', '--no-index', '--', '/dev/null', file.path])
+    if (limit === Infinity && added.code !== 0 && added.code !== 1) throw new Error(REVIEW_DIFF_UNREADABLE)
     text += added.stdout
   }
-  return text.length > MOST_DIFF ? `${text.slice(0, MOST_DIFF)}\n… (the rest is too long to show here)\n` : text
+  return text.length > limit ? `${text.slice(0, limit)}\n… (the rest is too long to show here)\n` : text
 }
 
 /**
@@ -735,6 +740,7 @@ export async function gitFinishMerge(folder: string): Promise<MergeFinish> {
   const unmerged = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
   const marked: string[] = []
   for (const file of unmerged) {
+    // Silent: a file deleted on one side has no text and so no markers.
     const text = await readFile(join(folder, file), 'utf8').catch(() => '')
     if (/^(<{7}|>{7})( |$)/m.test(text)) marked.push(file)
   }
@@ -842,13 +848,40 @@ async function workBase(folder: string): Promise<string | undefined> {
   return merge.code === 0 && merge.stdout.trim() !== '' ? merge.stdout.trim() : undefined
 }
 
+/** Match the merge comparison using the latest locally known default branch. */
+export async function gitDefaultComparisonBase(folder: string, signal?: AbortSignal): Promise<string> {
+  const run = (args: string[]) => git(folder, args, undefined, signal)
+  const ancestor = async (ref: string): Promise<string | undefined> => {
+    const base = await run(['merge-base', 'HEAD', ref])
+    return base.code === 0 ? base.stdout.trim() || undefined : undefined
+  }
+  const remote = await ancestor('refs/remotes/origin/HEAD')
+  if (remote !== undefined) return remote
+  const current = (await run(['branch', '--show-current'])).stdout.trim()
+  const stored = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-base`])).stdout.trim()
+  if (stored.startsWith('origin/')) {
+    const base = await ancestor(`refs/remotes/${stored}`)
+    if (base !== undefined) return base
+  }
+  const branch = await baseBranch(folder)
+  if (branch !== undefined) {
+    const base = await ancestor(`refs/remotes/origin/${branch}`) ?? await ancestor(`refs/heads/${branch}`)
+    if (base !== undefined) return base
+  }
+  const start = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-start`])).stdout.trim()
+  return start || 'HEAD'
+}
+
 /**
  * @param folder - a task's worktree.
+ * @param limit - the most diff characters to show, or Infinity to require a complete read from the base.
  * @returns everything its branch changed since it started, committed or not, new files included.
  */
-export async function gitWorkDiff(folder: string): Promise<string> {
+export async function gitWorkDiff(folder: string, limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
-  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+  const base = await workBase(folder)
+  if (limit === Infinity && base === undefined) throw new Error(REVIEW_DIFF_UNREADABLE)
+  return gitDiff(folder, undefined, base ?? 'HEAD', limit)
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
@@ -994,6 +1027,7 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
   const where = await git(folder, ['rev-parse', '--git-path', 'info/exclude'])
   if (where.code !== 0) throw failure(where, 'Git could not find where this repository keeps its ignores.')
   const file = isAbsolute(where.stdout.trim()) ? where.stdout.trim() : join(folder, where.stdout.trim())
+  // Silent: a repository without an exclude file yet has no patterns; the write below makes it.
   const current = await readFile(file, 'utf8').catch(() => '')
   if (current.split('\n').some(line => line.trim() === pattern)) return
   await mkdir(dirname(file), { recursive: true })
@@ -1266,6 +1300,7 @@ const queues = new Map<string, Promise<unknown>>()
 
 function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
   const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
+  // Silent: only the queue's order is kept here; the caller of `result` gets the error.
   const tail = result.catch(() => undefined)
   queues.set(repoPath, tail)
   void tail.then(() => { if (queues.get(repoPath) === tail) queues.delete(repoPath) })

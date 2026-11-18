@@ -95,6 +95,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
+  // The owner brings the latest main into an approved task itself: nobody is asked and no repair try is spent.
+  { match: /^Bringing the latest main into it: it conflicts with main\.$/, kind: 'none', reason: 'the owner is bringing the latest main into it' },
+  { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
+  { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
@@ -107,10 +111,13 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Paused by the emergency stop/, kind: 'retry', reason: 'the emergency stop paused it' },
   { match: /cancelled because the task or project changed/, kind: 'retry', reason: 'the review was cancelled' },
   { match: /runtime is not available|is not available\. Open Settings/i, kind: 'retry', reason: "the reviewer's runtime was not available" },
-  { match: /^Sign in to |is signed out/, kind: 'retry', reason: 'the reviewer read as signed out' },
+  { match: /^Sign in to |is signed out|not authenticated|not signed in/i, kind: 'retry', reason: 'the reviewer read as signed out' },
   { match: /^No reachable reviewer|^Available reviewers cannot guarantee/, kind: 'retry', reason: 'no reviewer was reachable' },
   { match: /Content changed while preparing review|changed after review|changed after you (approved|looked at) it|pull request head changed|during checks|could not read the reviewed diff/i, kind: 'retry', reason: 'the work changed during the review' },
-  { match: /diff too large for the reviewer|reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
+  { match: /did not confirm reading the whole diff/, kind: 'another reviewer', reason: 'the reviewer did not confirm it read the whole diff', waitMs: 0 },
+  { match: /larger than what the reviewer read/, kind: 'retry', reason: 'the change grew after the review', waitMs: 0 },
+  { match: /reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
+  { match: /diff too large for the reviewer/, kind: 'retry', reason: 'the review must run again to record what the reviewer read', waitMs: 0 },
   { match: /GitHub is still checking whether the pull request can merge/, kind: 'retry', reason: 'GitHub was still checking the pull request' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
@@ -119,7 +126,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
-  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
+  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer', waitMs: 0 },
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
@@ -132,12 +139,13 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^The reviewer asks you to decide \((spending money|security|product direction|deleting data)\):/, kind: 'person', reason: 'the reviewer asks you to decide' },
   // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
+  { match: /\d+ changed lines, over the \d+-line limit/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
   { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
   { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
-  { match: /^Waiting for you: size: /, kind: 'person', reason: 'it is larger than the merge limit' },
+  { match: /over the \d+-character limit for automatic merge/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /no project checks configured|dependency setup needs permission/, kind: 'person', reason: 'the checks need the person' },
   { match: /no GitHub destination|person review required|only the owner computer may merge|does not target the default branch|pull request identity changed/, kind: 'person', reason: 'the merge needs the person' },
 ]
@@ -179,8 +187,10 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the person stopped it': 'Review it yourself, or start it again.',
   'it changes a sensitive path': 'Look at that change and merge it yourself.',
   'it may add a secret': 'Take the secret out, then start it again.',
-  'it is larger than the merge limit': 'Merge it yourself, or raise the limit in Project settings.',
+  'it is larger than the merge limit': 'Raise the limit in Project settings and it merges by itself, or merge it yourself.',
   'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
+  'the latest main could not be brought in': 'Bring the latest main into it yourself, or send it back with your note.',
+  'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
 }

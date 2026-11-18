@@ -54,3 +54,21 @@ it('counts successive command-denial moves and the handoff to the person', () =>
   const page = render(<SelfRepairCard facts={[facts('here', [first, first, second, handed])]} missing={[]} now={now} />)
   expect(page.textContent).toContain('Today: 2 repaired alone, 1 handed to you, 0 moved by hand (67%)')
 })
+
+it('shows seven-day size counts only for projects with measurements', () => {
+  const own = facts('here', [
+    line('size.measured', 'task-1', { at: at - 86_400_000, over: false }),
+    line('size.measured', 'task-2', { over: true }),
+    line('repair.size_split', 'task-2'),
+    line('repair.asked', 'task-3', { reason: 'change size before review' }),
+    line('repair.size_split', 'task-4', { projectId: 'q' }),
+    line('size.measured', 'task-5', { projectId: 'r' }),
+  ])
+  own.projects.push({ id: 'q', name: 'Other' }, { id: 'r', name: 'Measured only' })
+  const page = render(<SelfRepairCard facts={[own]} missing={[]} now={now} />)
+  const [runtime, other, measuredOnly] = page.querySelectorAll('.self-repair-project')
+  expect(runtime.textContent).toContain('Size: 2 changes measured, 1 over your limits, 1 split by Sparky, 1 handed to you')
+  expect(other.textContent).toContain('Other')
+  expect(other.textContent).not.toContain('Size:')
+  expect(measuredOnly.textContent).toContain('Size: 1 change measured, 0 over your limits, 0 split by Sparky, 0 handed to you')
+})

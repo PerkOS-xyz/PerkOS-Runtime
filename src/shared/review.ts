@@ -11,10 +11,18 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
     ? Math.floor(contextWindow) : fallback
 }
 
+export const REVIEW_ROUND_CAP = 3
 export const REVIEW_DIFF_LIMIT = diffBudget()
+export const DEFAULT_MERGE_MAX_LINES = 600
+export const MAX_MERGE_MAX_LINES = 5_000
+
+/** Character length of the raw Git patch used for the automatic merge limit. */
+export const diffCharacters = (diff: string): number => diff.length
+
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
-export const MAX_MERGE_MAX_DIFF = 1_000_000
+/** The most characters the app merges by itself after a reviewer's approval. This ceiling is never a setting. */
+export const MAX_MERGE_MAX_DIFF = 200_000
 
 export function isMergeMaxDiff(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_MERGE_MAX_DIFF && value <= MAX_MERGE_MAX_DIFF
@@ -55,7 +63,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  const limit = task.reviewRoundLimit ?? 3
+  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }

@@ -29,6 +29,8 @@ export interface LinkEvents {
   unpaired(): void
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
   refused?(reason: string): void
+  /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
+  failed?(error: Error): void
 }
 
 export interface LinkOptions {
@@ -196,15 +198,18 @@ export class NodeLink {
    */
   private async admission(): Promise<{ ticket: string } | { token: string } | { refused: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', this.url)
+    // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
     const answer = await fetch(page, {
       method: 'POST',
       headers: { authorization: `Bearer ${this.token}`, ...(proof === undefined ? {} : { dpop: proof }) },
       signal: AbortSignal.timeout(15_000),
+    // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
     }).catch(() => undefined)
     if (answer === undefined) return undefined
     if (answer.status === 401) return 'unpaired'
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
+    // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
     if (answer.status === 403 && body.proof === true && typeof body.error === 'string') return { refused: body.error }
@@ -274,7 +279,8 @@ export class NodeLink {
       end()
     })
     // A failed connection also closes; the close decides what comes next.
-    socket.on('error', () => undefined)
+    // The close that follows ends the attempt and schedules the next; the error is only journalled.
+    socket.on('error', error => { try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ } })
     socket.on('close', end)
   }
 
