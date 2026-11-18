@@ -9,6 +9,7 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { type RepairStep, repairStepOf } from '../../shared/self-repair'
 import type { StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
 import type {} from './bots'
 import type {} from './log'
@@ -25,11 +26,22 @@ declare module '@deepseek-ai/cordis' {
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
 const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started))"/
+/** The events the self-repair score reads (see `src/shared/self-repair.ts`); tested on the raw line before it is parsed. */
+const REPAIR_EVENT = /"event":"(?:repair\.[a-z_]+|review\.asked_(?:person|again)|health\.[a-z_-]+|coordination\.settled|task\.(?:sent_back|approved|stopped))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
 const TIMED_OUT = /timed out|before the deadline/i
 
 /** What was read of one file, and where the next read starts. */
-interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[] }
+interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[]; repairs: RepairStep[] }
+
+/** @returns the line as the self-repair score reads it, or undefined when it does not. */
+export function repairOf(line: string): RepairStep | undefined {
+  if (!REPAIR_EVENT.test(line)) return undefined
+  try {
+    const entry = JSON.parse(line) as unknown
+    return typeof entry === 'object' && entry !== null ? repairStepOf(entry as Record<string, unknown>) : undefined
+  } catch { return undefined }
+}
 
 /** @returns the step a journal line is, or undefined when it is not one the table counts. */
 export function stepOf(line: string): StatStep | undefined {
@@ -79,7 +91,12 @@ export class Stats extends Service {
     const readMs = performance.now() - began
 
     const steps: StatStep[] = []
-    for (const kept of this.kept.values()) for (const step of kept.steps) steps.push(step)
+    const repairs: RepairStep[] = []
+    for (const kept of this.kept.values()) {
+      for (const step of kept.steps) steps.push(step)
+      // A health notice belongs to no project: it comes only with every project.
+      for (const step of kept.repairs) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) repairs.push(step)
+    }
 
     // A check line carries no project: take it from the task's other lines, or from the board.
     const projectOf = new Map<string, string>()
@@ -129,9 +146,9 @@ export class Stats extends Service {
     const self = this.ctx.nodes.self()
     return {
       nodeId: self.id, nodeName: self.name, from, to,
-      projects: projects.map(project => ({ id: project.id, name: project.name })),
+      projects: projects.map(project => ({ id: project.id, name: project.name, ...(project.review === undefined ? {} : { review: project.review }) })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
-      steps: own, reviews, tasks,
+      steps: own, reviews, tasks, repairs,
       readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100, coldDayMs: Math.round(this.coldMs * 100) / 100,
     }
   }
@@ -166,7 +183,7 @@ export class Stats extends Service {
       // A file that shrank was replaced: start it again.
       if (kept !== undefined && stat.size < kept.offset) kept = undefined
       if (kept !== undefined && stat.size === kept.size && stat.mtimeMs === kept.mtimeMs) return false
-      const next: Kept = kept ?? { size: 0, mtimeMs: 0, offset: 0, steps: [] }
+      const next: Kept = kept ?? { size: 0, mtimeMs: 0, offset: 0, steps: [], repairs: [] }
       const length = stat.size - next.offset
       if (length > 0) {
         const buffer = Buffer.alloc(length)
@@ -178,6 +195,8 @@ export class Stats extends Service {
           for (const line of buffer.subarray(0, end).toString('utf8').split('\n')) {
             const step = stepOf(line)
             if (step !== undefined) next.steps.push(step)
+            const repair = repairOf(line)
+            if (repair !== undefined) next.repairs.push(repair)
           }
           next.offset += end + 1
         }

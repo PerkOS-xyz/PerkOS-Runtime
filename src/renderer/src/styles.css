@@ -1916,6 +1916,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-pick-group { display: flex; flex-direction: column; gap: 2px; }
 .home-pick-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 4px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
 .home-pick-group h3 svg { width: 13px; height: 13px; color: var(--ember-soft); }
+.self-repair-project { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; }
+.self-repair-project .resume-meta { white-space: normal; }
+.self-repair-bars { display: flex; align-items: flex-end; gap: 3px; height: 24px; margin: 4px 0; }
+.self-repair-bars i { position: relative; display: flex; flex-direction: column; justify-content: flex-end; width: 10px; min-height: 2px; border-radius: 2px; background: var(--text-faint); overflow: hidden; }
+.self-repair-bars b { display: block; width: 100%; background: var(--ember-soft); }
+.self-repair-reasons { margin: 2px 0 0; padding-left: 16px; }
 
 .home-starts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .home-start { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text-muted); font-size: 12.5px; font-weight: 600; transition: color 150ms ease, border-color 150ms ease; }
@@ -2311,6 +2317,27 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .usage-bar { width: min(36px, 70%); border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, var(--ember-soft), var(--ember-35)); transition: height 500ms cubic-bezier(.2,.8,.2,1); }
 .usage-day[data-today='true'] .usage-bar { background: linear-gradient(180deg, var(--learned), var(--ember)); box-shadow: 0 0 16px -4px var(--ember-glow); }
 .usage-day small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); padding-bottom: 6px; }
+.logs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; justify-items: start; }
+.logs-filters { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+.logs-filters .field { min-width: 0; }
+.logs-filters input, .logs-filters select { min-width: 0; }
+.logs-actions { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.logs-unanswered { font-size: 13px; color: var(--text-muted); }
+.logs-unanswered p, .logs-unanswered ul { margin: 0; }
+.logs-table-wrap { width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.logs-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+.logs-table th, .logs-table td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.logs-table th { color: var(--text-muted); background: var(--surface); white-space: nowrap; font-weight: 600; }
+.logs-table tr:last-child td { border-bottom: none; }
+.logs-table time { white-space: nowrap; }
+.logs-table td:last-child { overflow-wrap: anywhere; }
+.logs-event, .logs-level, .logs-detail pre { font-family: var(--font-mono); font-size: 12px; }
+.logs-event { border: 0; background: none; padding: 0; text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+.logs-level { border-radius: 4px; padding: 1px 5px; background: var(--surface); }
+.logs-level[data-level="warn"], .logs-level[data-level="error"] { font-weight: 700; }
+.logs-detail td { background: var(--surface); }
+.logs-detail pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; }
+
 .usage-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-top: 18px; }
 .usage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .usage-table caption { text-align: left; padding-bottom: 8px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }

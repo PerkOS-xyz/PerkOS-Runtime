@@ -1,6 +1,7 @@
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
+import { mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { TaskFiles } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
@@ -388,6 +389,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
@@ -578,6 +580,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+              {mergeOutput !== undefined && <details>
+                <summary>Failed merge check output</summary>
+                <pre className="proof-output">{mergeOutput}</pre>
+              </details>}
               {task && <ManualMerge task={task} sparky={sparky} />}
             </div>
 
@@ -611,6 +617,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )}
                   </select>
                 </div>
+                {task?.pin !== undefined && <p className="field-hint">
+                  Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
+                  {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
+                </p>}
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}

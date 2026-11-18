@@ -31,7 +31,8 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
+  const limit = task.reviewRoundLimit ?? 3
+  if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }
 

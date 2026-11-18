@@ -20,11 +20,12 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
 import { proposeReviewer } from '../../shared/propose-reviewer'
-import { supportsReview, waitingForReviewer } from '../../shared/review'
+import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, type WatchedComputer } from '../../shared/computer-watch'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
+import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
 import type {} from '../plugins/node-load/sampler'
 import { projectScope, TASK } from './board'
 import type { LogEntry } from './log'
@@ -270,7 +271,8 @@ export class Health extends Service {
   private watchReviewers(now: number): number {
     const work = this.ctx.get('work')
     const bots = this.ctx.get('bots')
-    if (work === undefined || bots === undefined || this.ctx.get('coordinator') === undefined
+    const orgs = this.ctx.get('orgs')?.list()
+    if (work === undefined || bots === undefined || orgs === undefined || this.ctx.get('coordinator') === undefined
       || this.ctx.get('brakes')?.stopped === true) return 0
 
     const self = this.ctx.nodes.self()
@@ -288,7 +290,7 @@ export class Health extends Service {
     let settled = 0
     if (waiting.length === 0) settled += this.over('no-reviewer', REVIEWER_CAUSE)
     const previous = projects.find(project => this.reviewerProposal(project, self.id) !== undefined)
-    if (previous !== undefined && !waiting.some(each => each.project.orgId === previous.orgId)) {
+    if (previous !== undefined && !waiting.some(each => reviewBusiness(each.project, orgs) === reviewBusiness(previous, orgs))) {
       settled += this.over(REVIEWER_PROPOSED, REVIEWER_CAUSE, self.id, 'The wait for a reviewer ended.')
     }
     const next = waiting.filter(each => now - each.since >= REVIEWER_PROPOSAL_MS).sort((a, b) => a.since - b.since)[0]
@@ -296,10 +298,9 @@ export class Health extends Service {
 
     settled += this.over('no-reviewer', REVIEWER_CAUSE)
     const runtimes = this.ctx.get('runtimes')?.known() ?? []
-    const sameBusiness = waiting.filter(each => each.project.orgId === next.project.orgId)
-    const authorIds = new Set(sameBusiness.flatMap(({ task }) => task.agentId === undefined ? [] : [task.agentId]))
+    const authorIds = new Set(waiting.flatMap(({ task }) => task.agentId === undefined ? [] : [task.agentId]))
     const authorRuntime = next.task.agentId === undefined ? undefined : bots.get(next.task.agentId)?.runtime
-    const agent = proposeReviewer(bots.list(), runtimes, authorRuntime, next.project.orgId, authorIds)
+    const agent = proposeReviewer(bots.list(), runtimes, authorRuntime, next.project, orgs, authorIds)
     const count = waiting.length
     const prefix = `${self.name} has no reviewer it can reach, so ${count} ${count === 1 ? 'task waits' : 'tasks wait'} in Review.`
     const runtime = runtimes.find(each => each.id === agent?.runtime)?.label ?? agent?.runtime
@@ -427,7 +428,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === REVIEWER_PROPOSED
+        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
@@ -472,17 +473,23 @@ export class Health extends Service {
       if (entry.taskId) cause.tasks.add(entry.taskId)
       causes.set(text, cause)
     }
+    // Moved and asked are counted as the self-repair score on Home counts them, so both views agree.
+    const repairs: RepairStep[] = []
     for (const entry of await this.readWindow(now, DAY_MS)) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= DAY_MS) continue
+      const repair = repairStepOf(entry as unknown as Record<string, unknown>)
+      if (repair !== undefined) repairs.push(repair)
       if (entry.event === 'task.finished') day.finished += 1
       else if (entry.event === 'task.approved') day.approved += 1
       else if (entry.event === 'task.sent_back') day.sentBack += 1
       else if (entry.event === 'review.failed') { day.reviewsFailed += 1; stopped(entry) }
       else if (entry.event === 'merge.blocked') { day.mergesStopped += 1; stopped(entry) }
-      else if (['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned'].includes(entry.event)) day.moved += 1
-      else if (entry.event === 'repair.asked' || entry.event === 'review.asked_person') day.asked += 1
     }
+    const reviewers = new Set(this.ctx.projects.list().filter(project => project.review === 'reviewer').map(project => project.id))
+    const totals = selfRepairTotals(repairs, reviewers)
+    day.moved = totals.repaired
+    day.asked = totals.handed
     day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
     return day
   }

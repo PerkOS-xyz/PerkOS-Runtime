@@ -58,7 +58,7 @@ describe('home', () => {
       const first = ctx.home.summary()
       expect(ctx.home.summary()).toBe(first)
       await first
-      ctx.emit('work/changed', [])
+      ctx.emit('work/changed', [], true)
       await ctx.home.summary()
       expect(known).toHaveBeenCalledTimes(2)
       ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })

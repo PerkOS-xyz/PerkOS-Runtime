@@ -15,6 +15,11 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    reports: {
+      digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
+      dailyHour: () => call('reports.dailyHour'),
+      setDailyHour: hour => call('reports.setDailyHour', hour),
+    },
     notices: {
       test: () => {
         console.info('[notice] Sending test notice')
@@ -61,6 +66,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
+      setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
@@ -180,6 +186,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     logs: {
       query: filter => call('logs.query', filter),
       queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
+      export: (filter, computers) => call('logs.export', filter, computers),
     },
     stats: {
       get: range => call('stats.get', range),
@@ -219,6 +226,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       rename: name => call('nodes.rename', name),
       updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderStatus: () => call('nodes.builderStatus'),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
