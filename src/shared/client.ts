@@ -123,6 +123,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     checks: {
       list: () => call('checks.list'),
+      slots: () => call('checks.slots'),
+      setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
       summary: () => call('home.summary'),
@@ -159,6 +161,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     usage: {
       report: () => call('usage.report'),
+    },
+    stats: {
+      get: range => call('stats.get', range),
     },
     health: {
       report: () => call('health.report'),

@@ -1,3 +1,6 @@
+import { callTool } from '../src/coordinator/tools'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -223,6 +226,79 @@ it('send back reruns the author and counts rounds', async () => {
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
 })
 
+it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.'])('retries a Git-only verdict without a send-back: %s', async note => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const diff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-export const count = 0\n+export const count = 1'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  const acceptance = 'Done means: the change is in a pull request'
+  ctx.projects.updateTask(t.id, { acceptance })
+  let reviews = 0
+  answer = async request => {
+    const prompt = request.messages[0]!.content
+    expect(prompt).toContain(acceptance)
+    expect(prompt).toContain('"status":"passed"')
+    expect(prompt).toContain('+export const count = 1')
+    return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  const reviewRequests = asked.filter(request => request.reviewOnly)
+  expect(reviewRequests).toHaveLength(2)
+  const [initial, retry] = reviewRequests
+  expect(initial?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.bot.instructions).toContain(APP_OWNS_GIT)
+  expect(ctx.projects.reviews(t.projectId)).toEqual([
+    expect.objectContaining({ round: 1, state: 'failed' }),
+    expect.objectContaining({ round: 1, state: 'approved' }),
+  ])
+})
+
+it('stops repeated Git-only verdicts without sending work back to the builder', async () => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  answer = async () => 'Open a PR.\nVERDICT: send back'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review' })
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
+  expect(ctx.projects.reviews(t.projectId).map(({ round, state }) => ({ round, state }))).toEqual(
+    Array.from({ length: 3 }, () => ({ round: 1, state: 'failed' })),
+  )
+})
+
+it('keeps a send-back that also identifies a real defect', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  let reviews = 0
+  answer = async () => ++reviews === 1 ? 'No pull request was opened. Add the missing test.\nVERDICT: send back' : 'Checked the diff and test.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
+  expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
+})
+
+it('returns Git requirement warnings from coordinator task_create and task_update', async () => {
+  const ctx = await machine(); const { project, author } = task(ctx)
+  const api = createApi(ctx, { local: false, scope: 'coordinate', pickFolder: async () => undefined, openExternal: async () => {} })
+  const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
+  try {
+    const made = await callTool(client, 'task_create', {
+      project: project.id, name: 'Change', prompt: 'Set count to 1', agent: author.id, computer: ctx.nodes.self().id,
+      acceptance: 'Done means: the change is in a pull request',
+    }) as { id: string; warning?: string }
+    expect(made.warning).toBe(APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Commit the change' })).toHaveProperty('warning', APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Tests pass' })).not.toHaveProperty('warning')
+  } finally { api.dispose() }
+})
+
 it('tells the builder what the task is done when', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = (acceptance?: string): string => workPrompt({ project, business: 'Cafe', task: { ...t, ...(acceptance === undefined ? {} : { acceptance }) }, agent: author })
@@ -230,6 +306,7 @@ it('tells the builder what the task is done when', async () => {
   const without = workPrompt({ project, business: 'Cafe', task: bare, agent: author })
   // The same line the reviewer and Sparky read, right after what to do.
   const told = prompt('Every drink on the menu has a price.')
+  expect(told).toContain(APP_OWNS_GIT)
   expect(told).toContain('Done when: Every drink on the menu has a price.')
   expect(told.indexOf('Done when:')).toBeGreaterThan(told.indexOf('Your task:'))
   expect(told.indexOf('Done when:')).toBeLessThan(told.indexOf('Do the task now.'))
@@ -1117,6 +1194,24 @@ it('merge gates do not block reconciliation and reviewer approval preserves the 
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
 })
 
+it('handles a shipping failure after the review owner shuts down', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  let rejectShipping!: (reason: Error) => void
+  const shipping = new Promise<Awaited<ReturnType<Work['approve']>>>((_, reject) => {
+    rejectShipping = reject
+  })
+  const approve = vi.spyOn(ctx.work, 'approve').mockReturnValue(shipping)
+  ctx.projects.record(t.id, { worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+  await ctx.work.reviewTasks()
+  expect(approve).toHaveBeenCalledWith(t.id, true)
+  await ctx.fiber.dispose()
+  rejectShipping(new Error('Shipping stopped during shutdown.'))
+  // Let the background approval finish so Vitest can detect an unhandled rejection.
+  await new Promise(resolve => setImmediate(resolve))
+})
+
 it('records the owner captured tree in the review request', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
@@ -1284,7 +1379,10 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(asked).toHaveLength(oversized ? 0 : 1)
   if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for every reviewer')
-  else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+  else {
+    expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+    expect(asked[0]?.messages[0]?.content).toContain('Check that tests would fail without the change. Missing evidence means send back.')
+  }
 })
 
 
@@ -1499,17 +1597,29 @@ it('saves the reported review identity independently of later agent changes', as
   const { task: t } = task(ctx)
   const reader = reviewer(ctx)
   vi.spyOn(ctx.runtimes.get('builtin')!, 'chat').mockImplementation(async function* () {
-    yield { type: 'identity', identity: { model: 'default model', cliVersion: 'Claude Code 2.1.126' } }
+    yield { type: 'identity', identity: { model: '', cliVersion: 'Claude Code 2.1.126' } }
     yield { type: 'identity', identity: { model: 'claude-sonnet-4-5' } }
     yield { type: 'text', delta: 'Checked the diff.\nVERDICT: approve' }
   })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const saved = ctx.projects.task(t.id)!
-  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', cliVersion: 'Claude Code 2.1.126' })
+  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', modelSource: 'reported', cliVersion: 'Claude Code 2.1.126' })
   ctx.bots.update(reader.id, { model: 'opus' })
   expect(reviewCardLine('reviewer', saved)).toContain('claude-sonnet-4-5 · Claude Code 2.1.126')
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
+})
+
+it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const runtime = ctx.runtimes.get('builtin')!
+  const status = await runtime.status()
+  vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {

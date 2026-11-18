@@ -65,6 +65,8 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
   const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
   ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   let release!: () => void
+  // One slot, so the merge waits behind the other task's checks.
+  checkLine.setting = 1
   const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
   try {
     await ctx.work.reviewTasks()
@@ -100,5 +102,5 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
       expect(merged).toBe(false)
     }
     if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
-  } finally { release(); await busy }
+  } finally { release(); await busy; checkLine.setting = 'auto' }
 }, 90_000)
