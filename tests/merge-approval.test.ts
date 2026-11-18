@@ -89,6 +89,18 @@ it('rechecks a host-refused card on the next pass', async () => {
   expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
 })
 
+it('keeps an ownership refusal blocked on the same head until an explicit retry', async () => {
+  const { work, task, project, github, recordMerge } = fixture()
+  task.mergeRequest.state = 'blocked'
+  task.mergeRequest.reason = 'Other computer does this task, so only it records the work.'
+  for (let pass = 0; pass < 720; pass++) await work.prepareMerge(project, task)
+  expect(recordMerge).not.toHaveBeenCalled()
+  expect(github.mock.calls.every(([args]) => args[1] === 'repos/a/b/pulls/81')).toBe(true)
+  task.mergeRequest.state = 'retry'
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.state).toBe('ready')
+})
+
 it('an unsupported summary runtime heals a summary-only block without a model call', async () => {
   const { work, task, project } = fixture()
   work.ctx.bots.get = () => ({ id: 'codex', runtime: 'codex' })

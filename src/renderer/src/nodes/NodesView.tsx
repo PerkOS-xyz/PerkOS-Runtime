@@ -7,6 +7,7 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
 import { ago, type NodeTeam } from './useNodes'
+import { agentActivity, type AgentActivity } from '../agents/agentActivity'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -30,9 +31,10 @@ export function nodeLine(node: NodeView): string {
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, onChat }: {
+export function NodesView({ nodes, teams, activity, onChat }: {
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
+  activity?: Record<string, AgentActivity>
   onChat: (nodeId: string, botId: string) => void
 }) {
   const computer = useComputer()
@@ -96,7 +98,7 @@ export function NodesView({ nodes, teams, onChat }: {
               <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
               {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
-            <AgentList node={node} team={teams[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
+            <AgentList node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>
         ))}
       </div>
@@ -110,9 +112,10 @@ export function NodesView({ nodes, teams, onChat }: {
   )
 }
 
-function AgentList({ node, team, saved, onChat, onEdit }: {
+function AgentList({ node, team, activity, saved, onChat, onEdit }: {
   node: NodeView
   team: NodeTeam | undefined
+  activity: AgentActivity | undefined
   saved: SavedAgent[] | undefined
   onChat: (nodeId: string, botId: string) => void
   onEdit: ((bot: Bot) => void) | undefined
@@ -131,6 +134,7 @@ function AgentList({ node, team, saved, onChat, onEdit }: {
     <ul className="overview-grid computer-agents">
       {[...bots.values()].map(bot => {
         const runtime = team?.runtimes.find(item => item.id === bot.runtime)
+        const { busy, doing } = agentActivity(bot.id, activity, runtime, node)
         const model = agentModel(bot)
         const waiting = node.queued.filter(item => item.botId === bot.id).length
         return (
@@ -147,6 +151,7 @@ function AgentList({ node, team, saved, onChat, onEdit }: {
                   </span>
                 </span>
               </button>
+              {(activity !== undefined || !online) && <p className="agent-card-doing" data-busy={busy}>{doing}</p>}
               {onEdit !== undefined && !online && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">
                 {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}

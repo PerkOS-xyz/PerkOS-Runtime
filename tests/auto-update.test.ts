@@ -88,7 +88,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean) {
 
 // Policy checks use the injected command boundary. setup() retains real-Git
 // coverage of fetching, failed builds, activation, rollback and cleanliness.
-async function policySetup(current = 'old') {
+async function policySetup(current = 'old', relaunched = false) {
   const root = await mkdtemp(join(tmpdir(), 'perkos-update-policy-'))
   folders.push(root)
   let target = 'target-commit'
@@ -114,12 +114,20 @@ async function policySetup(current = 'old') {
   })
   const log = vi.fn()
   const relaunch = vi.fn()
-  const updater = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, busy: () => false, changed: vi.fn(), relaunch, run, log })
+  const updater = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, relaunched, busy: () => false, changed: vi.fn(), relaunch, run, log })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { updater, run, log, relaunch, newer: () => { target = 'newer-commit'; return target } }
 }
 
 describe('idle source updates', () => {
+  it('holds automatic checks after relaunch, with a bypass for a person requesting an update', async () => {
+    const f = await policySetup('old', true)
+    expect(await f.updater.beforeWork()).toBe(false)
+    await f.updater.check(true, true)
+    expect(f.run).not.toHaveBeenCalled()
+    await f.updater.check(true, true, true)
+    expect(f.run).toHaveBeenCalled()
+  })
   it('journals only the first of ten checks that find no update', async () => {
     const f = await policySetup('target-commit')
     for (let check = 0; check < 10; check++) {
@@ -178,10 +186,12 @@ describe('idle source updates', () => {
     f.busy()
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.updater.status.updatingTo).toBe(f.target.slice(0, 7))
+    expect(f.updater.applying).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
     f.idle()
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.relaunch).toHaveBeenCalledOnce()
+    expect(f.updater.applying).toBe(true)
     expect(await f.updater.beforeWork()).toBe(true)
   })
   it('does no work or journaling across fifty busy dispatch checks, even after a fetch is due', async () => {
@@ -395,7 +405,7 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
 it.each([[true, false], [false, false], [false, true]])('watchdog recovery: healthy=%s, locked=%s', async (healthy, locked) => {
   let time = 0
   const run = vi.fn()
-  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
+  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(), writeFile: vi.fn().mockResolvedValue(undefined) }
   const child = { unref: vi.fn() }
   const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
   await runInNewContext(script, {
@@ -413,6 +423,7 @@ it.each([[true, false], [false, false], [false, true]])('watchdog recovery: heal
     expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
     expect(fs.appendFile).toHaveBeenCalledWith('/data/recovery.log', expect.stringContaining('update.step_failed'))
+    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-window.json', JSON.stringify({ relaunched: true }))
   }
 })
 

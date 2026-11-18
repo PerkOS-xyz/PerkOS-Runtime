@@ -92,20 +92,20 @@ export class Scheduler extends Service {
     return this.looking
   }
 
-  /** The projects whose new tasks wait for Review to empty, to log each hold once. */
+  /** The projects whose new tasks wait for the review or merge queue to shrink, to log each hold once. */
   private readonly holding = new Set<string>()
 
   private async startReady(): Promise<string[]> {
     // The emergency stop: nothing starts on its own until Resume.
     if (this.ctx.get('brakes')?.stopped === true) return []
-    if (await this.ctx.nodes.updater?.beforeWork()) return []
     try { await this.ctx.work.reviewTasks() } catch (error) { this.ctx.get('log')?.write('error', 'review.failed', { msg: 'Review reconciliation failed', data: error }) }
+    if (await this.ctx.nodes.updater?.beforeWork()) return []
     const self = this.ctx.nodes.self().id
     const started: string[] = []
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
-      // Finish before starting more: with Review at its limit, nothing new starts on its own.
+      // Hold automatic starts when either the review or merge queue reaches its limit.
       const hold = reviewHold(project, board)
       if (hold.held !== this.holding.has(project.id)) {
         if (hold.held) this.holding.add(project.id)
@@ -120,7 +120,9 @@ export class Scheduler extends Service {
       const taken = new Set<string>()
       for (const task of ready) {
         try {
+          if (this.ctx.nodes.updater?.updating) return started
           const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id)).agentId
+          if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) continue
           taken.add(agentId)
