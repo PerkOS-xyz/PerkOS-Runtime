@@ -1,3 +1,5 @@
+import { partSizeLine } from '../../shared/size-limits'
+import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { APP_OWNS_GIT, beyondAnAgent, stripGitInstructions } from '../../shared/auto-run-check'
 import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
@@ -122,6 +124,7 @@ export function planPrompt(input: { project: Project; business: string; board: A
     APP_OWNS_GIT,
     'The plan holds no task that publishes or releases anything to a server: the person does that after the merge.',
     'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
+    partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
     'Reply with JSON only, no other text, in this form:',
     '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"after":[],"agent":"agent name","computer":"computer name"}]}',
   ].filter(part => part !== '').join('\n\n')

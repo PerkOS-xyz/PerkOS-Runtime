@@ -1,3 +1,4 @@
+import { roundLimitRethinking } from '../src/shared/review-rounds'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -241,4 +242,18 @@ it('waits for Sparky to approve a size split and preserves every whole-task chec
   expect(rethinkPrompt).not.toContain('"action":"split"')
   expect(await ctx.coordinator.rethink(task.id, 'Second reviewer note')).toBe(false)
   expect(consult).toHaveBeenCalledTimes(2)
+})
+
+it.each(['rethink', 'roundLimit'] as const)('includes project size limits in %s split choices', async path => {
+  for (const maxLines of [1000, 600, 0]) {
+    const ctx = await machine(); const { project, task } = board(ctx)
+    ctx.projects.setMergePolicy(project.id, [], maxLines, 200000)
+    const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"continue"}')
+    ctx.projects.record(task.id, { status: 'Review', reviewRounds: 3, reviewNotice: roundLimitRethinking(3) })
+    if (path === 'rethink') await ctx.coordinator.rethink(task.id, 'Too big.')
+    else await ctx.coordinator.roundLimit(task.id)
+    const prompt = consult.mock.calls[0]![0]
+    if (maxLines === 0) expect(prompt).not.toContain('Each task must fit in')
+    else expect(prompt).toContain(`Each task must fit in ${maxLines.toLocaleString('en-US')} changed lines and 200,000 characters of diff, tests included. If a piece of work is larger, make it two or more tasks with an order between them.`)
+  }
 })

@@ -1,3 +1,5 @@
+import { partSizeLine } from '../../shared/size-limits'
+import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 /**
  * The `coordinator` service: who leads a project, and what happens to a task
  * that keeps failing.
@@ -551,7 +553,7 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.', partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF)]),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -769,6 +771,7 @@ export class Coordinator extends Service {
       '{"action":"reviewer","reviewer":"nodeId:agentId"}',
       ...(part ? [] : [
         '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. List the paths each part changes in "files". Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
+        partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
         '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}',
       ]),
       '- focus: give the builder only remaining defects, each with its file and what to change, in at most 4,000 characters. Add one sentence for the person.',
