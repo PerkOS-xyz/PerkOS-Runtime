@@ -54,6 +54,139 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+const TEST_FILE = 'tests/example-2.test.ts'
+const APP_REPO = 'PerkOS-xyz/PerkOS-Runtime'
+const HOUR = 60 * 60_000
+
+function failedCheck(ctx: Context, task: ReturnType<typeof project>['tasks'][number], data = {}) {
+  ctx.log.write('info', 'check.finished', {
+    taskId: task.id,
+    taskCode: task.code,
+    data: { status: 'failed', untouchedFailedFiles: [TEST_FILE], failingNames: ['waits for the worker'], loadavg: [8, 6, 4], processors: 10, ...data },
+  })
+}
+
+it('raises one high-priority fix with the evidence from three tasks in a day, including before a restart', async () => {
+  const { ctx, dir } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  failedCheck(ctx, tasks[0]!)
+  failedCheck(ctx, tasks[0]!)
+  ctx.log.flush()
+  await health.dispose()
+  vi.setSystemTime(start + 20 * HOUR)
+  health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
+  failedCheck(ctx, tasks[1]!)
+  failedCheck(ctx, tasks[2]!)
+  const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
+  expect(fixes).toHaveLength(1)
+  expect(fixes[0]).toMatchObject({ priority: 'High', name: `Fix a test that fails in tasks that did not change it: ${TEST_FILE}` })
+  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', ...tasks.map(task => task.code!)]) {
+    expect(fixes[0]?.prompt).toContain(fact)
+  }
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  expect(readFileSync(join(dir, 'health', 'reports.jsonl'), 'utf8')).toContain('"rule":"flaky-test"')
+  const events = await ctx.log.query({ eventPrefix: 'health.flaky-test' })
+  expect(events.entries).toHaveLength(1)
+
+  ctx.projects.updateTask(fixes[0]!.id, { status: 'Done' })
+  vi.setSystemTime(start + 45 * HOUR)
+  for (const task of tasks) failedCheck(ctx, task)
+  const open = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE && task.status !== 'Done')
+  expect(open).toHaveLength(1)
+  expect(open[0]?.id).not.toBe(fixes[0]!.id)
+})
+
+it('needs three different tasks and ignores changed files and passing checks', async () => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  for (let n = 0; n < 3; n++) failedCheck(ctx, tasks[0]!)
+  for (const task of tasks) {
+    failedCheck(ctx, task, { ownFailedFiles: [TEST_FILE] })
+    failedCheck(ctx, task, { status: 'passed' })
+  }
+  expect(ctx.projects.board(made.id)).toHaveLength(3)
+})
+
+it('raises one cause for twelve untouched files failing at once', async () => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const files = Array.from({ length: 12 }, (_, n) => `tests/file-${n}.test.ts`)
+  for (const task of tasks) failedCheck(ctx, task, { untouchedFailedFiles: files })
+  expect(ctx.projects.board(made.id).filter(task => task.healthCause).map(task => task.healthCause)).toEqual(['many test files failed at once'])
+})
+
+it('adds one note per day from a second computer across versions', async () => {
+  const { ctx, dir } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  for (const task of tasks) failedCheck(ctx, task)
+  const self = ctx.nodes.self()
+  const current = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, version: 'next-version' })
+  failedCheck(ctx, tasks[0]!)
+  current.mockReturnValue({ ...self, id: 'second-computer', name: 'Second computer', version: 'next-version' })
+  // Start the second computer's watch with its own journal.
+  await health.dispose()
+  vi.spyOn(ctx.log, 'query').mockResolvedValue({ entries: [], truncated: false, cursor: null })
+  health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
+  for (const task of tasks) failedCheck(ctx, task)
+  failedCheck(ctx, tasks[0]!)
+  const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
+  expect(fixes).toHaveLength(1)
+  expect(fixes[0]?.notes).toHaveLength(1)
+  expect(fixes[0]?.notes?.[0]?.text).toContain('Seen again on Second computer')
+})
+
+it('uses the same fix task ID when two computers reach the limit before syncing', async () => {
+  const first = (await machine()).ctx
+  const second = (await machine()).ctx
+  first.nodes.updateOrigin = second.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(first, APP_REPO)
+  second.projects.adopt({ id: made.id, name: made.name })
+  for (const task of tasks) {
+    failedCheck(first, task)
+    const other = second.projects.createTask({ projectId: made.id, name: task.name, prompt: 'x' })
+    second.projects.record(other.id, { pushRepo: APP_REPO })
+    failedCheck(second, other)
+  }
+  const fix = first.projects.board(made.id).find(task => task.healthCause === TEST_FILE)
+  expect(fix).toBeDefined()
+  expect(second.projects.task(fix!.id)?.healthCause).toBe(TEST_FILE)
+})
+
+it('tells the person once in another project and keeps the other rules on one hour', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx, 'someone/other')
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const reviewFailed = (taskId: string) => ctx.log.write('warn', 'review.failed', { taskId, msg: 'Reviewer returned an invalid verdict.' })
+  failedCheck(ctx, tasks[0]!)
+  reviewFailed(tasks[0]!.id)
+  vi.setSystemTime(start + 2 * HOUR)
+  for (const task of tasks.slice(1)) reviewFailed(task.id)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  for (const task of tasks.slice(1)) failedCheck(ctx, task)
+  failedCheck(ctx, tasks[0]!)
+  expect(ctx.projects.board(made.id)).toHaveLength(3)
+  const notices = questions(ctx, made.id)
+  expect(notices).toHaveLength(1)
+  for (const fact of [TEST_FILE, tasks[0]!.code!, 'waits for the worker', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name]) {
+    expect(notices[0]?.text).toContain(fact)
+  }
+  vi.setSystemTime(start + 4 * HOUR)
+  expect(ctx.health.settle()).toBe(0)
+  vi.setSystemTime(start + 27 * HOUR)
+  expect(ctx.health.settle()).toBe(1)
+  for (const task of tasks.slice(1)) failedCheck(ctx, task)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+})
+
 it('treats the same failure with other numbers or ids as one cause', () => {
   expect(causeOf('Diff too large: 31200 chars in 4f60a52')).toBe(causeOf('Diff too large: 30010 chars in cbd8283'))
 })

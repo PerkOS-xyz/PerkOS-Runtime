@@ -3,10 +3,9 @@
  * back on this computer, which no single task shows.
  *
  * It watches this computer's event log. When one cause crosses its limit in
- * an hour (no reviewer reachable 20 times, a vendor reading as signed out on
- * 3 reviews, or the same failure on 3 different tasks), Sparky tells the
- * person once per cause, in each project this computer works
- * on. In a project whose repository is this app's own, it also adds a board
+ * its window (such as the same untouched test failing in checks of 3 tasks
+ * within a day), Sparky reports the cause once in the project. In a project
+ * whose repository is this app's own, it adds a board
  * task with the evidence, so the agents fix the app and every computer gets
  * the fix with its next update. Every report is also kept on this computer
  * under `health/reports.jsonl`, without secrets or file contents.
@@ -62,8 +61,9 @@ interface CrashRecord { id: string; at: string; kind: HealthCrash['kind']; cause
 /** One kind of repeated failure and when it is worth a word. */
 interface Rule {
   id: string
-  /** The cause in this entry, or undefined when the entry is not this kind. */
-  cause(entry: LogEntry): string | undefined
+  /** The causes in this entry, if any. */
+  cause(entry: LogEntry): string | string[] | undefined
+  windowMs?: number
   /** How many entries, or different tasks, in the window. */
   limit: number
   /** Count different tasks instead of entries. */
@@ -91,6 +91,19 @@ export function causeOf(reason: string): string {
   const exit = reviewExit(reason)
   if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
   return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+
+interface Failure {
+  at: number
+  taskId?: string
+  check?: LogEntry
+}
+
+const MANY_TESTS = 'many test files failed at once'
+const FIX_FLAKY = 'Find why the test depends on timing, on load or on other tests. Fix the test or the code and show 20 passing runs in a row while other checks run.'
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : []
 }
 
 export const RULES: readonly Rule[] = [
@@ -138,12 +151,30 @@ export const RULES: readonly Rule[] = [
     fix: () => 'Read the task notes and fix the cause of the review loop.',
     appTask: true,
   },
+  {
+    id: 'flaky-test',
+    cause: entry => {
+      if (entry.event !== 'check.finished' || !entry.taskId) return undefined
+      const data = entry.data as Record<string, unknown> | null
+      if (data?.['status'] !== 'failed') return undefined
+      const own = new Set(strings(data['ownFailedFiles']))
+      const untouched = [...new Set(strings(data['untouchedFailedFiles']))].filter(file => !own.has(file))
+      return untouched.length > 10 ? MANY_TESTS : untouched
+    },
+    limit: 3,
+    perTask: true,
+    windowMs: DAY_MS,
+    text: (computer, cause, count) => `Checks on ${computer} failed in ${count} different tasks in the last 24 hours: ${cause}.`,
+    line: (computer, cause) => `Checks on ${computer} kept failing on untouched tests: ${cause}.`,
+    fix: cause => cause === MANY_TESTS ? 'Investigate why the check folder fails across many test files.' : FIX_FLAKY,
+    appTask: true,
+  },
 ]
 
 export class Health extends Service {
   static readonly inject = ['projects', 'oplog', 'nodes']
 
-  private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
+  private readonly seen = new Map<string, Failure[]>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
   private restored?: LogEntry
@@ -173,6 +204,10 @@ export class Health extends Service {
     }
   }
 
+  private window(rule?: { windowMs?: number }): number {
+    return rule?.windowMs ?? this.config.windowMs ?? 60 * 60_000
+  }
+
   /**
    * Settle the notices this computer sent whose cause has not come back for a
    * whole window, so the person is not left with news that stopped being true.
@@ -180,21 +215,32 @@ export class Health extends Service {
    * @returns how many it settled.
    */
   settle(now = Date.now()): number {
+    for (const [key, entries] of this.seen) {
+      const rule = RULES.find(each => key.startsWith(each.id + '\0'))
+      if (entries.every(each => now - each.at >= this.window(rule))) this.seen.delete(key)
+    }
     const coordinator = this.ctx.get('coordinator')
-    const window = this.config.windowMs ?? 60 * 60_000
-    if (coordinator === undefined || this.ctx.get('brakes')?.stopped === true || now - this.since < window) return 0
+    if (coordinator === undefined || this.ctx.get('brakes')?.stopped === true) return 0
     const self = this.ctx.nodes.self().id
-    const active = (key?: string): boolean => (key === undefined ? [...this.seen.values()].flat() : [...this.seen.entries()].filter(([name]) => name === key || name.startsWith(key + '\0')).flatMap(([, entries]) => entries)).some(each => now - each.at < window)
+    const active = (key?: string): boolean => [...this.seen.entries()].some(([name, entries]) => {
+      if (key !== undefined && name !== key && !name.startsWith(key + '\0')) return false
+      const rule = RULES.find(each => name.startsWith(each.id + '\0'))
+      return entries.some(each => now - each.at < this.window(rule))
+    })
     let settled = 0
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
       const records = this.ctx.oplog.list(scope, RECORD)
       for (const message of coordinator.messages(project.id)) {
-        if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId !== undefined || message.from !== self || now - message.ts < window) continue
+        if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId !== undefined || message.from !== self) continue
         // A notice from before notices were linked to their cause waits for every cause to be quiet.
         const record = records.find(each => each.fields['messageId'] === message.id)
-        if (record !== undefined && !RULES.some(rule => rule.id === record.fields['rule'])) continue
-        if (active(record === undefined ? undefined : `${String(record.fields['rule'])}\0${String(record.fields['cause'])}`)) continue
+        const rule = RULES.find(each => each.id === record?.fields['rule'])
+        if (record !== undefined && rule === undefined) continue
+        const window = this.window(rule)
+        if (now - this.since < window || now - message.ts < window) continue
+        const suffix = rule?.id === 'flaky-test' ? `\0${project.id}` : ''
+        if (active(record === undefined ? undefined : `${rule?.id}\0${String(record.fields['cause'])}${suffix}`)) continue
         coordinator.close(project.id, message.id, 'It has not happened again.')
         if (record !== undefined) this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
         settled += 1
@@ -213,7 +259,7 @@ export class Health extends Service {
   private async remember(now = Date.now()): Promise<void> {
     const log = this.ctx.get('log')
     if (log === undefined) return
-    const window = this.config.windowMs ?? 60 * 60_000
+    const window = Math.max(...RULES.map(rule => this.window(rule)))
     let oldest = now
     const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
     for (const entry of (await this.readWindow(now, window)).reverse()) {
@@ -233,7 +279,6 @@ export class Health extends Service {
    */
   async report(now = Date.now()): Promise<HealthReport> {
     await this.ready
-    const window = this.config.windowMs ?? 60 * 60_000
     const self = this.ctx.nodes.self()
     const roster = this.ctx.get('roster')?.list() ?? []
     const crew = (nodeId: string): Pick<HealthComputer, 'agents' | 'reviewers'> => {
@@ -252,14 +297,14 @@ export class Health extends Service {
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
         const fields = record.fields
-        const rule = RULES.find(each => each.id === fields['rule']) ?? (typeof fields['text'] === 'string' ? { id: String(fields['rule']), line: () => String(fields['text']), fix: () => '' } : undefined)
+        const rule = RULES.find(each => each.id === fields['rule']) ?? (typeof fields['text'] === 'string' ? { id: String(fields['rule']), windowMs: undefined, line: () => String(fields['text']), fix: () => '' } : undefined)
         if (rule === undefined || typeof fields['cause'] !== 'string' || typeof fields['at'] !== 'number') continue
         // Records from before they named their computer by id are matched by its name.
         const found = computers.find(each => each.nodeId === fields['node']) ?? computers.find(each => each.name === fields['computer'])
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const over = fields['quiet'] === true || now - at >= 2 * window
+        const over = fields['quiet'] === true || now - at >= 2 * this.window(rule)
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
         const key = `${found?.nodeId ?? computer}\0${rule.id}\0${fields['cause']}`
@@ -406,44 +451,68 @@ export class Health extends Service {
     if (entry.event.startsWith('health.')) return
     if (tell && (entry.event.startsWith('crash.') || entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up')) this.keepCrash(entry)
     const now = Date.parse(entry.ts)
-    const window = this.config.windowMs ?? 60 * 60_000
     for (const rule of RULES) {
-      const cause = rule.cause(entry)
-      if (cause === undefined) continue
-      const key = `${rule.id}\0${cause}` + (rule.id === 'looping' ? `\0${entry.taskId}` : '')
-      const recent = [...(this.seen.get(key) ?? []), { at: now, ...(entry.taskId ? { taskId: entry.taskId } : {}) }].filter(each => now - each.at < window).slice(-200)
-      this.seen.set(key, recent)
-      const counted = rule.id === 'looping' ? recent.filter(each => each.taskId === entry.taskId) : recent
-      const count = rule.perTask === true ? new Set(recent.map(each => each.taskId).filter(Boolean)).size : counted.length
-      if (tell && count >= rule.limit) this.raise(rule, cause, count, counted)
+      const causes = rule.cause(entry)
+      if (causes === undefined || causes.length === 0) continue
+      const flaky = rule.id === 'flaky-test'
+      const projectId = flaky ? entry.projectId ?? this.ctx.projects.task(entry.taskId ?? '')?.projectId : undefined
+      if (flaky && !projectId) continue
+      const suffix = flaky ? `\0${projectId}` : rule.id === 'looping' ? `\0${entry.taskId}` : ''
+      for (const cause of typeof causes === 'string' ? [causes] : causes) {
+        const key = `${rule.id}\0${cause}${suffix}`
+        const recent = [...(this.seen.get(key) ?? []), { at: now, ...(entry.taskId ? { taskId: entry.taskId } : {}), ...(flaky ? { check: entry } : {}) }]
+          .filter(each => now - each.at < this.window(rule))
+        const counted = flaky ? recent : recent.slice(-200)
+        this.seen.set(key, counted)
+        const count = rule.perTask ? new Set(counted.map(each => each.taskId).filter(Boolean)).size : counted.length
+        if (tell && count >= rule.limit) this.raise(rule, cause, count, counted, undefined, projectId)
+      }
     }
   }
 
-  private raise(rule: Rule, cause: string, count: number, recent: ReadonlyArray<{ taskId?: string }>, action?: CoordinationAction): void {
+  private checkEvidence(recent: readonly Failure[]): string {
+    const checks = recent.flatMap(({ check }) => {
+      if (!check) return []
+      const data = check.data as Record<string, unknown>
+      const code = check.taskCode ?? this.ctx.projects.task(check.taskId ?? '')?.code ?? check.taskId
+      const names = strings(data['failingNames']).join(', ') || 'none recorded'
+      const load = Array.isArray(data['loadavg']) ? data['loadavg'].join(', ') : 'unknown'
+      const processors = typeof data['processors'] === 'number' ? data['processors'] : 'unknown'
+      return [`- ${code} on ${check.computer} at ${check.ts}, load average ${load}, processors ${processors}, failing tests: ${names}`]
+    })
+    return `\n${checks.length} failed checks in the window.\n${checks.join('\n')}`
+  }
+
+  private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], action?: CoordinationAction, projectId?: string): void {
     const self = this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
     const stableSignature = createHash('sha256').update(JSON.stringify([rule.id, cause, self.id])).digest('hex').slice(0, 16)
-    const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '')
-    const projects = this.ctx.projects.list().filter(project => this.worksOn(project, self.id))
+    const flaky = rule.id === 'flaky-test'
+    const evidence = flaky ? this.checkEvidence(recent) : ''
+    const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + evidence
+    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? this.worksOn(project, self.id) : project.id === projectId)
     let told = false
     for (const project of projects) {
       const scope = projectScope(project.id)
       // Once per cause, and again when it came back after its notice was settled as over.
       // Reuse an older version's record too, so an update does not repeat a standing notice.
-      const legacy = this.ctx.oplog.list(scope, RECORD).find(each => each.fields['rule'] === rule.id && typeof each.fields['cause'] === 'string' && causeOf(each.fields['cause']) === cause && (each.fields['node'] === self.id || (each.fields['node'] === undefined && each.fields['computer'] === self.name)))
+      const legacy = flaky ? undefined : this.ctx.oplog.list(scope, RECORD).find(each => each.fields['rule'] === rule.id && typeof each.fields['cause'] === 'string' && causeOf(each.fields['cause']) === cause && (each.fields['node'] === self.id || (each.fields['node'] === undefined && each.fields['computer'] === self.name)))
       const signature = this.ctx.oplog.get(scope, RECORD, stableSignature) !== undefined ? stableSignature : legacy?.id ?? stableSignature
       const before = this.ctx.oplog.get(scope, RECORD, signature)
       const previousVersions = Array.isArray(before?.['versions']) ? before['versions'] as string[] : []
       const newVersion = !previousVersions.includes(version)
       const versions = newVersion ? [...new Set([...previousVersions, ...(typeof before?.['version'] === 'string' ? [before['version']] : []), version])] : previousVersions
-      const covered = rule.appTask && this.isApp(project) ? this.ctx.projects.board(project.id).find(task => task.status !== 'Done' && (task.healthCause === cause || task.name.includes(cause) || task.prompt.includes(cause))) : undefined
-      if (covered !== undefined) {
+      const appTask = rule.appTask && this.isApp(project)
+      const board = appTask ? this.ctx.projects.board(project.id) : []
+      const covered = board.find(task => task.status !== 'Done' && (task.healthCause === cause || (!flaky && (task.name.includes(cause) || task.prompt.includes(cause)))))
+      if (covered !== undefined && (!flaky || covered.ownerNode !== self.id)) {
         const noteId = `health:${cause}:${self.id}:${new Date().toISOString().slice(0, 10)}`
-        if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
+        if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.${evidence}`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
       }
-      if (before !== undefined && before['quiet'] !== true) {
+      const last = Math.max(typeof before?.['at'] === 'number' ? before['at'] : 0, typeof before?.['seenAt'] === 'number' ? before['seenAt'] : 0)
+      const freshFlakyFix = flaky && appTask && covered === undefined && Date.now() - last >= this.window(rule)
+      if (before !== undefined && before['quiet'] !== true && !freshFlakyFix) {
         // Already told: only note, now and then, that it still happens, so the Health view does not call it over.
-        const last = Math.max(typeof before['at'] === 'number' ? before['at'] : 0, typeof before['seenAt'] === 'number' ? before['seenAt'] : 0)
         const now = Date.now()
         const stillHappening = now - last >= STILL_MS
         const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
@@ -457,10 +526,26 @@ export class Health extends Service {
       }
       this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, versions, text, at: Date.now(), quiet: false })
       told = true
-      if (rule.appTask && this.isApp(project)) {
+      if (appTask) {
         // One open task per cause: a new version must not file the same fix again.
         const name = `Fix a repeated failure: ${cause.slice(0, 70)}`.trim()
         if (covered !== undefined) continue
+        if (flaky) {
+          // Computers that reach the limit before syncing publish the same task.
+          const lastClosed = board.filter(task => task.status === 'Done' && task.healthCause === cause)
+            .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0]
+          const id = createHash('sha256').update(JSON.stringify([rule.id, project.id, cause, lastClosed?.id])).digest('hex').slice(0, 32)
+          this.ctx.projects.createTask({
+            projectId: project.id,
+            ownerNode: self.id,
+            priority: 'High',
+            healthCause: cause,
+            name: cause === MANY_TESTS ? 'Investigate why many test files failed at once' : `Fix a test that fails in tasks that did not change it: ${cause}`,
+            prompt: `${rule.text(self.name, cause, count)}\n\n${rule.fix(cause)}\n${evidence}`,
+            acceptance: cause === MANY_TESTS ? 'The check folder runs successfully while other checks run.' : '20 passing runs in a row while other checks run.',
+          }, undefined, id)
+          continue
+        }
         const tasks = [...new Set(recent.map(each => each.taskId).filter((id): id is string => id !== undefined))].map(id => this.ctx.projects.task(id)?.code ?? id).slice(0, 10)
         this.ctx.projects.createTask({
           projectId: project.id,
