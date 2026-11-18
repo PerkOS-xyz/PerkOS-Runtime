@@ -115,10 +115,10 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
     expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).toContain(item.id)
     expect(ctx.work.computerBusy()).toBe(false)
-    expect(ctx.log.query({ eventPrefix: 'task.start_deferred' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     updater.applying = true
     expect(() => ctx.work.start(item.id)).toThrow('This computer is updating')
-    expect(ctx.log.query({ eventPrefix: 'task.start_refused' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     if (outcome === 'restart') {
       await ctx.fiber.dispose()
       ctx = await core()
@@ -261,7 +261,7 @@ describe('agents working their tasks', () => {
       expect(existsSync(folder)).toBe(keep)
       expect(saved.worktree).toBe(keep ? folder : undefined)
       const line = saved.proof?.find(line => line.label === 'Work kept')
-      const journal = ctx.log.query({ eventPrefix: 'task.work_kept' })
+      const journal = (await ctx.log.query({ eventPrefix: 'task.work_kept' })).entries.reverse()
       if (keep) {
         expect(line?.note).toContain(folder)
         expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
@@ -301,7 +301,7 @@ describe('agents working their tasks', () => {
       }
       await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
       await ctx.work.reconcilePullRequest({ ...item, pr: pr.url })
-      const lines = ctx.log.query({ eventPrefix: 'task.' }).filter(line => line.taskId === item.id)
+      const lines = (await ctx.log.query({ eventPrefix: 'task.' })).entries.reverse().filter(line => line.taskId === item.id)
       expect(lines.filter(line => line.event === 'task.approved')).toHaveLength(status === 'Review' ? 1 : 0)
       expect(lines.find(line => line.event === 'task.approved')?.by).toBe(status === 'Review' ? 'person:window' : undefined)
       expect(lines.filter(line => line.event === 'task.done')).toHaveLength(1)
@@ -569,11 +569,11 @@ describe('agents working their tasks', () => {
       } else {
         expect(content).toBe('original\n')
         expect(head).not.toBe(main)
-        if (scenario === 'offline') expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
+        if (scenario === 'offline') expect((await ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).entries.reverse()).toEqual([
           expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
         ])
       }
-      expect(ctx.log.query({ eventPrefix: 'task.merged_main' })).toEqual([
+      expect((await ctx.log.query({ eventPrefix: 'task.merged_main' })).entries.reverse()).toEqual([
         expect.objectContaining({ msg: scenario === 'offline' ? expect.stringContaining('Left as it was:') : scenario === 'current' ? 'Already had the latest main.' : scenario === 'cannot-record' ? expect.stringContaining('Left as it was:') : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
       ])
     } finally {
@@ -817,7 +817,7 @@ describe('agents working their tasks', () => {
 
     expect(() => ctx.work.sendBack(first.id, '  ')).toThrow('Say what to change')
     ctx.work.sendBack(first.id, 'Add prices.')
-    expect(ctx.log.query({ eventPrefix: 'task.sent_back' }).at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
+    expect((await ctx.log.query({ eventPrefix: 'task.sent_back' })).entries.reverse().at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
     await until(() => prompts.length === 3)
     expect(prompts[2]).toContain('this note: Add prices.')
     expect(prompts[2]).toContain('Your last attempt:\nattempt 1')

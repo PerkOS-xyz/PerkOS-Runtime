@@ -1,3 +1,4 @@
+import type { LogPage, LogQuery, LogResults } from './logs'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
@@ -1405,6 +1406,11 @@ export interface PerkosApi {
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
+  logs: {
+    query(filter?: LogQuery): Promise<LogPage>
+    queryAll(filter?: LogQuery, computers?: 'all' | string[]): Promise<LogResults>
+    export(filter?: LogQuery, computers?: 'all' | string[]): Promise<boolean>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

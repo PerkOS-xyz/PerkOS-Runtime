@@ -1767,7 +1767,7 @@ it('stops the task for a decision only a person makes, without running the build
   expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to decide', detail: 'The change is right, but it lets a linked phone read the API key. Should it?' })
   expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to decide' })
   expect(noticeLine(now.reviewNotice!)).toBe("The reviewer asks you to decide (security): The change is right, but it lets a linked phone read the API key. Should it? Read the reviewer's question, then approve it or send it back with your note.")
-  expect(ctx.log.query({ eventPrefix: 'review.asked_person' }).map(line => line.data)).toEqual([{ decision: 'security' }])
+  expect((await ctx.log.query({ eventPrefix: 'review.asked_person' })).entries.reverse().map(line => line.data)).toEqual([{ decision: 'security' }])
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -1784,8 +1784,8 @@ it('approves a change that only needs a look, keeps the look for after the merge
   expect(now.reviews?.[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and the new test.', look: 'Open the board at 800 px.\nThe header keeps one line.' })
   expect(now.lookAfterMerge).toEqual({ note: 'Open the board at 800 px.\nThe header keeps one line.', reviewer: r.name, at: now.reviewedAt })
   expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
-  expect(ctx.log.query({ eventPrefix: 'review.asked_person' })).toEqual([])
-  expect(ctx.log.query({ eventPrefix: 'review.look_approved' }).map(line => line.data)).toEqual([{ reviewId: now.reviews![0]!.id, look: 'Open the board at 800 px.\nThe header keeps one line.' }])
+  expect((await ctx.log.query({ eventPrefix: 'review.asked_person' })).entries.reverse()).toEqual([])
+  expect((await ctx.log.query({ eventPrefix: 'review.look_approved' })).entries.reverse().map(line => line.data)).toEqual([{ reviewId: now.reviews![0]!.id, look: 'Open the board at 800 px.\nThe header keeps one line.' }])
   // Writing the look is no change to the work: a review or a merge under way is not cancelled by it.
   expect(reviewSource({ ...now, lookAfterMerge: undefined })).toBe(reviewSource(now))
   rmSync(dir, { recursive: true, force: true })

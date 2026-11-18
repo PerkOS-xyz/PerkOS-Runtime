@@ -37,6 +37,7 @@ async function machine(): Promise<{ ctx: Context; dir: string }> {
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   return { ctx, dir }
 }
 /** The health service of the last machine made, to stop and start it as a restart of the app does. */
@@ -158,6 +159,7 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   await health.dispose()
   vi.setSystemTime(start + 40 * 60_000)
   await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   // What it saw before the restart still counts: the cause was there 31 minutes ago.
   vi.setSystemTime(start + 61 * 60_000)
   expect(ctx.health.settle()).toBe(0)
@@ -176,9 +178,9 @@ it('reports each computer and what kept failing on it, what still happens first'
   await ctx.roster.announce()
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
-  expect(ctx.health.report().problems).toEqual([])
+  expect((await ctx.health.report()).problems).toEqual([])
   for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  const report = ctx.health.report()
+  const report = (await ctx.health.report())
   const self = ctx.nodes.self()
   expect(report.computers).toEqual([expect.objectContaining({ nodeId: self.id, name: self.name, local: true, online: true, reviewers: ['Reader'] })])
   expect(report.problems).toEqual([expect.objectContaining({
@@ -189,21 +191,21 @@ it('reports each computer and what kept failing on it, what still happens first'
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)
   ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  expect(ctx.health.report().problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
+  expect((await ctx.health.report()).problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
   // Once it stops for an hour, it stays in the list as over.
   vi.setSystemTime(start + 76 * 60_000)
   expect(ctx.health.settle()).toBe(1)
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
 })
 
 it('reads the reports of older versions, which did not name their computer by id', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
   const self = ctx.nodes.self()
   ctx.oplog.write(`project:${made.id}`, 'health', 'old', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, version: '754442b', at: Date.now() - 5 * 60 * 60_000 })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
   // The same cause told again by a later version is one line, with the latest version.
   ctx.oplog.write(`project:${made.id}`, 'health', 'newer', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, node: self.id, version: '34ec4e7', at: Date.now() - 4 * 60 * 60_000, quiet: true })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
 })
 
 it('counts the last day of this computer from its event log', async () => {
@@ -224,7 +226,7 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[2]!.id, data: { message: 'default branch changed during checks' } })
   ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
-  expect(ctx.health.report().day).toEqual({
+  expect((await ctx.health.report()).day).toEqual({
     finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
     causes: [{ text: 'diff too large for grok (# characters)', count: 2, tasks: 2 }, { text: 'default branch changed during checks', count: 1, tasks: 1 }],
   })

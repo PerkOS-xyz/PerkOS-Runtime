@@ -3185,3 +3185,18 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   inset: auto 0 0;
   z-index: 7;
 }
+
+.logs-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  align-items: end;
+  gap: 12px;
+}
+.logs-filters .profile-actions { grid-column: 1 / -1; }
+.logs-table { overflow-x: auto; margin: 16px 0; }
+.logs-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.logs-table th, .logs-table td { padding: 8px; vertical-align: top; border-bottom: 1px solid var(--line); }
+.logs-table td:first-child { white-space: nowrap; }
+.logs-table td:last-child, .logs-table pre { overflow-wrap: anywhere; }
+.logs-table pre { white-space: pre-wrap; margin: 0; }
+.logs-table td button { text-align: left; }

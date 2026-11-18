@@ -12,9 +12,9 @@ function fixture() {
     { ts: at(5), event: 'task.pr_merged', by: null, data: { mergedAt: at(5), mergedBy: 'OriginalAccount', secret: 'excluded' } },
     { ts: at(6), event: 'task.done', by: 'node:original:person' },
   ].map(entry => ({ ...entry, projectId: 'p', taskId: 't', nodeId: 'local' }))
-  const log = { audit: () => ({ entries, files: [{ file: '1970-01-01.jsonl', firstTime: at(4), lastTime: at(6) }] }) }
+  const log = { query: async () => ({ entries, truncated: false, cursor: null }), auditFiles: async () => [{ file: '1970-01-01.jsonl', firstTime: at(4), lastTime: at(6) }] }
   const ctx = {
-    nodes: { self: () => ({ id: 'local', name: 'This computer' }) },
+    nodes: { self: () => ({ id: 'local', name: 'This computer' }), list: () => [{ id: 'remote', name: 'Studio' }], call: vi.fn().mockRejectedValue(new Error('Offline')) },
     projects: {
       project: () => ({ id: 'p', name: 'Project' }),
       board: () => [{ id: 't', code: 'P-1', name: 'Task', ownerNode: 'remote', prompt: 'excluded prompt' }],
@@ -26,9 +26,9 @@ function fixture() {
   return { ctx, at, entries, ops }
 }
 
-it('exports ordered task history, both complete review attempts, exact actors and source provenance', () => {
+it('exports ordered task history, both complete review attempts, exact actors and source provenance', async () => {
   const { ctx, at } = fixture()
-  const audit = projectAudit(ctx, 'p')
+  const audit = await projectAudit(ctx, 'p')
   const entries = audit.tasks[0]!.entries
   expect(entries.map(e => e.at)).toEqual(entries.map(e => e.at).sort())
   expect(entries.map(e => e.event)).toEqual(['created', 'started', 'review attempt', 'review attempt', 'finished', 'approved', 'approved', 'pull request opened', 'merged', 'done', 'done'])
@@ -40,25 +40,25 @@ it('exports ordered task history, both complete review attempts, exact actors an
   expect(JSON.stringify(audit)).not.toMatch(/excluded|prompt|diff|secret/)
 })
 
-it('names a task owner whose journal lives on another computer', () => {
+it('names a task owner whose journal could not be reached', async () => {
   const { ctx } = fixture()
-  expect(projectAudit(ctx, 'p').journalsNotRead).toContainEqual({ computer: 'remote', reason: 'Journal lives on another computer' })
+  expect((await projectAudit(ctx, 'p')).journalsNotRead).toContainEqual({ computer: 'remote', reason: 'Offline' })
 })
 
-it('names an unread local journal instead of silently claiming it was read', () => {
+it('names an unread local journal instead of silently claiming it was read', async () => {
   const { ctx } = fixture()
-  vi.spyOn(ctx, 'get').mockReturnValue({ audit: () => { throw new Error('unreadable') } } as never)
-  const audit = projectAudit(ctx, 'p')
+  vi.spyOn(ctx, 'get').mockReturnValue({ query: async () => ({ entries: [], truncated: false, cursor: null }), auditFiles: () => { throw new Error('Cannot read journal 1970-01-01.jsonl') } } as never)
+  const audit = await projectAudit(ctx, 'p')
   expect(audit.journalsRead).toEqual([])
-  expect(audit.journalsNotRead).toContainEqual({ computer: 'local', reason: 'Journal unavailable' })
+  expect(audit.journalsNotRead).toContainEqual({ computer: 'local', reason: 'Cannot read journal 1970-01-01.jsonl' })
 })
 
-it('reads every page of board history', () => {
+it('reads every page of board history', async () => {
   const { ctx } = fixture()
   const since = ctx.oplog.since
   const all = since('project:p', {})
   vi.spyOn(ctx.oplog, 'since').mockImplementation((_scope, vector) => all.filter(op => op.seq > (vector.local ?? 0)).slice(0, 1))
-  expect(projectAudit(ctx, 'p').tasks[0]!.entries.filter(e => e.source === 'board history')).toHaveLength(all.length)
+  expect((await projectAudit(ctx, 'p')).tasks[0]!.entries.filter(e => e.source === 'board history')).toHaveLength(all.length)
 })
 
 it('refuses export outside the app window before accessing project data or saving', async () => {
@@ -68,7 +68,7 @@ it('refuses export outside the app window before accessing project data or savin
   expect(saveAudit).not.toHaveBeenCalled()
 })
 
-it('keeps sent-back notes from their own journal events and includes stopped events', () => {
+it('keeps sent-back notes from their own journal events and includes stopped events', async () => {
   const { ctx, at, entries, ops } = fixture()
   const note = 'Event note '.repeat(30)
   ops.push({ node: 'local', seq: 7, entity: 'task', entityId: 't', field: 'feedback', value: 'Unrelated board feedback', at: at(6) })
@@ -77,7 +77,7 @@ it('keeps sent-back notes from their own journal events and includes stopped eve
     { ts: at(8), event: 'task.stopped', by: 'node:Exact computer', projectId: 'p', taskId: 't', nodeId: 'local' },
     { ts: at(9), event: 'task.sent_back', by: null, projectId: 'p', taskId: 't', nodeId: 'local' },
   )
-  const exported = projectAudit(ctx, 'p').tasks[0]!.entries
+  const exported = (await projectAudit(ctx, 'p')).tasks[0]!.entries
   expect(exported.slice(-3)).toEqual([
     { at: at(7), event: 'sent back', source: 'journal', computer: 'local', by: 'person:Exact actor', note: note.slice(0, 200) },
     { at: at(8), event: 'stopped', source: 'journal', computer: 'local', by: 'node:Exact computer' },
@@ -86,8 +86,25 @@ it('keeps sent-back notes from their own journal events and includes stopped eve
   expect(exported.at(-3)?.note).toHaveLength(200)
 })
 
-it('preserves coordinator names in the audit journal', () => {
+it('preserves coordinator names in the audit journal', async () => {
   const { ctx, entries } = fixture()
   entries[0]!.by = 'coordinator:Helper'
-  expect(projectAudit(ctx, 'p').tasks[0]!.entries.find(entry => entry.source === 'journal' && entry.event === 'approved')?.by).toBe('coordinator:Helper')
+  expect((await projectAudit(ctx, 'p')).tasks[0]!.entries.find(entry => entry.source === 'journal' && entry.event === 'approved')?.by).toBe('coordinator:Helper')
+})
+
+
+it('reads the linked journal and its manifest through the audit export handler', async () => {
+  const { ctx, at } = fixture()
+  vi.mocked(ctx.nodes.call).mockResolvedValue({
+    entries: [{ ts: at(8), event: 'task.stopped', projectId: 'p', taskId: 't', nodeId: 'remote' }],
+    truncated: false, cursor: null, files: [{ file: '1970-01-01.jsonl', firstTime: at(8), lastTime: at(8) }],
+  })
+  const saveAudit = vi.fn().mockResolvedValue(true)
+  const { handlers } = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {}, saveAudit })
+  await expect(handlers['projects.exportAudit']!('p')).resolves.toBe(true)
+  expect(ctx.nodes.call).toHaveBeenCalledWith('remote', 'logs.query', expect.any(Array), expect.any(Object))
+  const saved = JSON.parse(saveAudit.mock.calls[0]![1])
+  expect(saved.journalsNotRead).toEqual([])
+  expect(saved.journalsRead).toContainEqual(expect.objectContaining({ computer: 'remote' }))
+  expect(saved.tasks[0].entries).toContainEqual(expect.objectContaining({ event: 'stopped', computer: 'remote' }))
 })

@@ -109,6 +109,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   watchMilestones(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
+  await ctx.health.ready
   await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)

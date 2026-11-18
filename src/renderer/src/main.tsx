@@ -7,6 +7,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShotBoard } from './ShotBoard'
 import { ShotAgents } from './ShotAgents'
+import { ShotLogs } from './ShotLogs'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
@@ -19,7 +20,7 @@ if (root !== null) {
     <StrictMode>
       <QuitConfirm />
       {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {shot === 'board' ? <ShotBoard /> : shot === 'agents' ? <ShotAgents /> : shot === 'themes' ? (
+      {shot === 'board' ? <ShotBoard /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'themes' ? (
         <main className="stage settings" data-shot-ready>
           <header className="stage-head"><h1>Settings</h1></header>
           <div className="settings-body"><ThemesSection /></div>
