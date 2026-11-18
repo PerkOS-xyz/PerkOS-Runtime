@@ -4,12 +4,13 @@ import type { BrowserWindow } from 'electron'
 import type { Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
-vi.mock('electron', () => ({ Notification: class {
+vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: class {
   static isSupported() { return true }
   on() {}
   show = show
 } }))
 import { notifyWork } from '../src/main/notify'
+import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
 
@@ -22,6 +23,7 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   const callbacks = new Map<string, () => void>()
   const ctx = {
     projects: { list: () => [project], board: () => tasks },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
     on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
@@ -58,4 +60,39 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   stop()
   expect(callbacks.size).toBe(0)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('tells a stopped task once when the lead asks the person about it and the escalation then closes', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  const base: Task = { id: 't1', projectId: 'p', code: 'TASK-1', name: 't1', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+  let tasks: Task[] = [base]
+  let messages: Array<Record<string, unknown>> = []
+  const callbacks = new Map<string, () => void>()
+  const ctx = {
+    projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
+    coordinator: { messages: () => messages },
+    nodes: { self: () => ({ id: 'local' }), list: () => [] },
+    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+  }
+  const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
+  const change = (): void => { callbacks.get('tasks/changed')!(); vi.advanceTimersByTime(500) }
+  expect(show).toHaveBeenCalledTimes(0)
+  // The task stops while the lead is still deciding it: nothing for the person yet.
+  tasks = [{ ...base, dispatchState: 'failed', error: 'no model' }]
+  messages = [{ id: 'm1', projectId: 'p', from: 'sparky', to: 'lead', taskId: 't1', text: 'stuck', ok: false, at: 0 }]
+  change()
+  expect(show).toHaveBeenCalledTimes(0)
+  // The lead asks the person: one notice.
+  messages = [{ id: 'm1', projectId: 'p', from: 'sparky', to: 'lead', taskId: 't1', text: 'stuck', ok: true, at: 0 }, { id: 'm2', projectId: 'p', from: 'sparky', to: 'person', taskId: 't1', text: 'TASK-1 stopped: what now?', ok: false, at: 1 }]
+  change()
+  expect(show).toHaveBeenCalledTimes(1)
+  // The question is resolved while the task stays failed: it shows as stopped, and is not told again.
+  messages = messages.map(message => ({ ...message, ok: true }))
+  change()
+  expect(show).toHaveBeenCalledTimes(1)
+  stop()
 })

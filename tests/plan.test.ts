@@ -71,17 +71,38 @@ describe('reading Sparky\'s draft', () => {
     expect(tasks[2]).toMatchObject({ ownerNode: 'build', agentId: 'builder' })
   })
 
-  it('omits tasks beyond an agent while keeping the order and links between remaining tasks', () => {
+  it('keeps Git tasks and dependencies, and explains edits and omissions', () => {
+    const notes: string[] = []
     const tasks = readDraft(JSON.stringify({ tasks: [
-      { key: 'a', name: 'Build the page' },
+      { key: 'a', name: 'Build the page', prompt: 'Fix the regression introduced in PR #312.' },
       { key: 'b', name: 'Deploy to the server', after: ['a'] },
       { key: 'c', name: 'Test the page', after: ['a', 'b'] },
-      { key: 'd', name: 'Finish delivery', prompt: 'git push the branch', after: ['c'] },
+      { key: 'd', name: 'Finish delivery', prompt: 'Fix the test. Open a PR. Keep the regression coverage.', acceptance: 'Done means: the change is in a pull request', after: ['c'] },
       { key: 'e', name: 'Polish the page', acceptance: 'A screenshot confirms the layout.', after: ['c'] },
       { key: 'f', name: 'Document the page', after: ['a', 'c', 'd', 'e'] },
-    ] }), roster, 'laptop')
-    expect(tasks.map(task => task.name)).toEqual(['Build the page', 'Test the page', 'Document the page'])
-    expect(tasks.map(task => task.deps)).toEqual([[], [tasks[0]?.id], [tasks[0]?.id, tasks[1]?.id]])
+    ] }), roster, 'laptop', notes)
+    expect(tasks.map(task => task.name)).toEqual(['Build the page', 'Test the page', 'Finish delivery', 'Document the page'])
+    expect(tasks.map(task => task.deps)).toEqual([[], [tasks[0]?.id], [tasks[1]?.id], [tasks[0]?.id, tasks[1]?.id, tasks[2]?.id]])
+    expect(tasks[0]?.prompt).toBe('Fix the regression introduced in PR #312.')
+    expect(tasks[2]).toMatchObject({ prompt: 'Fix the test. Keep the regression coverage.', acceptance: '' })
+    expect(notes).toEqual([
+      expect.stringContaining('Deploy to the server'),
+      expect.stringContaining('Open a PR.'),
+      expect.stringContaining('Done means: the change is in a pull request'),
+      expect.stringContaining('Polish the page'),
+    ])
+  })
+
+  it.each([
+    ["Fix the login bug and open a pull request.", "Fix the login bug.", "open a pull request."],
+    ["Update the parser and commit the change.", "Update the parser.", "commit the change."],
+    ["Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed", "Done means: npm run typecheck and the whole test suite pass, and the result says what changed", "the change is committed on the task's branch"],
+  ])('keeps the other work in a draft clause (%s)', (prompt, kept, removed) => {
+    const notes: string[] = []
+    const tasks = readDraft(JSON.stringify({ tasks: [{ name: 'Make the change', prompt }] }), roster, 'laptop', notes)
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]?.prompt).toBe(kept)
+    expect(notes).toEqual([expect.stringContaining('“' + removed + '”')])
   })
 
   it('cleans draft file lists and finds files shared by distinct tasks', () => {
@@ -170,7 +191,7 @@ describe('a project\'s shared plan', () => {
     expect(ctx.roster.list().map(node => node.name)).toEqual([ctx.nodes.self().name, 'Julio’s Kitchen Mac'])
 
     draftReply = JSON.stringify({ tasks: [
-      { key: 'a', name: 'Design the booking page', files: ['src/booking.tsx'], agent: 'Claude', acceptance: 'A guest can pick a table.' },
+      { key: 'a', name: 'Design the booking page', files: ['src/booking.tsx'], agent: 'Claude', prompt: 'Add the table picker, then open a PR.', acceptance: 'A guest can pick a table.' },
       { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Kitchen Mac', after: ['a'], priority: 'High' },
       { key: 'c', name: 'Write the menu copy', agent: 'Claude' },
     ] })
@@ -180,6 +201,8 @@ describe('a project\'s shared plan', () => {
     })
     const plan = await ctx.plans.draft(project.id, { brief: 'Take bookings for groups of up to six.' })
     expect(plan).toMatchObject({ state: 'plan_proposed', byName: ctx.nodes.self().name })
+    expect(plan.notes).toEqual([expect.stringContaining('open a PR.')])
+    expect(plan.tasks[0]?.prompt).toBe('Add the table picker.')
     // What the person asked is what Sparky plans.
     expect(prompts.at(-1)).toContain('The person asks you to plan this, and only this:\nTake bookings for groups of up to six.')
     expect(prompts.at(-1)).toContain('new tasks that do what the person asks')
@@ -201,6 +224,7 @@ describe('a project\'s shared plan', () => {
     // The person drops the copy task and approves; the board gets the rest, with what each waits for.
     const edited = ctx.plans.update(project.id, plan.id, plan.tasks.filter(task => task.id !== copy?.id))
     expect(edited.tasks).toHaveLength(2)
+    expect(edited.notes).toEqual(plan.notes)
     expect(edited.tasks[0]?.files).toEqual(['src/booking.tsx'])
     const approved = ctx.plans.approve(project.id, plan.id, true)
     expect(approved.state).toBe('materialized')

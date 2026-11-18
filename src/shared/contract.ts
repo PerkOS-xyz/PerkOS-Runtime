@@ -1,5 +1,7 @@
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { NoticePrefs } from './notice-prefs'
 import type { StatFacts } from './stats'
 
 export type BuilderLimit = 'auto' | number
@@ -262,6 +264,10 @@ export interface Task {
   /** What the agent should do. */
   prompt: string
   status: TaskStatus
+  /** When the task entered its current column, in milliseconds. */
+  statusAt?: number
+  /** Used to attribute an unassigned task to one computer. */
+  createdOn?: string
   priority: TaskPriority
   /** The agent, on the owner computer. */
   agentId?: string
@@ -465,6 +471,7 @@ export interface ProjectOverview {
   working: number
   /** What waits for the person: approvals its agents asked for, and finished work in Review. */
   waiting: number
+  waitingSince?: number
   /** Its conversations, the ones with something happening first, then the newest. */
   threads: ProjectThread[]
   updatedAt: number
@@ -502,6 +509,8 @@ export interface ProjectPlan {
   projectId: string
   state: PlanState
   tasks: PlanTask[]
+  /** Changes Sparky made when reading the draft. */
+  notes?: string[]
   /** The computer whose Sparky drafted it. */
   byName: string
   createdAt: number
@@ -635,6 +644,7 @@ export interface ProjectProgress {
   name: string
   total: number
   done: number
+  doneToday: number
   review: number
   working: number
   /** The agents with tasks on the board. */
@@ -660,7 +670,7 @@ export interface HomeSummary {
   projects: ProjectProgress[]
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
-  review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
+  review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 
@@ -1177,9 +1187,38 @@ export interface AccountStatus {
   finishing?: true
 }
 
+export const NODE_LOAD_INTERVAL_MS = 2_000
+export const NODE_LOAD_HISTORY_MS = 10 * 60_000
+
+export interface NodeWorkLoad {
+  agents: number
+  checks: number
+  reviews: number
+  merges: number
+  queued: number
+}
+
+export interface NodeLoadSample {
+  at: number
+  cpuBusy: number
+  loadAverage: [number, number, number]
+  cores: number
+  memoryUsedBytes: number
+  memoryFreePercent: number
+  app?: { cpuPercent: number; memoryBytes: number }
+  work: NodeWorkLoad
+}
+
+export interface NodeLoad {
+  latest: NodeLoadSample | null
+  series: NodeLoadSample[]
+}
+
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
+  /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
+  | { type: 'work/open'; projectId: string; taskIds: string[] }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
@@ -1189,7 +1228,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1213,6 +1253,7 @@ export type CoreEvent =
   /** This computer was given another name. */
   | { type: 'computer-name'; name: string }
   | { type: 'nodes'; nodes: NodeView[] }
+  | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
@@ -1237,7 +1278,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
-  notices: { test(): Promise<void> }
+  notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
     create(draft: BotDraft): Promise<Bot>
@@ -1367,6 +1408,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
@@ -1501,6 +1543,10 @@ export interface PerkosApi {
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
+    /** The latest sample and up to ten minutes of this computer’s load. */
+    load(): Promise<NodeLoad>
+    /** Start or stop sending load events to this window. */
+    watchLoad(open: boolean): Promise<void>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>

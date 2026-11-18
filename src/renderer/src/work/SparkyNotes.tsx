@@ -74,16 +74,17 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
  * What Sparky needs from the person in this project, above the board: a
  * short list that folds away, with what Sparky handled lately underneath.
  */
-export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError }: {
+export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false }: {
   projectId: string
   sparky: Bot | undefined
   questions: readonly CoordinationMessage[]
   handled: readonly CoordinationMessage[]
+  initiallyExpanded?: boolean
   tasks: readonly Task[]
   onOpen: (task: Task) => void
   onError: (message: string) => void
 }) {
-  const [isFolded, setFolded] = useState(() => folded(projectId))
+  const [isFolded, setFolded] = useState(() => !initiallyExpanded && folded(projectId))
   const desktop = window.runtimeLifecycle !== undefined
   const [selected, setSelected] = useState<string[]>([])
   const [removed, setRemoved] = useState<string[]>([])

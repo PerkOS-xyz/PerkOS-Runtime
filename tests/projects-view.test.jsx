@@ -16,8 +16,8 @@ afterEach(() => { act(() => root.unmount()); container.remove() })
 
 const here = [{ id: 'p1', orgId: 'o1', name: 'Cafe site', goal: 'Guests can book a table.', createdAt: 1, updatedAt: 2 }]
 const chip = (nodeId, name, offline = false) => ({ nodeId, name, short: name, state: 'idle', offline, orgId: 'o1' })
-const there = { projectId: 'p2', orgId: 'o1', name: 'Launch day', working: true, waiting: false, nodes: [chip('studio', 'Studio \u00b7 4f60a52 \u00b7 Updating to 66d3146')], threads: [], updatedAt: 3 }
-const away = { projectId: 'p3', orgId: 'o1', name: 'Old site', working: false, waiting: false, nodes: [chip('attic', 'Attic', true)], threads: [], updatedAt: 1 }
+const there = { projectId: 'p2', orgId: 'o1', name: 'Launch day', working: true, waiting: 0, nodes: [chip('studio', 'Studio \u00b7 4f60a52 \u00b7 Updating to 66d3146')], threads: [], updatedAt: 3 }
+const away = { projectId: 'p3', orgId: 'o1', name: 'Old site', working: false, waiting: 0, nodes: [chip('attic', 'Attic', true)], threads: [], updatedAt: 1 }
 
 it('lists this computer\'s projects, and under them the ones that live only on other computers', async () => {
   const opened = vi.fn(); const openedThere = vi.fn()
@@ -44,13 +44,13 @@ it('shows no such section when every project lives here', async () => {
 
 it('says on a project\'s card that it waits for the person or works, wherever that happens', async () => {
   const two = [...here, { id: 'p5', orgId: 'o1', name: 'Menu', goal: '', createdAt: 1, updatedAt: 1 }]
-  const progress = [{ projectId: 'p5', orgId: 'o1', name: 'Menu', total: 3, done: 1, review: 0, working: 1, agentIds: [], at: 1 }]
-  await act(async () => { root.render(<ProjectsView projects={two} progress={progress} org={{ id: 'o1', name: 'Cafe' }} bots={[]} states={{ p1: { waiting: true, working: true }, p5: { waiting: false, working: true } }} onOpen={() => {}} onNew={() => {}} />) })
-  const stats = name => [...[...container.querySelectorAll('.project-card')].find(card => card.querySelector('.project-card-name').textContent === name).querySelectorAll('.project-card-stats span')].map(each => each.textContent)
+  const progress = [{ projectId: 'p5', orgId: 'o1', name: 'Menu', total: 3, done: 1, doneToday: 1, review: 0, working: 1, agentIds: [], at: 1 }]
+  await act(async () => { root.render(<ProjectsView projects={two} progress={progress} org={{ id: 'o1', name: 'Cafe' }} bots={[]} states={{ p1: { waiting: 2, waitingSince: Date.now() - 3 * 60 * 60_000, working: true }, p5: { waiting: 0, working: true } }} onOpen={() => {}} onNew={() => {}} />) })
+  const stats = name => [...[...container.querySelectorAll('.project-card')].find(card => card.querySelector('.project-card-name').textContent === name).querySelectorAll('.project-card-stats > span')].map(each => each.textContent)
   // An agent asks for something on some computer, and one is at work beyond this computer's board.
-  expect(stats('Cafe site')).toEqual(['No tasks yet', 'Waits for you', 'Working now'])
+  expect(stats('Cafe site')).toEqual(['No tasks yet', '2 need you · 3 h', 'Working now'])
   // The board here already says it works: it is not said twice.
-  expect(stats('Menu')).toEqual(['1 of 3 done', '1 in progress'])
+  expect(stats('Menu')).toEqual(['1 of 3 done +1 today', '1 in progress'])
 })
 
 it('points at the projects of other businesses that wait for the person', async () => {

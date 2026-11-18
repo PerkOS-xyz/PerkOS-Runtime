@@ -100,6 +100,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
+  { match: /diff too large for every reviewer/i, kind: 'person', reason: 'diff too large for every reviewer' },
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
@@ -149,6 +150,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
+  'diff too large for every reviewer': 'Split the task or review it yourself.',
   'the reviewer asks you to decide': "Read the reviewer's question, then approve it or send it back with your note.",
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',

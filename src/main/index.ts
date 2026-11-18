@@ -66,6 +66,15 @@ async function main(): Promise<void> {
   // Other devices get the same window, built next to this file.
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
+    appLoad: () => {
+      let cpuPercent = 0
+      let memoryBytes = 0
+      for (const metric of app.getAppMetrics()) {
+        cpuPercent += metric.cpu.percentCPUUsage
+        memoryBytes += metric.memory.workingSetSize * 1024
+      }
+      return { cpuPercent, memoryBytes }
+    },
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })

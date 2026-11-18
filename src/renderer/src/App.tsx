@@ -1,3 +1,4 @@
+import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
@@ -40,6 +41,7 @@ import { ProjectsView } from './work/ProjectsView'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
+import { useNodeLoad } from './nodes/useNodeLoad'
 import { RailProjects } from './work/RailProjects'
 import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
@@ -67,6 +69,9 @@ export function App() {
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  /** A clicked system notice: the project and tasks it is about. */
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
+  const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -115,6 +120,7 @@ export function App() {
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams, updateBot } = useNodes()
   const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && view === 'agents')
+  const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
@@ -133,6 +139,20 @@ export function App() {
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
+  const boardRef = useRef<BoardSnapshot | undefined>(undefined)
+  const showBoard = (board: BoardSnapshot): void => {
+    if (projectRef.current !== board.projectId) return
+    const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
+    if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
+    boardRef.current = board
+    setTasks(board.tasks)
+  }
+  const loadBoard = (id: string): void => {
+    void window.perkos.tasks.snapshot(id).then(showBoard, () => {
+      // Before revisioned snapshots, the host's regular board call is the full board.
+      void window.perkos.tasks.list(id).then(tasks => showBoard({ type: 'tasks', projectId: id, tasks }), () => undefined)
+    })
+  }
   // The conversation shown beside the board, so its answers land there.
   const projectChatRef = useRef<string | undefined>(undefined)
   projectChatRef.current = projectId === undefined ? undefined : projectChatId(projectId, projectSpeaker)
@@ -197,6 +217,10 @@ export function App() {
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
       switch (event.type) {
+        case 'work/open':
+          setOpenRequest(previous => ({ projectId: event.projectId, taskIds: event.taskIds, version: (previous?.version ?? 0) + 1 }))
+          openCurrentProject.current(event.projectId)
+          break
         case 'work/notice':
           setWorkNotices(previous => {
             if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
@@ -223,8 +247,17 @@ export function App() {
           setProjects(event.projects)
           return
         case 'tasks':
-          if (event.projectId === projectRef.current) setTasks(event.tasks)
+          showBoard(event)
           return
+        case 'tasks/delta': {
+          if (event.projectId !== projectRef.current) return
+          const previous = boardRef.current
+          if (previous?.projectId === event.projectId && previous.epoch === event.epoch && (previous.revision ?? 0) >= event.revision) return
+          const board = applyBoardEvent(previous, event)
+          if (board === undefined) loadBoard(event.projectId)
+          else showBoard(board)
+          return
+        }
         case 'work':
           setWork(event.work)
           return
@@ -317,11 +350,11 @@ export function App() {
     // Opening a project from a thread can carry the agent whose chat to open beside the board.
     setProjectSpeaker(pendingSpeakerRef.current)
     pendingSpeakerRef.current = undefined
-    if (projectId === undefined) {
+    if (boardRef.current?.projectId !== projectId) {
+      boardRef.current = undefined
       setTasks([])
-      return
     }
-    void window.perkos.tasks.list(projectId).then(setTasks)
+    if (projectId !== undefined) loadBoard(projectId)
   }, [projectId])
 
   const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
@@ -397,7 +430,7 @@ export function App() {
     }
     load()
     const off = window.perkos.onEvent(event => {
-      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'turn/done' || event.type === 'runtimes') load()
+      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'turn/done' || event.type === 'runtimes') load()
     })
     return () => {
       alive = false
@@ -437,6 +470,7 @@ export function App() {
     setProjectKnowledge(knowledge)
     setView('project')
   }
+  openCurrentProject.current = id => openProject(id, activeOrgId)
   /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
   const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => {
     selectProjectBusiness(id, orgId)
@@ -837,7 +871,7 @@ export function App() {
             bots={bots}
             elsewhere={projectsElsewhere(allProjects)}
             onOpen={id => openProject(id, activeOrgId)}
-            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, working: item.working }]))}
+            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, waitingSince: item.waitingSince, working: item.working }]))}
             waitingElsewhere={allProjects.filter(item => item.waiting && item.orgId !== activeOrgId && projects.some(each => each.id === item.projectId)).map(item => ({ projectId: item.projectId, orgId: item.orgId, name: item.name, business: orgs.find(org => org.id === item.orgId)?.name ?? 'another business' }))}
             onOpenIn={openProject}
             onOpenElsewhere={item => {
@@ -852,6 +886,8 @@ export function App() {
           <ProjectBoard
             key={project.id}
             project={project}
+            {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
+            onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
             tasks={tasks}
             agents={agents}
             crews={crews}
@@ -886,7 +922,7 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} onChat={(nodeId, botId) => {
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads} onChat={(nodeId, botId) => {
           setNodeChat({ nodeId, botId })
           setView('node-chat')
         }} />

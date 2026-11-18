@@ -139,6 +139,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      ctx.projects.setReview(project.id, 'person')
       ctx.projects.setFolder(project.id, folder)
       expect(() => ctx.projects.setAllowed(project.id, ['npm test && rm -rf ~'])).toThrow(/not one plain command/)
       // The window hears of the new list, as of any change to the board's settings.
@@ -196,6 +197,46 @@ describe('test notice API', () => {
   })
 })
 
+
+describe('waiting counts by task id', () => {
+  const input = { projectId: 'p', projectName: 'Runtime', self: 'laptop', hub: true, messages: [] as CoordinationMessage[] }
+  const board = (...tasks: Array<Partial<Task>>): Task[] => tasks.map(fields => task({ status: 'Backlog', result: undefined, ...fields }))
+  const escalation = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ...fields } as CoordinationMessage)
+
+  it('counts a task changed on two computers and names its code and reason', () => {
+    const tasks = board({ id: 't1', code: 'TASK-4', name: 'Menu', conflicts: [{ id: 'c', field: 'name', kept: 'a', other: 'b' }] })
+    const waiting = waitingNotice({ ...input, tasks })
+    expect(waiting).toMatchObject({ count: 1, taskIds: ['t1'], items: [{ id: 't1', kind: 'conflicts' }], notice: { title: 'TASK-4 Menu needs you in Runtime', body: 'Changed on two computers' } })
+  })
+
+  it('counts a task that stopped trying only while the lead is not still deciding it', () => {
+    const tasks = board({ id: 't1', code: 'TASK-9', name: 'Fix', dispatchState: 'failed', error: 'No model answered' })
+    expect(waitingNotice({ ...input, tasks })).toMatchObject({ count: 1, notice: { title: 'TASK-9 Fix needs you in Runtime', body: 'Stopped trying: No model answered' } })
+    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1' })] }).count).toBe(0)
+    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1', ok: true })] }).count).toBe(1)
+  })
+
+  it('counts a stopped task once when Sparky then asks the person about it', () => {
+    const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' })
+    const asked = escalation({ id: 'm2', kind: 'question', to: 'person', taskId: 't1' })
+    expect(waitingNotice({ ...input, tasks, messages: [asked] }).count).toBe(1)
+  })
+
+  it('counts a task by id once however many things make it wait, and several in one notice', () => {
+    const tasks = board({ id: 't1', status: 'Review', result: 'Done', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] }, { id: 't2', dispatchState: 'failed', error: 'x' })
+    const waiting = waitingNotice({ ...input, tasks })
+    expect(waiting.count).toBe(2)
+    expect(waiting.taskIds.sort()).toEqual(['t1', 't2'])
+    expect(waiting.notice?.title).toBe('2 tasks wait for you in Runtime')
+  })
+
+  it('leaves out the kinds the person turned off', () => {
+    const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' }, { id: 't2', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] })
+    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true }
+    expect(waitingNotice({ ...input, tasks, prefs }).taskIds).toEqual(['t2'])
+    expect(waitingNotice({ ...input, tasks, prefs: { ...prefs, conflicts: false } }).notice).toBeUndefined()
+  })
+})
 
 describe('system notice delivery', () => {
   it('logs each submitted notice and restores the window when clicked', async () => {
