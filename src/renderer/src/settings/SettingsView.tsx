@@ -1,6 +1,7 @@
 import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticePrefs } from '../../../shared/notice-prefs'
 import { Activity, ChartColumn, Cpu, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
@@ -41,6 +42,8 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
   const [sendingNotice, setSendingNotice] = useState(false)
+  const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
+  useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
   const testNotice = async (): Promise<void> => {
     setSendingNotice(true)
     setNoticeStatus('')
@@ -70,6 +73,14 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         <span className="hint">Check desktop notification delivery.</span>
         <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
         {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
+      </div>
+      <div className="profile-actions" style={{ padding: '0 32px' }} role="group" aria-label="Notice kinds">
+        <span className="hint">Tell me about</span>
+        {NOTICE_KINDS.map(({ id, label }) => (
+          <label key={id} className="hint">
+            <input type="checkbox" checked={noticePrefs[id]} onChange={event => { const on = event.target.checked; setNoticePrefs(previous => ({ ...previous, [id]: on })); void window.perkos.notices.setPrefs({ [id]: on }).then(setNoticePrefs, () => setNoticePrefs(previous => ({ ...previous, [id]: !on }))) }} /> {label}
+          </label>
+        ))}
       </div>
       <ComputerUpdateSetting />
       <nav className="settings-tabs" aria-label="Settings">

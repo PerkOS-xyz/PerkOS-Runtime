@@ -5,6 +5,7 @@
  * person's own) tells about all of them; any other tells about its own.
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou } from '../shared/needs-you'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
@@ -24,20 +25,43 @@ function sendBackReason(task: Task): string | undefined {
   return latestSendBackReason(task)
 }
 
+/** Why a task waits for the person. */
+export type WaitingKind = 'review' | 'questions' | 'stopped' | 'conflicts'
+
 /** The current work only the person can settle, grouped into one project notice. */
-export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined }): { notice: Notice | undefined; count: number; held: boolean } {
-  const items = needsYou({ id: input.projectId, selfRepair: input.sparky !== false, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })
-  const ids = new Set(items.flatMap(item => item.taskId === undefined ? [] : [item.taskId]))
-  const count = items.length
-  const questionsCount = count - ids.size
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind }> } {
+  const prefs = input.prefs ?? DEFAULT_NOTICE_PREFS
+  // A stop is the lead Sparky's to decide while its escalation is open; it is the person's after that, as a question or not.
+  const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true && message.taskId !== undefined).map(message => message.taskId))
+  const byId = new Map(input.tasks.map(task => [task.id, task]))
+  const texts = new Map(input.messages.map(message => [message.id, message.text.replace(/\s+/g, ' ').trim().slice(0, 160)]))
+  // Each waiting task once, by id, whatever makes it wait.
+  const found = new Map<string, { kind: WaitingKind; reason: string }>()
+  let questionsCount = 0
+  for (const item of needsYou({ id: input.projectId, selfRepair: input.sparky !== false, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
+    if (item.taskId === undefined) { if (prefs.questions) questionsCount++; continue }
+    const task = byId.get(item.taskId)
+    const kind: WaitingKind = task?.conflicts?.length ? 'conflicts' : task?.dispatchState === 'failed' ? 'stopped' : item.questionId !== undefined && texts.get(item.questionId) === item.reason ? 'questions' : 'review'
+    if (!prefs[kind]) continue
+    if (kind === 'stopped' && deciding.has(item.taskId)) continue
+    found.set(item.taskId, { kind, reason: item.reason })
+  }
+  const ids = new Set(found.keys())
+  const count = ids.size + questionsCount
   const hold = reviewHold(input, input.tasks)
   const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
-  if (count === 0) return { notice: undefined, count, held: false }
+  const taskIds = [...ids]
+  const items = [...found].map(([id, { kind }]) => ({ id, kind }))
+  if (count === 0) return { notice: undefined, count, held: false, taskIds, items }
+  const holdLine = held ? reviewHoldLine(hold) : undefined
+  // One task waits: its code and the reason, and nothing else.
+  const only = count === 1 && ids.size === 1 ? input.tasks.find(task => task.id === taskIds[0]) : undefined
+  if (only !== undefined) {
+    const reason = found.get(only.id)?.kind === 'review' ? sendBackReason(only) : undefined
+    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
+  }
   const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
-  // A single waiting task sent back three times names the reviewer's latest reason.
-  const only = count === 1 && ids.size === 1 ? input.tasks.find(task => ids.has(task.id)) : undefined
-  const reason = only === undefined ? undefined : sendBackReason(only)
-  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? reviewHoldLine(hold) : 'Open the project to review the waiting work.', ...(reason === undefined ? {} : { reason }) } }
+  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: holdLine ?? 'Open the project to review the waiting work.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */
