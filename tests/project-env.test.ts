@@ -69,7 +69,7 @@ describe('an app that runs from its built files', () => {
     expect(shown?.status).toBe('passed')
     expect(JSON.parse(shown?.note ?? '')).toEqual({ mode: [], editor: 'vi' })
     // With the app's NODE_ENV npm answers "dev", and `npm ci` leaves out the type checker and the test runner.
-    expect(omit?.status).toBe('passed')
+    expect(omit?.status, omit?.note).toBe('passed')
     expect(JSON.parse(omit?.note ?? '')).toEqual({ omit: '' })
     // The app goes on as it was.
     expect(process.env['NODE_ENV']).toBe('production')

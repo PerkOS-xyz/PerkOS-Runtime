@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { median, p90, type StatFacts, type StatReview, type StatStep, statsTable } from '../src/shared/stats'
-import { stepOf } from '../src/main/core/stats'
+import { repairOf, stepOf } from '../src/main/core/stats'
 
 const DAY = 86_400_000
 const from = 1_000 * DAY
@@ -77,6 +77,18 @@ it('reads a journal line only for an event the table counts', () => {
   expect(stepOf('{"ts":"2026-11-17T10:00:00.000Z","event":"check.finished","taskId":"t","data":{"durationMs":5}}')).toMatchObject({ projectId: '', ms: 5 })
   expect(stepOf('{"ts":"2026-11-17T10:00:00.000Z","event":"review.failed","taskId":"t"}')).toBeUndefined()
   expect(stepOf('{"event":"task.done","taskId"')).toBeUndefined()
+})
+
+it('keeps the lines of the self-repair score with their stuck time and who moved them', () => {
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"repair.retried","taskId":"t","projectId":"p","taskCode":"TASK-1","data":{"reason":"the review was cancelled","stuckMs":900000}}'))
+    .toEqual({ at: Date.parse('2026-11-17T10:00:00.000Z'), event: 'repair.retried', taskId: 't', projectId: 'p', taskCode: 'TASK-1', reason: 'the review was cancelled', stuckMs: 900_000 })
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"repair.asked","taskId":"t","projectId":"p","data":{"reason":"checks failed","stuckMs":5,"asked":false}}')).toMatchObject({ asked: false, stuckMs: 5 })
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"task.sent_back","taskId":"t","projectId":"p","by":"computer:n1/coordinator:Claude","data":{"note":"x"}}')).toMatchObject({ event: 'task.sent_back', by: 'computer:n1/coordinator:Claude' })
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"health.no-reviewer","data":{"cause":"no reviewer reachable"}}')).toMatchObject({ taskId: '', projectId: '', reason: 'no reviewer reachable' })
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"task.merged_main","taskId":"t","projectId":"p"}')).toBeUndefined()
+  expect(repairOf('{"ts":"2026-11-17T10:00:00.000Z","event":"merge.retried","taskId":"t","projectId":"p"}')).toBeUndefined()
+  // A sent-back line is a step of the table and a line of the score.
+  expect(stepOf('{"ts":"2026-11-17T10:00:00.000Z","event":"task.sent_back","taskId":"t","projectId":"p","by":"person:window"}')).toMatchObject({ step: 'task.sent_back', by: 'person:window' })
 })
 
 it('counts each recorded category once per send-back and keeps older reviews as unknown', () => {
