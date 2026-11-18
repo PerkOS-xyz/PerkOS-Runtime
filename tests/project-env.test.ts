@@ -63,13 +63,13 @@ describe('an app that runs from its built files', () => {
   it('runs a project\'s checks without its build mode, so an install keeps the development dependencies', async () => {
     writeFileSync(join(dir, 'show.js'), SHOW)
     // What npm itself would leave out of an install started here: only its answer, without its warnings.
-    writeFileSync(join(dir, 'omit.js'), "console.log(JSON.stringify({ omit: require('node:child_process').execSync('npm config get omit', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() }))")
-    writeFileSync(join(dir, 'perkos.json'), JSON.stringify({ checks: [{ label: 'Typecheck', command: 'node show.js' }, { label: 'Install', command: 'node omit.js' }] }))
+    writeFileSync(join(dir, 'omit.cjs'), "console.log(JSON.stringify({ omit: require('node:child_process').execSync('npm config get omit', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() }))")
+    writeFileSync(join(dir, 'perkos.json'), JSON.stringify({ checks: [{ label: 'Typecheck', command: 'node show.js' }, { label: 'Install', command: 'node omit.cjs' }] }))
     const [shown, omit] = await runChecks({ folder: dir, full: true })
     expect(shown?.status).toBe('passed')
     expect(JSON.parse(shown?.note ?? '')).toEqual({ mode: [], editor: 'vi' })
     // With the app's NODE_ENV npm answers "dev", and `npm ci` leaves out the type checker and the test runner.
-    expect(omit?.status).toBe('passed')
+    expect(omit?.status, omit?.note).toBe('passed')
     expect(JSON.parse(omit?.note ?? '')).toEqual({ omit: '' })
     // The app goes on as it was.
     expect(process.env['NODE_ENV']).toBe('production')
