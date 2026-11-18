@@ -10,6 +10,7 @@ import type {} from './log'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
+import { readRuntimeIdentity } from '../../shared/model'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
@@ -712,7 +713,7 @@ export class Projects extends Service {
     const request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
     if (request.taskId !== taskId || typeof request.nodeId !== 'string') return { taskId, owner }
     const progress = request.nodeId === owner ? request : this.ctx.oplog.authored(scope, 'review', id, request.nodeId, 'summary')
-    const summary = { ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const summary = { ...request, observedRuntime: readRuntimeIdentity(progress.observedRuntime), state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 

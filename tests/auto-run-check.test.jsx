@@ -91,7 +91,7 @@ it('says what to ask for instead, and never promises what the app does not do', 
   expect(beyondAnAgent('Change the menu and add a test.')).toEqual([])
   expect(beyondAnAgent('Fix the header, then attach a screenshot.').map(each => each.what)).toEqual(['a look at the running app'])
   const [git] = beyondAnAgent('Run git push when done.')
-  expect(git).toEqual({ what: 'git commands', instead: 'The app commits, pushes and merges the work itself: ask only for the change.' })
+  expect(git).toEqual({ what: 'git commands', instead: 'The app manages branches and commits, pushes and opens the pull request after approval. Agents must never do or ask for these steps, or send work back for them.' })
   for (const each of beyondAnAgent('git merge main, redeploy, and confirm by eye')) expect(each.instead).not.toMatch(/takes the screenshots/)
 })
 

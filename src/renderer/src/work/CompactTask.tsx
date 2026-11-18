@@ -2,12 +2,15 @@ import type { ReactNode } from 'react'
 import type { Project, Task, WorkState } from '../../../shared/contract'
 import { canRepairTask, REVIEW_AGAIN, reviewExit } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
+import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
 export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], asked = false): { kind: string; label: string } {
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
+  const ownerMerge = ownerMergeLine(project, task)
+  if (ownerMerge !== undefined) return { kind: 'merging', label: ownerMerge }
   const merge = task.mergeRequest?.state
   if (asked || task.conflicts || task.dispatchState === 'failed' || merge === 'ready' || merge === 'blocked' || merge === 'dismissed') return { kind: 'attention', label: 'needs you' }
   if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
