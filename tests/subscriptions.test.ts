@@ -35,7 +35,7 @@ afterEach(() => {
 function fakeCli(name: string, script: string): void {
   const file = join(bin, name)
   mkdirSync(bin, { recursive: true })
-  writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
+  writeFileSync(file, `#!/bin/sh\nif [ "$4" = "--output-format" ] && [ "$5" = "json" ]; then echo "{\\\"modelUsage\\\":{\\\"claude-$3-test\\\":{}}}"; exit 0; fi\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
   chmodSync(file, 0o755)
 }
 

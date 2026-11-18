@@ -767,6 +767,8 @@ export interface RuntimeStatus {
   /** One sentence a person can act on. */
   detail: string
   models: string[]
+  cliVersion?: string
+  aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
   defaultModel: string
