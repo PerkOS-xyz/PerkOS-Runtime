@@ -1,5 +1,6 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { StatFacts } from './stats'
 
 export type BuilderLimit = 'auto' | number
 
@@ -8,8 +9,8 @@ export type BuilderLimit = 'auto' | number
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
-/** Identity reported by the runtime, never inferred from a configured alias. */
-export interface RuntimeIdentity { model: string; cliVersion?: string }
+/** The model used or expected for a turn, with the evidence for that name. */
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -99,6 +100,9 @@ export interface Project {
 /** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
 export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 
+/** The decisions a reviewer may hand to the person. */
+export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+
 export interface ReviewRecord {
   observedRuntime?: RuntimeIdentity
   id: string
@@ -112,10 +116,14 @@ export interface ReviewRecord {
   nodeId: string
   nodeName: string
   /** Progress and verdict, written only by the reviewing computer. */
-  /** `asked the person`: the change reads right, and what is left only a person can confirm by looking at the running app. */
+  /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
+  /** On an approval: what the person may look at after the merge, at most 600 characters. */
+  look?: string
+  /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
+  decision?: ReviewDecision
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
@@ -303,13 +311,17 @@ export interface Task {
   reviewedOn?: string
   /** Approval time in Unix milliseconds. */
   reviewedAt?: number
+  /** What the approving reviewer said to look at after the merge: a report for the person, never a question. */
+  lookAfterMerge?: { note: string; reviewer: string; at: number }
   /** Fields changed on two computers at once, waiting for the person. */
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
   result?: string
   /** Why the last run stopped without a result. */
   error?: string
-  /** The note the work was sent back with, and who sent it: the person, the reviewer agent, or Sparky. */
+  /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
+  sendBackNotes?: string[]
+  /** The latest send-back note and its author. */
   feedback?: string
   feedbackBy?: FeedbackBy
   /**
@@ -525,12 +537,15 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** This repair must run on the task owner’s computer. */
+  localReviewNotice?: string
 }
 
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
+  | { kind: 'accept-rule'; label: string; rule: string }
 
 export interface CoordinationMessage {
   id: string
@@ -763,6 +778,8 @@ export interface RuntimeStatus {
   /** One sentence a person can act on. */
   detail: string
   models: string[]
+  cliVersion?: string
+  aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
   defaultModel: string
@@ -875,6 +892,7 @@ export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -903,6 +921,8 @@ export interface DeviceView {
   name: string
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
+  manageAgents?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -924,8 +944,22 @@ export interface QueuedMessage {
   asking?: Asking
 }
 
+/** "Checks at once on this computer": Auto, or a fixed number of slots. */
+export type CheckSlotSetting = 'auto' | 1 | 2 | 3 | 4
+
+/** The setting and what it means on this computer now. */
+export interface CheckSlots {
+  setting: CheckSlotSetting
+  /** The slots now; Auto follows the cores and the load. */
+  slots: number
+  cores: number
+  /** The test workers each check is given. */
+  workers: number
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  largeReviewDiffs?: boolean
   versionCommit?: string
   versionDate?: string
   version?: string
@@ -1314,6 +1348,10 @@ export interface PerkosApi {
   /** The checks the app runs as it starts. */
   checks: {
     list(): Promise<StartupCheck[]>
+    /** How many tasks' checks this computer runs at once. */
+    slots(): Promise<CheckSlots>
+    /** Change it, at the computer itself. */
+    setSlots(setting: CheckSlotSetting): Promise<CheckSlots>
   }
   profile: {
     get(): Promise<Profile>
@@ -1366,6 +1404,10 @@ export interface PerkosApi {
   usage: {
     report(): Promise<UsageReport>
   }
+  stats: {
+    /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
+    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
@@ -1381,6 +1423,8 @@ export interface PerkosApi {
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
+    /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
+    setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }
@@ -1428,11 +1472,13 @@ export interface PerkosApi {
   folders: {
     info(): Promise<FolderInfo>
   }
-  /** A real terminal on this computer, for the person, in the agent's or project's folder (or the home folder). */
+  /** A real terminal on this computer for the person. */
   terminal: {
     open(botId: string, cols: number, rows: number): Promise<string>
     /** In the project's folder, or the home folder while it has none. */
     openProject(projectId: string, cols: number, rows: number): Promise<string>
+    /** In an existing task worktree on the computer that owns it. */
+    openTask(taskId: string, cols: number, rows: number): Promise<string>
     write(terminalId: string, data: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): Promise<void>
     close(terminalId: string): Promise<void>

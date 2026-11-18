@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { CheckLine } from '../src/main/core/check-line'
+import { CheckLine, autoSlots, loadCheckSlots, saveCheckSlots, testWorkers, type CheckSlot } from '../src/main/core/check-line'
 
 function latch() {
   let release!: () => void
@@ -7,8 +10,15 @@ function latch() {
   return { promise, release }
 }
 
+/** A line on a computer with the given cores and load, with a fixed number of slots or Auto. */
+function lineOf(setting: CheckLine['setting'], cores = 12, load = 0) {
+  const line = new CheckLine({ cores: () => cores, load: () => load })
+  line.setting = setting
+  return line
+}
+
 it('runs in request order and updates the task blocking each waiting card', async () => {
-  const line = new CheckLine(), first = latch(), second = latch()
+  const line = lineOf(1), first = latch(), second = latch()
   const order: string[] = [], waiting = vi.fn()
   const a = line.run({ code: 'A' }, async () => { order.push('A'); await first.promise })
   const b = line.run({ code: 'B' }, async () => { order.push('B'); await second.promise })
@@ -23,8 +33,77 @@ it('runs in request order and updates the task blocking each waiting card', asyn
   expect(order).toEqual(['A', 'B', 'C'])
 })
 
+it('runs two checks at once with 2 slots and a third waits', async () => {
+  const line = lineOf(2), first = latch(), second = latch()
+  const order: string[] = [], waiting = vi.fn()
+  const a = line.run({ code: 'A' }, async () => { order.push('A'); await first.promise })
+  const b = line.run({ code: 'B' }, async () => { order.push('B'); await second.promise })
+  const c = line.run({ code: 'C', waiting }, async () => { order.push('C') })
+  await Promise.resolve()
+  expect(order).toEqual(['A', 'B'])
+  expect(waiting).toHaveBeenCalledWith('A')
+  second.release(); await b
+  expect(order).toEqual(['A', 'B', 'C'])
+  first.release(); await Promise.all([a, c])
+})
+
+it('gives the next free slot to a merge check before an older build check', async () => {
+  const line = lineOf(1), hold = latch()
+  const order: string[] = []
+  const a = line.run({ code: 'A', kind: 'build' }, () => hold.promise)
+  const b = line.run({ code: 'B', kind: 'build' }, async () => { order.push('B') })
+  const c = line.run({ code: 'C', kind: 'build' }, async () => { order.push('C') })
+  const m1 = line.run({ code: 'M1', kind: 'merge' }, async () => { order.push('M1') })
+  const m2 = line.run({ code: 'M2', kind: 'merge' }, async () => { order.push('M2') })
+  hold.release()
+  await Promise.all([a, b, c, m1, m2])
+  expect(order).toEqual(['M1', 'M2', 'B', 'C'])
+})
+
+it('picks 1, 2 and 3 slots for 4, 12 and 14 cores, and one less under high load, never 0', () => {
+  expect(autoSlots(4, 0.1)).toBe(1)
+  expect(autoSlots(7, 0.1)).toBe(1)
+  expect(autoSlots(8, 0.1)).toBe(2)
+  expect(autoSlots(12, 0.1)).toBe(2)
+  expect(autoSlots(14, 0.1)).toBe(3)
+  expect(autoSlots(4, 2)).toBe(1)
+  expect(autoSlots(12, 0.9)).toBe(1)
+  expect(autoSlots(14, 0.81)).toBe(2)
+  expect(autoSlots(14, 0.8)).toBe(3)
+  expect(lineOf('auto', 12, 0).slots()).toBe(2)
+  expect(lineOf('auto', 12, 12).slots()).toBe(1)
+  expect(lineOf('auto', 4, 100).slots()).toBe(1)
+  expect(lineOf(3, 4, 100).slots()).toBe(3)
+})
+
+it('reads the load each time a slot is handed out', async () => {
+  let load = 0
+  const line = new CheckLine({ cores: () => 12, load: () => load })
+  const first = latch(), order: string[] = []
+  const a = line.run({ code: 'A' }, async () => { order.push('A'); await first.promise })
+  load = 12
+  const b = line.run({ code: 'B' }, async () => { order.push('B') })
+  await Promise.resolve()
+  expect(order).toEqual(['A'])
+  first.release(); await Promise.all([a, b])
+  expect(order).toEqual(['A', 'B'])
+})
+
+it('gives each check a worker limit that follows the slots', async () => {
+  expect(testWorkers(12, 1)).toBe(12)
+  expect(testWorkers(12, 2)).toBe(6)
+  expect(testWorkers(14, 3)).toBe(4)
+  expect(testWorkers(2, 4)).toBe(1)
+  const seen: CheckSlot[] = []
+  await lineOf(2, 12).run({ code: 'A' }, async slot => { seen.push(slot) })
+  await lineOf(3, 12).run({ code: 'B' }, async slot => { seen.push(slot) })
+  await lineOf('auto', 4).run({ code: 'C' }, async slot => { seen.push(slot) })
+  expect(seen.map(slot => slot.workers)).toEqual([6, 4, 4])
+  expect(lineOf(2, 12).status()).toEqual({ setting: 2, slots: 2, cores: 12, workers: 6 })
+})
+
 it('removes a stopped waiter without running it or blocking the next task', async () => {
-  const line = new CheckLine(), hold = latch(), stop = new AbortController()
+  const line = lineOf(1), hold = latch(), stop = new AbortController()
   const a = line.run({ code: 'A' }, () => hold.promise)
   const checks = vi.fn(), next = vi.fn(async () => {})
   const b = line.run({ code: 'B', signal: stop.signal }, checks)
@@ -36,19 +115,92 @@ it('removes a stopped waiter without running it or blocking the next task', asyn
   expect(next).toHaveBeenCalledOnce()
 })
 
+it('frees the slot of a running check that is stopped', async () => {
+  const line = lineOf(1), stop = new AbortController(), running = latch()
+  const a = line.run({ code: 'A', signal: stop.signal }, () => new Promise<void>((_, reject) => {
+    stop.signal.addEventListener('abort', () => reject(new Error('Stopped.')))
+    running.release()
+  }))
+  const next = vi.fn(async () => {})
+  const b = line.run({ code: 'B' }, next)
+  await running.promise
+  expect(next).not.toHaveBeenCalled()
+  stop.abort()
+  await expect(a).rejects.toThrow('Stopped.')
+  await b
+  expect(next).toHaveBeenCalledOnce()
+})
+
 it('releases the line when a check throws', async () => {
-  const line = new CheckLine(), checks = vi.fn(async () => 42)
+  const line = lineOf(1), checks = vi.fn(async () => 42)
   const a = line.run({ code: 'A' }, async () => { throw new Error('broken') })
   const b = line.run({ code: 'B' }, checks)
   await expect(a).rejects.toThrow('broken')
   await expect(b).resolves.toBe(42)
 })
 
-it('journals one wait and one admission with milliseconds waited', async () => {
-  const line = new CheckLine(), hold = latch(), write = vi.fn()
+it('journals one wait and one admission with milliseconds waited, naming the task holding the slot', async () => {
+  const line = lineOf(1), hold = latch(), write = vi.fn(), waiting = vi.fn()
   const a = line.run({ code: 'A' }, () => hold.promise)
-  const b = line.run({ code: 'B', log: { write } as any, fields: { taskCode: 'B' } }, async () => {})
+  const b = line.run({ code: 'B', waiting, log: { write } as any, fields: { taskCode: 'B' } }, async () => {})
   hold.release(); await Promise.all([a, b])
   expect(write.mock.calls.map(call => call[1])).toEqual(['check.waiting', 'check.started'])
+  expect(write.mock.calls[0]![2]).toMatchObject({ taskCode: 'B', data: { runningTaskCode: 'A', durationMs: 0 } })
   expect(write.mock.calls[1]![2]).toMatchObject({ taskCode: 'B', data: { durationMs: expect.any(Number) } })
+  expect(waiting).toHaveBeenCalledWith('A')
+})
+
+it('tells a waiting turn the task now holding the slot when a check ends and the computer is still busy', async () => {
+  let load = 0
+  const line = new CheckLine({ cores: () => 12, load: () => load })
+  const first = latch(), second = latch(), waiting = vi.fn(), order: string[] = []
+  const a = line.run({ code: 'A' }, () => first.promise)
+  const b = line.run({ code: 'B' }, () => second.promise)
+  load = 12
+  const c = line.run({ code: 'C', waiting }, async () => { order.push('C') })
+  expect(waiting).toHaveBeenLastCalledWith('A')
+  first.release(); await a
+  expect(order).toEqual([])
+  expect(waiting).toHaveBeenLastCalledWith('B')
+  expect(waiting).toHaveBeenCalledTimes(2)
+  second.release(); await Promise.all([b, c])
+  expect(order).toEqual(['C'])
+})
+
+it('starts a waiting check at once when more slots are chosen', async () => {
+  const line = lineOf(1), hold = latch(), next = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const b = line.run({ code: 'B' }, next)
+  await Promise.resolve()
+  expect(next).not.toHaveBeenCalled()
+  line.choose(2)
+  await b
+  expect(next).toHaveBeenCalledOnce()
+  hold.release(); await a
+})
+
+it('does not journal a wait when a slot is free', async () => {
+  const line = lineOf(2), hold = latch(), write = vi.fn()
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  await line.run({ code: 'B', log: { write } as any }, async () => {})
+  expect(write).not.toHaveBeenCalled()
+  hold.release(); await a
+})
+
+it('keeps the setting on this computer, Auto when missing or unreadable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'check-slots-'))
+  try {
+    const line = lineOf(3)
+    loadCheckSlots(dir, line)
+    expect(line.setting).toBe('auto')
+    saveCheckSlots(dir, 2, line)
+    line.setting = 'auto'
+    loadCheckSlots(dir, line)
+    expect(line.setting).toBe(2)
+    for (const stored of ['{"setting":7}', 'not json']) {
+      writeFileSync(join(dir, 'check-slots.json'), stored)
+      loadCheckSlots(dir, line)
+      expect(line.setting).toBe('auto')
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

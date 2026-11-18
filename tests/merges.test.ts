@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { mergeCardState, pendingMerges } from '../src/shared/merges'
+import { mergeCardState, ownerMergeLine, pendingMerges } from '../src/shared/merges'
 import type { Task } from '../src/shared/contract'
 
 const request = (state: string, mergedBy?: string) => ({ id: 'r', head: 'h', pr: 'https://github.com/a/b/pull/1', summary: 's', state, reason: '', ...(mergedBy === undefined ? {} : { mergedBy }) })
@@ -16,4 +16,17 @@ it('shows no card without a merger, a merge request, or a task waiting to merge'
   expect(mergeCardState(merger, { dispatchState: 'awaiting_merge' })).toBeUndefined()
   expect(mergeCardState(merger, task('x', 'ready', 'queued'))).toBeUndefined()
   expect(mergeCardState(merger, task('x', 'ready'))).toBe('ready')
+})
+
+it('holds a stale ready request while the owner merges and restores it on a fallback notice', () => {
+  const remote = { ...task('remote', 'ready'), approvalBy: 'reviewer', ownerNode: 'other', ownerName: 'Laptop' }
+  expect(ownerMergeLine(merger, remote)).toBe('Merging on Laptop')
+  expect(mergeCardState(merger, remote)).toBeUndefined()
+  expect(pendingMerges(merger, [remote])).toEqual([])
+  for (const reviewNotice of ['Waiting for you: GitHub is unavailable', 'Needs a manual merge on GitHub: the pull request has conflicts']) {
+    expect(ownerMergeLine(merger, { ...remote, reviewNotice })).toBeUndefined()
+    expect(mergeCardState(merger, { ...remote, reviewNotice })).toBe('ready')
+  }
+  expect(mergeCardState(merger, { ...remote, approvalBy: 'person' })).toBe('ready')
+  expect(mergeCardState(merger, { ...remote, ownerNode: 'n' })).toBe('ready')
 })
