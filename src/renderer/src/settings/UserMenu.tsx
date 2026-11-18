@@ -83,7 +83,10 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
       </button>
       <button type="button" className="user-version" title={title} aria-label={`${label}. Copy commit`} onClick={() => { void navigator.clipboard.writeText(shortCommit).catch(() => undefined) }}>
         <span className="user-version-full">{label}</span>
-        <span className="user-version-short">{shortCommit}</span>
+        <span className="user-version-short">
+          {shortCommit}
+          {computer.updatingTo && <span className="user-version-updating">Updating</span>}
+        </span>
       </button>
     </div>
   )

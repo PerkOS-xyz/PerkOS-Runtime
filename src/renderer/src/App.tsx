@@ -118,7 +118,7 @@ export function App() {
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams, updateBot } = useNodes()
-  const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && view === 'agents')
+  const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && (view === 'agents' || view === 'nodes'))
   const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
@@ -918,10 +918,12 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads} onChat={(nodeId, botId) => {
-          setNodeChat({ nodeId, botId })
-          setView('node-chat')
-        }} />
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+          local={{ bots, runtimes, activity: { loads: summary?.agents ?? [], work, live: new Set(Object.values(live).map(turn => turn.botId)) }, onChat: bot => openChat(bot.id, bot.orgId) }}
+          onChat={(nodeId, botId) => {
+            setNodeChat({ nodeId, botId })
+            setView('node-chat')
+          }} />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined
           ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />

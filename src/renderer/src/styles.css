@@ -2799,6 +2799,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .user-version { display: block; width: 100%; border: 0; background: var(--transparent); padding: 0 10px 4px; text-align: left; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); cursor: pointer; }
 .user-version-full { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-version-short { display: none; }
+.user-version-updating { display: block; font-size: 8.5px; }
 .user-version:hover { color: var(--text-muted); }
 /* On a phone the bar gives its six places the same width, and the version is read in Settings, under Health. */
 @media (max-width: 720px) {

@@ -46,10 +46,10 @@ afterEach(() => {
 })
 
 function Page({ page, paired, nodes }) {
-  const activity = useNodeAgentActivity(nodes, page === 'agents')
+  const activity = useNodeAgentActivity(nodes, page === 'agents' || page === 'nodes')
   return <OnDevice.Provider value={paired}>
     {page === 'agents' && <AgentsView {...{ local, nodes, teams, activity, onEdit, onChat }} onNew={noop} />}
-    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} />}
+    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} local={{ bots: local.agents, runtimes: local.runtimes, activity: local.activity, onChat }} />}
   </OnDevice.Provider>
 }
 
@@ -108,6 +108,25 @@ it('refreshes no more than every five seconds and makes no activity calls while 
   await render('home')
   await advance(15000)
   expect(call).toHaveBeenCalledTimes(6)
+})
+
+it('opens Nodes directly with local agents and refreshes linked activity while it stays open', async () => {
+  await render('nodes')
+  const here = section('This computer')
+  const studioSection = section('Mac Studio')
+  expect(here.querySelector('.agent-card-name').textContent).toBe('Local Codex')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
+  expect(section('Mac mini').textContent).toContain('Offline since 14:32')
+  act(() => button(here, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(local.agents[0])
+  act(() => button(studioSection, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(studio.id, bot.id)
+
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [] } : method === 'chats.live' ? [{ botId: bot.id }] : [])
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Answering in a chat')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
 })
 
 it('uses the same status line in both views for the same agent activity', async () => {
