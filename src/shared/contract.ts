@@ -161,6 +161,10 @@ export interface ReviewRecord {
   changedLines?: number
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
+  covers?: { chars: number; sha: string } | null
+  /** Reviewer’s digest of the diff supplied to its model. */
+  read?: { chars: number; sha: string }
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
 }
