@@ -444,3 +444,26 @@ it('carries a coordinator statement to a linked computer without widening its ri
     forward.mockRestore()
   }
 })
+
+it('journals the applied high effort beside the runtime-reported model', async () => {
+  const cook = await call(windowHost, 'bots.create', { name: 'Cook', role: '', runtime: 'thinking', model: 'configured', effort: 'high', instructions: '' }) as import('../src/shared/contract').Bot
+  expect(ctx.bots.get(cook.id)?.effort).toBe('high')
+  const backend: BotRuntime = {
+    ...fake, id: 'thinking',
+    status: async () => ({ ...await fake.status(), id: 'thinking', defaultModel: 'configured',
+      modelCatalog: [{ slug: 'configured', displayName: 'Thinking', contextWindow: 10000, effortLevels: ['low', 'high'] }] }),
+    async *chat(request) {
+      expect(request.bot.effort).toBe('high')
+      yield { type: 'identity', identity: { model: 'reported-model', effort: 'high' } }
+      yield { type: 'text', delta: 'Done.' }
+    },
+  }
+  ctx.effect(() => ctx.runtimes.add(backend))
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
+  await call(windowHost, 'tasks.start', task.id)
+  await expect.poll(() => ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })[0]?.data)
+    .toMatchObject({ model: 'reported-model', effort: 'high' })
+  expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
+  expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
+})

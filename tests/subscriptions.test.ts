@@ -32,10 +32,10 @@ afterEach(() => {
 })
 
 /** A stand-in CLI on PATH: a shell script that records its arguments and stdin. */
-function fakeCli(name: string, script: string): void {
+function fakeCli(name: string, script: string, help = "Usage: test CLI"): void {
   const file = join(bin, name)
   mkdirSync(bin, { recursive: true })
-  writeFileSync(file, `#!/bin/sh\nif [ "$4" = "--output-format" ] && [ "$5" = "json" ]; then echo "{\\\"modelUsage\\\":{\\\"claude-$3-test\\\":{}}}"; exit 0; fi\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
+  writeFileSync(file, `#!/bin/sh\nif [ "$1" = "--help" ]; then echo "${help}"; exit 0; fi\nif [ "$4" = "--output-format" ] && [ "$5" = "json" ]; then echo "{\\\"modelUsage\\\":{\\\"claude-$3-test\\\":{}}}"; exit 0; fi\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
   chmodSync(file, 0o755)
 }
 
@@ -830,5 +830,49 @@ fi`)
     const fullPaths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')
     // An array has no partial match in toContain: look at each path, so a Full access turn that got a folder fails here.
     expect(fullPaths.filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))).toEqual([])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('uses Claude effort only when this computer’s CLI advertises the flag: %s', async supported => {
+  fakeCli('effort-claude', `
+if [ "$1" = "--version" ]; then echo '2.1.126'; exit 0; fi
+cat >/dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+`, supported ? '--effort <level> Reasoning effort (choices: low, medium, high)' : 'Usage: old CLI')
+  const vendor = { ...CLAUDE_CODE, binary: 'effort-claude',
+    account: async () => ({ signedIn: true, detail: '', models: ['sonnet'], defaultModel: 'sonnet' }) }
+  const ctx = await core([vendor])
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const status = await runtime.status()
+    expect(status.modelCatalog?.find(each => each.slug === 'sonnet')?.effortLevels).toEqual(supported ? ['low', 'medium', 'high'] : undefined)
+    const chunks: RuntimeChunk[] = []
+    for await (const chunk of runtime.chat({ bot: { ...bot, effort: 'high' }, model: 'sonnet', signal: new AbortController().signal,
+      messages: [{ role: 'user', content: 'Hello', at: 0 }] })) chunks.push(chunk)
+    const args = readFileSync(join(dir, 'effort-claude.args'), 'utf8')
+    expect(args.includes('--effort\nhigh')).toBe(supported)
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: '', ...(supported ? { effort: 'high' } : { effortUnavailable: true }) } })
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('applies the catalog’s stepped-down Codex effort to the launched CLI', async () => {
+  fakeCli('effort-codex', `
+cat >/dev/null
+echo '{"type":"session_config","model":"reported-codex"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
+`)
+  const vendor = { ...CODEX, binary: 'effort-codex',
+    modelCatalog: async () => [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 10000, effortLevels: ['low', 'high'] }],
+    account: async () => ({ signedIn: true, detail: '', models: ['thinking'], defaultModel: 'thinking' }) }
+  const ctx = await core([vendor])
+  try {
+    const runtime = ctx.runtimes.get('codex')!
+    await runtime.status()
+    const chunks: RuntimeChunk[] = []
+    for await (const chunk of runtime.chat({ bot: { ...bot, runtime: 'codex', effort: 'ultra' }, model: 'thinking',
+      signal: new AbortController().signal, messages: [{ role: 'user', content: 'Hello', at: 0 }] })) chunks.push(chunk)
+    expect(readFileSync(join(dir, 'effort-codex.args'), 'utf8')).toContain('model_reasoning_effort="high"')
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: '', effort: 'high' } })
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: 'reported-codex', modelSource: 'reported' } })
   } finally { await ctx.fiber.dispose() }
 })

@@ -176,6 +176,7 @@ function draft(value: unknown): BotDraft {
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }

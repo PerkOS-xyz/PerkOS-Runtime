@@ -1,6 +1,6 @@
 import { readTheme } from './theme'
 import { RuntimeModelOptions } from './RuntimeModelOptions'
-import { agentModel } from '../../shared/model'
+import { agentModel, modelEffort } from '../../shared/model'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
@@ -91,6 +91,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
   const runtime = runtimes.find(item => item.id === draft.runtime)
+  const effortLevels = runtime?.modelCatalog?.find(each => each.slug === (draft.model || runtime.defaultModel))?.effortLevels
   const cannotReview = reviewerModelWarning(draft.role, draft.runtime, runtime?.label ?? draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
   const avatar = picked ?? defaultAvatar(draft.role, draft.name)
@@ -107,6 +108,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
         ...(draft.role !== bot.role ? { role: draft.role } : {}),
         ...(draft.runtime !== bot.runtime ? { runtime: draft.runtime } : {}),
         ...(draft.model !== bot.model ? { model: draft.model } : {}),
+        ...(draft.effort !== bot.effort ? { effort: draft.effort ?? '' } : {}),
         ...(draft.instructions !== bot.instructions ? { instructions: draft.instructions } : {}),
         ...((draft.dailyTokens ?? 0) !== (bot.dailyTokens ?? 0) ? { dailyTokens: draft.dailyTokens ?? 0 } : {}),
         ...(picked !== bot.avatar ? { avatar } : {}),
@@ -196,6 +198,13 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
             <RuntimeModelOptions runtime={runtime} runtimeId={draft.runtime} value={draft.model} />
           </select>
         </div>
+        {!!effortLevels?.length && <div className="field">
+          <label htmlFor="bot-effort">Reasoning effort</label>
+          <select id="bot-effort" value={modelEffort(runtime, draft.model, draft.effort) ?? ''} onChange={event => set({ effort: event.target.value })}>
+            <option value="">Default</option>
+            {effortLevels.map(level => <option key={level} value={level}>{level}</option>)}
+          </select>
+        </div>}
         <div className="field">
           <label htmlFor="bot-limit">Daily limit</label>
           <select id="bot-limit" value={String(draft.dailyTokens ?? 0)} onChange={event => set({ dailyTokens: Number(event.target.value) })}>

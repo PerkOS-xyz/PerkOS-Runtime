@@ -232,6 +232,22 @@ describe('engine turns while this computer updates', () => {
     expect(texts).toEqual(['Done.'])
   })
 
+  it('passes effort only to engine routes that advertise supported levels', async () => {
+    const { engine: running } = await engine({ updating: false, applying: false })
+    const observed = vi.fn()
+    const route = await toolRuntime.route!('echo-1')
+    const routed = { ...toolRuntime, route: async () => ({ ...route, effortLevels: ['low', 'high'] }) }
+    await running.turn(turn('Warm up'))
+    const kernel = await vi.mocked(DshKernel.start).mock.results.at(-1)!.value
+    const capture = vi.spyOn(kernel, 'turn')
+    await running.turn({ ...turn('Think'), runtime: routed, effort: 'ultra', onIdentity: observed })
+    expect(capture.mock.calls[0]![1]).toMatchObject({ route: { effort: 'high' } })
+    expect(observed).toHaveBeenLastCalledWith('echo-1', 'high')
+    await running.turn({ ...turn('Plain'), effort: 'high', onIdentity: observed })
+    expect(capture.mock.calls[1]![1]).toMatchObject({ route: { effort: undefined } })
+    expect(observed).toHaveBeenLastCalledWith('echo-1', undefined)
+  })
+
   it('an engine turn is refused while the update is being applied', async () => {
     const { engine: applying, turns } = await engine({ updating: true, applying: true })
     await expect(applying.turn(turn('Fix the test'))).rejects.toThrow('This computer is updating. Try again after it restarts.')

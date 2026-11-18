@@ -8,7 +8,7 @@ import type { StatFacts } from './stats'
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -33,6 +33,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Preferred reasoning level; applied only when the selected model advertises levels. */
+  effort?: string
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
@@ -754,6 +756,7 @@ export interface RuntimeModel {
   slug: string
   displayName: string
   contextWindow: number
+  effortLevels?: string[]
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */

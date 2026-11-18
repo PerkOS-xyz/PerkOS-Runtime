@@ -1070,7 +1070,7 @@ export class Work extends Service {
       }
       if ('error' in picked) throw new Error(picked.error)
       if (this.gone()) throw new Error('Review stopped.')
-      const selection = { model: picked.model, status: picked.status }
+      const selection = { model: picked.model, status: picked.status, effort: agent.effort }
       let identity = resolveRuntimeIdentity(selection)
       const observe = (update?: RuntimeIdentity): void => {
         identity = resolveRuntimeIdentity(selection, identity, update)
@@ -1757,7 +1757,7 @@ export class Work extends Service {
         runtime = ready?.runtime.id ?? agent?.runtime
         if (runtime !== undefined) {
           const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
-          identity = resolveRuntimeIdentity({ model, status: picked?.status })
+          identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: agent?.effort })
         }
         this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
         if (agent !== undefined && picked !== undefined) {
@@ -1972,7 +1972,7 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const selection = { model: picked.model, status: picked.status }
+    const selection = { model: picked.model, status: picked.status, effort: agent.effort }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
       if (this.gone()) return
@@ -1997,12 +1997,13 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
+        effort: agent.effort,
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
         earlier: '',
         signal,
-        onIdentity: model => observe({ model, modelSource: 'flag' }),
+        onIdentity: (model, effort) => observe({ model, modelSource: 'flag', effort, ...(agent.effort && !effort ? { effortUnavailable: true } : {}) }),
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
         onText: add,
         onTool: showTool,
