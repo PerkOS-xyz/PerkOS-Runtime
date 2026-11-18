@@ -41,6 +41,22 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   onRunSetup: () => void
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
+  const [dailyHour, setDailyHour] = useState<number | null>()
+  const [savingDailyHour, setSavingDailyHour] = useState(false)
+  useEffect(() => {
+    void Promise.resolve().then(() => window.perkos.reports.dailyHour()).then(setDailyHour, () => undefined)
+  }, [])
+  const saveDailyHour = async (hour: number | null): Promise<void> => {
+    setSavingDailyHour(true)
+    setNoticeStatus('')
+    try {
+      setDailyHour(await window.perkos.reports.setDailyHour(hour))
+    } catch (error) {
+      setNoticeStatus(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingDailyHour(false)
+    }
+  }
   const [sendingNotice, setSendingNotice] = useState(false)
   const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
   useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
@@ -72,6 +88,20 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       <div className="profile-actions" style={{ padding: '0 32px' }}>
         <span className="hint">Check desktop notification delivery.</span>
         <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
+        <label className="hint">
+          Daily summary
+          <select
+            value={dailyHour === undefined ? '' : dailyHour ?? 'off'}
+            disabled={dailyHour === undefined || savingDailyHour}
+            onChange={event => void saveDailyHour(event.target.value === 'off' ? null : Number(event.target.value))}
+          >
+            {dailyHour === undefined && <option value="">Unavailable</option>}
+            <option value="off">Off</option>
+            {Array.from({ length: 17 }, (_, index) => index + 6).map(hour => (
+              <option key={hour} value={hour}>{String(hour).padStart(2, '0')}:00</option>
+            ))}
+          </select>
+        </label>
         {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
       </div>
       <div className="profile-actions" style={{ padding: '0 32px' }} role="group" aria-label="Notice kinds">

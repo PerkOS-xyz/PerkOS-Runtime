@@ -78,13 +78,14 @@ export class Coordinator {
           this.seq = msg.seq; this.boot = msg.boot
         }
         if (typeof msg.seq === 'number') this.seq = msg.seq
-        const event = msg.event?.type === 'node/event' ? msg.event.event : msg.event
+        const linked = msg.event?.type === 'node/event'
+        const event = linked ? msg.event.event : msg.event
         if (msg.reset || event?.type === 'node/reset') {
           this.events = []
           this.reset++
           for (const listener of this.listeners) listener()
         }
-        if (event?.type === 'task/milestone') {
+        if (event?.type === 'task/milestone' && !(linked && event.milestone === 'digest')) {
           this.events.push(event)
           if (this.events.length > 4000) { this.events.shift(); this.reset++ }
           for (const listener of this.listeners) listener()
