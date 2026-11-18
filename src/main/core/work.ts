@@ -1514,13 +1514,11 @@ export class Work extends Service {
   }
 
   /** Why this computer's copy of the task no longer matches a review record, and whether it may still catch up. */
-  private cancelReason(task: Task | undefined, project: Project, record: { id: string; source: string }): { reason: string; wait: boolean; half?: 'work' | 'text' } {
-    // No copy of the task at all: nothing to catch up to, so the review is cancelled at once.
-    if (task === undefined) return { reason: 'left Review', wait: false }
-    if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || project.review !== 'reviewer') return { reason: 'left Review', wait: false }
+  private cancelReason(task: Task | undefined, project: Project, record: TaskReview, source: string): { reason: 'attempt mismatch' | 'source mismatch' | 'left Review' | 'waited 60 seconds'; wait: boolean; half?: 'work' | 'text' } {
+    if (task === undefined || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || project.review !== 'reviewer') return { reason: 'left Review', wait: false }
     if (task.reviewAttempt != null && task.reviewAttempt !== record.id) return { reason: 'attempt mismatch', wait: false }
     if (task.reviewAttempt == null) return { reason: 'attempt mismatch', wait: true }
-    const [work, text] = reviewSource(task).split(':')
+    const [work, text] = source.split(':')
     const [oldWork, oldText] = record.source.split(':')
     const half = work !== oldWork ? 'work' : text !== oldText ? 'text' : undefined
     // The attempt matches and the source is the same, so the record is only invalid because the task is settling after an edit
@@ -1542,20 +1540,32 @@ export class Work extends Service {
         if (valid) this.reviewWaits.delete(record.id)
         if (record.nodeId === this.ctx.nodes.self().id && !valid) {
           const active = record.state === 'queued' || record.state === 'reviewing'
-          const why = active ? this.cancelReason(task, project, record) : undefined
+          const why = active ? this.cancelReason(task, project, record, source) : undefined
           // A copy of the task that has not caught up yet is given up to 60 seconds before the review is cancelled.
-          if (why?.wait === true && (task === undefined || !this.ctx.projects.owns(task))) {
+          if (why?.wait === true && task !== undefined && !this.ctx.projects.owns(task)) {
             const since = this.reviewWaits.get(record.id) ?? Date.now()
             this.reviewWaits.set(record.id, since)
             if (Date.now() - since < REVIEW_COPY_WAIT_MS) { this.scheduleCopyCheck(); continue }
             why.reason = 'waited 60 seconds'
           }
           this.reviewWaits.delete(record.id)
-          if (why !== undefined) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown', node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
+          if (why !== undefined) {
+            const taskCode = task?.code ?? 'unknown'
+            this.ctx.get('log')?.write('info', 'review.cancelled', {
+              projectId: project.id, taskId: record.taskId, taskCode, reviewId: record.id,
+              data: {
+                reviewId: record.id, taskId: record.taskId, taskCode, node: record.nodeName ?? record.nodeId,
+                reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }),
+              },
+            })
+          }
           const run = this.runs.get(record.id)
           run?.controller.abort()
           if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }
-          if (record.state === 'queued' || record.state === 'reviewing') this.ctx.projects.recordReview(record, { state: 'failed', note: textEdited ? REVIEW_AGAIN : 'Review cancelled because the task or project changed.', finishedAt: Date.now() })
+          if (active) {
+            const note = textEdited && why?.reason !== 'waited 60 seconds' ? REVIEW_AGAIN : `${CANCELLED_REVIEW}.`
+            this.ctx.projects.recordReview(record, { state: 'failed', note, finishedAt: Date.now() })
+          }
         }
         if (task === undefined || !this.ctx.projects.owns(task) || task.reviewAttempt !== record.id) continue
         if (!valid) {
@@ -1564,7 +1574,7 @@ export class Work extends Service {
             // Keep the cancelled attempt as the work baseline during the quiet period.
             this.scheduleEditedReview(task.id, source)
           } else {
-            this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: task.status === 'Review' ? 'Review cancelled because the task or project changed. The person needs to review.' : null })
+            this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: task.status === 'Review' ? `${CANCELLED_REVIEW}. The person needs to review.` : null })
           }
         } else if (record.finishedAt === undefined && (Date.now() - (record.startedAt !== undefined && record.startedAt <= Date.now() ? record.startedAt : record.createdAt) > 16 * 60_000 || Date.now() - record.createdAt > 30 * 60_000)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Reviewer did not finish before the deadline. The person needs to review this task.' })
@@ -1700,7 +1710,7 @@ export class Work extends Service {
           continue
         }
         const task = this.ctx.projects.task(record.taskId)
-        if (task?.reviewAttempt !== record.id || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
+        if (task?.reviewAttempt !== record.id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
         this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController(), review: true })
         this.push(true)
         this.next()
@@ -1734,7 +1744,7 @@ export class Work extends Service {
     if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (task.reviewNotice?.startsWith(CANCELLED_REVIEW) === true) {
       // Cancelled by a copy that was behind: the same work and text are reviewed again, within the usual limit.
-      const cancelled = this.ctx.projects.reviewSummaries(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed' && record.note.startsWith(CANCELLED_REVIEW)).at(-1)
+      const cancelled = this.lastCancelledReview(task)
       if (cancelled === undefined || cancelled.source !== reviewSource(task)) return false
       const retry = task.reviewRetry
       return !(retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= MAX_REVIEW_ATTEMPTS)
@@ -1749,6 +1759,11 @@ export class Work extends Service {
     if (retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= MAX_REVIEW_ATTEMPTS) return false
     return task.reviewNotice?.startsWith('Reviewer timed out.') === true || task.reviewNotice?.includes('before the deadline') === true
       || retry?.failed === true || task.reviews?.some(record => record.state === 'failed' && record.note === task.reviewNotice && !record.note.includes('stopped') && !record.note.includes('cancelled')) === true || task.reviewNotice?.startsWith('Waiting for you: diff too large') === true
+  }
+
+  private lastCancelledReview(task: Task): TaskReview | undefined {
+    return this.ctx.projects.reviewSummaries(task.projectId).findLast(record =>
+      record.taskId === task.id && record.state === 'failed' && record.note.startsWith(CANCELLED_REVIEW))
   }
 
   /** Stop a counted review attempt and leave one question for the person. */
@@ -1841,15 +1856,15 @@ export class Work extends Service {
       if (this.ctx.nodes.updater?.updating === true || this.ctx.get('nodeLoad')?.pressure === true) updateWaits.add(self.id)
       candidates.sort((a, b) => Number(updateWaits.has(a.node.nodeId)) - Number(updateWaits.has(b.node.nodeId)))
       // The computer that cancelled the last review of this work goes last.
-      const cancelledBy = task.reviewNotice?.startsWith(CANCELLED_REVIEW) === true ? this.ctx.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id && record.state === 'failed' && record.note.startsWith(CANCELLED_REVIEW)).at(-1)?.nodeId : undefined
-      if (cancelledBy !== undefined) candidates.sort((a, b) => Number(a.node.nodeId === cancelledBy) - Number(b.node.nodeId === cancelledBy))
+      const cancelledBy = task.reviewNotice?.startsWith(CANCELLED_REVIEW) === true ? this.lastCancelledReview(task)?.nodeId : undefined
+      const cancelledNode = (candidate: (typeof candidates)[number]): number => Number(candidate.node.nodeId === cancelledBy)
       if (uncounted) candidates.sort((a, b) => Number(a.node.nodeId === uncounted.nodeId && a.agent.id === uncounted.agentId) - Number(b.node.nodeId === uncounted.nodeId && b.agent.id === uncounted.agentId))
       const counted = new Set(attemptReviews(task).filter(review => countedSendBack(task, review)).map(review => `${review.nodeId}:${review.agentId}`))
       const group = ({ node, agent }: (typeof candidates)[number]): number => {
         const id = `${node.nodeId}:${agent.id}`
         return id === task.repair?.prefer ? 0 : counted.has(id) ? 2 : 1
       }
-      candidates.sort((a, b) => group(a) - group(b))
+      candidates.sort((a, b) => cancelledNode(a) - cancelledNode(b) || group(a) - group(b))
       const draining = new Set(this.ctx.nodes.list().filter(node => node.updateDraining).map(node => node.id))
       if (this.ctx.nodes.updater?.draining) draining.add(self.id)
       const available = candidates.filter(candidate => !draining.has(candidate.node.nodeId))
@@ -1909,7 +1924,7 @@ export class Work extends Service {
         }
         // A computer whose update waits still goes last; the largest window wins within each group.
         const sentBack = (candidate: (typeof candidates)[number]): number => Number(uncounted !== undefined && candidate.node.nodeId === uncounted.nodeId && candidate.agent.id === uncounted.agentId)
-        alternatives.sort((a, b) => group(a.candidate) - group(b.candidate) || sentBack(a.candidate) - sentBack(b.candidate) || Number(updateWaits.has(a.candidate.node.nodeId)) - Number(updateWaits.has(b.candidate.node.nodeId)) || (b.window ?? 0) - (a.window ?? 0))
+        alternatives.sort((a, b) => cancelledNode(a.candidate) - cancelledNode(b.candidate) || group(a.candidate) - group(b.candidate) || sentBack(a.candidate) - sentBack(b.candidate) || Number(updateWaits.has(a.candidate.node.nodeId)) - Number(updateWaits.has(b.candidate.node.nodeId)) || (b.window ?? 0) - (a.window ?? 0))
         largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
         selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
       }
@@ -2334,6 +2349,14 @@ export class Work extends Service {
         this.note()
         this.push(true)
         queueMicrotask(() => this.next())
+        continue
+      }
+      const task = this.ctx.projects.task(review.taskId)
+      if (task?.reviewAttempt !== review.id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' ||
+          task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== review.source || this.ctx.projects.project(review.projectId)?.review !== 'reviewer') {
+        this.runs.delete(review.id)
+        this.push(true)
+        void this.reviewTasks().catch(() => undefined)
         continue
       }
       busy.add(agentId)
