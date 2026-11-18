@@ -161,9 +161,9 @@ it('journals each repair and each question with its reason and how long the work
   expect((lines.at(-1)!.data as { stuckMs: number }).stuckMs).toBeGreaterThanOrEqual(STUCK_MS)
   // Reviewed again alone.
   const other = ctx.projects.createTask({ projectId: project.id, name: 'Other', prompt: 'x', agentId: task.agentId! })
-  stuck(ctx, other.id, 'Reviewer timed out.', STUCK_MS + 1_000)
+  stuck(ctx, other.id, 'Review cancelled because the task or project changed. The person needs to review.', STUCK_MS + 1_000)
   await ctx.repair.pass()
-  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: expect.any(String), stuckMs: expect.any(Number) } })
+  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number) } })
   // Handed to the person: a new question, then a reminder about the same one.
   const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', prompt: 'x', agentId: task.agentId! })
   stuck(ctx, third.id, 'Something new', STUCK_MS + 1_000)
