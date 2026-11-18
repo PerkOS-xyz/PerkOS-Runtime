@@ -14,6 +14,7 @@ import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
+import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
@@ -122,7 +123,7 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
 export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
 
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
-const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh'])
+const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'recap.markSeen'])
 
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
@@ -140,7 +141,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get', 'recap.seen',
+  'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get', 'recap.seen', 'recap.markSeen',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
@@ -391,6 +392,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       console.info('[notice] Test requested')
       host.testNotice()
     },
+    'notices.prefs': () => ctx.profile.noticePrefs(),
+    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),

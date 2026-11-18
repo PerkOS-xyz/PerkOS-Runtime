@@ -47,7 +47,17 @@ export function isCheckSlotSetting(value: unknown): value is CheckSlotSetting {
 }
 
 /** A waiting turn, and the task it was last told holds the slot. */
-interface Entry { turn: CheckTurn; start: (slot: CheckSlot) => void; told?: string }
+interface Entry {
+  turn: CheckTurn
+  start: (slot: CheckSlot) => void
+  fail: (reason: unknown) => void
+  settled: boolean
+  told?: string
+}
+
+function notice(send: () => void): void {
+  try { send() } catch { /* Notice failures must not affect checks. */ }
+}
 
 /**
  * The checks of this computer: a small pool shared by work and merge checks. Merge checks go
@@ -85,28 +95,39 @@ export class CheckLine {
     const since = performance.now()
     let waited = false
     const slot = await new Promise<CheckSlot>((resolve, reject) => {
-      const entry: Entry = { turn, start: slot => {
+      const settle = () => {
+        entry.settled = true
         turn.signal?.removeEventListener('abort', abort)
-        resolve(slot)
-      } }
-      const abort = () => {
-        this.pending = this.pending.filter(item => item !== entry)
-        reject(turn.signal?.reason ?? new Error('Stopped.'))
       }
+      const entry: Entry = {
+        turn,
+        settled: false,
+        start: slot => { settle(); resolve(slot) },
+        fail: reason => {
+          if (entry.settled) return
+          settle()
+          const index = this.pending.indexOf(entry)
+          if (index !== -1) this.pending.splice(index, 1)
+          reject(reason)
+        },
+      }
+      const abort = () => entry.fail(turn.signal!.reason)
       this.pending.push(entry)
+      turn.signal?.addEventListener('abort', abort, { once: true })
       this.pump()
-      if (this.pending.includes(entry)) {
+      if (!entry.settled) {
         waited = true
-        turn.signal?.addEventListener('abort', abort, { once: true })
-        const holder = entry.told = this.holder()
-        turn.log?.write('info', 'check.waiting', { ...turn.fields, data: { runningTaskCode: holder, durationMs: 0 } })
-        turn.waiting?.(holder)
+        const holder = this.holder()
+        notice(() => turn.log?.write('info', 'check.waiting', { ...turn.fields, data: { runningTaskCode: holder, durationMs: 0 } }))
+        this.tellWaiting(entry, holder)
       }
     })
     try {
       turn.signal?.throwIfAborted()
-      if (waited) turn.log?.write('info', 'check.started', { ...turn.fields, data: { durationMs: Math.round(performance.now() - since) } })
-      turn.ready?.()
+      if (waited) notice(() => turn.log?.write('info', 'check.started', { ...turn.fields, data: { durationMs: Math.round(performance.now() - since) } }))
+      turn.signal?.throwIfAborted()
+      notice(() => turn.ready?.())
+      turn.signal?.throwIfAborted()
       return await checks(slot)
     } finally {
       this.running = this.running.filter(item => item !== turn)
@@ -126,11 +147,13 @@ export class CheckLine {
    */
   private tell(): void {
     const holder = this.holder()
-    for (const entry of this.pending) {
-      if (entry.told === holder) continue
-      entry.told = holder
-      entry.turn.waiting?.(holder)
-    }
+    for (const entry of [...this.pending]) this.tellWaiting(entry, holder)
+  }
+
+  private tellWaiting(entry: Entry, holder: string): void {
+    if (entry.settled || entry.turn.signal?.aborted || entry.told === holder) return
+    entry.told = holder
+    try { entry.turn.waiting?.(holder) } catch (error) { entry.fail(error) }
   }
 
   /** Hand out free slots, merge checks first. */
@@ -139,9 +162,14 @@ export class CheckLine {
       const slots = this.slots()
       if (this.running.length >= slots) break
       const index = Math.max(0, this.pending.findIndex(entry => entry.turn.kind === 'merge'))
-      const [entry] = this.pending.splice(index, 1)
-      this.running.push(entry!.turn)
-      entry!.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
+      const entry = this.pending.splice(index, 1)[0]!
+      if (entry.settled) continue
+      if (entry.turn.signal?.aborted) {
+        entry.fail(entry.turn.signal.reason)
+        continue
+      }
+      this.running.push(entry.turn)
+      entry.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
     }
   }
 }

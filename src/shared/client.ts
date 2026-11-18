@@ -20,6 +20,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         console.info('[notice] Sending test notice')
         return call('notices.test')
       },
+      prefs: () => call('notices.prefs'),
+      setPrefs: patch => call('notices.setPrefs', patch),
     },
     bots: {
       list: () => call('bots.list'),
