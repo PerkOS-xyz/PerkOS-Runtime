@@ -1,13 +1,14 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { StatFacts } from './stats'
 
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
-/** Identity reported by the runtime, never inferred from a configured alias. */
-export interface RuntimeIdentity { model: string; cliVersion?: string }
+/** The model used or expected for a turn, with the evidence for that name. */
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -880,6 +881,7 @@ export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -1390,6 +1392,10 @@ export interface PerkosApi {
   }
   usage: {
     report(): Promise<UsageReport>
+  }
+  stats: {
+    /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
+    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
 import { expect, it, vi } from "vitest"
+import { resolveRuntimeIdentity } from "../src/main/core/runtime"
 import { Runtimes } from "../src/main/core/runtimes"
 import * as subscriptions from "../src/main/plugins/runtime-subscriptions"
 import { CLAUDE_CODE } from "../src/main/plugins/runtime-subscriptions/vendors"
@@ -33,7 +34,10 @@ it("resolves modelUsage and caches versions", async () => {
     await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
     const runtime = ctx.runtimes.get("claude-code")!
     await runtime.act!("check")
-    expect(await runtime.status()).toMatchObject({ cliVersion: version, aliasModels: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5" } })
+    const status = await runtime.status()
+    expect(status).toMatchObject({ cliVersion: version, aliasModels: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5" } })
+    expect(resolveRuntimeIdentity({ model: "", status })).toEqual({ model: "claude-sonnet-5-5", modelSource: "default", cliVersion: version })
+    expect(resolveRuntimeIdentity({ model: "opus", status })).toEqual({ model: "opus", modelSource: "flag", cliVersion: version })
     expect(cliLines).toHaveBeenCalledTimes(3)
     for (const [binary, args, options] of vi.mocked(cliLines).mock.calls) {
       expect(binary).toBe("/fake/claude")
