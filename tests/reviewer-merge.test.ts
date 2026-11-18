@@ -1,12 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import * as setup from '../src/main/core/worktree-setup'
 import { mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-let dir: string, repo: string, origin: string, base: string, head: string
+// Real Git and check subprocesses can take longer when other checks are running.
+vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
+
+let seed: string, seedBase: string, seedHead: string
+let dir: string, repo: string, base: string, head: string
 let merged: boolean
 let response: (route: string, value: any) => any
 let approved: () => boolean
@@ -29,12 +33,23 @@ const github = async (args: string[]) => {
 let pauses: number[], retries: string[], failures: string[][]
 const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ check: { label: string; note?: string } }>) => { failures.push(checks.map(({ check }) => `${check.label}: ${check.note ?? ''}`)) } }
 const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
-  sh(dir, 'init', '-q', '--bare', '-b', 'main', origin); sh(dir, 'clone', '-q', origin, repo)
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'review-merge-seed-'))
+  repo = join(seed, 'repo')
+  sh(seed, 'init', '-q', '--bare', '-b', 'main', 'origin'); sh(seed, 'clone', '-q', 'origin', 'repo')
+  // Each copy fetches from and pushes to its own copy of the bare origin.
+  sh(repo, 'remote', 'set-url', 'origin', '../origin')
   sh(repo, 'config', 'user.name', 'Test'); sh(repo, 'config', 'user.email', 'test@example.com')
-  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); base = head
+  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); seedBase = head
   sh(repo, 'push', '-qu', 'origin', 'main'); sh(repo, 'switch', '-qc', 'task'); write('feature', 'new\n'); commit()
+  seedHead = head
+})
+afterAll(() => { if (seed) rmSync(seed, { recursive: true, force: true }) })
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-'))
+  cpSync(seed, dir, { recursive: true })
+  repo = join(dir, 'repo')
+  base = seedBase; head = seedHead
   merged = false; response = (_route, value) => value; approved = () => true
   pauses = []; retries = []; failures = []
   project = { id: 'p', orgId: 'o', name: 'P', goal: '', review: 'reviewer', access: 'full', createdAt: 1, updatedAt: 1 }
