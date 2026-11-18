@@ -2121,7 +2121,7 @@ export class Work extends Service {
   private async resolutionOf(catchUp: NonNullable<Task['catchUp']>, folder: string, tree: string): Promise<{ files: string[]; diff: string } | { outside: string[] }> {
     const read = async (args: string[], ok = [0]): Promise<string | undefined> => {
       const result = await git(folder, args)
-      return ok.includes(result.code) ? result.stdout : undefined
+      return result.code !== null && ok.includes(result.code) ?result.stdout : undefined
     }
     const base = (await baseBranch(folder)) ?? 'main'
     const main = (await read(['rev-parse', `refs/remotes/origin/${base}`]))?.trim()

@@ -405,7 +405,7 @@ it('undoes the merge while an update waits, tries again later, and never sends t
   work.nodes.updater = undefined
   await work.work.catchUp(task.id)
   expect(start).toHaveBeenCalledTimes(1)
-  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt']))
+  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt'], true))
   expect(now().catchUps).toBe(1)
 }, 60_000)
 
