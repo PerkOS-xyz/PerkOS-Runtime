@@ -1020,7 +1020,8 @@ button { cursor: pointer; }
 .board-columns[data-compact='true'] .board-col-head { flex-wrap: wrap; gap: 5px; }
 .board-columns[data-compact='true'] .board-count { margin-left: 0; }
 .compact-breakdown { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); }
-.board-card[data-needs-you='true'], .board-card.board-compact-task[data-needs-you='true'] { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--warn); }
+.board-card.board-compact-task[data-needs-you='true'] { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--warn); }
+.board-card[data-needs-you='true'] { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--warn); }
 .board-compact-task .compact-title { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .board-col {
   display: flex;
