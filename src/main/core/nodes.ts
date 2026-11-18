@@ -240,7 +240,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version }
+    return { ...this.identity, ...this.version, largeReviewDiffs: true }
   }
 
   /**
@@ -715,6 +715,14 @@ export class Nodes extends Service {
     })
     this.links.set(nodeId, link)
     link.start()
+  }
+
+  /** Ask the running peer, since stored version information can survive a restart or downgrade. */
+  async supportsLargeReviewDiffs(nodeId: string): Promise<boolean> {
+    const link = this.links.get(nodeId)
+    if (link?.open !== true) return false
+    const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
+    return computer?.largeReviewDiffs === true
   }
 
   /** Save what a computer that just came back has now, for when it drops again. */
