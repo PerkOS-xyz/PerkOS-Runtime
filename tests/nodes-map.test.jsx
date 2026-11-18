@@ -61,13 +61,42 @@ it('renders without storage', async () => {
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })
   await render()
   expect(container.querySelector('.netmap')).not.toBeNull()
+  expect(radio('7 days').getAttribute('aria-checked')).toBe('true')
+  await act(async () => radio('Today').click())
+  expect(radio('Today').getAttribute('aria-checked')).toBe('true')
   await act(async () => radio('List').click())
   expect(container.querySelector('.netmap')).toBeNull()
+})
+
+it('remembers the stats range on reopening the map and shows network totals', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 10, 18, 14, 32).getTime())
+  const facts = (nodeId, range) => ({
+    nodeId, nodeName: nodeId, ...range, projects: [], agents: [],
+    tasks: [{ taskId: 't', ownerNode: 'here', status: 'Done' }],
+    reviews: [{ id: 'r', taskId: 't', projectId: 'p', nodeId: 'studio', agentId: 's1', state: 'approved', createdAt: range.to, finishedAt: range.to }],
+    steps: nodeId === 'here' ? ['task.done', 'merge.merged'].map(step => ({ step, at: range.to, taskId: 't', projectId: 'p', app: true })) : [],
+  })
+  window.perkos.stats = { get: vi.fn(async range => facts('here', range)) }
+  const otherCall = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'stats.get' ? Promise.resolve(facts(id, args[0])) : otherCall(id, method))
+  await render()
+  expect(radio('7 days').getAttribute('aria-checked')).toBe('true')
+  expect([...container.querySelectorAll('.netmap-totals span')].map(item => item.textContent)).toEqual([
+    '1 task done', '1 review across computers', '1 merged into main', '1/3 working now',
+  ])
+  expect(container.querySelector('.netmap-stats-status').textContent).toContain('Mac mini · Numbers not available')
+  await act(async () => radio('30 days').click())
+  await act(async () => radio('List').click())
+  await act(async () => radio('Map').click())
+  expect(radio('30 days').getAttribute('aria-checked')).toBe('true')
+  await render({ nodes: [{ ...nodes[0], state: 'offline' }, nodes[1]] })
+  expect(container.querySelector('.netmap-stats-status').textContent).toContain('Mac Studio · saved 14:32')
 })
 
 it('reads check slots here and on online computers only, and leaves out a failed read', async () => {
   call.mockImplementation(async (id, method) => {
     if (method === 'checks.slots') throw new Error('Not allowed')
+    if (method === 'stats.get') throw new Error('Stats unavailable')
     return []
   })
   await render()

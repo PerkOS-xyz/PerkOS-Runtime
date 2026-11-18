@@ -2475,6 +2475,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-total { font-size: 15px; font-weight: 600; color: var(--text); }
 .netmap-live { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
 .netmap-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.netmap-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.netmap-toolbar .segmented button { white-space: nowrap; }
+.netmap-totals, .netmap-stats-status { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-muted); font-size: 12px; }
+.netmap-totals strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.netmap-stats-status { flex-basis: 100%; color: var(--text-faint); }
+.netmap-stats-status:empty { display: none; }
 .netmap-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-muted); }
 .netmap-key li { display: inline-flex; align-items: center; gap: 6px; }
 .netmap-key .netmap-mark, .netmap-key .netmap-role { position: static; }

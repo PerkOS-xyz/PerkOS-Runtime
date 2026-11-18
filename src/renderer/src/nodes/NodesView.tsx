@@ -213,7 +213,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
         <div className="overview-scroll">
           {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
           <div className="netmap-wrap">
-            <NetworkMap model={model} selectedId={selectedComputer.id} updatedAt={updatedAt} onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })} />
+            <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt} onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })} />
             <NetworkPanel
               key={selectedComputer.id}
               computer={selectedComputer}
