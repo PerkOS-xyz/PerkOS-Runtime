@@ -68,6 +68,60 @@ it('carries a window request to the named computer', async () => {
   keep.mockRestore()
 })
 
+const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('requires agent-management permission and starts a review pass after creating a local reviewer', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviews' })
+  const review = vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const agent = { name: 'Reviewer', role: 'Reviewer' as const, runtime: 'ollama', model: 'default', orgId: project.orgId }
+  const id = ctx.coordinator.notify(project.id, 'Add a reviewer?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: ctx.nodes.self().id, agent,
+  })
+  const denied = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  expect(() => denied['coordination.act']?.(project.id, id)).toThrow(/allowed to manage agents/)
+  expect(ctx.bots.list().find(bot => bot.role === 'Reviewer')).toBeUndefined()
+  const allowed = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', manageAgents: true }).handlers
+  await allowed['coordination.act']?.(project.id, id)
+  expect(ctx.bots.list()).toContainEqual(expect.objectContaining(agent))
+  expect(review).toHaveBeenCalled()
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+})
+
+it('changes the proposed reviewer’s model and runtime in place', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviews' })
+  const reader = ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'fake', model: 'old', instructions: 'Keep these instructions.' })
+  const id = ctx.coordinator.notify(project.id, 'Switch Reader?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: ctx.nodes.self().id,
+    agent: { id: reader.id, name: reader.name, role: 'Reviewer', runtime: 'builtin', model: 'default', orgId: project.orgId },
+  })
+  const window = createApi(ctx, { ...apiHost, local: true }).handlers
+  await window['coordination.act']?.(project.id, id)
+  expect(ctx.bots.list().filter(bot => bot.role === 'Reviewer')).toEqual([
+    expect.objectContaining({ id: reader.id, runtime: 'builtin', model: 'default', instructions: reader.instructions }),
+  ])
+})
+
+it('adds the reviewer in the linked computer’s business, once even if the question is pressed twice', async () => {
+  const studio = await machine(true)
+  const laptop = await machine()
+  const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, studio.remote?.pair().pairing?.code ?? '')
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'), { timeout: 3000 })
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Reviews' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const agent = { name: 'Reviewer', role: 'Reviewer' as const, runtime: 'builtin', model: 'default', orgId: project.orgId }
+  const id = studio.ctx.coordinator.notify(project.id, 'Add a reviewer?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: node.id, agent,
+  })
+  await laptop.ctx.oplogSync.sync(node.id)
+  const window = createApi(laptop.ctx, { ...apiHost, local: true }).handlers
+  await Promise.all([window['coordination.act']?.(project.id, id), window['coordination.act']?.(project.id, id)])
+  expect(laptop.ctx.bots.list().find(bot => bot.role === 'Reviewer')).toBeUndefined()
+  expect(studio.ctx.bots.list().filter(bot => bot.role === 'Reviewer')).toEqual([expect.objectContaining(agent)])
+  expect(laptop.ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+}, 20_000)
+
 const fake: BotRuntime = {
   id: 'fake',
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),

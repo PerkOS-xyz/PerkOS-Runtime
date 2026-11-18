@@ -155,7 +155,8 @@ export class Repair extends Service {
     }
     // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
     if (waitingForReviewer(notice)) {
-      if (now - since < NO_REVIEWER_MS) return
+      if (now - since < NO_REVIEWER_MS || this.ctx.work.hasReviewer(project, task)
+        || this.ctx.get('health')?.hasOpenReviewerProposal(this.ctx.nodes.self().id)) return
       return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent that can review, change what a reviewer runs on, or link a computer that has one.')
     }
     if (now - since < (exit.waitMs ?? STUCK_MS)) return

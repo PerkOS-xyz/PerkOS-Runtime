@@ -97,8 +97,8 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit',
  * Approval decisions belong to the person, including chat approvals, delegating
  * review to an agent, changing merge safeguards, and internal merge forwarding.
  * Coordination currently has no approval/merge action: coordination.get reads,
- * coordination.done acknowledges a message, and coordination.act supports only
- * drop-wait (remove a dependency) and review-again (request a review).
+ * coordination.done acknowledges a message, and coordination.act carries out
+ * questions without approving work.
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
@@ -548,7 +548,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'brakes.stop': () => ctx.brakes.stop(),
     'brakes.resume': () => ctx.brakes.resume(),
     'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
-    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message'), by),
+    'coordination.act': (projectId, messageId) => {
+      const args = [text(projectId, 'project'), text(messageId, 'message')] as const
+      const fromWindow = host.local || (behind?.for.kind === 'person' && behind.for.device === undefined)
+      return ctx.coordinator.act(...args, by, fromWindow || managesAgents ? {
+        forward: nodeId => ctx.nodes.call(nodeId, 'coordination.act', [...args], through()),
+      } : undefined)
+    },
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),

@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
+import { supportsReview, waitingForReviewer } from '../../shared/review'
 import { settledBy } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
@@ -81,6 +82,21 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
   if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
+  if (kind === 'add-reviewer') {
+    const nodeId = field(value, 'nodeId')
+    const agent = field(value, 'agent')
+    const id = field(agent, 'id')
+    const name = field(agent, 'name')
+    const role = field(agent, 'role')
+    const runtime = field(agent, 'runtime')
+    const model = field(agent, 'model')
+    const orgId = field(agent, 'orgId')
+    if (typeof nodeId === 'string' && typeof name === 'string' && role === 'Reviewer'
+      && typeof runtime === 'string' && supportsReview(runtime) && typeof model === 'string'
+      && typeof orgId === 'string' && (id === undefined || typeof id === 'string')) {
+      return { kind, label, nodeId, agent: { ...(id === undefined ? {} : { id }), name, role, runtime, model, orgId } }
+    }
+  }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
   return undefined
@@ -156,7 +172,7 @@ export function readDecision(reply: string): Decision | undefined {
 }
 
 export class Coordinator extends Service {
-  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs']
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'bots']
 
   private deciding: Promise<void> | undefined
   private again = false
@@ -260,7 +276,14 @@ export class Coordinator extends Service {
     let settled = 0
     try {
       for (const message of this.messages(projectId)) {
-        const answer = settledBy(message, id => this.ctx.projects.task(id))
+        let answer = settledBy(message, id => this.ctx.projects.task(id))
+        if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
+          && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
+          const task = this.ctx.projects.task(message.taskId)
+          const project = this.ctx.projects.project(projectId)
+          if (task !== undefined && project !== undefined && this.ctx.projects.owns(task)
+            && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
+        }
         if (answer === undefined) continue
         this.close(projectId, message.id, answer)
         settled += 1
@@ -304,10 +327,41 @@ export class Coordinator extends Service {
    * @param messageId - the message.
    * @param by - who pressed it, for the journal.
    */
-  act(projectId: string, messageId: string, by?: Initiator): void {
+  act(projectId: string, messageId: string, by?: Initiator, agentManager?: {
+    forward(nodeId: string): Promise<unknown>
+  }): void | Promise<unknown> {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
     if (message.action?.kind === 'keep-latest' && (by?.kind !== 'person' || by.device !== undefined)) throw new Error('Only the person at this computer’s own window can keep it updated.')
+    if (message.action?.kind === 'add-reviewer') {
+      if (agentManager === undefined && (by?.kind !== 'person' || by.device !== undefined)) {
+        throw new Error('Only the person at their own window or a device allowed to manage agents can add this reviewer.')
+      }
+      if (message.ok === true) return
+      const { nodeId, agent } = message.action
+      if (message.from !== nodeId) throw new Error('That reviewer proposal no longer matches the computer.')
+      if (nodeId !== this.ctx.nodes.self().id) {
+        if (agentManager === undefined) throw new Error('Open this question from the desktop to reach that computer.')
+        return agentManager.forward(nodeId).then(() => this.close(projectId, messageId, `${agent.name} is ready to review.`))
+      }
+      if (this.ctx.projects.project(projectId)?.orgId !== agent.orgId) throw new Error('That reviewer proposal no longer matches the business.')
+      const { id, ...draft } = agent
+      if (id !== undefined) {
+        const existing = this.ctx.bots.get(id)
+        if (existing === undefined || existing.role.trim().toLowerCase() !== 'reviewer'
+          || (existing.orgId !== undefined && existing.orgId !== agent.orgId) || supportsReview(existing.runtime)) {
+          throw new Error('That reviewer changed since it was proposed.')
+        }
+      }
+      const reviewer = id === undefined
+        ? this.ctx.bots.create({ ...draft, instructions: '' })
+        : this.ctx.bots.update(id, { runtime: agent.runtime, model: agent.model })
+      this.close(projectId, messageId, `${agent.name} is ready to review.`)
+      this.ctx.get('log')?.write('info', 'reviewer.added', { projectId, by, data: { nodeId, agentId: reviewer.id, runtime: reviewer.runtime, name: reviewer.name, updated: id !== undefined } })
+      // The bot change also ends the no-reviewer backoff for the waiting tasks.
+      void this.ctx.work.reviewTasks().catch(() => undefined)
+      return
+    }
     if (message.ok === true) return
     if (message.action?.kind === 'keep-latest') {
       const local = message.action.nodeId === this.ctx.nodes.self().id

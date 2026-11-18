@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Health } from '../src/main/core/health'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Orgs } from '../src/main/core/orgs'
@@ -229,6 +230,23 @@ it('tells the person when no reviewer has been reachable for two hours', async (
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NO_REVIEWER_MS)
   await ctx.repair.pass()
   expect(questions(ctx, project.id)[0]?.text).toContain('Has had no reviewer for')
+  ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+})
+
+it('leaves an open Health proposal as the only question after two hours', async () => {
+  const ctx = await machine()
+  const { project, task, reviewer } = board(ctx)
+  ctx.bots.remove(reviewer.id)
+  await ctx.plugin(Health, { dataDir: machines.at(-1)!.dir, everyMs: 0 })
+  await ctx.health.ready
+  stuck(ctx, task.id, 'No reachable reviewer other than the author. The person needs to review this task.', NO_REVIEWER_MS + 1)
+  ctx.health.settle()
+  const proposal = questions(ctx, project.id)[0]
+  expect(proposal?.action?.kind).toBe('add-reviewer')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id).map(message => message.id)).toEqual([proposal?.id])
 })
 
 it('asks whether to drop the wait on a parent stuck for hours, and drops it on the button', async () => {

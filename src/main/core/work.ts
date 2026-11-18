@@ -496,6 +496,22 @@ export class Work extends Service {
     } catch { return '' }
   }
 
+  private reviewerCandidates(project: Project, task: Task) {
+    const self = this.ctx.nodes.self()
+    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
+    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
+    const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
+    const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
+    const sources = task.repair?.localReviewNotice === undefined ? nodes : [local]
+    return sources.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
+      && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
+      && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
+  }
+
+  hasReviewer(project: Project, task: Task): boolean {
+    return this.reviewerCandidates(project, task).some(({ agent }) => supportsReview(agent.runtime ?? ''))
+  }
+
   /**
    * A task found no reviewer: it looks again after a pause that doubles, from 15 seconds to 5 minutes, instead of
    * at every change of the board. A change in who can review ends the pause at once.
@@ -1442,17 +1458,13 @@ export class Work extends Service {
     try {
       if ((task.reviewRounds ?? 0) >= 3) throw new Error('Stopped after 3 reviewer rounds. The person needs to review this task.')
       const self = this.ctx.nodes.self()
-      const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-      const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
-      const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-      const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
       const activeReviews = this.ctx.projects.reviewSummaries(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
       const activeCount = new Map<string, number>()
       for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
       const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
       const localReviewNotice = task.repair?.localReviewNotice
-      const candidates = (localReviewNotice !== undefined ? [local] : nodes).flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
+      const candidates = this.reviewerCandidates(project, task)
         .sort((a, b) => {
           const ownA = a.node.nodeId === self.id ? 1 : 0
           const ownB = b.node.nodeId === self.id ? 1 : 0
