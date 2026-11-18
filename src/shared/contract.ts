@@ -335,6 +335,8 @@ export interface Task {
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string

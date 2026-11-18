@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import * as setup from '../src/main/core/worktree-setup'
-import { mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
@@ -90,7 +90,7 @@ it('reports when the default branch started failing after the task pulled it', a
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
-it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Needs a manual merge on GitHub: conflicts'); expect(merged).toBe(false) })
+it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toBe(CATCH_UP_NOTICE); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })
 it('too large', async () => { write('large', 'line\n'.repeat(601)); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: 602 changed lines, over the 600-line limit'); expect(merged).toBe(false) })
 it('secret', async () => { write('credentials', 'api_key = "' + 'sk-' + 'a'.repeat(48) + '"\n'); commit(); expect(await run()).toContain('Waiting for you: secret scan:'); expect(merged).toBe(false) })
@@ -458,8 +458,25 @@ it('person approval still enforces the changed-line limit', async () => {
   expect(merged).toBe(false)
 })
 
+it.each(['github', 'local'])('the person\'s Merge card keeps the old manual-merge line for a %s conflict', async kind => {
+  if (kind === 'local') { write('readme', 'task\n'); commit(); advance('readme', 'main\n') }
+  const answer = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = kind === 'github' ? false : true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const line = await mergeReviewedTask(repo, project, task, review, 'merger', answer, approved, head, options)
+  expect(line).toContain('Needs a manual merge on GitHub:')
+  expect(line).toContain('conflicts')
+  expect(line).not.toBe(CATCH_UP_NOTICE)
+  expect(merged).toBe(false)
+})
+
 it('GitHub conflicts give the manual merge reason', async () => {
   response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: false } : value
-  expect(await run()).toBe('Needs a manual merge on GitHub: the pull request has conflicts with the default branch')
+  expect(await run()).toBe(CATCH_UP_NOTICE)
   expect(merged).toBe(false)
 })

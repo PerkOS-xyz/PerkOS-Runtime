@@ -140,7 +140,7 @@ export class Stats extends Service {
     for (const taskId of new Set(reviews.map(record => record.taskId))) {
       const task = this.ctx.projects.task(taskId)
       if (task === undefined) continue
-      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
+      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(task.code === undefined || task.code === '' ? {} : { code: task.code }) })
     }
 
     const self = this.ctx.nodes.self()
