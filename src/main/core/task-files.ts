@@ -190,7 +190,14 @@ function writableTarget(folder: string, path: string): string {
   return target
 }
 
-export function taskWriteFile(folder: string, value: unknown, expected: unknown, text: unknown): TaskFileRead {
+export function taskSavedFileMatches(folder: string, path: string, hash: string): boolean {
+  try {
+    const current = readText(writableTarget(folder, path))
+    return 'hash' in current && current.hash === hash
+  } catch { return false }
+}
+
+export function taskWriteFile(folder: string, value: unknown, expected: unknown, text: unknown, validateOnly = false): Required<Pick<TaskFileRead, 'path' | 'text' | 'hash'>> {
   const path = taskPath(value)
   if (typeof text !== 'string' || /[\uD800-\uDFFF]/u.test(text) || binaryText.test(text)) throw new Error('Only UTF-8 text can be saved.')
   if (Buffer.byteLength(text) > TASK_FILE_LIMIT) throw new Error('This file is too large to save.')
@@ -199,6 +206,9 @@ export function taskWriteFile(folder: string, value: unknown, expected: unknown,
     const current = readText(target)
     if ('reason' in current) throw new SaveRefusal('Only existing UTF-8 text files up to 200 KB can be saved.')
     if (current.hash !== expected) throw new SaveRefusal(changed)
+
+    const result = { path: inside(realpathSync(folder), target).split(sep).join('/'), text, hash: hashText(text) }
+    if (validateOnly || current.hash === result.hash) return result
 
     // Keep the check and replace in one turn on the owner, including when two windows save at once.
     const temporary = resolve(dirname(target), '.perkos-save-' + randomUUID())
@@ -217,7 +227,7 @@ export function taskWriteFile(folder: string, value: unknown, expected: unknown,
     } finally {
       if (!replaced) unlinkSync(temporary)
     }
-    return { path, text, hash: hashText(text) }
+    return result
   } catch (error) {
     if (error instanceof SaveRefusal || (error instanceof Error && error.message === outside('task'))) throw error
     const code = (error as NodeJS.ErrnoException | null)?.code

@@ -34,6 +34,13 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
     } catch (failure) { setError(readError(failure)) }
     finally { setSaving(false) }
   }
+  const finish = async (): Promise<void> => {
+    setError('')
+    setSaving(true)
+    try { await window.perkos.tasks.finishEditing(taskId) }
+    catch (failure) { setError(readError(failure)) }
+    finally { setSaving(false) }
+  }
   const load = async (path: string): Promise<void> => {
     try {
       const entries = await window.perkos.tasks.folder(taskId, path)
@@ -42,7 +49,7 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
   }
   useEffect(() => { void load('') }, [taskId])
   const tree = (path: string) => <ul>{folders[path]?.map(entry => <li key={entry.path}>
-    <button type="button" disabled={!!entry.reason || editing} aria-expanded={entry.kind === 'folder' ? opened.includes(entry.path) : undefined}
+    <button type="button" disabled={!!entry.reason || editing || saving} aria-expanded={entry.kind === 'folder' ? opened.includes(entry.path) : undefined}
       onClick={async () => {
         setError('')
         if (entry.kind === 'folder') {
@@ -62,6 +69,7 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
     {entry.kind === 'folder' && opened.includes(entry.path) && tree(entry.path)}
   </li>)}</ul>
   return <div>
+    {!onDevice && <button type="button" className="ghost" disabled={editing || saving || !!editBlocked} onClick={() => void finish()}>Finish editing</button>}
     {error && <p role="alert">{error}</p>}
     <div className="changes-browser">
       <nav aria-label="All files">{tree('')}</nav>
@@ -73,8 +81,8 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
               setDraft(undefined)
               setError('')
             }}>Cancel</button>
-            <button type="button" className="primary" disabled={saving || !!editBlocked || draft === file.text} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
-          </> : <button type="button" className="ghost" disabled={!!editBlocked} onClick={() => {
+            <button type="button" className="primary" disabled={saving || !!editBlocked} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
+          </> : <button type="button" className="ghost" disabled={saving || !!editBlocked} onClick={() => {
             setError('')
             setDraft(file.text ?? '')
           }}>Edit</button>)}

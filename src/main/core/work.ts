@@ -33,7 +33,7 @@ import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
@@ -44,6 +44,7 @@ import type {} from './knowledge'
 import type {} from './brakes'
 import { looksSecret } from './knowledge/note'
 import { readJson, writeJson } from './store'
+import { taskSavedFileMatches, taskWriteFile } from './task-files'
 import { MAX_REVIEW_VALUE, MAX_VALUE } from './oplog'
 
 declare module '@deepseek-ai/cordis' {
@@ -130,6 +131,12 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: `Notes from the person while you worked\n${note.author} (${new Date(note.at).toISOString()})\n${note.text}`,
   }))
+  if (task.editedFiles?.length) notes.push({
+    name: 'Files edited by the person',
+    priority: 1,
+    required: true,
+    text: `Keep the person's edits in these files when working on the task:\n${task.editedFiles.map(path => JSON.stringify(path)).join('\n')}`,
+  })
   return notes.concat([
     `You are working on a task in the project "${project.name}" for ${business}.`,
     project.goal === '' ? '' : `Project goal: ${project.goal}`,
@@ -246,6 +253,13 @@ const REVIEW_ATTEMPTS_EXHAUSTED = 'Stopped after 3 review attempts. The person n
 /** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
 export const REVIEWER_WAIT_MS = 15_000
 export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
+
+interface PendingTaskEdit {
+  files: { path: string; hash: string }[]
+  by: Initiator
+  folder: string
+  branch: string
+}
 
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes', 'oplog']
@@ -486,7 +500,91 @@ export class Work extends Service {
 
   private readonly shipping = new Map<string, number>()
 
-  taskFileSaveRefusal(task: Task): string | undefined {
+  private readonly editOperations = new Map<string, Promise<unknown>>()
+
+  private editFile(taskId: string): string {
+    return join(this.dataDir, 'task-edits', createHash('sha256').update(taskId).digest('hex') + '.json')
+  }
+
+  private pendingEdit(taskId: string): PendingTaskEdit | null {
+    return readJson(this.editFile(taskId), null) as PendingTaskEdit | null
+  }
+
+  private editingTask(taskId: string): boolean {
+    return this.editOperations.has(taskId) || this.pendingEdit(taskId) !== null
+  }
+
+  private withTaskEdit<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.editOperations.get(taskId)
+    const next = (previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
+      if (this.editOperations.get(taskId) === next) this.editOperations.delete(taskId)
+    })
+    this.editOperations.set(taskId, next)
+    return next
+  }
+
+  /** The owner serializes saves and edit commits and keeps the pending paths across restarts. */
+  saveTaskFile(taskId: string, path: unknown, hash: unknown, contents: unknown, by: Initiator) {
+    return this.withTaskEdit(taskId, async () => {
+      const task = this.ctx.projects.task(taskId)
+      if (!task?.worktree || !this.ctx.projects.owns(task)) throw new Error('The task’s folder no longer exists on this computer.')
+      const refusal = this.taskFileSaveRefusal(task)
+      if (refusal) throw new Error(refusal)
+      const { worktree: folder, branch } = task
+      const file = taskWriteFile(folder, path, hash, contents, true)
+      let edit = this.pendingEdit(taskId)
+      if (file.hash === hash && !edit?.files.some(saved => saved.path === file.path && saved.hash !== file.hash)) return file
+      if (!branch) throw new Error('The task has no recorded branch.')
+      if (edit && initiatorText(edit.by) !== initiatorText(by)) {
+        await this.recordTaskEdits(taskId)
+        edit = null
+      }
+      if (edit && (edit.folder !== folder || edit.branch !== branch)) throw new Error('The task’s folder or branch changed during editing.')
+      if (!edit) {
+        if ((await git(folder, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0) throw new Error('Finish the merge before editing the task.')
+        await gitRecordTaskWork(folder, branch, 'Record unfinished task work before editing')
+      } else {
+        const head = await git(folder, ['symbolic-ref', '--quiet', 'HEAD'])
+        if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`) throw new Error('The folder is not on the task’s own branch.')
+      }
+      const tracked = await git(folder, ['ls-files', '--error-unmatch', '--', `:(literal)${file.path}`])
+      if (tracked.code !== 0) throw new Error('Only files tracked on the task’s branch can be edited.')
+      const files = [...(edit?.files ?? []).filter(saved => saved.path !== file.path), { path: file.path, hash: file.hash }]
+      const record = this.editFile(taskId)
+      writeJson(record, { by, folder, branch, files })
+      try {
+        return taskWriteFile(folder, path, hash, contents)
+      } catch (error) {
+        writeJson(record, edit)
+        throw error
+      }
+    })
+  }
+
+  finishTaskEditing(taskId: string): Promise<void> | undefined {
+    if (!this.editingTask(taskId)) return
+    return this.withTaskEdit(taskId, () => this.recordTaskEdits(taskId))
+  }
+
+  private async recordTaskEdits(taskId: string): Promise<void> {
+    const edit = this.pendingEdit(taskId)
+    if (!edit) return
+    const task = this.ctx.projects.task(taskId)
+    if (!task || !this.ctx.projects.owns(task) || task.worktree !== edit.folder || task.branch !== edit.branch) {
+      throw new Error('The task’s folder or branch changed during editing.')
+    }
+    for (const file of edit.files) {
+      if (!taskSavedFileMatches(edit.folder, file.path, file.hash)) throw new Error(`${file.path} changed on disk. Reopen and save it before finishing the edit.`)
+    }
+    const files = await gitCommitTaskEdit(edit.folder, edit.branch, edit.files.map(file => file.path))
+    if (files.length) {
+      this.ctx.projects.record(taskId, { editedAt: Date.now(), editedFiles: [...new Set([...(task.editedFiles ?? []), ...files])] })
+      this.ctx.get('log')?.write('info', 'task.edited', { taskId, taskCode: task.code, projectId: task.projectId, by: edit.by, data: { files } })
+    }
+    writeJson(this.editFile(taskId), null)
+  }
+
+  private taskFileSaveRefusal(task: Task): string | undefined {
     if (task.status === 'Done') return 'This task is Done.'
     if (this.shipping.has(task.id)) return 'This task is being approved.'
     // A merge scan can pick up any owned task before it enters the per-task merge queue.
@@ -502,7 +600,7 @@ export class Work extends Service {
   }
 
   computerBusy(): boolean {
-    return this.shipping.size > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+    return this.editOperations.size > 0 || this.shipping.size > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
   /** @returns the reachable reviewer agents and their runtimes, as one string to compare. */
@@ -696,6 +794,7 @@ export class Work extends Service {
 
   private startTask(taskId: string, by?: Initiator, resumed = false): void {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
+    if (this.editingTask(taskId)) throw new Error('Finish editing before starting this task.')
     const queued = this.runs.get(taskId)
     if (queued !== undefined) {
       if (queued.state.state === 'queued' && by !== undefined && manualStart(by)) {
@@ -807,6 +906,9 @@ export class Work extends Service {
     this.available()
     this.shipping.set(taskId, (this.shipping.get(taskId) ?? 0) + 1)
     try {
+      if (reviewer && this.editingTask(taskId)) return this.ctx.projects.task(taskId)!
+      const editing = this.finishTaskEditing(taskId)
+      if (editing) await editing
       return await this.ship(taskId, reviewer, by)
     } finally {
       const remaining = (this.shipping.get(taskId) ?? 1) - 1
@@ -1158,6 +1260,8 @@ export class Work extends Service {
       this.logStartRefused(taskId, error, by)
       throw error
     }
+    const editing = this.finishTaskEditing(taskId)
+    if (editing) await editing
     this.start(taskId, by)
     // The person started it again: reviewer rounds counted on an earlier attempt do not stop the next review.
     if (((task.reviewRounds ?? 0) > 0 || task.reviewRoundLimit !== undefined || (task.uncountedReviews?.length ?? 0) > 0 || task.reviews?.length) && this.ctx.projects.owns(task)) this.ctx.projects.record(taskId, { reviewRounds: null, uncountedReviews: null })
@@ -1437,7 +1541,8 @@ export class Work extends Service {
       const coordinator = this.ctx.get('coordinator')
       if (project.review !== 'reviewer' && coordinator === undefined) continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
-        if (snapshot.status === 'Review' && snapshot.reviewNotice === roundTwoRethinking) {
+        if (snapshot.status !== 'Review' || this.editingTask(snapshot.id)) continue
+        if (snapshot.reviewNotice === roundTwoRethinking) {
           const review = snapshot.reviews?.findLast(each => each.state === 'sent back' && each.finishedAt !== undefined && each.note.trim() !== '')
           if (review?.finishedAt !== undefined) {
             const note = withoutPublicationRequests(review.note, snapshot) || review.note
@@ -1853,6 +1958,7 @@ export class Work extends Service {
    * @returns whether the task will be reviewed again.
    */
   repairReview(taskId: string, repair: TaskRepair, fresh = false): boolean {
+    if (this.editingTask(taskId)) return false
     const task = this.ctx.projects.task(taskId)
     const rounds = task?.reviewRounds ?? 0
     const raisedLimit = !fresh && repair.prefer !== undefined && task?.reviewNotice === roundLimitRethinking(rounds) ? rounds + 1 : undefined
@@ -1875,7 +1981,7 @@ export class Work extends Service {
    */
   async bringUpToDate(taskId: string, keepConflicts = false): Promise<MergeBaseResult | { kind: 'unavailable' }> {
     const task = this.ctx.projects.task(taskId)
-    if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId)) return { kind: 'unavailable' }
+    if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId) || this.editingTask(taskId)) return { kind: 'unavailable' }
     // A merge is left open only when the builder can be started on it right away: the folder never waits half merged.
     const result = await gitMergeBase(task.worktree, keepConflicts && !this.braked() && this.ctx.nodes.updater?.updating !== true)
     if (this.gone()) return result
@@ -1896,6 +2002,8 @@ export class Work extends Service {
     if (restart) {
       this.stop(taskId, by)
       while (this.runs.has(taskId)) await new Promise(resolve => setTimeout(resolve, 20))
+      const editing = this.finishTaskEditing(taskId)
+      if (editing) await editing
       this.start(taskId, by)
       return
     }
@@ -1914,6 +2022,7 @@ export class Work extends Service {
    * @param from - who set it going, for the journal, when it is more exact than `by`: a paired device, a linked computer.
    */
   sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: Initiator = { kind: by }): void {
+    if (this.editingTask(taskId)) throw new Error('Finish editing before sending this task back.')
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
     // Refuse before saving a note that would leave the task half sent back.
