@@ -1220,6 +1220,7 @@ button { cursor: pointer; }
 .board-cards { list-style: none; margin: 0; padding: 0 10px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 40px; }
 .board-cards li { animation: rise 320ms cubic-bezier(.2,.8,.2,1) both; }
 .board-card {
+  position: relative;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -1298,7 +1299,7 @@ button { cursor: pointer; }
 .icon-label { display: inline-flex; align-items: center; gap: 6px; }
 .icon-label svg { width: 14px; height: 14px; color: var(--ember-soft); }
 
-.board-card[data-working='true'] { border-color: var(--info-45); box-shadow: 0 0 0 1px var(--info-15), 0 8px 24px -16px var(--info-60); animation: work-pulse 2.4s ease-in-out infinite; }
+.board-card[data-working='true'] { border-color: var(--info-45); box-shadow: 0 0 0 1px var(--info-15), 0 8px 24px -16px var(--info-60); }
 .board-card-live { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; color: var(--info-soft); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .board-card-review { align-self: flex-start; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; color: var(--warn); border: 1px solid var(--warn-40); background: var(--warn-08); }
 .board-card-review[data-long='true'] { align-self: stretch; min-width: 0; max-width: 100%; box-sizing: border-box; border-radius: 8px; text-transform: none; letter-spacing: normal; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -1469,7 +1470,6 @@ button { cursor: pointer; }
 .conflict-pick:hover { border-color: var(--ember-55); background: var(--ember-08); }
 .conflict-pick:focus-visible { outline: 2px solid var(--ember-soft); outline-offset: 2px; }
 @media (max-width: 560px) { .conflict-row { grid-template-columns: 1fr 1fr; } .conflict-field { grid-column: 1 / -1; } }
-@keyframes work-pulse { 0%, 100% { box-shadow: 0 0 0 1px var(--info-12); } 50% { box-shadow: 0 0 0 1px var(--info-35), 0 0 22px -6px var(--info-45); } }
 
 .work-box { margin: 4px 0 14px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--surface); overflow: hidden; }
 .work-box[data-live='true'] { border-color: var(--info-35); }
@@ -1509,10 +1509,6 @@ button { cursor: pointer; }
 .plan-autorun { display: flex; align-items: center; gap: 8px; margin: 4px 0 2px; font-size: 13px; color: var(--text-muted); }
 .plan-autorun input { accent-color: var(--ember); }
 @media (max-width: 560px) { .plan-step { grid-template-columns: auto 1fr auto; } .plan-meta { grid-column: 2 / -1; align-items: flex-start; flex-direction: row; } }
-
-@media (prefers-reduced-motion: reduce) {
-  .board-card[data-working='true'] { animation: none; }
-}
 
 /* ── startup checks on the welcome ────────────────────────────────── */
 
@@ -2562,10 +2558,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* The latest action on In progress cards. */
 .board-card-current { color: var(--text-muted); -webkit-line-clamp: 2; overflow-wrap: anywhere; word-break: normal; }
 .board-card-activity-tail { white-space: nowrap; }
-.board-card-current[data-moving="true"] { background: linear-gradient(100deg, var(--text-muted) 25%, var(--text) 50%, var(--text-muted) 75%); background-size: 250% 100%; background-clip: text; -webkit-text-fill-color: var(--transparent); animation: card-activity-shimmer 2.8s linear infinite; }
-@keyframes card-activity-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
-.board-card[data-working="true"]:has(.board-card-current[data-quiet="true"]) { animation: none; }
-@media (prefers-reduced-motion: reduce) { .board-card-current[data-moving="true"] { animation: none; background: none; -webkit-text-fill-color: currentColor; } }
+/* One small opacity layer. Activity's existing 60 s clock removes the effect
+   and its layer promotion when quiet; queued and offline cards stay still. */
+.board-card:has(.board-card-current[data-moving="true"]):not(:has(.board-card-current[data-quiet='true']))::after {
+  content: ''; position: absolute; top: 7px; right: 7px; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--info-soft); pointer-events: none;
+  will-change: opacity; animation: card-working 2.4s ease-in-out infinite;
+}
+@keyframes card-working { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .board-card:has(.board-card-current[data-moving="true"]):not(:has(.board-card-current[data-quiet='true']))::after { animation: none; will-change: auto; }
+}
 .board-card[data-reviewing="true"] { border-color: var(--ember-soft); background: var(--surface-hover); }
 .board-card[data-reviewing="true"] .board-card-review { color: var(--ember-soft); border-color: var(--ember-soft); background: var(--surface); }
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
@@ -2806,10 +2809,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .board-card-steps { list-style: none; margin: 2px 0 0; padding: 0; display: flex; gap: 4px; }
 .board-card-steps li { flex: 1 1 0; min-width: 0; padding-top: 5px; border-top: 2px solid var(--line-strong); font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-card-steps li[data-state='done'] { border-top-color: var(--ok); color: var(--text-muted); }
-.board-card-steps li[data-state='now'] { border-top-color: var(--ember); color: var(--ember-soft); animation: step-now 2.4s ease-in-out infinite; }
+.board-card-steps li[data-state='now'] { border-top-color: var(--ember); color: var(--ember-soft); }
 .board-card-steps li[data-state='stopped'] { border-top-color: var(--warn); color: var(--warn); }
-@keyframes step-now { 0%, 100% { border-top-color: var(--ember); } 50% { border-top-color: var(--ember-35); } }
-@media (prefers-reduced-motion: reduce) { .board-card-steps li[data-state='now'] { animation: none; } }
 
 /* A word under a field when what it says would not work as written. */
 .field-hint.field-warn { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--warn-35); background: var(--warn-06); color: var(--warn); line-height: 1.45; }
@@ -2840,6 +2841,18 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .health-day li { font-size: 13px; line-height: 1.5; color: var(--text-muted); }
 .health-causes td:first-child { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .health-computers li { grid-template-columns: 10px minmax(0, 1fr); } .health-count { grid-column: 2; } }
+.health-crashes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.health-crashes li { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--danger-35); border-left-width: 3px; border-radius: 12px; background: var(--danger-07); }
+.health-crashes b { font-size: 13.5px; line-height: 1.45; font-weight: 600; overflow-wrap: anywhere; }
+.health-crashes small { font-family: var(--font-mono); font-size: 10.5px; color: var(--danger-soft); overflow-wrap: anywhere; }
+.health-save { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.health-save span { font-size: 12.5px; color: var(--text-muted); flex: 1 1 240px; }
+/* The window's own crash handling: the page with Reload, and the notice after the window came back by itself. */
+.crash-page { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 32px; text-align: center; background: var(--bg); color: var(--text); }
+.crash-page h1 { margin: 0; font-size: 22px; }
+.crash-page p { margin: 0; max-width: 520px; font-size: 14px; line-height: 1.5; color: var(--text-muted); }
+.crash-page .primary { margin-top: 8px; }
+.crash-notice { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000; display: flex; align-items: center; gap: 12px; padding: 8px 10px 8px 14px; border: 1px solid var(--warn-35); border-radius: 12px; background: var(--bg-raised); color: var(--text); font-size: 13px; box-shadow: 0 8px 24px var(--shadow-45); }
 
 /* ── desks: where a project starts, and the wizard of one ───────────── */
 
@@ -3184,4 +3197,24 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   position: absolute;
   inset: auto 0 0;
   z-index: 7;
+}
+
+.project-head-row .needs-you, .project-card-stats .needs-you, .rail-needs-you { color: var(--warn); }
+.needs-you .needs-you-age { color: var(--text-muted); }
+.board-progress .done-today, .project-card-stats .done-today { color: var(--ok); }
+.project-head-row .needs-you { font-size: 11px; }
+.rail-needs-you { font-variant-numeric: tabular-nums; font-size: 10px; }
+
+@media (min-width: 721px) {
+  .project-head .project-control-title { min-width: 0; }
+  .project-head .project-head-primary, .project-head .project-head-secondary { flex-wrap: nowrap; }
+  .project-head .project-head-primary { overflow-x: auto; scrollbar-width: none; gap: 5px; }
+  .project-head .board-progress { gap: 4px; }
+  .project-head .board-progress select { max-width: 12ch; }
+}
+@media (721px <= width < 850px) {
+  .project-head-primary .auto-run-label { display: none; }
+}
+@media (max-width: 600px) {
+  .project-head .project-control-needsYou { order: 2; }
 }

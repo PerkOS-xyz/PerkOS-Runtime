@@ -29,6 +29,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    saveReport: async (name, json) => {
+      const picked = await dialog.showSaveDialog(window, { title: 'Save a report', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (picked.canceled || !picked.filePath) return false
+      await writeFile(picked.filePath, json, { mode: 0o600 })
+      return true
+    },
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {

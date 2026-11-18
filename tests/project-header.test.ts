@@ -4,7 +4,7 @@ import { projectHeaderLayout } from '../src/renderer/src/work/project-header'
 const all = { chat: true, knowledge: true, repository: true, startReady: true }
 
 it('reserves row one for the title, progress and primary actions', () => {
-  expect(projectHeaderLayout(all).row1).toEqual(['title', 'progress', 'task', 'plan', 'autoRun', 'startReady'])
+  expect(projectHeaderLayout(all).row1).toEqual(['title', 'progress', 'needsYou', 'task', 'plan', 'autoRun', 'startReady'])
 })
 
 it('keeps the one-line description, chat toggle and settings trigger in row two', () => {

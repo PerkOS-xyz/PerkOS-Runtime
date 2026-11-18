@@ -76,3 +76,19 @@ it('reads a journal line only for an event the table counts', () => {
   expect(stepOf('{"ts":"2026-11-17T10:00:00.000Z","event":"review.failed","taskId":"t"}')).toBeUndefined()
   expect(stepOf('{"event":"task.done","taskId"')).toBeUndefined()
 })
+
+it('counts each recorded category once per send-back and keeps older reviews as unknown', () => {
+  const reviews = [
+    record('old', 'sent back'),
+    record('categorized', 'sent back', { reasons: ['defect', 'own-tests', 'defect'] }),
+    record('fallback', 'sent back', { reasons: ['other'] }),
+    record('ok', 'approved', { reasons: ['defect'] }),
+  ]
+  const earlierCopies = reviews.map(({ reasons: _reasons, ...review }) => review)
+  const table = statsTable([facts('a', { reviews: earlierCopies }), facts('b', { reviews }), facts('c', { reviews })], { by: 'computer' })
+  for (const [reason, label] of [
+    ['defect', 'defect'], ['own-tests', 'own tests'], ['other', 'other'], ['unknown', 'unknown'],
+  ]) {
+    expect(row(table, `sentBack:${reason}`)).toMatchObject({ label: `Sent back for: ${label}`, combined: 1, values: { a: 1, b: 0, c: 0 } })
+  }
+})

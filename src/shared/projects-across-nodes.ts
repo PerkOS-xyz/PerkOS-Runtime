@@ -41,7 +41,8 @@ export interface JoinedProject {
   /** The project folder on this computer, when this computer works on it. */
   folder?: string
   working: boolean
-  waiting: boolean
+  waiting: number
+  waitingSince?: number
   nodes: NodeChip[]
   threads: NodeThread[]
   updatedAt: number
@@ -89,7 +90,7 @@ export function joinProjectOverviews(input: {
       name,
       ...(folder === undefined ? {} : { folder }),
       working: false,
-      waiting: false,
+      waiting: 0,
       nodes: [],
       threads: [],
       updatedAt: 0,
@@ -110,7 +111,8 @@ export function joinProjectOverviews(input: {
       ...(overview.folder === undefined ? {} : { folder: overview.folder }),
       orgId: overview.orgId,
     })
-    joined.waiting = joined.waiting || waitingHere
+    joined.waiting += overview.waiting
+    if (waitingHere && overview.waitingSince !== undefined) joined.waitingSince = Math.min(joined.waitingSince ?? Infinity, overview.waitingSince)
     joined.working = joined.working || workingHere
     joined.updatedAt = Math.max(joined.updatedAt, overview.updatedAt)
     for (const thread of overview.threads) {
@@ -145,7 +147,7 @@ export function joinProjectOverviews(input: {
 
   // Projects: waiting first, then working, then newest.
   joined.sort((a, b) => {
-    const waiting = Number(b.waiting) - Number(a.waiting)
+    const waiting = Number(b.waiting > 0) - Number(a.waiting > 0)
     if (waiting !== 0) return waiting
     const working = Number(b.working) - Number(a.working)
     if (working !== 0) return working

@@ -30,11 +30,67 @@ type CheckTask = Pick<Task, 'id' | 'name' | 'status' | 'agentId' | 'ownerNode' |
 
 export const APP_OWNS_GIT = 'The app manages branches and commits, pushes and opens the pull request after approval. Agents must never do or ask for these steps, or send work back for them.'
 
+const gitAction = [
+  /(?:run\s+)?\x60?(?:git\s+(?:merge|rebase|push|pull|fetch|commit|branch)|gh\s+pr)\b.*/.source,
+  /(?:open|create|update|submit)\s+(?:(?:a|the)\s+)?(?:pull request|PR)(?:\s+for (?:this|the) (?:task|change|work))?(?:\s+(?:against|into|to)\s+(?:main|master))?/.source,
+  /commit(?:\s+(?:(?:the|your|this)\s+)?(?:changes?|work|code))?(?:\s+(?:on|to)\s+(?:the|your|this)\s+(?:task'?s?\s+)?branch)?/.source,
+  /push(?:\s+(?:(?:the|your|this)\s+)?(?:changes?|work|code|branch))?(?:\s+(?:upstream|to\s+(?:the\s+)?(?:remote|origin)))?/.source,
+  /(?:create|make|check out|checkout|switch to)\s+(?:(?:a|the|your)\s+)?(?:new\s+|task\s+)?branch(?:\s+for (?:this|the) task)?/.source,
+].join('|')
+const gitImperative = new RegExp('^(?:(?:please|then|you must|you should|you need to|finally,?)\\s+)*(?:' + gitAction +
+  ')(?:\\s+(?:when done|after (?:approval|the checks pass|tests pass)))?$', 'i')
+const completionPrefix = /^(?:(?:done (?:means|when)|acceptance(?: criteria)?)\s*:?\s*|(?:the task is )?done (?:once|after)\s+)/i
+const gitPublication = /^(?:(?:the|your|this)\s+)?(?:changes?|work|code)\s+(?:(?:is|are|has been|have been)\s+)?(?:in\s+(?:a|the)\s+(?:pull request|PR)|committed(?:\s+(?:on|to)\s+(?:the|your|this)\s+(?:task'?s?\s+)?branch)?|pushed(?:\s+to\s+(?:the\s+)?(?:remote|origin))?)$/i
+const gitOutcome = /^(?:(?:a|the)\s+)?(?:pull request|PR|(?:task )?branch|commit)\s+(?:(?:is|has been)\s+)?(?:opened|created|submitted|made|pushed)$/i
+const gitClauseSeparator = /(,?\s+and(?:\s+then)?\s+|(?<!\bfinally),\s+(?:then\s+)?)/i
+
+/** Preserve the implementation or check when it shares a sentence with a Git step. */
+function gitInstruction(sentence: string): { kept: string; removed: string } | undefined {
+  const [, leading = '', body = '', punctuation = ''] = sentence.match(/^(\s*(?:(?:[-*•]|\d+[.)])\s+)?)(.*?)([.!?]*)$/s) ?? []
+  const prefix = body.match(completionPrefix)?.[0] ?? ''
+  const pieces = body.slice(prefix.length).split(gitClauseSeparator)
+  const kept: string[] = []
+  const removed: string[] = []
+  for (let index = 0; index < pieces.length; index += 2) {
+    const text = pieces[index]!
+    const instruction = text.trim()
+    if (gitImperative.test(instruction) || gitPublication.test(instruction) || gitOutcome.test(instruction) ||
+        (prefix !== '' && /^in (?:a|the) (?:pull request|PR)$/i.test(instruction))) {
+      removed.push(instruction + (index === pieces.length - 1 ? punctuation : ''))
+    } else {
+      kept.push((kept.length === 0 ? '' : pieces[index - 1]!) + text)
+    }
+  }
+  if (removed.length === 0) return undefined
+  if (kept.length === 0) return { kept: '', removed: sentence }
+  return { kept: leading + prefix + kept.join('') + punctuation, removed: removed.join('; ') }
+}
+
+function taskSentences(text: string): string[] {
+  return text.split(/(?<=[.!?])(?=[^\S\r\n])|(?=\r\n|(?<!\r)\n)/)
+}
+
+/** Remove Git instructions and leave product references and the surrounding task text intact. */
+export function stripGitInstructions(task: { name: string; prompt: string; acceptance: string }, notes: string[]): typeof task {
+  const strip = (text: string): string => {
+    const before = notes.length
+    const kept = taskSentences(text).map(sentence => {
+      const instruction = gitInstruction(sentence)
+      if (instruction === undefined) return sentence
+      notes.push('From “' + task.name + '”, Sparky removed the app-managed Git instruction “' + instruction.removed.trim() + '”.')
+      return instruction.kept
+    })
+    return before === notes.length ? text : kept.join('').trim()
+  }
+  const name = strip(task.name)
+  return { name: name === '' && task.name !== '' ? 'Task needs a title' : name, prompt: strip(task.prompt), acceptance: strip(task.acceptance) }
+}
+
 /** What an agent's sandbox does not let it do, as tasks tend to ask for it, and what to ask for instead. */
-const BEYOND_AN_AGENT: ReadonlyArray<{ what: string; match: RegExp; instead: string }> = [
-  { what: 'git commands', match: /\b(?:git\s+(?:merge|rebase|push|pull|fetch|commit|branch)|gh\s+pr|(?:in|open(?:ing)?|creat(?:e|ing)|updat(?:e|ing)|submit(?:ting)?)\s+(?:(?:a|the)\s+)?(?:pull request|PR)|commit(?:ting)?\s+(?:the\s+)?(?:changes?|work|code)|committed\s+(?:on|to)\s+|push\s+(?:the\s+)?(?:changes?|work|branch))\b/i, instead: APP_OWNS_GIT },
-  { what: 'a deploy', match: /\b(re)?deploy(ed|s|ing|ment)?\b/i, instead: 'A deploy is yours to do: ask for the change, and deploy once it is merged.' },
-  { what: 'a look at the running app', match: /\b(screenshots?|screen captures?|visual(ly)? (inspection|confirm\w*|check)|by eye|look at the app)\b/i, instead: 'An agent cannot open the app or take a screenshot: ask for the change and a test, and look at it yourself.' },
+const BEYOND_AN_AGENT: ReadonlyArray<{ what: string; matches: (text: string) => boolean; instead: string }> = [
+  { what: 'git commands', matches: text => taskSentences(text).some(sentence => gitInstruction(sentence) !== undefined), instead: APP_OWNS_GIT },
+  { what: 'a deploy', matches: text => /\b(re)?deploy(ed|s|ing|ment)?\b/i.test(text), instead: 'A deploy is yours to do: ask for the change, and deploy once it is merged.' },
+  { what: 'a look at the running app', matches: text => /\b(screenshots?|screen captures?|visual(ly)? (inspection|confirm\w*|check)|by eye|look at the app)\b/i.test(text), instead: 'An agent cannot open the app or take a screenshot: ask for the change and a test, and look at it yourself.' },
 ]
 
 /** What a task's words seem to ask an agent for that it cannot do. */
@@ -50,7 +106,7 @@ export interface BeyondAnAgent {
  * @returns what it seems to ask an agent for that an agent cannot do; empty when nothing.
  */
 export function beyondAnAgent(text: string): BeyondAnAgent[] {
-  return BEYOND_AN_AGENT.filter(({ match }) => match.test(text)).map(({ what, instead }) => ({ what, instead }))
+  return BEYOND_AN_AGENT.filter(({ matches }) => matches(text)).map(({ what, instead }) => ({ what, instead }))
 }
 
 const named = (tasks: readonly CheckTask[]): string[] => tasks.map(task => task.code ?? task.name)
@@ -106,8 +162,8 @@ export function autoRunProblems(project: Pick<Project, 'review' | 'merger'>, tas
   const nobody = open.filter(task => (task.agentId ?? '') === '' && (task.ownerNode ?? '') === '')
   if (nobody.length > 0) problems.push({ text: `${nobody.length === 1 ? 'A task has' : `${nobody.length} tasks have`} no agent.`, fix: 'Open each one and choose an agent or a computer.', tasks: named(nobody) })
 
-  for (const { what, match, instead } of BEYOND_AN_AGENT) {
-    const asking = open.filter(task => match.test(`${task.prompt}\n${task.acceptance ?? ''}`))
+  for (const { what, matches, instead } of BEYOND_AN_AGENT) {
+    const asking = open.filter(task => matches(`${task.prompt}\n${task.acceptance ?? ''}`))
     if (asking.length > 0) problems.push({ text: `${asking.length === 1 ? 'A task seems' : `${asking.length} tasks seem`} to ask an agent for ${what}, which it cannot do.`, fix: instead, tasks: named(asking) })
   }
 

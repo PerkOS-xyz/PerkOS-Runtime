@@ -1,3 +1,7 @@
+import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
+import type { CoreEvent } from '../src/shared/contract'
+import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +15,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { writeJson } from '../src/main/core/store'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
+import { forwardEvents } from '../src/main/events'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -441,6 +446,119 @@ describe('remote access', () => {
     for (const status of remotes(back.messages)) expect(status).not.toHaveProperty('pairing')
     expect(JSON.stringify(back.messages)).not.toContain(code)
     back.socket.close()
+  })
+
+  it('batches task fields per project and gives older clients and reconnects full boards', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Active' })
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other' })
+    const tasks = Array.from({ length: 85 }, (_, index) => ctx.projects.createTask({
+      projectId: project.id, name: `Task ${index}`, prompt: 'x'.repeat(9500),
+    }))
+    const [task, removed] = tasks
+    const quiet = ctx.projects.createTask({ projectId: other.id, name: 'Unchanged' })
+    await vi.waitFor(() => expect(ctx.projects.publishedBoard(project.id).tasks).toHaveLength(85))
+
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const open = async (version = '', cursor = '') => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}${version}${cursor}`)
+      const boards: Array<{ event: BoardDelta | BoardSnapshot; bytes: number }> = []
+      let hello: { seq: number; boot: string } | undefined
+      socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { hello?: typeof hello; event?: BoardDelta | BoardSnapshot }
+        if (message.hello !== undefined) hello = message.hello
+        if ((message.event?.type === 'tasks' || message.event?.type === 'tasks/delta') && message.event.projectId === project.id) {
+          boards.push({ event: message.event, bytes: Buffer.byteLength(String(raw)) })
+        }
+      })
+      await new Promise(resolve => socket.once('open', resolve))
+      return { socket, boards, hello: () => hello }
+    }
+    const version = `&boardVersion=${BOARD_VERSION}`
+    const modern = await open(version)
+    const legacy = await open()
+    await vi.waitFor(() => {
+      expect(modern.boards).toHaveLength(1)
+      expect(legacy.boards).toHaveLength(1)
+    })
+    const initial = modern.boards[0]!.event as BoardSnapshot
+    const { seq, boot } = modern.hello()!
+    expect(initial.tasks).toHaveLength(85)
+    expect(legacy.boards[0]!.event).toEqual(initial)
+    const requested = new Promise(resolve => {
+      modern.socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; result?: BoardSnapshot }
+        if (message.id === 1) resolve(message.result)
+      })
+    })
+    modern.socket.send(JSON.stringify({ id: 1, method: 'tasks.snapshot', args: [project.id] }))
+    expect(await requested).toEqual(initial)
+
+    ctx.projects.record(task!.id, { status: 'In progress' })
+    ctx.projects.record(task!.id, { dispatchState: 'working' })
+    ctx.projects.record(task!.id, { dispatchState: null })
+    ctx.projects.updateTask(quiet.id, { priority: 'High' })
+    await vi.waitFor(() => {
+      expect(modern.boards).toHaveLength(2)
+      expect(legacy.boards).toHaveLength(2)
+    })
+    const start = modern.boards[1]!
+    expect(start.event).toMatchObject({ type: 'tasks/delta', added: [], removed: [], changed: [{ id: task!.id, fields: { status: 'In progress' } }] })
+    expect(start.bytes).toBeLessThan(10_000)
+    const updated = applyBoardEvent(initial, start.event)
+    expect(updated).toEqual(legacy.boards[1]!.event)
+
+    ctx.projects.removeTask(removed!.id)
+    await vi.waitFor(() => expect(modern.boards).toHaveLength(3))
+    expect(modern.boards[2]!.event).toMatchObject({ type: 'tasks/delta', removed: [removed!.id] })
+    const back = await open(version, `&since=${seq}&boot=${boot}`)
+    await vi.waitFor(() => expect(back.boards).toHaveLength(1))
+    expect(back.boards[0]!.event).toEqual(applyBoardEvent(updated, modern.boards[2]!.event))
+    for (const { socket } of [modern, legacy, back]) socket.close()
+  })
+
+  it('delivers a renderable linked board update to a versioned device and the local window', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked project' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Before' })
+    const initial: BoardSnapshot = {
+      type: 'tasks', projectId: project.id, version: BOARD_VERSION, revision: 1, tasks: [task],
+    }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: project.id, version: BOARD_VERSION, revision: 2,
+      added: [], removed: [], changed: [{ id: task.id, fields: { name: 'After' }, unset: [] }],
+    }
+    const updated = applyBoardEvent(initial, delta)!
+    const nodeId = 'linked'
+    const envelope = (event: BoardSnapshot) => ({ type: 'node/event', nodeId, event })
+
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}&boardVersion=${BOARD_VERSION}`)
+    const device: CoreEvent[] = []
+    socket.on('message', raw => {
+      const { event } = JSON.parse(String(raw)) as { event?: CoreEvent }
+      if (event?.type === 'node/event' && event.nodeId === nodeId) device.push(event)
+    })
+    const window: CoreEvent[] = []
+    const stop = forwardEvents(ctx, event => {
+      if (event.type === 'node/event' && event.nodeId === nodeId) window.push(event)
+    })
+    try {
+      await new Promise(resolve => socket.once('open', resolve))
+      ctx.emit('nodes/event', nodeId, initial)
+      await vi.waitFor(() => expect(device).toEqual([envelope(initial)]))
+      ctx.emit('nodes/event', nodeId, delta, updated)
+      await vi.waitFor(() => expect(device).toHaveLength(2))
+      expect.soft(device[1]).toEqual(envelope(updated))
+      expect.soft(window).toEqual([envelope(initial), envelope(updated)])
+    } finally {
+      stop()
+      socket.close()
+    }
   })
 
   it('keeps one snapshot of each thing for a device catching up, and every part of what only adds', async () => {

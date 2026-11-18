@@ -1,3 +1,4 @@
+import { doneToday } from '../src/shared/board-stats'
 import { expect, it } from 'vitest'
 import { boardStats, statLines, took } from '../src/shared/board-stats'
 
@@ -36,4 +37,16 @@ it('counts a cycle from its board: what is done, how long it took and how the re
 it('says little about a cycle with nothing to count', () => {
   expect(statLines(boardStats([]))).toEqual(['No tasks in this cycle yet.'])
   expect(statLines(boardStats([{ status: 'Backlog', createdAt: 1, updatedAt: 1 }]))).toEqual(['0 of 1 task is Done.'])
+})
+
+it('counts only tasks that reached Done since local midnight', () => {
+  const midnight = new Date(2026, 10, 17).getTime()
+  expect(doneToday([
+    { status: 'Done', statusAt: midnight - 1 },
+    { status: 'Done', statusAt: midnight },
+    { status: 'Done', statusAt: midnight + 1 },
+    { status: 'Done' },
+    { status: 'Done', statusAt: midnight + 3 },
+    { status: 'Review', statusAt: midnight + 1 },
+  ], midnight + 2)).toBe(2)
 })
