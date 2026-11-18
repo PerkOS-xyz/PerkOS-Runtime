@@ -65,6 +65,11 @@ export class CrashKeeper {
   }
 }
 
+/** Journal why the app could not start, flushed at once because the exit that follows skips the core's dispose. */
+export function recordStartFailure(keeper: CrashKeeper | undefined, error: unknown): void {
+  try { keeper?.record('error', 'app.stopping', 'The app could not start', { reason: 'start-failed', message: String(error) }) } catch { /* The exit goes on. */ }
+}
+
 /** Report each unread recovery to the journal and to this computer's projects. */
 export function reportWatchdogEvents(dataDir: string, keeper: CrashKeeper, computer: string, notify: (text: string) => void): void {
   const cursor = join(dataDir, 'watchdog', 'reported.json')
