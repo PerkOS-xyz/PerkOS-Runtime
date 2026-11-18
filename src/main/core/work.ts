@@ -2138,11 +2138,17 @@ export class Work extends Service {
       ready: () => { this.movement(run, 'Checking work'); this.push(true) },
     }, async ({ workers }) => {
       let proof: TaskProof[]
+      const tree = await reviewedTree(worktree).catch(() => undefined)
+      let suiteFailed = false
       try {
         proof = await runChecks({
           folder: worktree,
           workers,
-          onFinished,
+          onFinished: (check, duration, output, files) => {
+            // A failed suite can still produce passing work proof after an isolated retry.
+            if (files) suiteFailed = true
+            onFinished(check, duration, output, files)
+          },
           ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
           full: (project.access ?? 'ask') === 'full',
           signal: run.controller.signal,
@@ -2155,7 +2161,9 @@ export class Work extends Service {
         if (run.controller.signal.aborted) throw error
         proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
       }
-      return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
+      const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
+        && await reviewedTree(worktree).catch(() => undefined) === tree
+      return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
     })
   }
 

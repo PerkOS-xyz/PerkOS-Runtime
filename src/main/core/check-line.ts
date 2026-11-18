@@ -10,6 +10,8 @@ export interface CheckTurn {
   code: string
   /** Merge checks of approved work finish work, so they take the next free slot before build checks. */
   kind?: 'build' | 'merge'
+  /** Deferred retries wait for all running and ordinary queued checks to finish. */
+  whenIdle?: boolean
   signal?: AbortSignal
   waiting?: (code: string) => void
   ready?: () => void
@@ -163,7 +165,12 @@ export class CheckLine {
     while (this.pending.length > 0) {
       const slots = this.slots()
       if (this.active.length >= slots) break
-      const index = Math.max(0, this.pending.findIndex(entry => entry.turn.kind === 'merge'))
+      let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
+      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle)
+      if (index === -1) {
+        if (this.active.length > 0) break
+        index = 0
+      }
       const entry = this.pending.splice(index, 1)[0]!
       if (entry.settled) continue
       if (entry.turn.signal?.aborted) {
