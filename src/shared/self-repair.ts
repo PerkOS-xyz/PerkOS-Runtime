@@ -9,7 +9,7 @@
 import { median, p90 } from './stats'
 
 /** What the app moved alone. A later repair adds its own event here. task.merged_main and merge.retried are routine. */
-export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_fitted']
+export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_split']
 
 /**
  * What the app handed to the person: a question about a task (not a reminder, `asked: false`), the reviewer asking
@@ -41,6 +41,8 @@ export interface RepairStep {
   stuckMs?: number
   /** `data.asked` of repair.asked: false for a reminder about a question that stands. */
   asked?: boolean
+  /** Whether a measured change exceeded a size limit. */
+  over?: boolean
 }
 
 export type SelfRepairKind = 'repaired' | 'handed' | 'byHand'
@@ -49,7 +51,8 @@ const listed = (list: readonly string[], event: string): boolean => list.some(ea
 
 /** @returns whether an event is one the score reads, before its `by` or project is known. */
 export function isRepairEvent(event: string): boolean {
-  return event === SETTLED_EVENT || listed(REPAIRED_EVENTS, event) || listed(HANDED_EVENTS, event) || listed(BY_HAND_EVENTS, event)
+  return event === 'size.measured' || event === 'size.declined' || event === SETTLED_EVENT
+    || listed(REPAIRED_EVENTS, event) || listed(HANDED_EVENTS, event) || listed(BY_HAND_EVENTS, event)
 }
 
 /** @returns whether `by` names the person or a coordinator, also behind a linked computer. */
@@ -232,7 +235,60 @@ export function repairStepOf(entry: Record<string, unknown>): RepairStep | undef
     ...(reason === undefined || event.startsWith('task.') ? {} : { reason: reason.slice(0, 200) }),
     ...(typeof data['stuckMs'] === 'number' && Number.isFinite(data['stuckMs']) ? { stuckMs: data['stuckMs'] } : {}),
     ...(typeof data['asked'] === 'boolean' ? { asked: data['asked'] } : {}),
+    ...(typeof data['over'] === 'boolean' ? { over: data['over'] } : {}),
   }
+}
+
+export interface SizeCounts {
+  measured: number
+  over: number
+  declined: number
+  split: number
+  handed: number
+}
+
+const sizeReasons = new Set(['it is larger than the merge limit', 'diff too large for every reviewer', 'change size before review'])
+
+export function sizeScore(steps: readonly RepairStep[], range: { from: number; to: number }): Map<string, SizeCounts> {
+  const projects = new Map<string, {
+    measured: number
+    over: number
+    declined: Set<string>
+    split: Map<string, number>
+    handed: Map<string, number>
+  }>()
+  for (const step of steps) {
+    if (step.at < range.from || step.at > range.to || step.projectId === '') continue
+    const handed = step.event === 'repair.asked' && step.asked !== false && sizeReasons.has(reasonOf(step))
+    if (!handed && step.event !== 'size.measured' && step.event !== 'size.declined' && step.event !== 'repair.size_split') continue
+    const project = projects.get(step.projectId) ?? {
+      measured: 0, over: 0, declined: new Set<string>(), split: new Map<string, number>(), handed: new Map<string, number>(),
+    }
+    projects.set(step.projectId, project)
+    if (step.event === 'size.measured') {
+      project.measured++
+      if (step.over === true) project.over++
+    } else if (step.event === 'size.declined') {
+      project.declined.add(step.taskId)
+    } else if (step.event === 'repair.size_split') {
+      project.split.set(step.taskId, Math.min(project.split.get(step.taskId) ?? Infinity, step.at))
+    } else {
+      project.handed.set(step.taskId, Math.max(project.handed.get(step.taskId) ?? -Infinity, step.at))
+    }
+  }
+  const scores = new Map<string, SizeCounts>()
+  for (const [id, project] of projects) {
+    let split = 0
+    for (const [taskId, at] of project.split) {
+      if ((project.handed.get(taskId) ?? -Infinity) < at) split++
+    }
+    scores.set(id, { measured: project.measured, over: project.over, declined: project.declined.size, split, handed: project.handed.size })
+  }
+  return scores
+}
+
+export function sizeScoreLine(counts: SizeCounts): string {
+  return `Size: ${counts.measured} ${counts.measured === 1 ? 'change' : 'changes'} measured, ${counts.over} over your limits, ${counts.split} split by Sparky, ${counts.handed} handed to you`
 }
 
 /** @returns "12 repaired alone, 5 handed to you, 3 moved by hand (60%)". */

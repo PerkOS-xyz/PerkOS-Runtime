@@ -1,3 +1,4 @@
+import { type JournalEvent } from '../../shared/journal-events'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -65,7 +66,7 @@ export class AutoUpdate {
     changed: () => void
     relaunch: () => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
-    log?: (event: string, data?: unknown) => void
+    log?: (event: JournalEvent, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
     this.lastTurnAt = options.lastTurnAt ?? -Infinity

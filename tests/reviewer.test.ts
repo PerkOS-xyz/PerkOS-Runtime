@@ -35,6 +35,27 @@ import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  // The reviewer is reachable through a relay, absent from the direct node list.
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([])
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  ctx.oplog.write('global', 'node', 'remote', {
+    name: 'Remote', updateDraining: true, reachable: [], busy: 0,
+    agents: [{ id: 'r', name: 'R', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }],
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  ctx.oplog.write('global', 'node', 'remote', { updateDraining: false })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + REVIEWER_WAIT_MS + 1)
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ nodeId: 'remote', state: 'queued' })])
+})
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
@@ -1388,7 +1409,7 @@ it('records the owner captured tree in the review request', async () => {
 it('reviewer shipping without an origin keeps the branch in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local' })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
@@ -1416,7 +1437,7 @@ it.each([500_000, 200_000])('checks the full review diff against a %s-token wind
     expect(prompt).toContain('The diff was not cut.')
     expect(prompt).toContain(diff)
   } else {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer (250000 characters; largest window 200000 tokens)')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer (250000 characters, 0 changed lines; the largest reviewer reads 200000 characters in all)')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   }
   expect(read).toHaveBeenCalledWith(worktree, Infinity)
@@ -1516,7 +1537,7 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   if (window === 8192) {
     await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
-    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('largest window 8192 tokens')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('the largest reviewer reads 8192 characters in all')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   } else {
     await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
@@ -1577,7 +1598,7 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1800 : 100))
   a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000), worktree: machines.at(-2)!.dir })
   if (oversized) {
-    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('largest window 2560 tokens')
+    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('the largest reviewer reads 2560 characters in all')
     expect(a.projects.reviews(project.id)).toHaveLength(0)
     return
   }
@@ -1632,7 +1653,7 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(size))
   expect(record.covers).toEqual({ chars: size, sha: createHash('sha256').update('d'.repeat(size)).digest('hex') })
-  expect(record.diffLimit).toBe(262_144)
+  expect(record.diffLimit).toBe(200_000)
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
   const recordReview = vi.spyOn(b.projects, 'recordReview')
@@ -1755,12 +1776,24 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
 
 it('keeps an oversized diff waiting without spending review attempts', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const write = vi.spyOn(ctx.log, 'write')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('+x\n'.repeat(33_334))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100000 characters; largest window 60000 tokens')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100002 characters, 33334 changed lines; the largest reviewer reads 60000 characters in all')
   await ctx.work.reviewTasks()
+  await ctx.work.reviewTasks()
+  expect(write.mock.calls.filter(call => call[1] === 'review.failed')).toHaveLength(1)
   expect(ctx.projects.task(t.id)?.reviewRetry).toBeUndefined()
   expect(asked).toHaveLength(0)
+})
+
+it('says when no reviewer reading size is known', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 0, maxTokens: 1000 })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain("100000 characters, 0 changed lines; no reviewer's reading size is known")
 })
 
 it.each([false, true])('uses the largest remote window and skips missing windows (oversized: %s)', async oversized => {
@@ -1776,7 +1809,7 @@ it.each([false, true])('uses the largest remote window and skips missing windows
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(oversized ? 200000 : 5000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
   if (oversized) {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('200000 characters; largest window 131072 tokens')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('200000 characters, 0 changed lines; the largest reviewer reads 131072 characters in all')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
     return
   }

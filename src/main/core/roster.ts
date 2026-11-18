@@ -29,7 +29,7 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
-  return { nodeId, name: fields['name'], agents, reachable, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  return { nodeId, name: fields['name'], agents, reachable, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
@@ -58,7 +58,7 @@ export class Roster extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const bots = this.ctx.bots.list()
     const publish = (agents: RosterNode['agents']): void => {
-      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length }
+      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length, updateDraining: this.ctx.nodes.self().updateDraining === true }
       const serialized = JSON.stringify(fields)
       if (serialized === this.lastPublished) return
       this.ctx.oplog.write('global', NODE, self.id, fields)

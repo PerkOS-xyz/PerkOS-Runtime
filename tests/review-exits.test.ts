@@ -3,11 +3,38 @@ import { commitSecretNotice, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
-it('makes only pull request conflicts immediate', () => {
+it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').waitMs).toBe(0)
   expect(reviewExit('Waiting for you: checks: Tests').waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(15 * 60_000)
   expect(reviewExit('Needs a manual merge on GitHub: changes package.json').kind).toBe('person')
 })
+it.each([
+  ['1315 changed lines, over the 1000-line limit', 'person', 'it is larger than the merge limit', 0],
+  ['diff too large for sonnet', 'another reviewer', 'the diff was too large for the reviewer', 0],
+  ['the reviewer did not confirm reading the whole diff (0 of 89000 characters)', 'another reviewer', 'the reviewer did not confirm it read the whole diff', 0],
+  ['the change is larger than what the reviewer read (89000 of 86999 characters)', 'retry', 'the change grew after the review', 0],
+  ['reviewer approval missing', 'retry', 'the review must run again before merging', REVIEW_EXIT_WAIT_MS],
+  ['diff too large for the reviewer', 'retry', 'the review must run again to record what the reviewer read', 0],
+  ['the diff has 89000 characters, over the 60000-character limit for automatic merge', 'person', 'it is larger than the merge limit', 0],
+])('routes merge notice %s', (notice, kind, reason, waitMs) => {
+  const exit = reviewExit(`Waiting for you: ${notice}`)
+  expect(exit).toMatchObject({ kind, reason })
+  expect(exit.waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(waitMs)
+})
+
+it('routes the line limit before manual merge and drops the unused size rule', () => {
+  expect(reviewExit('Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'))
+    .toMatchObject({ kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 })
+  expect(reviewExit('Waiting for you: size: 900 changed lines exceeds 600').reason).toBe('unknown')
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
+  expect(reviewExit('Waiting for you: sensitive path: package.json')).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
+})
+
+it('shows the action for a diff over the automatic merge limit', () => {
+  expect(noticeLine('Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge'))
+    .toBe('It is larger than the merge limit. Raise the limit in Project settings and it merges by itself, or merge it yourself.')
+})
+
 it('shows what happens next before the conflict repair acts', () => {
   const task = { status: 'Review', reviewNotice: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch' } as Task
   const line = 'Its pull request conflicts with main. Sparky brings the latest main next.'

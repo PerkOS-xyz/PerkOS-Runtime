@@ -142,6 +142,7 @@ it('draws lines, tethers for working agents and the merger mark from props alone
   expect(container.querySelector('.netmap-live').textContent).toBe('Live · updated 09:05')
   // No colour attributes: the classes set every stroke and fill.
   expect(container.querySelector('svg [stroke], svg [fill]')).toBeNull()
-  expect(container.querySelector('.netmap-card[data-selected="true"] .netmap-counts').textContent).toBe('1 working · 0 in review · 0 free')
+  expect(container.querySelector('.netmap-card[data-selected="true"] .netmap-counts').textContent).toBe('1 working · 0 reviewing · 0 free')
+  expect(container.querySelector('.netmap-card[data-online="false"] .netmap-counts')).toBeNull()
   expect(container.querySelector('.netmap-agent[aria-label^="Scout"]').dataset.state).toBe('offline')
 })

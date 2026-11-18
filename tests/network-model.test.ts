@@ -54,7 +54,8 @@ describe('networkModel', () => {
       activity: { studio: activity } })
     const studio = model.computers[1]!.agents
     expect(studio.map(agent => agent.role)).toEqual(['coordinator', 'reviewer', 'builder', 'builder', 'builder'])
-    expect(studio.map(agent => agent.state)).toEqual(['free', 'free', 'working', 'review', 'free'])
+    expect(studio.map(agent => agent.state)).toEqual(['free', 'free', 'working', 'free', 'free'])
+    expect(studio[3]!.doing).toBe('Free')
     expect(studio[2]!.doing).toBe('Working on Map')
     expect(studio[2]!.runtime).toBe('Codex')
     expect(model.computers[2]!.agents[0]!.state).toBe('offline')

@@ -1,4 +1,6 @@
+import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
+import { mergeJournal, mergeSummary, type MergeSummary } from './attempt-journal'
 /**
  * The `projects` service: each business's projects, kept in
  * `<dataDir>/projects.json`, and every project's task board, kept in the
@@ -17,7 +19,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
-import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
+import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { isReviewDecision } from '../../shared/review-exits'
@@ -71,6 +73,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  attempt: Task['attempt']
   waitNotice: string | null
   sendBackNotes: string[]
   notes: Task['notes']
@@ -85,6 +88,7 @@ export type WorkRecord = Partial<{
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
   splitInto: string[] | null
+  changeSize: Task['changeSize'] | null
   sizeRepair: Task['sizeRepair'] | null
   splitFrom: Task['splitFrom'] | null
   reviewNotice: string | null
@@ -111,6 +115,7 @@ export type WorkRecord = Partial<{
   /** Who had the task started (see `initiatorText`); null when nobody is known. */
   startedBy: string | null
   approvedHead: string | null
+  mergeApproval: Task['mergeApproval']
   diffStart: string | null
   diffBase: string | null
   mergeCheckOutput: string | null
@@ -341,11 +346,14 @@ export class Projects extends Service {
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
-    const maxDiff = saved?.['mergeMaxDiff']
+    const maxLines = saved?.['mergeMaxLines']
+    const savedMaxDiff = saved?.['mergeMaxDiff']
+    const maxDiff = typeof savedMaxDiff === 'number' && Number.isInteger(savedMaxDiff)
+      ? Math.min(savedMaxDiff, MAX_MERGE_MAX_DIFF) : savedMaxDiff
     return {
       mergeAfterApproval: saved?.['mergeAfterApproval'] === true,
       mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults,
-      mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : DEFAULT_MERGE_MAX_LINES,
+      mergeMaxLines: typeof maxLines === 'number' && Number.isInteger(maxLines) && maxLines >= 0 && maxLines <= MAX_MERGE_MAX_LINES ? maxLines : DEFAULT_MERGE_MAX_LINES,
       mergeMaxDiff: isMergeMaxDiff(maxDiff) ? maxDiff : DEFAULT_MERGE_MAX_DIFF,
     }
   }
@@ -360,7 +368,7 @@ export class Projects extends Service {
 
   setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
-    if (!Number.isSafeInteger(maxLines) || maxLines < 0) throw new Error('Changed lines must be a nonnegative integer.')
+    if (!Number.isInteger(maxLines) || maxLines < 0 || maxLines > MAX_MERGE_MAX_LINES) throw new Error('Changed lines must be a whole number from 0 to 5,000.')
     if (maxDiff !== undefined && !isMergeMaxDiff(maxDiff)) throw new Error(`Diff size must be a whole number from ${MIN_MERGE_MAX_DIFF.toLocaleString('en-US')} to ${MAX_MERGE_MAX_DIFF.toLocaleString('en-US')} characters.`)
     this.ctx.oplog.write(projectScope(id), PROJECT, id, {
       mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean),
@@ -404,12 +412,22 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator): void {
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
-    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
-    if (!previous) this.event(task, 'merge.prepared', undefined, undefined, task.agentId, by)
-    if (previous?.state !== value.state || previous?.reason !== value.reason) this.event(task, `merge.${value.state}`, { reason: value.reason }, undefined, task.agentId, by)
+    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
+      ...value, mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
+    })
+    const log = this.ctx.get('log')
+    const fields = { ...mergeJournal(task), pr: value.pr, by }
+    if (!previous) log?.write('info', 'merge.prepared', fields)
+    const event = `merge.${value.state}`
+    if (!isJournalEvent(event) || (previous?.id === value.id && previous.state === value.state && previous.reason === value.reason)) return
+    if (event === 'merge.merged') {
+      if (summary !== null) log?.write('info', event, { ...fields, data: summary ?? mergeSummary(task, 'github', 0, null) })
+    } else {
+      log?.write(event === 'merge.blocked' ? 'warn' : 'info', event, { ...fields, data: { reason: value.reason } })
+    }
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -846,8 +864,8 @@ export class Projects extends Service {
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, reasons: _reasons, read: _read, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
-    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
-    this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
+    this.event(task, 'review.queued', { reviewerNode: record.nodeId, tree: record.tree ?? null }, record.id, record.agentId)
   }
 
   /**
@@ -967,7 +985,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1090,7 +1108,7 @@ export class Projects extends Service {
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
   }
 
-  private event(task: Task, event: string, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
+  private event(task: Task, event: JournalEvent, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
     this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data, by })
   }
 
@@ -1104,11 +1122,17 @@ export class Projects extends Service {
     const scope = projectScope(task.projectId)
     if (this.ctx.oplog.get(scope, TASK, task.id)?.['prMergeRecorded'] === true) return
     this.ctx.oplog.write(scope, TASK, task.id, { prMergeRecorded: true })
-    this.event(task, 'task.pr_merged', { pr: pr.url, mergedAt: pr.mergedAt ?? null, mergedBy: pr.mergedBy ?? null })
+    const log = this.ctx.get('log')
+    const fields = { ...mergeJournal(task), pr: pr.url }
+    log?.write('info', 'task.pr_merged', { ...fields, data: { pr: pr.url, mergedAt: pr.mergedAt ?? null, mergedBy: pr.mergedBy ?? null } })
+    if (!(task.mergeRequest?.pr === pr.url && task.mergeRequest.state === 'merged' && (task.mergeRequest.mergedBy || task.mergeRequest.mergeAttemptRecorded)) && !/^(Merged by |Already merged$)/.test(task.reviewNotice ?? '')) {
+      const mergedAt = Date.parse(pr.mergedAt ?? '')
+      log?.write('info', 'merge.merged', { ...fields, by: { kind: 'sparky' }, data: mergeSummary(task, 'github', 0, null, Number.isFinite(mergedAt) ? mergedAt : Date.now()) })
+    }
   }
 
   /** A step of the task itself, with who set it going when the caller says. */
-  private step(task: Task, event: string, by?: Initiator): void {
+  private step(task: Task, event: JournalEvent, by?: Initiator): void {
     this.event(task, event, undefined, undefined, task.agentId, by)
   }
 

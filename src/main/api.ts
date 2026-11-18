@@ -505,7 +505,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
-      if (maxDiff !== undefined && !host.local) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       const projectId = text(id, 'project')
       const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
       const lines = typeof maxLines === 'number' ? maxLines : 600
@@ -872,10 +872,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
-      const { from, to, projectId } = asked
+      const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
-      return ctx.stats.facts({ from, to, ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+      return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),

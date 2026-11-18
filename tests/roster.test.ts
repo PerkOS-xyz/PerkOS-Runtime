@@ -15,6 +15,23 @@ import * as builtin from '../src/main/plugins/runtime-builtin'
 import { sharedData } from './shared-data'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('relays draining status through the roster and clears it after an update', async () => {
+  const { ctx: owner } = await machine()
+  const { ctx: peer } = await machine()
+  await owner.plugin(Roster)
+  await peer.plugin(Roster)
+  const sync = () => owner.oplog.apply('global', peer.oplog.since('global', owner.oplog.vector('global')))
+  peer.nodes.version = { updateDraining: true }
+  peer.nodes.publishVersion()
+  await peer.roster.announce()
+  sync()
+  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toHaveProperty('updateDraining', true)
+  peer.nodes.version = {}
+  peer.nodes.publishVersion()
+  await peer.roster.announce()
+  sync()
+  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toHaveProperty('updateDraining', false)
+})
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) {
