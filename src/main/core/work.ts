@@ -257,6 +257,8 @@ export class Work extends Service {
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
     })
+    // Merges still waiting for (or running) checks stop with this service, so none starts after it is gone.
+    ctx.effect(() => () => { for (const stop of this.mergeCheckStops.values()) stop.abort(); this.mergeCheckStops.clear() })
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
     // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
@@ -454,13 +456,10 @@ export class Work extends Service {
   /** What a merge reports while waiting, running checks, or retrying. */
   private mergeOptions(task: Task, controller: AbortController): MergeOptions {
     const about = { taskId: task.id, taskCode: task.code, projectId: task.projectId }
-    const showNotice = (reviewNotice: string): void => {
-      const current = this.ctx.projects.task(task.id)
-      if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { reviewNotice })
-    }
+    const showNotice = (reviewNotice: string): void => { this.noteMerge(task.id, reviewNotice) }
     return {
       checkTurn: {
-        code: task.code ?? task.id, signal: controller.signal, log: this.ctx.get('log'), fields: about,
+        code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
         waiting: code => showNotice(`Waiting for checks on ${code}`),
         ready: () => showNotice('Running merge checks'),
       },
@@ -473,6 +472,18 @@ export class Work extends Service {
         if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { mergeCheckOutput: output })
       },
     }
+  }
+
+  /**
+   * Show a merge's progress on its own task. A merge parked in the check line can start after this computer has
+   * stopped (its projects are gone): the notice is then dropped instead of failing the merge.
+   */
+  private noteMerge(taskId: string, reviewNotice: string): void {
+    if (this.disposed) return
+    try {
+      const current = this.ctx.projects.task(taskId)
+      if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(taskId, { reviewNotice })
+    } catch { /* the projects service has stopped */ }
   }
 
   private available(): void {
@@ -1121,8 +1132,11 @@ export class Work extends Service {
             }
           } catch (error) {
             if (this.disposed) return
-            this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
-            this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
+            // A merge parked in the check line may end after this computer stopped: nothing is left to record then.
+            try {
+              this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
+              this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
+            } catch { /* the projects service has stopped */ }
           } finally { this.merging.delete(task.id) } })()
 
         } else if (record.finishedAt !== undefined && (
@@ -1772,15 +1786,16 @@ export class Work extends Service {
     const task = this.ctx.projects.task(run.state.taskId)
     const onFinished = checkJournal(this.ctx.get('log'), { taskId: run.state.taskId, taskCode: task?.code })
     return checkLine.run({
-      code: task?.code ?? run.state.taskId, signal: run.controller.signal,
+      code: task?.code ?? run.state.taskId, kind: 'build', signal: run.controller.signal,
       log: this.ctx.get('log'), fields: { taskId: run.state.taskId, taskCode: task?.code },
       waiting: code => { this.movement(run, `Waiting for checks on ${code}`); this.push(true) },
       ready: () => { this.movement(run, 'Checking work'); this.push(true) },
-    }, async () => {
+    }, async ({ workers }) => {
       let proof: TaskProof[]
       try {
         proof = await runChecks({
           folder: worktree,
+          workers,
           onFinished,
           ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
           full: (project.access ?? 'ask') === 'full',

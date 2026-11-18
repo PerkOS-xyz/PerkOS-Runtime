@@ -186,12 +186,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (merged.code !== 0) manual('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
     const failures = new Map<TaskProof, Parameters<CheckFinished>[3]>()
-    const checks = await checkLine.run(options.checkTurn ?? { code: task.code ?? task.id }, async () => {
+    const checks = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge' }, async ({ workers }) => {
       if (!stillApproved()) wait('task or project changed during checks')
       const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
       return runChecks({
-        folder: temporary!, base, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal,
+        folder: temporary!, base, checks: checksToRun, full: project.access === 'full', workers, signal: options.checkTurn?.signal,
         onFinished: (check, _duration, _output, files) => { if (check.status === 'failed') failures.set(check, files) },
       })
     })
