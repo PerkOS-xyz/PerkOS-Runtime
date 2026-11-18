@@ -49,7 +49,7 @@ function Page({ page, paired, nodes, localTeam = local }) {
   const activity = useNodeAgentActivity(nodes, page === 'agents' || page === 'nodes')
   return <OnDevice.Provider value={paired}>
     {page === 'agents' && <AgentsView local={localTeam} {...{ nodes, teams, activity, onEdit, onChat }} onNew={noop} />}
-    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} local={{ team: { bots: localTeam.agents, runtimes: localTeam.runtimes }, activity: localTeam.activity, onEdit }} />}
+    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} local={{ id: 'here', name: 'This computer', bots: localTeam.agents, runtimes: localTeam.runtimes, activity: localTeam.activity }} onEditLocal={onEdit} />}
   </OnDevice.Provider>
 }
 
@@ -117,6 +117,8 @@ it('uses the same status line in both views for the same agent activity', async 
   expect(expected).toBe('Reviewing Fix the board')
   await render('agents')
   expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
+  // The list's cards; the map shows the same text in its own tests.
+  localStorage.setItem('perkos.nodes.mode', 'list')
   await render('nodes')
   expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
 })
@@ -129,6 +131,8 @@ it('shows matching local and linked task counts when Nodes is opened first', asy
     const card = [...container.querySelectorAll('.agent-card')].find(item => item.querySelector('.agent-card-name').textContent === name)
     return [...card.querySelectorAll('dt, dd')].map(item => item.textContent)
   }
+  // The list's cards carry the counts.
+  localStorage.setItem('perkos.nodes.mode', 'list')
   await show('nodes')
   expect(call).toHaveBeenCalledWith(studio.id, 'home.summary')
   const localCounts = counts('Local Codex')

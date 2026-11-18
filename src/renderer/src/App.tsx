@@ -965,19 +965,19 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           />
         )
         : view === 'nodes'
-        ? <NodesView
-            nodes={nodes}
-            teams={teams}
-            activity={nodeAgentActivity}
-            loads={nodeLoads}
-            local={{ team: { bots: agents, runtimes }, activity: localAgentActivity, onEdit: bot => setDialog({ bot }) }}
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+            local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
+            projects={projects}
             onChat={(nodeId, botId) => {
-              if (nodeId === undefined) openChat(botId)
-              else {
-                setNodeChat({ nodeId, botId })
-                setView('node-chat')
+              // An agent here opens in its own business; one on a linked computer in that computer's chat.
+              if (nodeId === undefined) {
+                openChat(botId, bots.find(item => item.id === botId)?.orgId)
+                return
               }
+              setNodeChat({ nodeId, botId })
+              setView('node-chat')
             }}
+            onEditLocal={bot => setDialog({ bot })}
           />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined
