@@ -1,3 +1,4 @@
+import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
@@ -1479,6 +1480,10 @@ export interface PerkosApi {
   }
   usage: {
     report(): Promise<UsageReport>
+  }
+  logs: {
+    query(filter?: LogQuery): Promise<LogPage>
+    queryAll(filter?: LogQuery, computers?: 'all' | string[]): Promise<LogResults>
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
