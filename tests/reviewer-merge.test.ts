@@ -353,6 +353,23 @@ it('person approval still enforces the changed-line limit', async () => {
   expect(merged).toBe(false)
 })
 
+it.each(['github', 'local'])('the person\'s Merge card keeps the old manual-merge line for a %s conflict', async kind => {
+  if (kind === 'local') { write('readme', 'task\n'); commit(); advance('readme', 'main\n') }
+  const answer = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = kind === 'github' ? false : true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const line = await mergeReviewedTask(repo, project, task, review, 'merger', answer, approved, head, options)
+  expect(line).toContain('Needs a manual merge on GitHub:')
+  expect(line).toContain('conflicts')
+  expect(line).not.toBe(CATCH_UP_NOTICE)
+  expect(merged).toBe(false)
+})
+
 it('GitHub conflicts give the manual merge reason', async () => {
   response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: false } : value
   expect(await run()).toBe(CATCH_UP_NOTICE)
