@@ -1,4 +1,4 @@
-import { readTheme } from '../theme'
+import { onThemeChange, readTheme } from '../theme'
 import { useEffect, useRef, useState } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
@@ -29,7 +29,7 @@ function terminalTheme(element: HTMLElement) {
     brightBlue: color('--terminal-bright-blue'),
     brightMagenta: color('--terminal-bright-magenta'),
     brightCyan: color('--terminal-bright-cyan'),
-    brightWhite: color('--white'),
+    brightWhite: color('--terminal-bright-white'),
   }
 }
 
@@ -68,6 +68,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(element)
+    const offTheme = onThemeChange(() => { term.options.theme = terminalTheme(element) })
     fit.fit()
     term.focus()
 
@@ -108,6 +109,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
       sizes.disconnect()
       typing.dispose()
       offEvents()
+      offTheme()
       if (id !== undefined) void window.perkos.terminal.close(id)
       term.dispose()
     }

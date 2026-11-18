@@ -1,4 +1,4 @@
-import { readTheme, hexColor } from '../theme'
+import { readTheme, hexColor, useThemeId } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
@@ -32,6 +32,7 @@ export function DevicesSection() {
     })
   }, [])
 
+  const themeId = useThemeId()
   const pairing = status?.pairing !== undefined && status.pairing.expiresAt > now ? status.pairing : undefined
   const link = pairing === undefined || status?.urls[0] === undefined ? undefined : `${status.urls[0]}/?pair=${pairing.code}`
   useEffect(() => {
@@ -40,8 +41,10 @@ export function DevicesSection() {
       return
     }
     const color = readTheme()
-    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(setQr)
-  }, [link])
+    let current = true
+    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(url => { if (current) setQr(url) })
+    return () => { current = false }
+  }, [link, themeId])
   useEffect(() => {
     if (status?.pairing === undefined) return
     setNow(Date.now())
