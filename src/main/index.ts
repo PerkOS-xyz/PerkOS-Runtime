@@ -39,6 +39,9 @@ declare const __PERKOS_VERSION__: string
 declare const __PERKOS_COMMIT__: string
 declare const __PERKOS_DATE__: string
 
+/** The crash keeper of `main`, shared so a start that failed can journal why before `app.exit(1)`. */
+let startKeeper: CrashKeeper | undefined
+
 async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
   mkdirSync(join(dataDir, 'electron'), { recursive: true })
@@ -46,6 +49,7 @@ async function main(): Promise<void> {
   // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
   const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
   try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
+  startKeeper = crashes
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const release = acquireInstanceLock(dataDir)
@@ -255,6 +259,8 @@ async function main(): Promise<void> {
 
 void main().catch(async error => {
   console.error('PerkOS Runtime could not start:', error)
+  // Journalled and flushed (when the journal is up) before the exit, which skips the core's own dispose.
+  try { startKeeper?.record('error', 'app.stopping', 'The app could not start', { reason: 'start-failed', message: String(error) }) } catch { /* The exit goes on. */ }
   try {
     await shutdownBuiltinEngines()
   } finally {
