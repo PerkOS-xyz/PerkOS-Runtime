@@ -112,6 +112,7 @@ export class Stats extends Service {
           id: record.id, projectId: record.projectId, taskId: record.taskId, round: record.round, agentId: record.agentId, nodeId: record.nodeId,
           state: record.state, timedOut: record.state === 'failed' && TIMED_OUT.test(record.note),
           createdAt: record.createdAt,
+          ...(record.reasons === undefined ? {} : { reasons: record.reasons }),
           ...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
           ...(record.starts === undefined ? {} : { starts: record.starts }),
           ...(record.finishedAt === undefined ? {} : { finishedAt: record.finishedAt }),
