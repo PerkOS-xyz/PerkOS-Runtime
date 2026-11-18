@@ -559,13 +559,14 @@ export class Work extends Service {
       failed: checks => {
         if (this.gone()) return
         const output = checks.map(({ check, output }) => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(output || check.note || '').slice(-4_000)}`).join('\n\n').slice(-4_000)
+        const taskOutput = checks.map(({ check }) => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(check.note ?? '').slice(-2_000)}`).join('\n\n').slice(-4_000)
         this.ctx.get('log')?.write('warn', 'merge.checks_failed', { ...about, msg: checks.map(({ check }) => check.label).join(', '), data: {
           ownFailedFiles: [...new Set(checks.flatMap(({ files }) => files?.own ?? []))],
           untouchedFailedFiles: [...new Set(checks.flatMap(({ files }) => files?.untouched ?? []))],
           output: output.slice(-900),
         } })
         const current = this.ctx.projects.task(task.id)
-        if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { mergeCheckOutput: output })
+        if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { mergeCheckOutput: taskOutput })
         saveOutput?.(output)
       },
     }
@@ -862,7 +863,7 @@ export class Work extends Service {
     if (request.state !== 'ready') return
     if (project.merger?.nodeId !== this.ctx.nodes.self().id) throw new Error('Open PerkOS on the selected merger computer to accept this merge.')
     this.mergeBusy.add(taskId)
-    let mergeCheckOutput = request.mergeCheckOutput ?? ''
+    let mergeCheckOutput = request.mergeCheckOutput
     this.ctx.projects.recordMerge(task, { ...request, state: accept ? 'merging' : 'dismissed' }, by)
     try {
       if (!accept) return
@@ -886,19 +887,19 @@ export class Work extends Service {
           ...options,
           waitingToRetry: reason => {
             if (this.gone()) return
-            this.ctx.projects.recordMerge(task, { ...request, state: 'merging', reason, mergeCheckOutput }, by)
+            this.ctx.projects.recordMerge(task, { ...request, state: 'merging', reason, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by)
             options.waitingToRetry?.(reason)
           },
         }), output => { mergeCheckOutput = output })
         if (this.gone()) return
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', mergeCheckOutput: merged ? '' : mergeCheckOutput, reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
+        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}), reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
       if (this.gone()) return
-      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', mergeCheckOutput, reason: error instanceof Error ? error.message : String(error) }, by)
+      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', ...(mergeCheckOutput ? { mergeCheckOutput } : {}), reason: error instanceof Error ? error.message : String(error) }, by)
     } finally { this.mergeBusy.delete(taskId) }
   }
 
@@ -925,7 +926,7 @@ export class Work extends Service {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
         return
       }
-      const request = { id: sameHead ? old!.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'ready', reason: '', mergeCheckOutput: sameHead ? old.mergeCheckOutput ?? '' : '' }
+      const request = { id: sameHead ? old!.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'ready', reason: '', ...(old?.mergeCheckOutput ? { mergeCheckOutput: sameHead ? old.mergeCheckOutput : '' } : {}) }
       try {
         if (!task.approvedHead || pr.head.sha !== task.approvedHead) throw new Error('The pull request changed after you approved it. Review it again.')
         if (pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase()) throw new Error('The pull request identity changed')

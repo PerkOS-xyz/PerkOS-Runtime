@@ -54,11 +54,14 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
-  if (failedChecks || isolatedRetry) writeFileSync(join(repo, untouchedFile), '')
+  if (failedChecks) writeFileSync(join(repo, untouchedFile), '')
   if (isolatedRetry) {
     writeFileSync(join(dir, 'vitest'), `#!${process.execPath}
-if (!process.argv.includes('./${untouchedFile}')) {
-  console.log('FAIL ${untouchedFile}');
+import fs from 'node:fs';
+const marker = ${JSON.stringify(join(dir, 'first-suite-run'))};
+if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
+  fs.writeFileSync(marker, 'failed');
+  console.log('FAIL ${ownFile}');
   process.exitCode = 1;
 }
 `)
@@ -70,7 +73,7 @@ if (!process.argv.includes('./${untouchedFile}')) {
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
-  if (failedChecks) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
+  if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
@@ -178,6 +181,7 @@ console.log(JSON.stringify(value));
     expect(card.reason).toMatch(/^checks:/)
     expect(card.mergeCheckOutput).toBe((tail + '\n').slice(-4_000))
     if (remoteOwner) expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    else if (typeof check !== 'string') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBe(`Tests (${check.command})\n${tail.slice(-2_000)}`)
     const failures = ctx.log.query({ eventPrefix: 'merge.checks_failed' })
     expect(failures.length).toBeGreaterThan(0)
     for (const failure of failures) expect(failure.data).toEqual({
@@ -204,7 +208,8 @@ console.log(JSON.stringify(value));
     ])
   } else if (automatic) {
     if (isolatedRetry) expect(ctx.log.query({ eventPrefix: 'merge.retried' })).toEqual([
-      expect.objectContaining({ data: { files: [untouchedFile], passed: true } }),
+      expect.objectContaining({ data: { files: [ownFile], passed: true } }),
+      expect.objectContaining({ data: { attempt: 1 } }),
     ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
