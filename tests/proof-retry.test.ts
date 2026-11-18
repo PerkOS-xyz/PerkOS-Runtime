@@ -161,7 +161,7 @@ it('uses the explicit base in a detached worktree for retries and proof', async 
   ])
 })
 
-function failingMerge(file: string) {
+function failingMerge(file: string, changed = 'tests/own.test.ts\0') {
   const project = { access: 'full', review: 'reviewer' } as Project
   const task = { id: 'task', ownerNode: 'owner', agentId: 'builder', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', reviewTree: 'tree' } as Task
   const review = { state: 'approved', finishedAt: 1, agentId: 'reviewer' } as ReviewRecord
@@ -174,7 +174,7 @@ function failingMerge(file: string) {
     if (args[0] === 'rev-parse') stdout = args[1] === 'HEAD' ? 'head' : args[1] === 'head^{tree}' ? 'tree' : 'base'
     if (args[0] === 'merge-base') stdout = 'base'
     if (args[0] === 'show' && args[1] === 'base:perkos.json') stdout = '{"checks":[{"label":"Tests","command":"npx vitest run"}]}'
-    if (args[0] === 'diff' && args.includes('--name-only')) stdout = 'tests/own.test.ts\0'
+    if (args[0] === 'diff' && args.includes('--name-only')) stdout = changed
     return { code: 0, stderr: '', stdout }
   })
   vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output: `FAIL ${file}\nTest Files 1 failed` })
@@ -218,4 +218,81 @@ it.each(['No test files found', 'FAIL tests/quiet.test.ts\nTest Files 2 failed']
   expect(notice).toBe('Waiting for you: checks: Tests')
   expect(reviewExit(notice).kind).toBe('send back')
   expect(waitingToRetry).not.toHaveBeenCalled()
+})
+
+/** Print every line to `onLine` and keep only the last 50, as runShell does. */
+function streamed(output: string) {
+  return async (options: Parameters<typeof runShell>[0]) => {
+    const lines = output.split('\n')
+    for (const line of lines) options.onLine?.(line)
+    return { code: 1, signal: null, timedOut: false, output: lines.slice(-50).join('\n') }
+  }
+}
+
+const slow = Array.from({ length: 9 }, (_, i) => `tests/slow${i + 1}.test.ts`)
+/** Vitest's output for 18 five-second timeouts in 9 files, as it prints it. */
+const timeouts = [
+  ...slow.flatMap(file => [` ❯ ${file} (2 tests | 2 failed) 10012ms`, '     × slow > waits once 5004ms', '     × slow > waits twice 5003ms']),
+  '⎯⎯⎯⎯⎯⎯ Failed Tests 18 ⎯⎯⎯⎯⎯⎯⎯',
+  ...slow.flatMap(file => ['once', 'twice'].flatMap(name => [
+    '', ` FAIL  ${file} > slow > waits ${name}`, 'Error: Test timed out in 5000ms.',
+    'If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".',
+    ` ❯ ${file}:2:3`, "      1| describe('slow', () => {", `      2|   it('waits ${name}', async () => {`, '       |   ^', '      3| })', '', '⎯⎯⎯⎯⎯⎯⎯⎯[1/18]⎯',
+  ])),
+  '', ' Test Files  9 failed | 40 passed (49)', '      Tests  18 failed | 40 passed (58)',
+].join('\n')
+
+it('keeps many untouched timeouts away from the builder when their headings scroll out of the kept output', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', 'src/own.ts\0')
+  vi.mocked(runShell).mockImplementation(streamed(timeouts))
+  const waitingToRetry = vi.fn()
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry, pause: async () => {} })
+  expect((await vi.mocked(runShell).mock.results[0]!.value).output).not.toContain('tests/slow1.test.ts')
+  expect(notice).toBe(`Merge checks failed in tests this task did not change: ${slow.join(', ')}`)
+  expect(reviewExit(notice).kind).toBe('none')
+  expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
+  expect(review.state).toBe('approved')
+  expect(runShell).toHaveBeenCalledTimes(4)
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: `npx vitest run ${slow.map(file => `'./${file}'`).join(' ')}` }))
+})
+
+/** Vitest's output for one failure thrown from a source file, with a stack frame there and in node_modules. */
+const thrown = [
+  ' ❯ tests/board.test.ts (1 test | 1 failed) 4ms', '   × reads the board 3ms', '', '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯', '',
+  ' FAIL  tests/board.test.ts > reads the board', 'Error: board broke', ' ❯ board src/lib.ts:2:20',
+  '      1| export function board(n: number): number {', '       |                    ^',
+  ' ❯ tests/board.test.ts:2:38', ' ❯ node_modules/@vitest/runner/dist/index.js:145:11', '',
+  '⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯', '', ' Test Files  1 failed | 1 passed (2)', '      Tests  1 failed | 1 passed (2)',
+].join('\n')
+
+it('reads stack frames as source files, never as failed test files', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', 'src/own.ts\0')
+  vi.mocked(runShell).mockImplementation(streamed(thrown))
+  const waitingToRetry = vi.fn()
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry, pause: async () => {} })
+  expect(notice).toBe('Merge checks failed in tests this task did not change: tests/board.test.ts')
+  expect(reviewExit(notice).kind).toBe('none')
+  expect(waitingToRetry).toHaveBeenCalledOnce()
+})
+
+it('sends a failure back when a stack frame points into a file the task changed', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', 'src/lib.ts\0')
+  vi.mocked(runShell).mockImplementation(streamed(thrown))
+  const waitingToRetry = vi.fn()
+  const finished = vi.fn()
+  await runChecks({ folder: '/merge', base: 'base', full: true, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: finished })
+  expect(finished.mock.calls[0]?.[3]).toEqual({ own: ['src/lib.ts'], untouched: ['tests/board.test.ts'] })
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
+  expect(reviewExit(notice).kind).toBe('send back')
+  expect(waitingToRetry).not.toHaveBeenCalled()
+})
+
+it('hears every line a command prints while keeping only the end', async () => {
+  const { runShell: shell } = await vi.importActual<typeof import('../src/main/core/shell')>('../src/main/core/shell')
+  const heard: string[] = []
+  const script = "for (let i = 1; i <= 200; i++) console.log('line ' + i); process.stderr.write('last')"
+  const result = await shell({ command: `"${process.execPath}" -e "${script}"`, cwd: tmpdir(), onLine: line => heard.push(line) })
+  expect(heard).toEqual([...Array.from({ length: 200 }, (_, i) => `line ${i + 1}`), 'last'])
+  expect(result.output.split('\n').length).toBeLessThanOrEqual(50)
+  expect(result.output).not.toContain('line 100\n')
 })

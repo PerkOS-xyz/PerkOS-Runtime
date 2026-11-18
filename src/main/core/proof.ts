@@ -130,16 +130,47 @@ async function fileCommand(folder: string, command: string): Promise<string | un
   return command + (script && command.startsWith('npm ') ? ' --' : '')
 }
 
-async function failedTestFiles(folder: string, output: string, base?: string): Promise<FailedFiles | undefined> {
-  // Unlike the journal preview, classification must include every failed file.
-  const files = [...new Set(output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').flatMap(line => {
-    const match = /^\s*(?:FAIL(?:ED)?|[×✕❯])\s+((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))(?=\s|:|$)/.exec(line)
-    return match ? [match[1]!.replace(/^\.\//, '')] : []
-  }))]
+/** What a test run printed about its failures, heard line by line. */
+interface FailedNames {
+  /** Failed test files, from failure headings and per-file lines. */
+  files: Set<string>
+  /** Files named by stack frames: they never count as failed test files. */
+  frames: Set<string>
+  /** The runner's own count of failed test files. */
+  count?: number
+}
+
+const TEST_PATH = String.raw`((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))`
+/** `FAIL <file> > test`, `FAIL <file> [ ... ]`, Jest's `FAIL <file> (2 s)` and pytest's `FAILED <file>::test`. */
+const FAIL_HEADING = new RegExp(String.raw`^\s*FAIL(?:ED)?\s+${TEST_PATH}(?=\s+[>[(]|::|\s*$)`)
+/** Vitest's per-file line, `❯ <file> (N tests | M failed)`. */
+const FILE_SUMMARY = new RegExp(String.raw`^\s*[×✕❯]\s+${TEST_PATH}\s+\(\d+ tests?\s*\|[^)]*\b\d+ failed`)
+/** A stack frame, `❯ fn src/lib.ts:2:67` or `❯ tests/a.test.ts:5:10`. */
+const FRAME = /^\s*❯\s(?:.*\s)?((?:[\w@.-]+\/)*[\w@.-]+\.(?:[cm]?[jt]sx?|py)):\d+:\d+\s*$/
+
+/** Note what one line of test output names as failed. */
+function hearFailure(found: FailedNames, line: string): void {
+  const clean = line.slice(0, 1_000).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  const file = FAIL_HEADING.exec(clean) ?? FILE_SUMMARY.exec(clean)
+  if (file) found.files.add(file[1]!.replace(/^\.\//, ''))
+  const frame = FRAME.exec(clean)
+  if (frame) found.frames.add(frame[1]!.replace(/^\.\//, ''))
+  const count = /Test Files\s+(\d+) failed/.exec(clean)
+  if (count) found.count = Number(count[1])
+}
+
+/**
+ * Sort the failed test files into the task's own and the untouched ones. A stack frame in a file the task
+ * changed also makes the failure the task's own; frames never add to the untouched list.
+ */
+async function failedTestFiles(folder: string, found: FailedNames, base?: string): Promise<FailedFiles | undefined> {
+  const files = [...found.files]
   if (!files.length) return undefined
   const changed = await changedFiles(folder, base)
   if (!changed) return undefined
-  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+  const own = files.filter(file => changed.has(file))
+  for (const frame of found.frames) if (changed.has(frame) && !own.includes(frame)) own.push(frame)
+  return { own, untouched: files.filter(file => !changed.has(file)) }
 }
 
 async function changedFiles(folder: string, base?: string): Promise<Set<string> | undefined> {
@@ -205,9 +236,12 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       continue
     }
     onCheck?.(check)
+    const tests = check.label.toLowerCase() === 'tests'
+    // The output kept is only its end, so the failures are heard from every line while the tests run.
+    const found: FailedNames = { files: new Set(), frames: new Set() }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
-      result = await runShell({ command: check.command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+      result = await runShell({ command: check.command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(tests ? { onLine: (line: string) => hearFailure(found, line) } : {}), ...(signal === undefined ? {} : { signal }) })
     } catch (error) {
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
       throw error
@@ -215,11 +249,11 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     let failedFiles: FailedFiles | undefined
     let prefix = ''
     const suiteNote = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
-    if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
-      failedFiles = await failedTestFiles(folder, result.output, base)
+    if (tests && (result.code !== 0 || result.timedOut)) {
+      for (const line of result.output.split('\n')) hearFailure(found, line)
+      failedFiles = await failedTestFiles(folder, found, base)
       // A truncated failure summary must never turn a partial retry into a pass.
-      const count = /Test Files\s+(\d+) failed/.exec(result.output)
-      const complete = !count || Number(count[1]) === failedFiles?.untouched.length
+      const complete = found.count === undefined || found.count === failedFiles?.untouched.length
       // Merge routing can defer failures only when every failed file is accounted for.
       if (base !== undefined && !failedFiles?.own.length && (result.timedOut || !complete)) failedFiles = undefined
       if (failedFiles) {
@@ -234,7 +268,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         }
       }
     }
-    if (check.label.toLowerCase() === 'tests') {
+    if (tests) {
       const changed = await changedFiles(folder, base)
       const own = [...changed ?? []].filter(file => /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py)$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && existsSync(join(folder, file)))
       let ownLine = "Task's own test files: none changed"
