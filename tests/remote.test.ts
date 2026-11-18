@@ -1,4 +1,5 @@
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
+import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -14,6 +15,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { writeJson } from '../src/main/core/store'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
+import { forwardEvents } from '../src/main/events'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -515,6 +517,48 @@ describe('remote access', () => {
     await vi.waitFor(() => expect(back.boards).toHaveLength(1))
     expect(back.boards[0]!.event).toEqual(applyBoardEvent(updated, modern.boards[2]!.event))
     for (const { socket } of [modern, legacy, back]) socket.close()
+  })
+
+  it('delivers a renderable linked board update to a versioned device and the local window', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked project' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Before' })
+    const initial: BoardSnapshot = {
+      type: 'tasks', projectId: project.id, version: BOARD_VERSION, revision: 1, tasks: [task],
+    }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: project.id, version: BOARD_VERSION, revision: 2,
+      added: [], removed: [], changed: [{ id: task.id, fields: { name: 'After' }, unset: [] }],
+    }
+    const updated = applyBoardEvent(initial, delta)!
+    const nodeId = 'linked'
+    const envelope = (event: BoardSnapshot) => ({ type: 'node/event', nodeId, event })
+
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}&boardVersion=${BOARD_VERSION}`)
+    const device: CoreEvent[] = []
+    socket.on('message', raw => {
+      const { event } = JSON.parse(String(raw)) as { event?: CoreEvent }
+      if (event?.type === 'node/event' && event.nodeId === nodeId) device.push(event)
+    })
+    const window: CoreEvent[] = []
+    const stop = forwardEvents(ctx, event => {
+      if (event.type === 'node/event' && event.nodeId === nodeId) window.push(event)
+    })
+    try {
+      await new Promise(resolve => socket.once('open', resolve))
+      ctx.emit('nodes/event', nodeId, initial)
+      await vi.waitFor(() => expect(device).toEqual([envelope(initial)]))
+      ctx.emit('nodes/event', nodeId, delta, updated)
+      await vi.waitFor(() => expect(device).toHaveLength(2))
+      expect.soft(device[1]).toEqual(envelope(updated))
+      expect.soft(window).toEqual([envelope(initial), envelope(updated)])
+    } finally {
+      stop()
+      socket.close()
+    }
   })
 
   it('keeps one snapshot of each thing for a device catching up, and every part of what only adds', async () => {
