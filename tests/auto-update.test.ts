@@ -126,6 +126,24 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   return { root, updater, run, log, relaunch, published, newer: () => { target = 'newer-commit'; return target } }
 }
 
+it('records the two blocking runs once for an update target', async () => {
+  const saveWaitingSince = vi.fn()
+  const { updater, log } = await policySetup('old', false, undefined, () => true, {
+    blockingRuns: () => ['TASK-1', 'TASK-2'], saveWaitingSince,
+  })
+  await updater.check(true)
+  const since = Date.now()
+  await updater.check(true, true)
+  expect(log.mock.calls.filter(([event]) => event === 'update.waiting')).toEqual([
+    ['update.waiting', { target: 'target-commit', blockingRuns: ['TASK-1', 'TASK-2'], since }],
+  ])
+  expect(saveWaitingSince).toHaveBeenCalledExactlyOnceWith({ 'target-commit': since })
+  vi.mocked(Date.now).mockRestore()
+  const restarted = await policySetup('old', false, undefined, () => true, { waitingSince: saveWaitingSince.mock.calls[0]![0] })
+  await restarted.updater.check(true)
+  expect(restarted.log.mock.calls.some(([event]) => event === 'update.waiting')).toBe(false)
+})
+
 describe('idle source updates', () => {
   it.each(['not on main', 'uncommitted changes'] as const)('publishes and journals %s only once, then clears it', async reason => {
     const f = await policySetup('target-commit')
@@ -216,8 +234,14 @@ describe('idle source updates', () => {
     expect(f.updater.status.updatingTo).toBe(f.target.slice(0, 7))
     expect(f.updater.applying).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
+    f.updater.noteHeld('starts', 'TASK-2')
+    f.updater.noteHeld('starts', 'TASK-2')
+    f.updater.noteHeld('reviews', 'TASK-3')
     f.idle()
     expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.log).toHaveBeenCalledWith('update.relaunched', {
+      target: f.target, waitedMs: expect.any(Number), heldStarts: 1, heldReviews: 1,
+    })
     expect(f.relaunch).toHaveBeenCalledOnce()
     expect(f.updater.applying).toBe(true)
     expect(await f.updater.beforeWork()).toBe(true)

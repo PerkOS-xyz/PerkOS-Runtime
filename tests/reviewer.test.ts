@@ -57,12 +57,14 @@ it('waits for an indirectly reached reviewer to stop draining before retrying', 
   await ctx.work.reviewTasks()
   expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ nodeId: 'remote', state: 'queued' })])
 })
+let runtimeTelemetry = false
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
   asked = []
+  runtimeTelemetry = false
   answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
 })
 async function machine(existing = false): Promise<Context> {
@@ -84,7 +86,15 @@ async function machine(existing = false): Promise<Context> {
       id,
       route: async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 60000, maxTokens: 1000 }),
       status: async () => ({ id, label: id, where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
-      async *chat(request) { asked.push(request); if (asked.length > 20) throw new Error('Fake-agent run cap'); yield { type: 'text', delta: request.reviewOnly ? await answer(request) : 'Author result' } },
+      async *chat(request) {
+        asked.push(request)
+        if (asked.length > 20) throw new Error('Fake-agent run cap')
+        if (runtimeTelemetry) {
+          yield { type: 'identity', identity: { model: 'actual-model-20261118', cliVersion: '1.2.3', effort: 'high' } }
+          yield { type: 'usage', prompt: 1200, output: 30, cached: 100, turns: 1 }
+        }
+        yield { type: 'text', delta: request.reviewOnly ? await answer(request) : 'Author result' }
+      },
     }
     ctx.effect(() => ctx.runtimes.add(runtime))
   }
@@ -1383,14 +1393,22 @@ it('handles reviewer shipping failure after Work is disposed', async () => {
   expect(record).not.toHaveBeenCalled()
 })
 
-it('reviewed branch without GitHub destination stays in Review', async () => {
+it.each([undefined, 'a/b'])('handles a reviewed branch without a recorded destination (origin: %s)', async github => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  const ship = vi.spyOn(shipping, 'shipTask')
+  vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, files: [], ahead: 1, behind: 0, branch: 'local', ...(github ? { github } : {}) })
+  const ship = vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir, branch: 'local' })
-  await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review', reviewedBy: 'Reviewer' })
-  expect(ship).not.toHaveBeenCalled()
+  if (github) {
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: no GitHub destination')
+    await ctx.work.reviewTasks()
+    expect(ctx.projects.task(t.id)?.status).toBe('Review')
+    expect(ship).not.toHaveBeenCalled()
+  } else {
+    await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Done')
+    expect(ship).toHaveBeenCalledOnce()
+  }
+  expect(ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
 })
 
 it('merge gates do not block reconciliation and reviewer approval preserves the person decision', async () => {
@@ -1444,12 +1462,13 @@ it('records the owner captured tree in the review request', async () => {
   ctx.projects.record(t.id, { reviewTree: 'later-tree' })
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
 })
-it('reviewer shipping without an origin keeps the branch in Review', async () => {
+it('reviewer shipping without an origin finishes the task on its branch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
+  vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, files: [], ahead: 1, behind: 0, branch: 'local' })
   vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
-  expect(ctx.projects.task(t.id)?.status).toBe('Review')
+  expect(ctx.projects.task(t.id)?.status).toBe('Done')
 })
 
 it('waits for a person on a long review diff', async () => {
@@ -2907,4 +2926,90 @@ it('shows a part reviewer the original whole-task Done when', async () => {
   expect(prompt).toContain('The whole task was done when: ' + splitFrom.acceptance)
   const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
   expect(reviewPrompt(evidence, evidence.diff)).toContain('The whole task was done when: ' + splitFrom.acceptance)
+})
+
+
+it('journals one run per build, review, chat and coordinator turn and links usage to the run', async () => {
+  const ctx = await machine()
+  const dir = machines.at(-1)!.dir
+  await ctx.plugin(Log, { dataDir: dir })
+  await ctx.plugin(Usage, { dataDir: dir })
+  const usage = vi.spyOn(ctx.usage, 'record')
+  runtimeTelemetry = true
+  const { task: t, author, project } = task(ctx)
+  const reader = reviewer(ctx)
+  const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')!
+  ctx.work.start(t.id)
+  await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
+  const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id })
+  await ctx.work.reviewTasks()
+  const { turnId } = ctx.chats.send(author.id, 'Say hello')
+  await ctx.work.consult('Pick an agent', undefined, t.id)
+
+  const runs = async () => (await ctx.log.query({ eventPrefix: 'run.finished' })).entries.filter(entry => !entry.reviewId || entry.reviewId === review.id)
+  await expect.poll(async () => (await runs()).length).toBe(4)
+  const entries = await runs()
+  for (const [kind, agentId] of [['build', author.id], ['review', reader.id], ['chat', author.id], ['coordinator', sparky.id]]) {
+    expect(entries.filter(entry => (entry.data as { kind: string }).kind === kind)).toEqual([expect.objectContaining({
+      agentId, attemptId: expect.any(String), runId: expect.any(String),
+      data: expect.objectContaining({
+        runtime: expect.any(String), model: 'actual-model-20261118', cliVersion: '1.2.3', effort: 'high',
+        firstOutputMs: expect.any(Number), durationMs: expect.any(Number), outcome: 'done', turns: 1,
+        tokens: { input: 1200, output: 30, cached: 100 },
+      }),
+    })])
+  }
+  const build = entries.find(entry => (entry.data as { kind: string }).kind === 'build')!
+  expect(usage).toHaveBeenCalledWith(expect.objectContaining({
+    taskId: t.id, projectId: project.id, attemptId: build.attemptId, runId: build.runId, model: 'actual-model-20261118',
+  }))
+  expect(usage).toHaveBeenCalledWith(expect.objectContaining({ chatId: author.id, runId: turnId }))
+})
+
+it('journals an unknown model and omits counts when the runtime reports neither', async () => {
+  const ctx = await machine()
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  vi.spyOn(ctx.runtimes.get('builtin')!, 'status').mockResolvedValue({
+    id: 'builtin', label: 'Test', where: 'Test', local: true, state: 'ready', detail: '', models: [], defaultModel: '', actions: [],
+  })
+  await ctx.work.consult('Pick an agent')
+  const { entries } = await ctx.log.query({ eventPrefix: 'run.finished' })
+  expect(entries).toHaveLength(1)
+  expect(entries[0]?.data).toMatchObject({ model: 'unknown' })
+  expect(entries[0]?.data).not.toHaveProperty('tokens')
+})
+
+it.each([
+  ['x'.repeat(2_000), '\nVERDICT JSON: {"reasonKind":"out-of-scope","failedChecks":["Typecheck"]}', 'out-of-scope', ['Typecheck']],
+  ['The task has no pull request and its acceptance test is missing.', '', 'missing-commit-or-pr', []],
+] as const)('journals a bounded verdict summary and classifies its reason', async (reason, metadata, reasonKind, failedChecks) => {
+  const ctx = await machine()
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const { task: t } = task(ctx)
+  const reader = reviewer(ctx)
+  answer = async () => `${reason}${metadata}\nVERDICT: send back`
+  const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id, changedLines: 42, deadlineMs: 60_000 })
+  await ctx.work.reviewTasks()
+  await expect.poll(async () => (await ctx.log.query({ eventPrefix: 'review.verdict' })).entries.find(entry => entry.reviewId === review.id)?.data).toMatchObject({
+    reasonKind, failedChecks, round: 1, maxRounds: 3, summary: reason.slice(0, 300),
+    changedLines: 42, deadlineMs: 60_000, queuedMs: expect.any(Number), firstOutputMs: expect.any(Number), durationMs: expect.any(Number),
+  })
+})
+
+it('records one needs-you flip and attributes the decision with elapsed time', async () => {
+  const ctx = await machine()
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const { task: t } = task(ctx)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  const since = Date.now()
+  ctx.projects.record(t.id, { status: 'Review' })
+  ctx.projects.record(t.id, { result: 'Still needs approval' })
+  clock.mockReturnValue(since + 12_345)
+  await ctx.work.approve(t.id, false, { kind: 'person', device: 'Phone' })
+  const { entries } = await ctx.log.query({ taskId: t.id })
+  expect(entries.filter(entry => entry.event === 'task.needs_person')).toHaveLength(1)
+  expect(entries.filter(entry => entry.event === 'task.person_decided')).toEqual([expect.objectContaining({
+    by: 'person:Phone', data: { decision: 'approved', waitedMs: 12_345, by: 'person:Phone' },
+  })])
+  expect(entries.find(entry => entry.event === 'task.approved')?.by).toBe('person:Phone')
 })

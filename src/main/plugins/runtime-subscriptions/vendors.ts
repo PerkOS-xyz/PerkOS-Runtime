@@ -784,7 +784,18 @@ function withIdentity(read: Vendor['read']): Vendor['read'] {
     const identity: RuntimeChunk[] = model !== undefined && model !== state.model
       ? [{ type: 'identity', identity: { model, modelSource: 'reported' } }] : []
     if (model !== undefined) state.model = model
-    return [...identity, ...read(line, state)]
+    const kind = field(line, 'type')
+    const usage = kind === 'result' || kind === 'turn.completed' ? field(line, 'usage') : undefined
+    const prompt = field(usage, 'input_tokens')
+    const output = field(usage, 'output_tokens')
+    const cached = field(usage, kind === 'result' ? 'cache_read_input_tokens' : 'cached_input_tokens')
+    const created = field(usage, 'cache_creation_input_tokens')
+    const turns = kind === 'turn.completed' ? 1 : field(line, 'num_turns')
+    const counts: RuntimeChunk[] = typeof prompt === 'number' && typeof output === 'number' ? [{
+      type: 'usage', prompt: kind === 'result' ? prompt + (typeof cached === 'number' ? cached : 0) + (typeof created === 'number' ? created : 0) : prompt, output,
+      ...(typeof cached === 'number' ? { cached } : {}), ...(typeof turns === 'number' ? { turns } : {}),
+    }] : []
+    return [...identity, ...read(line, state), ...counts]
   }
 }
 

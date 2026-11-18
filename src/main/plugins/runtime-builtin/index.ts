@@ -297,7 +297,7 @@ class BuiltinRuntime implements BotRuntime {
       signal: request.signal,
     })
     if (!response.ok || response.body === null) throw new Error(`The built-in model could not answer (HTTP ${response.status}).`)
-    let tokens: { prompt: number; output: number } | undefined
+    let tokens: ReturnType<typeof usageOf> | undefined
     for await (const event of sse(response.body)) {
       tokens = usageOf(event) ?? tokens
       const choices = field(event, 'choices')

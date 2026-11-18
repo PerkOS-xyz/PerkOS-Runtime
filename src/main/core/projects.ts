@@ -1,3 +1,6 @@
+import { TaskJournal, type MergePath } from './task-journal'
+import { journalModel } from './run-journal'
+import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
 import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './attempt-journal'
@@ -174,6 +177,8 @@ export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
+  private readonly taskJournal: TaskJournal
+  private readonly journalPending = new Map<string, Set<string>>()
   private items: Project[]
   private readonly reviewsRead = new Map<string, Map<string, CachedReview>>()
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
@@ -187,6 +192,7 @@ export class Projects extends Service {
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
+    this.taskJournal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
     this.importTasks(join(config.dataDir, 'tasks.json'))
@@ -219,11 +225,28 @@ export class Projects extends Service {
       }
     }, { prepend: true })
     // Internal consumers see transitions immediately. Clients receive the settled board once per interval.
-    ctx.on('oplog/changed', scope => {
+    ctx.on('oplog/changed', (scope, touched) => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       this.ensureCodes(projectId)
       this.scheduleBoard(projectId)
+      if (!this.journalPending.has(projectId)) {
+        this.journalPending.set(projectId, new Set())
+        queueMicrotask(() => {
+          const changed = this.journalPending.get(projectId)
+          if (!changed) return
+          this.journalPending.delete(projectId)
+          this.recordPersonWait(projectId)
+          if (changed.size && this.ctx.get('log')) {
+            for (const task of this.board(projectId)) {
+              if (task.status === 'Done' && changed.has(task.id)) this.taskJournal.done(task)
+            }
+          }
+        })
+      }
+      for (const field of touched ?? []) {
+        if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
+      }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.desk(projectId), this.project(projectId)?.rebalanceWaiting])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
@@ -241,6 +264,7 @@ export class Projects extends Service {
       this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
     }
     ctx.effect(() => () => {
+      this.journalPending.clear()
       for (const timer of this.boardTimers.values()) clearTimeout(timer)
     })
   }
@@ -444,6 +468,7 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
       ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
+    this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
     const log = this.ctx.get('log')
     const fields = { ...mergeJournal(task), pr: value.pr, by }
     if (!previous) log?.write('info', 'merge.prepared', fields)
@@ -882,7 +907,7 @@ export class Projects extends Service {
       ...(covers === undefined ? {} : { covers: validDigest(covers) ? covers : null }),
       ...(validDigest(progress.read) ? { read: progress.read } : {}),
       ...(reasons.length > 0 ? { reasons } : {}),
-      observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs,
+      observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: typeof progress.firstLineMs === 'number' ? progress.firstLineMs : undefined,
       state: progress.state ?? 'queued', note: progress.note ?? '',
       ...(typeof progress.look === 'string' ? { look: progress.look } : {}),
       ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}),
@@ -904,26 +929,29 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator, cancellation?: { reason: string; half?: 'work' | 'text' }): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator, cancellation?: { reason: string; half?: 'work' | 'text' }, metadata?: VerdictMetadata): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
       ...(Array.isArray(progress.starts) ? progress.starts : typeof progress.startedAt === 'number' ? [progress.startedAt] : []),
       patch.startedAt,
     ]
-    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...patch, ...(starts === undefined ? {} : { starts }) })
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...patch, ...(starts === undefined ? {} : { starts, firstLineMs: patch.firstLineMs ?? null }) })
     if (patch.state === undefined) return
     const task = this.task(record.taskId)
     const event = patch.state === 'reviewing' ? 'review.started' : patch.state === 'queued' ? 'review.resumed'
       : patch.state === 'failed' ? 'review.failed' : patch.state === 'cancelled' ? 'review.cancelled'
       : patch.state === 'not started' ? 'review.not_started' : 'review.verdict'
-    const startedAt = patch.startedAt ?? (typeof progress.startedAt === 'number' ? progress.startedAt : record.createdAt)
-    const durationMs = patch.finishedAt === undefined ? undefined : Math.max(0, patch.finishedAt - startedAt)
+    const startedAt = patch.startedAt ?? (typeof progress.startedAt === 'number' ? progress.startedAt : record.startedAt)
     const subject = record.attempt === undefined ? this.reviewIndex(record.projectId).get(record.id)?.summary ?? record : record
     this.ctx.get('log')?.write(event === 'review.failed' ? 'warn' : 'info', event, {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
-        verdict: patch.state, reason: patch.note, ...(durationMs === undefined ? {} : { durationMs }),
+        verdict: patch.state, reason: patch.note,
+        ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
+        ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
+        ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
+          reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? 3, metadata)),
         ...(cancellation && {
           reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown',
           node: record.nodeName ?? record.nodeId, reason: cancellation.reason, half: cancellation.half,
@@ -1034,7 +1062,7 @@ export class Projects extends Service {
    * @param record - the new column, result, error or note.
    * @returns the updated task.
    */
-  record(id: string, record: WorkRecord, by?: Initiator): Task {
+  record(id: string, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
@@ -1062,7 +1090,7 @@ export class Projects extends Service {
       if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
-    this.transition(current, this.task(id)!, by)
+    this.transition(current, this.task(id)!, by, merge)
     return this.task(id) as Task
   }
 
@@ -1180,7 +1208,8 @@ export class Projects extends Service {
 
   /** Approval without a pull request is a decision separate from closing. */
   recordApproval(task: Task, by?: Initiator): void {
-    this.step(task, 'task.approved', by)
+    if (this.owns(task)) this.taskJournal.approved(task)
+    this.step(task, 'task.approved', by ?? { kind: 'person' })
   }
 
   /** Record GitHub's merge once, even for work already closed by hand. */
@@ -1203,11 +1232,26 @@ export class Projects extends Service {
   }
 
   /** @param by - who made the change, when the caller says; the journal keeps it with the step. */
-  private transition(before: Task, after: Task, by?: Initiator): void {
-    if (after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.step(after, 'task.approved', by)
+  recordWorkDuration(taskId: string, durationMs: number): void {
+    this.taskJournal.worked(taskId, durationMs)
+  }
+
+  recordPersonWait(projectId: string, change?: Parameters<TaskJournal['people']>[3]): void {
+    if (!this.ctx.get('log')) return
+    const project = this.project(projectId)
+    if (project) this.taskJournal.people(project, this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
+  }
+
+  private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }): void {
+    const approved = after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
+    if (approved) this.recordApproval(after, by ?? { kind: after.approvalBy === 'reviewer' ? 'reviewer' : 'person' })
+    const sentBack = before.status === 'Review' && (after.status === 'Backlog' || (after.status === 'In progress' && after.feedbackBy === 'person'))
+    const decision = approved || after.status === 'Done' ? 'approved' : sentBack ? 'sent-back' : undefined
+    this.recordPersonWait(after.projectId, { taskId: after.id, decision, by })
     if (before.status !== after.status) {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
-      if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 200) ?? null }, undefined, after.agentId, by)
+      if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
+      else if (event === 'task.done') this.taskJournal.done(after, by, merge)
       else if (event) this.step(after, event, by)
     }
   }

@@ -33,7 +33,7 @@ export type KernelEvent =
   | { type: 'thinking' }
   | { type: 'tool-start'; id: string; name: string; args: string }
   | { type: 'tool-end'; id: string; ok: boolean; output: string }
-  | { type: 'usage'; prompt: number; output: number }
+  | { type: 'usage'; prompt: number; output: number; cached?: number }
 
 /** How a turn ended. */
 export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 'error'; message: string; code?: string }
@@ -268,7 +268,7 @@ export class DshKernel {
       const chunk = frame.chunk
       if (chunk.type === 'text-delta' && chunk.text !== '') onEvent({ type: 'text', delta: chunk.text })
       else if (chunk.type === 'reasoning-delta') onEvent({ type: 'thinking' })
-      else if (chunk.type === 'usage') onEvent({ type: 'usage', prompt: chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0), output: chunk.usage.outputTokens })
+      else if (chunk.type === 'usage') onEvent({ type: 'usage', prompt: chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0), output: chunk.usage.outputTokens, cached: chunk.usage.cacheReadTokens })
     })
     const offEvents = this.ctx.on('session/event', (session, event) => {
       if (session !== agent.session) return
