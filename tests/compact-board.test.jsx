@@ -10,11 +10,18 @@ import { REVIEW_AGAIN } from '../src/shared/review-exits'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 const renderActivity = vi.hoisted(() => vi.fn())
+const renderDialog = vi.hoisted(() => vi.fn())
 vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: ({ taskId, run }) => {
   renderActivity(taskId)
   return <span>{run?.activity ?? 'Working'}</span>
 } }))
-vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: ({ task, run }) => <div role="dialog">{task.name}{run?.activity}</div> }))
+vi.mock('../src/renderer/src/work/Dialogs', () => ({
+  STATUSES: ['Backlog', 'In progress', 'Review', 'Done'],
+  TaskDialog: ({ task, run }) => {
+    renderDialog(task.id)
+    return <div role="dialog">{task.name}{run?.activity}</div>
+  },
+}))
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
@@ -138,6 +145,29 @@ it('shows a compact task as a small card: title, the full card\'s stage bar, one
   expect(host.querySelectorAll('[data-needs-you="true"]')).toHaveLength(1)
 })
 
+it('marks notice tasks on memoized full and compact cards and in column counts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const tasks = ['one', 'two', 'three'].map(id => ({ ...task, id, name: id }))
+  const onEdit = () => {}
+  const render = open => act(async () => root.render(
+    <ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={onEdit} open={open} />
+  ))
+  const marked = () => [...host.querySelectorAll('.board-card[data-needs-you="true"]')]
+    .map(card => card.querySelector('.board-card-name').textContent)
+
+  await render()
+  expect(marked()).toEqual([])
+  await render({ taskIds: ['one', 'three'], version: 1 })
+  expect(marked()).toEqual(['TASK-42 one', 'TASK-42 three'])
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(marked()).toEqual(['TASK-42 one', 'TASK-42 three'])
+  expect(host.querySelector('[data-status="Backlog"] .compact-breakdown').textContent).toContain('2 needs you')
+  await render({ taskIds: ['two', 'three'], version: 2 })
+  expect(marked()).toEqual(['TASK-42 two', 'TASK-42 three'])
+})
+
 it('keeps the needs-you highlight on hover and shows the full card\'s own line', async () => {
   const lines = (await import('node:fs')).readFileSync('src/renderer/src/styles.css', 'utf8').split('\n')
   const need = lines.find(line => line.startsWith(".board-card.board-compact-task[data-needs-you='true']"))
@@ -196,6 +226,9 @@ it('shows each merge waiting for the person with the same line as its full card'
   await render([{ ...ownerTask, approvalBy: 'reviewer' }, ...tasks.slice(1)])
   expect(cards[0].querySelector('.board-card-live').textContent).toBe('Merging on Mac Studio')
   expect(cards[0].dataset.needsYou).toBe('false')
+  await render([{ ...ownerTask, approvalBy: 'reviewer', reviewNotice: REVIEW_AGAIN, conflicts: [{ field: 'name' }] }, ...tasks.slice(1)])
+  expect(cards[0].dataset.needsYou).toBe('true')
+  expect(cards[0].querySelector('.board-card-live').textContent).toBe('Merging on Mac Studio')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-card .board-card-live').textContent).toBe('Merging on Mac Studio')
 })
@@ -230,9 +263,11 @@ it('renders only the affected card and dialog for each progress event across thr
     const activity = `Progress ${tick}`
     runs = runs.map((run, offset) => offset === index ? { ...run, activity } : { ...run })
     renderActivity.mockClear()
+    renderDialog.mockClear()
     profile.mockClear()
     await act(async () => expect(workStore.replace(runs)).toBe(false))
     expect(renderActivity.mock.calls).toEqual([[taskId]])
+    expect(renderDialog.mock.calls).toEqual(index === 0 ? [[taskId]] : [])
     expect(profile).toHaveBeenCalledTimes(1)
     if (index === 0) expect(host.querySelector('[role="dialog"]').textContent).toContain(activity)
   }

@@ -60,6 +60,7 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
+/** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
 
 type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
@@ -79,6 +80,7 @@ export function App() {
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
@@ -185,8 +187,7 @@ export function App() {
 
   useEffect(() => {
     let localProjects: Project[] = []
-    let active = true
-    let receivedWork = false
+    let acceptInitialWork = true
     const updateWork = (runs: Parameters<typeof workStore.replace>[0]): void => {
       if (workStore.replace(runs)) setWork(workStore.assignments)
     }
@@ -203,16 +204,17 @@ export function App() {
         setActiveOrgId(result.activeOrgId)
       }),
       window.perkos.projects.list().then(list => { localProjects = list; setProjects(list) }),
-      window.perkos.tasks.work().then(runs => { if (active && !receivedWork) updateWork(runs) }),
+      window.perkos.tasks.work().then(runs => { if (acceptInitialWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
-      window.perkos.chats.live().then(turns => {
-        if (!active) return
-        const seeded = Object.fromEntries(turns.map(({ chatId, ...turn }) => [chatId, turn]))
-        setLive(current => ({ ...seeded, ...current }))
-      }).catch(() => undefined),
+      window.perkos.chats.live().then(turns => setLive(current => {
+        const seeded: Record<string, LiveAnswer> = {}
+        for (const turn of turns) {
+          seeded[turn.chatId] = { botId: turn.botId, turnId: turn.turnId, source: turn.source, text: turn.text, tools: turn.tools, approvals: turn.approvals, ...(turn.status === undefined ? {} : { status: turn.status }) }
+        }
+        return { ...seeded, ...current }
+      })).catch(() => undefined),
     ]).finally(async () => {
-      if (!active) return
       try {
         const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
         const last = localProjects.find(item => item.id === saved?.id)
@@ -233,7 +235,7 @@ export function App() {
       activityStore.handle(event)
       switch (event.type) {
         case 'work/open':
-          setOpenRequest(previous => ({ projectId: event.projectId, taskIds: event.taskIds, version: (previous?.version ?? 0) + 1 }))
+          setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
           openCurrentProject.current(event.projectId)
           break
         case 'work/notice':
@@ -274,59 +276,66 @@ export function App() {
           return
         }
         case 'work':
-          receivedWork = true
+          acceptInitialWork = false
           updateWork(event.work)
           return
         case 'checks':
           setChecks(event.checks)
           return
         case 'turn/start':
-          setLive(current => ({ ...current, [event.chatId]: { botId: event.botId, turnId: event.turnId, source: event.source, text: '' } }))
+          // A new answer replaces an earlier turn's error in that conversation.
           setNotice(current => (current?.chatId === event.chatId ? undefined : current))
+          setLive(turns => ({ ...turns, [event.chatId]: { botId: event.botId, turnId: event.turnId, source: event.source, text: '' } }))
           return
         case 'turn/text':
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, text: turn.text + event.delta } }
+          })
+          return
         case 'turn/status':
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, status: event.text } }
+          })
+          return
         case 'turn/tool':
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            if (turn === undefined) return turns
+            const tools = turn.tools ?? []
+            const known = tools.some(tool => tool.id === event.tool.id)
+            return { ...turns, [event.chatId]: { ...turn, tools: known ? tools.map(tool => (tool.id === event.tool.id ? event.tool : tool)) : [...tools, event.tool] } }
+          })
+          return
         case 'turn/approval':
-          setLive(current => {
-            const turn = current[event.chatId]
-            if (turn === undefined || turn.turnId !== event.turnId) return current
-            switch (event.type) {
-              case 'turn/text': return { ...current, [event.chatId]: { ...turn, text: turn.text + event.delta } }
-              case 'turn/status': return { ...current, [event.chatId]: { ...turn, status: event.text } }
-              case 'turn/tool': {
-                const tools = turn.tools ?? []
-                const next = tools.some(tool => tool.id === event.tool.id) ? tools.map(tool => tool.id === event.tool.id ? event.tool : tool) : [...tools, event.tool]
-                return { ...current, [event.chatId]: { ...turn, tools: next } }
-              }
-              case 'turn/approval': {
-                const approvals = turn.approvals ?? []
-                const next = approvals.some(item => item.id === event.approval.id) ? approvals.map(item => item.id === event.approval.id ? event.approval : item) : [...approvals, event.approval]
-                return { ...current, [event.chatId]: { ...turn, approvals: next } }
-              }
-            }
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            if (turn === undefined) return turns
+            const approvals = turn.approvals ?? []
+            const known = approvals.some(approval => approval.id === event.approval.id)
+            return { ...turns, [event.chatId]: { ...turn, approvals: known ? approvals.map(approval => (approval.id === event.approval.id ? event.approval : approval)) : [...approvals, event.approval] } }
           })
           return
         case 'turn/done':
-        case 'turn/error': {
-          setLive(current => {
-            const turn = current[event.chatId]
-            if (turn === undefined || turn.turnId !== event.turnId) return current
-            const next = { ...current }
-            delete next[event.chatId]
-            return next
+          if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
+          if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
+          setLive(turns => {
+            const { [event.chatId]: _finished, ...rest } = turns
+            return rest
           })
-          if (event.type === 'turn/error') setNotice({ chatId: event.chatId, text: event.error })
-          if (event.type === 'turn/done') {
-            if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
-            if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
-          }
           return
-        }
+        case 'turn/error':
+          setNotice({ chatId: event.chatId, text: event.error })
+          setLive(turns => {
+            const { [event.chatId]: _failed, ...rest } = turns
+            return rest
+          })
+          return
       }
     })
     return () => {
-      active = false
+      acceptInitialWork = false
       off()
       window.removeEventListener('focus', refresh)
     }
@@ -573,7 +582,7 @@ export function App() {
   }, [view, chatRow?.key, chatList, selectedId, nodes])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
-    <Stage key={item.id} bot={item} live={live[item.id]} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.

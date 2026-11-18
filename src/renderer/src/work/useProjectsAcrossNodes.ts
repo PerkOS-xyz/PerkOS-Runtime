@@ -40,68 +40,65 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     return window.perkos.onEvent(event => { if (event.type === 'computer-name') setLocalName(event.name) })
   }, [])
 
-  const nodeIds = JSON.stringify(nodes.map(node => node.id).sort())
+  // The computers linked from here: only they can be asked for their projects.
   const linked = useRef(new Set<string>())
-  const remoteRefresh = useRef<(nodeId: string) => void>(() => {})
+  linked.current = new Set(nodes.map(node => node.id))
+
+  // One pending refresh per source, so a burst of events reads once.
+  const localTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const remoteTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+
+  const readLocal = (): void => {
+    if (localTimer.current !== undefined) return
+    localTimer.current = setTimeout(() => {
+      localTimer.current = undefined
+      window.perkos.projects.overview().then(setLocal, () => undefined)
+    }, SETTLE_MS)
+  }
+  const readRemote = (nodeId: string): void => {
+    if (remoteTimers.current.has(nodeId)) return
+    const timer = setTimeout(() => {
+      remoteTimers.current.delete(nodeId)
+      window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview').then(
+        list => setRemote(current => ({ ...current, [nodeId]: list })),
+        () => undefined,
+      )
+    }, SETTLE_MS)
+    remoteTimers.current.set(nodeId, timer)
+  }
 
   useEffect(() => {
-    const timers = new Map<string | undefined, ReturnType<typeof setTimeout>>()
-    const requests = new Map<string | undefined, number>()
-    let active = true
-    let requestNumber = 0
-
-    const read = (nodeId?: string): void => {
-      if (nodeId !== undefined && !linked.current.has(nodeId)) return
-      const request = ++requestNumber
-      requests.set(nodeId, request)
-      const response = nodeId === undefined
-        ? window.perkos.projects.overview()
-        : window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview')
-      void response.then(list => {
-        if (!active || requests.get(nodeId) !== request) return
-        if (nodeId === undefined) {
-          setLocal(list)
-        } else if (linked.current.has(nodeId)) {
-          setRemote(current => ({ ...current, [nodeId]: list }))
-        }
-      }, () => undefined)
-    }
-    const refresh = (nodeId?: string): void => {
-      if ((nodeId !== undefined && !linked.current.has(nodeId)) || timers.has(nodeId)) return
-      timers.set(nodeId, setTimeout(() => {
-        timers.delete(nodeId)
-        read(nodeId)
-      }, SETTLE_MS))
-    }
-    read()
-    remoteRefresh.current = refresh
-    const off = window.perkos.onEvent(event => {
-      if (event.type === 'node/reset') {
-        refresh(event.nodeId)
-      } else if (event.type === 'node/event') {
-        if (AFFECTS_OVERVIEW.has(event.event.type) || (event.event.type === 'activity/link' && event.event.online)) refresh(event.nodeId)
-      } else if (AFFECTS_OVERVIEW.has(event.type)) refresh()
-    })
-    return () => {
-      active = false
-      remoteRefresh.current = () => {}
-      linked.current = new Set()
-      off()
-      for (const timer of timers.values()) clearTimeout(timer)
-    }
+    void window.perkos.projects.overview().then(setLocal, () => undefined)
   }, [])
 
+  // The linked nodes: read each on mount and whenever the list changes.
   useEffect(() => {
-    const ids = new Set(JSON.parse(nodeIds) as string[])
-    const previous = linked.current
-    linked.current = ids
-    for (const id of ids) if (!previous.has(id)) remoteRefresh.current(id)
+    const ids = new Set(nodes.map(node => node.id))
+    for (const node of nodes) readRemote(node.id)
+    // Drop a node that was unlinked, so stale overviews do not haunt the list.
     setRemote(current => {
-      const entries = Object.entries(current)
-      const kept = entries.filter(([id]) => ids.has(id))
-      return kept.length === entries.length ? current : Object.fromEntries(kept)
+      const next: Record<string, ProjectOverview[]> = {}
+      for (const [id, list] of Object.entries(current)) if (ids.has(id)) next[id] = list
+      return next
     })
-  }, [nodeIds])
+  }, [nodes.map(node => node.id).join(',')])
+
+  useEffect(() => {
+    const off = window.perkos.onEvent((event: CoreEvent) => {
+      if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
+      else if (event.type === 'node/reset') readRemote(event.nodeId)
+      else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
+      // A linked computer that was off when its projects were read has them now: read them again. A computer that
+      // only links into this one says it is online too, and it cannot be asked.
+      else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online && linked.current.has(event.nodeId)) readRemote(event.nodeId)
+    })
+    return () => {
+      off()
+      if (localTimer.current !== undefined) clearTimeout(localTimer.current)
+      for (const timer of remoteTimers.current.values()) clearTimeout(timer)
+      remoteTimers.current.clear()
+    }
+  }, [])
 
   const projects = useMemo(() => joinProjectOverviews({
     local,
