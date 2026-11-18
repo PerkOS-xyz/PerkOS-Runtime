@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
 import type { Task, WorkState } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
@@ -22,6 +22,11 @@ import { AutoUpdate } from '../src/main/core/auto-update'
 import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
+
+// Real Git subprocesses share CPU with other checks. Let polling finish before
+// Vitest tears down the context and removes its files.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
+const workTimeout = 30_000
 
 let dataDir: string
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
@@ -62,7 +67,7 @@ async function core(pullRequests?: PullRequests, github: (args: string[]) => Pro
 }
 
 const until = async (check: () => boolean): Promise<void> => {
-  await expect.poll(check, { timeout: 10_000 }).toBe(true)
+  await expect.poll(check, { timeout: workTimeout }).toBe(true)
 }
 
 function setup(ctx: Context): { scout: string; task: (name: string, prompt?: string) => Task } {
@@ -178,7 +183,7 @@ it.each(['fits', 'shrinks', 'splits early', 'splits after retry', 'hands off a p
   } finally {
     await ctx.fiber.dispose()
   }
-}, 20_000)
+}, 60_000)
 
 describe('builder slots', () => {
   it.each([[4, 1], [8, 2], [12, 2], [14, 3]])('uses %i cores to allow %i builders in Auto', (cores, limit) => {
@@ -557,18 +562,30 @@ describe('automatic agent selection', () => {
 })
 
 describe('agents working their tasks', () => {
-  // Setup, comparison and removal use real Git subprocesses, which share CPU with other checks.
-  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', { timeout: 30_000 }, async scenario => {
+  let mergedSeed: string
+  let mergedHead: string
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+
+  beforeAll(() => {
+    mergedSeed = mkdtempSync(join(tmpdir(), 'perkos-work-merged-seed-'))
+    git(mergedSeed, 'init', '-q', '-b', 'main')
+    git(mergedSeed, 'config', 'user.name', 'Test')
+    git(mergedSeed, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(mergedSeed, 'file.txt'), 'merged\n')
+    git(mergedSeed, 'add', '.')
+    git(mergedSeed, 'commit', '-qm', 'Merged work')
+    mergedHead = git(mergedSeed, 'rev-parse', 'HEAD')
+  })
+
+  afterAll(() => {
+    if (mergedSeed) rmSync(mergedSeed, { recursive: true, force: true })
+  })
+
+  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
-    mkdirSync(repo)
-    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-    git(repo, 'init', '-q', '-b', 'main')
-    git(repo, 'config', 'user.name', 'Test')
-    git(repo, 'config', 'user.email', 'test@example.com')
-    writeFileSync(join(repo, 'file.txt'), 'merged\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-qm', 'Merged work')
-    const headRefOid = git(repo, 'rev-parse', 'HEAD')
+    // Copy before creating worktrees so each case owns its Git metadata and files.
+    cpSync(mergedSeed, repo, { recursive: true })
+    const headRefOid = mergedHead
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', headRefOid: scenario === 'unavailable' ? undefined : headRefOid }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     await ctx.plugin(Log, { dataDir })
@@ -871,7 +888,7 @@ describe('agents working their tasks', () => {
       const item = task('First')
       ctx.projects.setFolder(item.projectId, repo)
       ctx.work.start(item.id)
-      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: workTimeout }).toBe(true)
       const saved = ctx.projects.task(item.id)!
       expect(saved.pr).toBeUndefined()
       if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
@@ -912,7 +929,7 @@ describe('agents working their tasks', () => {
         yield 'Finished'
       }
       ctx.work.sendBack(item.id, 'Try again')
-      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: workTimeout }).toBe(true)
       expect(prompt).toContain('Try again')
       if (scenario === 'moved' || scenario === 'dirty-moved' || scenario === 'current') {
         if (scenario !== 'dirty-moved') expect(head).toBe(main)
@@ -968,7 +985,7 @@ describe('agents working their tasks', () => {
       }
       ctx.work.start(first.id)
       ctx.work.start(second.id)
-      await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(2)
+      await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(2)
       const a = ctx.projects.task(first.id)!
       const b = ctx.projects.task(second.id)!
       expect(a.worktree).toBe(join(dataDir, 'worktrees', first.projectId, first.id))
@@ -993,7 +1010,7 @@ describe('agents working their tasks', () => {
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
         reloaded.work.sendBack(a.id, 'Keep going')
-        await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(3)
+        await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
         expect(requests[2]?.workspace?.folder).toBe(a.worktree)
         expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
         releases[2]!()
@@ -1012,10 +1029,9 @@ describe('agents working their tasks', () => {
       await ctx.fiber.dispose()
     }
     // Real git work, slower when the whole suite runs at once.
-  }, 20_000)
+  }, 60_000)
 
-  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('records a merge of the latest main once the builder resolved its conflicts in the files', { retry: 2, timeout: 30_000 }, async () => {
+  it('records a merge of the latest main once the builder resolved its conflicts in the files', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -1080,8 +1096,7 @@ describe('agents working their tasks', () => {
     }
   })
 
-  // Real git against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { retry: 2, timeout: 30_000 }, async () => {
+  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
