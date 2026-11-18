@@ -46,3 +46,7 @@ it('shows the review round and cap, and times a round only with both timestamps'
   expect(reviewRoundLine({ ...record, startedAt: 0 })).toBe(headline)
   expect(reviewRoundLine({ ...record, finishedAt: 4 * min })).toBe(headline)
 })
+
+it('uses the task’s review round limit when set', () => {
+  expect(reviewPace({ reviewRounds: 1, reviewRoundLimit: 4 }, undefined, 70 * min)).toBe('Round 2 of 4')
+})

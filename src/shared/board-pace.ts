@@ -69,10 +69,11 @@ export function queueSummary<T extends Pick<Task, 'status' | 'dispatchState' | '
   return { first, line: [`${queued.length} queued: ${counts}`, ...free].join(' · ') }
 }
 
-export function reviewPace(task: Pick<Task, 'reviewRounds' | 'statusAt'>, typical: number | undefined, now: number): string {
-  const round = Math.min(REVIEW_ROUND_CAP, (task.reviewRounds ?? 0) + 1)
+export function reviewPace(task: Pick<Task, 'reviewRounds' | 'reviewRoundLimit' | 'statusAt'>, typical: number | undefined, now: number): string {
+  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
+  const round = Math.min(limit, (task.reviewRounds ?? 0) + 1)
   const pace = task.statusAt === undefined ? '' : ` · in Review ${took(now - task.statusAt)}${typical === undefined ? '' : ` (typical ${took(typical)})`}`
-  return `Round ${round} of ${REVIEW_ROUND_CAP}${pace}`
+  return `Round ${round} of ${limit}${pace}`
 }
 
 export function reviewRoundLine(review: Pick<TaskReview, 'round' | 'agentName' | 'nodeName' | 'state' | 'startedAt' | 'finishedAt'>): string {
