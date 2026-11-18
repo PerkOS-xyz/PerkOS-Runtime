@@ -41,7 +41,7 @@ describe('built-in context allocation', () => {
 
   it.each(cases)('launches a pool for every slot and reports one window at $gb GiB', async ({ gb, slots, context }) => {
     const dir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
-    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn() })
+    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn(() => child.emit('exit')) })
     mocks.spawn.mockReturnValue(child)
     mocks.memory.mockReturnValue(gb * 1024 ** 3)
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }))
