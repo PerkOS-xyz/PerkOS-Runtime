@@ -612,7 +612,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'brakes.get': () => ctx.brakes.state(),
     'brakes.stop': () => ctx.brakes.stop(),
     'brakes.resume': () => ctx.brakes.resume(),
-    'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
+    'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message'), by),
     'coordination.act': (projectId, messageId) => {
       const args = [text(projectId, 'project'), text(messageId, 'message')] as const
       const fromWindow = host.local || (behind?.for.kind === 'person' && behind.for.device === undefined)

@@ -687,6 +687,7 @@ export interface CoordinationMessage {
   ok?: boolean
   /** What was decided, in one sentence. */
   answer?: string
+  settledBy?: string
   /** One action Sparky can take when the person presses it. */
   action?: CoordinationAction
   /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */

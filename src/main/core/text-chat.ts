@@ -29,7 +29,7 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
   }
   if (!response.ok || response.body === null) throw await responseFailure(response)
   let thinking = false
-  let tokens: { prompt: number; output: number } | undefined
+  let tokens: ReturnType<typeof usageOf> | undefined
   for await (const event of sse(response.body)) {
     tokens = usageOf(event) ?? tokens
     const error = field(event, 'error')
