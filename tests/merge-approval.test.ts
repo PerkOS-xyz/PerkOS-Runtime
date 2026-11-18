@@ -89,7 +89,7 @@ it('rechecks a host-refused card on the next pass', async () => {
   expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
 })
 
-it('an unsupported summary runtime heals a summary-only block without a model call', async () => {
+it('Codex retains its metadata summary without a model call', async () => {
   const { work, task, project } = fixture()
   work.ctx.bots.get = () => ({ id: 'codex', runtime: 'codex' })
   task.mergeRequest.state = 'blocked'

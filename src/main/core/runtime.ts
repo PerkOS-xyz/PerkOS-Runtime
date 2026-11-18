@@ -23,7 +23,7 @@ export type RuntimeChunk =
 
 export interface RuntimeChatRequest {
   bot: Bot
-  /** A review must have no executable tools. */
+  /** A review disables writes and restricts tools to read-only access. */
   reviewOnly?: boolean
   /** The model to use, already resolved from the bot or the runtime default. */
   model: string

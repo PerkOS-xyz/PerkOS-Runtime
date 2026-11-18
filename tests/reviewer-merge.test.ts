@@ -222,6 +222,19 @@ it('rejects one long line the reviewer could not see', async () => {
   write('long', 'x'.repeat(40_000)); commit()
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
 })
+it.each(['approved', 'sent back', 'incomplete'] as const)('requires every multipart verdict before merging a large diff: %s', async state => {
+  write('first.css', 'x'.repeat(40000) + '\n')
+  write('second.css', 'x'.repeat(40000) + '\n')
+  commit()
+  review.part = { group: review.id, index: 1, total: 2, files: ['first.css'] }
+  review.parts = ['first.css', 'second.css'].map(file => ({
+    files: [file], state: 'approved', reviewer: 'Reviewer', node: 'Here', durationMs: 100, note: 'Checked',
+  }))
+  if (state === 'sent back') review.parts[1]!.state = 'sent back'
+  if (state === 'incomplete') review.parts.pop()
+  expect(await run()).toContain(state === 'approved' ? 'Merged by' : 'diff too large for the reviewer')
+  expect(merged).toBe(state === 'approved')
+})
 it('rejects owner recorded truncated evidence even with a short diff', async () => {
   task.reviewDiffCut = true
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)

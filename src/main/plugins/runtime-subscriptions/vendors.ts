@@ -811,9 +811,20 @@ export function readLogin(output: string, hosts: readonly string[]): LoginPrompt
   return { ...(url === undefined ? {} : { url }), ...(code === undefined ? {} : { code }) }
 }
 
-/** Review requires a vendor's documented empty tool set. Codex has no such mode. */
+/** Folder reviews use the vendor's read-only tools. */
 export function reviewArgs(vendor: Vendor, input: ChatInput): { args: string[]; stdin?: string } {
-  if (vendor.id !== 'claude-code' && vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)
+  if (vendor.id === 'codex') {
+    const request = vendor.chat(input)
+    request.args.push('-c', 'approval_policy="never"')
+    return request
+  }
+  if (vendor.id === 'claude-code') {
+    const request = vendor.chat(input)
+    request.args[request.args.indexOf('--tools') + 1] = 'Read,Glob,Grep'
+    request.args.push('--allowedTools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk', '--setting-sources', '')
+    return request
+  }
+  if (vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)
   return vendor.chat(input)
 }
 export { supportsReview } from '../../../shared/review'

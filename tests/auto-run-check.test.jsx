@@ -47,35 +47,35 @@ it('notices a reviewer that would have to review its own work', () => {
 })
 
 it('notices a reviewer that cannot review where it runs', () => {
-  const onCodex = { id: 'rev', name: 'Reviewer', role: 'reviewer', runtime: 'codex' }
+  const unsupported = { id: 'rev', name: 'Reviewer', role: 'reviewer', runtime: 'hermes' }
   const able = { id: 'rev2', name: 'Second', role: ' Reviewer ', runtime: 'claude-code' }
   const check = (computers, tasks = [task('TASK-1')]) => autoRunProblems({ review: 'reviewer' }, tasks, computers)
   // The role alone is not enough: the one reviewer is named, with what to do about it.
-  const one = check([{ ...laptop, agents: [onCodex] }, studio])
+  const one = check([{ ...laptop, agents: [unsupported] }, studio])
   expect(one).toHaveLength(1)
   expect(one[0].text).toBe('Reviewer is the only reviewer this computer can see, and what it runs on cannot review.')
   expect(one[0].fix).toMatch(/^A review runs with no commands and no file writes.*review yourself in Project settings\./)
   // The window sees only the computers linked to this one: a reviewer reached through another computer still counts.
   expect(one[0].fix).toMatch(/If a reviewer works on a computer this one reaches only through another, turn the board on anyway\.$/)
   // Several reviewers and none that can.
-  expect(check([{ ...laptop, agents: [onCodex, { ...onCodex, id: 'rev3', name: 'Third' }] }, studio]).map(problem => problem.text)).toEqual(['No reviewer this computer can see runs on something that can review.'])
+  expect(check([{ ...laptop, agents: [unsupported, { ...unsupported, id: 'rev3', name: 'Third' }] }, studio]).map(problem => problem.text)).toEqual(['No reviewer this computer can see runs on something that can review.'])
   // One that can is enough, on any computer that is on.
-  expect(check([{ ...laptop, agents: [onCodex] }, { ...studio, agents: [builder, able] }])).toEqual([])
+  expect(check([{ ...laptop, agents: [unsupported] }, { ...studio, agents: [builder, able] }])).toEqual([])
   // Off: the board is back to none, and turning that computer on is offered first.
-  const away = check([{ ...laptop, agents: [onCodex] }, { ...studio, agents: [builder, able], offline: true }], [task('TASK-1', { ownerNode: 'laptop' })])
+  const away = check([{ ...laptop, agents: [unsupported] }, { ...studio, agents: [builder, able], offline: true }], [task('TASK-1', { ownerNode: 'laptop' })])
   expect(away.map(problem => problem.text)).toEqual(['No reviewer agent that can review is on a computer that is on.'])
   expect(away[0].fix).toContain('Turn on Mac Studio, change what a reviewer runs on, or choose to review yourself in Project settings.')
   expect(away[0].fix).not.toContain('reaches only through another')
   // A computer that is off with a reviewer that cannot review either is no remedy.
-  expect(check([{ ...laptop, agents: [onCodex] }, { ...studio, agents: [builder, { ...able, runtime: 'codex' }], offline: true }], [task('TASK-1', { ownerNode: 'laptop' })]).map(problem => problem.text)).toEqual(['Reviewer is the only reviewer this computer can see, and what it runs on cannot review.'])
+  expect(check([{ ...laptop, agents: [unsupported] }, { ...studio, agents: [builder, { ...able, runtime: 'hermes' }], offline: true }], [task('TASK-1', { ownerNode: 'laptop' })]).map(problem => problem.text)).toEqual(['Reviewer is the only reviewer this computer can see, and what it runs on cannot review.'])
   // Every runtime the work service gives a review to, and one this window knows nothing of.
-  for (const runtime of ['builtin', 'free', 'ollama', 'claude-code', 'grok', undefined]) expect(check([{ ...laptop, agents: [{ ...onCodex, runtime }] }, studio])).toEqual([])
-  for (const runtime of ['codex', 'hermes', '']) expect(check([{ ...laptop, agents: [{ ...onCodex, runtime }] }, studio])).toHaveLength(1)
+  for (const runtime of ['builtin', 'free', 'ollama', 'claude-code', 'codex', 'grok', undefined]) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toEqual([])
+  for (const runtime of ['hermes', '']) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toHaveLength(1)
   // The reviewer that can review built the task: the one that cannot does not cover for it.
-  const own = check([{ ...laptop, agents: [onCodex, able] }, studio], [task('TASK-1', { ownerNode: 'laptop', agentId: 'rev2' })])
+  const own = check([{ ...laptop, agents: [unsupported, able] }, studio], [task('TASK-1', { ownerNode: 'laptop', agentId: 'rev2' })])
   expect(own.map(problem => problem.text)).toEqual(['The only reviewer is also the builder of a task.'])
   // A person who reviews needs no reviewer agent at all.
-  expect(autoRunProblems({ review: 'person' }, [task('TASK-1')], [{ ...laptop, agents: [onCodex] }, studio])).toEqual([])
+  expect(autoRunProblems({ review: 'person' }, [task('TASK-1')], [{ ...laptop, agents: [unsupported] }, studio])).toEqual([])
 })
 
 it('shows the problems before turning the board on, with the choice to go on anyway', () => {

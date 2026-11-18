@@ -460,19 +460,21 @@ async function baseBranch(folder: string): Promise<string | undefined> {
  * @param from - the commit to compare with; the last one when absent.
  * @returns the diff against that commit, new files included, shortened when it is long.
  */
-export async function gitDiff(folder: string, path?: string, from = 'HEAD'): Promise<string> {
+export async function gitDiff(folder: string, path?: string, from = 'HEAD', limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
   const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
   const tracked = await git(folder, hasHead ? ['diff', from, '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  if (limit === Infinity && tracked.code === null) throw failure(tracked, 'Could not read the full review diff.')
   let text = tracked.stdout
   for (const file of untracked) {
     // A new file shows as all added lines.
     const added = await git(folder, ['diff', '--no-index', '--', '/dev/null', file.path])
+    if (limit === Infinity && added.code === null) throw failure(added, 'Could not read the full review diff.')
     text += added.stdout
   }
-  return text.length > MOST_DIFF ? `${text.slice(0, MOST_DIFF)}\n… (the rest is too long to show here)\n` : text
+  return text.length > limit ? `${text.slice(0, limit)}\n… (the rest is too long to show here)\n` : text
 }
 
 /**
@@ -738,9 +740,9 @@ async function workBase(folder: string): Promise<string | undefined> {
  * @param folder - a task's worktree.
  * @returns everything its branch changed since it started, committed or not, new files included.
  */
-export async function gitWorkDiff(folder: string): Promise<string> {
+export async function gitWorkDiff(folder: string, limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
-  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD', limit)
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.

@@ -248,6 +248,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   run?: WorkState
   onClose: () => void
 }) {
+  const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [name, setName] = useState(task?.name ?? '')
@@ -425,11 +426,22 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {(task?.reviews?.length ?? 0) > 0 && (
                 <section aria-label="Review rounds">
                   <h3>Review rounds</h3>
+                  {reviewedParts && (
+                    <>
+                      <p>Reviewed in {reviewedParts.length} parts</p>
+                      <ol>
+                        {reviewedParts.map((part, index) => (
+                          <li key={index}>Part {index + 1} of {reviewedParts.length} · {part.files.join(', ')} · {part.state} · {Math.round(part.durationMs / 1000)}s · {part.reviewer} on {part.node}</li>
+                        ))}
+                      </ol>
+                    </>
+                  )}
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
                     const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
                     const body = (
                       <>
+                        {review.part && <p>Part {review.part.index} of {review.part.total} · {review.part.files.join(', ')} · {review.state}{review.finishedAt !== undefined && review.startedAt !== undefined ? ` · ${Math.max(0, Math.round((review.finishedAt - review.startedAt) / 1000))}s` : ''}</p>}
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
                         {(review.state === 'queued' || review.state === 'reviewing') && (
                           <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>

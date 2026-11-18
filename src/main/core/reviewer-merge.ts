@@ -132,7 +132,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
     const requested = review.diffLimit
     const diffLimit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= REVIEW_MERGE_DIFF_CAP
       ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
-    if (!acceptedHead && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
+    const reviewedInParts = typeof review.id === 'string' && review.part?.group === review.id
+      && Array.isArray(review.parts) && review.parts.length > 0 && review.parts.length === review.part?.total
+      && review.parts.every(part => part?.state === 'approved')
+    if (!acceptedHead && !reviewedInParts && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
     const stats = await command(['diff', '--numstat', ancestor, head])

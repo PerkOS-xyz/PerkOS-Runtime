@@ -584,7 +584,7 @@ export class Projects extends Service {
    * each change, so it leaves out the prompt and diff each reviewer read (megabytes in a busy project).
    */
   private taskReviews(projectId: string): TaskReview[] {
-    return this.reviews(projectId).map(({ prompt: _prompt, diff: _diff, ...review }) => review)
+    return this.reviews(projectId).map(({ prompt: _prompt, diff: _diff, alternate: _alternate, ...review }) => review)
   }
 
   private readReviews(projectId: string): ReviewRecord[] {
@@ -597,7 +597,9 @@ export class Projects extends Service {
       const request = this.ctx.oplog.authored(scope, 'review', each.id, owner)
       if (request.taskId !== taskId || typeof request.nodeId !== 'string') return []
       const progress = this.ctx.oplog.authored(scope, 'review', each.id, request.nodeId)
-      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
+      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt,
+        ...(typeof request.expiredAt === 'number' ? { state: 'failed', note: 'Reviewer did not finish before the deadline.', finishedAt: request.expiredAt } : {}),
+        id: each.id, projectId } as unknown as ReviewRecord]
     }).sort((a, b) => a.createdAt - b.createdAt || a.round - b.round)
   }
 
@@ -608,6 +610,19 @@ export class Projects extends Service {
     const { state: _state, note: _note, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
+  }
+
+  recordReviewParts(record: ReviewRecord, parts: NonNullable<ReviewRecord['parts']>): void {
+    const task = this.task(record.taskId)
+    if (!task || !this.owns(task) || record.part?.group !== record.id) throw new Error('Only the owner records the combined review parts.')
+    if (JSON.stringify(record.parts) === JSON.stringify(parts)) return
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { parts })
+  }
+
+  expireReviewPart(record: ReviewRecord): void {
+    const task = this.task(record.taskId)
+    if (!task || !this.owns(task) || !record.part) throw new Error('Only the owner expires a review part.')
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { expiredAt: Date.now() })
   }
 
   /**

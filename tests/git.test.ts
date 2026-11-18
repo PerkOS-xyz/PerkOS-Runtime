@@ -35,6 +35,13 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('lets review read past the display cap without losing the tail', async () => {
+    writeFileSync(join(repo, 'large.css'), 'color: red;\n'.repeat(20000) + 'last-rule\n')
+    expect(await gitDiff(repo)).toContain('the rest is too long to show here')
+    const full = await gitDiff(repo, undefined, 'HEAD', Infinity)
+    expect(full).toContain('+last-rule\n')
+    expect(full).not.toContain('the rest is too long to show here')
+  })
   it('reads the branch line and every kind of change', () => {
     const parsed = parseStatus('## feat/menu...origin/feat/menu [ahead 2, behind 1]\0 M src/app.ts\0A  menu.md\0R  new.md\0old.md\0?? notes/today.md\0UU conflict.txt\0')
     expect(parsed).toMatchObject({ branch: 'feat/menu', upstream: 'origin/feat/menu', ahead: 2, behind: 1 })
