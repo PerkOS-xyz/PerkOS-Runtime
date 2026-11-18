@@ -11,6 +11,38 @@ import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
+import { CodeView } from './CodeView'
+
+function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string }) {
+  const [open, setOpen] = useState(false)
+  const [evidence, setEvidence] = useState<{ prompt: string; diff?: string }>()
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    if (!open) return
+    setEvidence(undefined)
+    setError(undefined)
+    let active = true
+    window.perkos.tasks.reviewEvidence(taskId, reviewId).then(
+      value => { if (active) setEvidence(value) },
+      failure => { if (active) setError(reason(failure)) },
+    )
+    return () => { active = false }
+  }, [open, taskId, reviewId])
+  return (
+    <details onToggle={event => {
+      setOpen(event.currentTarget.open)
+    }}>
+      <summary>Review evidence</summary>
+      {open && (error !== undefined ? <p role="alert">{error}</p> : evidence === undefined ? <p>Loading review evidence…</p> : (
+        <>
+          <h4>Prompt</h4>
+          <pre className="work-text">{evidence.prompt}</pre>
+          {evidence.diff !== undefined && <><h4>Diff</h4><pre className="work-text">{evidence.diff}</pre></>}
+        </>
+      ))}
+    </details>
+  )
+}
 
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -204,11 +236,9 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
         <nav aria-label="Changed files">{files.map(each => <button type="button" key={each.path} aria-pressed={file?.path === each.path} onClick={() => setSelected(each.path)}>
           <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
         </button>)}</nav>
-        {file && <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>
-          {file.diff === '' ? 'No textual diff available.' : file.diff.split('\n').map((line, index) => (
-            <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
-          ))}
-        </pre>}
+        {file && (file.diff === ''
+          ? <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>No textual diff available.</pre>
+          : <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path} />)}
       </div>}
     </>}
     </>}
@@ -270,7 +300,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
   const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   // A run on a linked computer: its state comes with the board.
-  const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
+  const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
@@ -403,7 +433,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="work-box" data-live="true">
                   <div className="work-head">
                     {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
-                    <span>{away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
+                    <span>{away === 'after_update' ? 'Starts after the update' : away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
                     <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
                   </div>
                 </div>
@@ -453,6 +483,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
+                        <ReviewEvidence taskId={task.id} reviewId={review.id} />
                         {(review.state === 'queued' || review.state === 'reviewing') && (
                           <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>
                         )}

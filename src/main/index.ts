@@ -20,7 +20,6 @@ import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { accountName } from './core/account-name'
-import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -56,9 +55,11 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
-  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
+  const { ctx, remote } = await startCore({
+    dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
+    remote: { webRoot: join(import.meta.dirname, '../renderer') },
+  })
   void remote.start()
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
@@ -83,7 +84,7 @@ async function main(): Promise<void> {
   })
   primaryWindow = window
   const restartFile = join(dataDir, 'update-window.json')
-  const restart = readJson(restartFile, {}) as { hidden?: boolean }
+  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
   writeJson(restartFile, {})
   window.once('ready-to-show', () => { if (openRequested || !restart.hidden) window.show() })
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -134,6 +135,7 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
           enabled: saved.enabled === true,
+          relaunched: restart.hidden !== undefined || restart.relaunched === true,
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
@@ -148,7 +150,10 @@ async function main(): Promise<void> {
         const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
         const timer = setInterval(check, 5 * 60_000)
         const initial = setTimeout(check, 120_000)
-        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
+        const waiting = setInterval(() => {
+          if (updater.updating && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
+        }, 1_000)
+        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }

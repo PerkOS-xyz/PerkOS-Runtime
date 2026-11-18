@@ -12,16 +12,19 @@ export interface NodeTeam {
  * their events and reloaded whenever one comes back online.
  * @returns the computers and each one's team, by computer id.
  */
-export function useNodes(): { nodes: NodeView[]; teams: Record<string, NodeTeam> } {
+export function useNodes() {
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [teams, setTeams] = useState<Record<string, NodeTeam>>({})
   const online = useRef(new Map<string, boolean>())
 
   const loadTeam = useCallback((nodeId: string): void => {
     void Promise.all([
-      window.perkos.nodes.call<Bot[]>(nodeId, 'bots.list').catch(() => [] as Bot[]),
-      window.perkos.nodes.call<RuntimeStatus[]>(nodeId, 'runtimes.list').catch(() => [] as RuntimeStatus[]),
-    ]).then(([bots, runtimes]) => setTeams(current => ({ ...current, [nodeId]: { bots, runtimes } })))
+      window.perkos.nodes.call<Bot[]>(nodeId, 'bots.list').catch(() => undefined),
+      window.perkos.nodes.call<RuntimeStatus[]>(nodeId, 'runtimes.list').catch(() => undefined),
+    ]).then(([bots, runtimes]) => setTeams(current => ({
+      ...current,
+      [nodeId]: { bots: bots ?? current[nodeId]?.bots ?? [], runtimes: runtimes ?? current[nodeId]?.runtimes ?? [] },
+    })))
   }, [])
 
   useEffect(() => {
@@ -58,7 +61,15 @@ export function useNodes(): { nodes: NodeView[]; teams: Record<string, NodeTeam>
     })
   }, [loadTeam])
 
-  return { nodes, teams }
+  const updateBot = (nodeId: string, previous: Bot, bot: Bot): void => {
+    setTeams(current => {
+      const team = current[nodeId]
+      if (team === undefined || !team.bots.includes(previous)) return current
+      return { ...current, [nodeId]: { ...team, bots: team.bots.map(item => item === previous ? bot : item) } }
+    })
+  }
+
+  return { nodes, teams, updateBot }
 }
 
 /**

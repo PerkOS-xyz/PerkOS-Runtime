@@ -156,6 +156,16 @@ it('asks another reviewer after an invalid verdict, putting the last one last', 
   expect(ctx.projects.task(task.id)?.repair?.avoid).toBe(`${ctx.nodes.self().id}:${first.id}`)
 })
 
+it('asks for a local reviewer after a review storage notice', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const notice = 'diff is larger than 64 KB.'
+  const review = vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(review).toHaveBeenCalledWith(task.id, expect.objectContaining({ localReviewNotice: notice }))
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+})
+
 it('sends a task with conflicts back to its builder with the rebase note', async () => {
   const ctx = await machine(); const { task } = board(ctx)
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)

@@ -7,7 +7,7 @@
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { noticeLine, reviewExit } from '../shared/review-exits'
-import { reviewHold } from '../shared/review-limit'
+import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 
 export interface Notice {
@@ -48,11 +48,11 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const questionsCount = prefs.questions ? questions.filter(message => message.taskId === undefined).length : 0
   const count = ids.size + questionsCount
   const hold = reviewHold(input, input.tasks)
-  const held = input.autoRun === true && hold.held && input.tasks.filter(task => task.status === 'Review').every(task => ids.has(task.id))
+  const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   const taskIds = [...ids]
   const items = [...found].map(([id, { kind }]) => ({ id, kind }))
   if (count === 0) return { notice: undefined, count, held: false, taskIds, items }
-  const holdLine = held ? `New tasks are on hold: all ${hold.inReview} tasks in Review wait for you (limit ${hold.limit}).` : undefined
+  const holdLine = held ? reviewHoldLine(hold) : undefined
   // One task waits: its code and the reason, and nothing else.
   const only = count === 1 && ids.size === 1 ? input.tasks.find(task => task.id === taskIds[0]) : undefined
   if (only !== undefined) {

@@ -126,7 +126,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
@@ -493,6 +493,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
     }),
+    'tasks.reviewEvidence': (id, reviewId) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      const review = text(reviewId, 'review')
+      if (!task?.reviews?.some(record => record.id === review)) throw new Error('That review no longer exists.')
+      const record = ctx.projects.reviewRecord(task.projectId, review)
+      if (!record) throw new Error('That review no longer exists.')
+      return { prompt: record.prompt, diff: record.diff }
+    },
     'tasks.diff': async id => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)

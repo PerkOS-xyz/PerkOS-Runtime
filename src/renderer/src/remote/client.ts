@@ -60,7 +60,8 @@ const RETRY_MAX_MS = 15_000
 
 function socketUrl(ticket: string, since: number, boot: string | undefined): string {
   const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`
-  return since > 0 ? `${base}&since=${since}${boot === undefined ? '' : `&boot=${encodeURIComponent(boot)}`}` : base
+  if (boot !== undefined) return `${base}&since=${since}&boot=${encodeURIComponent(boot)}`
+  return since > 0 ? `${base}&since=${since}` : base
 }
 
 // The token goes in a header, never in an address: an address stays in the browser's history and in logs.
@@ -105,8 +106,9 @@ export async function connect(token: string, onState: (state: LinkState) => void
   const listeners = new Set<(event: CoreEvent) => void>()
   let next = 1
   let lastSeq = 0
-  /** The computer's run of the app that numbered the events; a restart there numbers them anew. */
+  /** Identifies the numbered event history. */
   let boot: string | undefined
+  let run: string | undefined
   let heard = Date.now()
   let socket: WebSocket | undefined
   let attempt = 0
@@ -114,7 +116,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
 
   const receive = (message: MessageEvent): void => {
     heard = Date.now()
-    let data: { seq?: number; event?: CoreEvent; hello?: { seq: number; boot?: string }; tick?: number; reset?: boolean; id?: number; result?: unknown; error?: string }
+    let data: { seq?: number; event?: CoreEvent; hello?: { seq: number; boot?: string; run?: string }; tick?: number; reset?: boolean; id?: number; result?: unknown; error?: string }
     try {
       data = JSON.parse(String(message.data)) as typeof data
     } catch {
@@ -126,8 +128,14 @@ export async function connect(token: string, onState: (state: LinkState) => void
       return
     }
     if (data.hello !== undefined) {
+      // Only milestones survive a restart. Reload the browser's cached board and session state.
+      if (run !== undefined && data.hello.run !== run) {
+        location.reload()
+        return
+      }
       lastSeq = data.hello.seq
       boot = data.hello.boot
+      run = data.hello.run
       return
     }
     if (data.event !== undefined) {

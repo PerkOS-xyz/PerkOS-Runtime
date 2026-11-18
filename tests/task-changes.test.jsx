@@ -67,7 +67,7 @@ it('loads folders on demand and opens files read only with changed lines marked'
   expect(folder).toHaveBeenLastCalledWith('task-one', 'src')
   await click('one.txt')
   expect(file).toHaveBeenCalledWith('task-one', 'src/one.txt')
-  expect(container.querySelector('pre [data-line="add"]').textContent).toContain('hello')
+  expect(container.querySelector('.code-frame [data-line="add"]').textContent).toContain('hello')
   expect(container.querySelector('textarea')).toBeNull()
   await click('src')
   expect(folderButton().textContent).toContain('▸')
@@ -109,13 +109,13 @@ it('shows live context, selects individual colored diffs and refreshes', async (
   await click('Show the changes')
   expect(diff).toHaveBeenCalledWith('task-one')
   for (const text of ['Studio', 'Worker', 'task/one', 'base123', 'head456', 'Uncommitted work']) expect(container.textContent).toContain(text)
-  expect(container.querySelector('pre').textContent).toContain('+first')
-  expect(container.querySelector('[data-line="add"]').textContent).toContain('+first')
+  expect(container.querySelector('.code-frame').textContent).toContain('+first')
+  expect(container.querySelector('.code-frame [data-line="add"]').textContent).toContain('+first')
   await click('two.txt')
-  expect(container.querySelector('pre').textContent).toContain('+second')
+  expect(container.querySelector('.code-frame').textContent).toContain('+second')
   diff.mockResolvedValueOnce({ ...answer, files: [], reason: 'missing-folder', message: 'The task’s folder no longer exists.' })
   await click('Refresh')
-  expect(container.querySelector('pre')).toBeNull()
+  expect(container.querySelector('.code-frame')).toBeNull()
   expect(container.textContent).toContain('The task’s folder no longer exists.')
   expect(diff).toHaveBeenCalledTimes(2)
 })
@@ -126,7 +126,7 @@ it('allows retrying a failed transport read', async () => {
   await click('Show the changes')
   expect(container.querySelector('[role="alert"]').textContent).toContain('connection lost')
   await click('Show the changes')
-  expect(container.querySelector('pre')).not.toBeNull()
+  expect(container.querySelector('.code-frame')).not.toBeNull()
 })
 
 
@@ -150,7 +150,7 @@ it('offers saved versions in the existing file browser and compares reviewed wit
     select.dispatchEvent(new Event('change', { bubbles: true }))
   })
   expect(container.querySelector('nav').textContent).toContain('menu.txt')
-  expect(container.querySelector('pre').textContent).toContain('+Bread')
+  expect(container.querySelector('.code-frame').textContent).toContain('+Bread')
   expect(container.textContent).toContain('Compared with: What the reviewer saw')
 })
 
@@ -178,7 +178,7 @@ it('starts with the current files while work is in progress', async () => {
   await act(async () => root.render(<TaskChanges taskId="working-task" working />))
   await click('Show the changes')
   expect(container.querySelector('select').selectedOptions[0].textContent).toBe('Now in the folder')
-  expect(container.querySelector('pre').textContent).toContain('+first')
+  expect(container.querySelector('.code-frame').textContent).toContain('+first')
 })
 
 it('shows the no-folder sentence even when saved versions are offered', async () => {

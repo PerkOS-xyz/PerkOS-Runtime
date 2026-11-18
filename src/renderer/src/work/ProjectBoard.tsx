@@ -356,6 +356,7 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                       const agent = agentOf(crews, task)
                       const agentName = agent?.name ?? task.agentName
                       const run = work.find(item => item.taskId === task.id)
+                      const afterUpdate = task.dispatchState === 'after_update'
                       // Run on a linked computer: its state arrives with the board, its words stay there.
                       const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
                       const linkedPr = run === undefined ? task.pr : undefined
@@ -393,6 +394,7 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                           : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
                         const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
                         const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
+                          : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
                           : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
                           : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
                           : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
@@ -422,6 +424,7 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                             {task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}
+                            {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
                             {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
                             {task.status !== 'In progress' && away !== undefined && (
                               <span className="board-card-live" role="status">
