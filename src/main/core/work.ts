@@ -1789,6 +1789,7 @@ export class Work extends Service {
 
   private reviewRunning: Promise<void> | undefined
   private reviewQueued: Promise<void> | undefined
+  private expediteReview: (() => void) | undefined
   private reviewTook = 0
 
   /**
@@ -1797,15 +1798,29 @@ export class Work extends Service {
    * pass after it, which waits as long as the last pass took: a computer with
    * many projects is never kept busy only by looking.
    */
-  reviewTasks(): Promise<void> {
+  reviewTasks(reviewFinished = false): Promise<void> {
     if (this.gone()) return Promise.resolve()
+    if (reviewFinished) this.expediteReview?.()
     if (this.reviewQueued !== undefined) return this.reviewQueued
     if (this.reviewRunning !== undefined) {
       const gap = this.reviewTook
+      let expedited = reviewFinished
+      this.expediteReview = () => { expedited = true }
       // Silent: the running pass says its own error; this only waits for it to end.
       this.reviewQueued = this.reviewRunning.catch(() => undefined)
-        .then(() => !this.gone() && gap > 50 ? new Promise<void>(resolve => setTimeout(resolve, gap).unref?.()) : undefined)
-        .then(() => { this.reviewQueued = undefined; return this.reviewTasks() })
+        .then(() => {
+          if (this.gone() || expedited || gap <= 50) return
+          return new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, gap)
+            timer.unref?.()
+            this.expediteReview = () => { clearTimeout(timer); resolve() }
+          })
+        })
+        .then(() => {
+          this.expediteReview = undefined
+          this.reviewQueued = undefined
+          return this.reviewTasks()
+        })
       return this.reviewQueued
     }
     const started = Date.now()
@@ -1822,7 +1837,7 @@ export class Work extends Service {
 
   private scheduleCopyCheck(): void {
     if (this.copyCheck !== undefined) return
-    this.copyCheck = setTimeout(() => { this.copyCheck = undefined; void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks')) }, 2_000)
+    this.copyCheck = setTimeout(() => { this.copyCheck = undefined; void this.reviewTasks().catch(() => undefined) }, 2_000)
     this.copyCheck.unref?.()
   }
 
@@ -2701,7 +2716,7 @@ export class Work extends Service {
           task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== review.source || this.ctx.projects.project(review.projectId)?.review !== 'reviewer') {
         this.runs.delete(review.id)
         this.push(true)
-        void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))
+        void this.reviewTasks().catch(() => undefined)
         continue
       }
       busy.add(agentId)
@@ -2803,7 +2818,8 @@ export class Work extends Service {
       this.activity.forget(run.state.taskId)
       this.note()
       this.push(true)
-      void this.reviewTasks().catch(() => undefined)
+      // Let the owner apply a finished review even during the background cooldown.
+      void this.reviewTasks(review !== undefined).catch(() => undefined)
     }).catch(error => {
       if (!this.gone()) this.ctx.get('log')?.write('error', 'work.run_failed', { ...logFields, msg: String(error) })
     })

@@ -31,7 +31,7 @@ it('counts abandoned wait time and separates cancelled and unstarted reviews fro
   expect(row(table, 'failed').combined).toBe(0)
   expect(row(table, 'checkWaitsAbandoned').combined).toBe(1)
   expect(row(table, 'checkWaitMs').combined).toBe(70)
-  expect(row(table, 'checkWait').combined).toEqual({ median: 20, p90: 50 })
+  expect(row(table, 'checkWait').combined).toEqual({ median: 20, p90: 50, n: 2 })
 })
 
 it('takes the lower middle and the nearest rank', () => {

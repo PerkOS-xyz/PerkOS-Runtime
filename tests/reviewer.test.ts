@@ -115,6 +115,23 @@ it('journals reconciliation exceptions once as scheduler failures', async () => 
   expect(ctx.projects.reviews(project.id)).toEqual([])
 })
 
+it('applies a completed local review during the background reconciliation cooldown', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  const local = reviewer(ctx)
+  await ctx.work.reviewTasks()
+  const now = Date.now.bind(Date)
+  const clock = vi.spyOn(Date, 'now')
+  const summaries = ctx.projects.reviewSummaries.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(projectId => {
+    clock.mockImplementation(() => now() + 4_000)
+    return summaries(projectId)
+  })
+  await ctx.work.reviewTasks()
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(local.name)
+})
+
 it('shares one more review pass among the asks made during a pass', async () => {
   const ctx = await machine(); task(ctx)
   await ctx.work.reviewTasks()
