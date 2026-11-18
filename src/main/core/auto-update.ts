@@ -3,6 +3,7 @@ import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type { DatabaseBackup } from './update-backup'
 import type { ComputerVersion } from '../../shared/contract'
 
 export const updateEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(
@@ -31,15 +32,20 @@ export class AutoUpdate {
   readonly status: ComputerVersion
   private readonly started = Date.now()
   private running = false
+  private installing = false
+
+  get applying(): boolean { return this.installing }
   constructor(private readonly options: {
     port: number
     recoveryLog: string
     root: string
     version: string
     enabled: boolean
+    relaunched?: boolean
     busy: () => boolean
     changed: () => void
     relaunch: () => void | Promise<void>
+    backupDatabase?: (commit: string) => DatabaseBackup
     log?: (event: string, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
@@ -67,16 +73,19 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Dispatch checks bypass startup delay; only already queued work may drain a waiting update. */
+  /** Existing reservations can drain while new builders wait for the update. */
   async beforeWork(drainQueue = false): Promise<boolean> {
+    if (this.applying) return true
     if (!this.status.keepLatest) return false
+    if (this.updating && this.options.busy()) return !drainQueue
     if (this.checking) await this.checking
     else await this.check(true)
     // Existing reservations must drain before the waiting update can take over.
-    return this.updating && (this.running || !drainQueue || !this.options.busy())
+    return this.updating && (this.applying || !drainQueue || !this.options.busy())
   }
 
-  async check(dispatch = false, forceFetch = false): Promise<void> {
+  async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
+    if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
     this.checking = this.performCheck(dispatch, forceFetch).finally(() => { this.checking = undefined })
     return this.checking
@@ -93,6 +102,7 @@ export class AutoUpdate {
     let stage = 'fetch'
     let target = ''
     let ready = false
+    let waiting = false
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
@@ -116,10 +126,13 @@ export class AutoUpdate {
       }
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
+      if (!this.status.keepLatest) return
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
+      waiting = this.options.busy()
+      this.installing = !waiting
       this.options.changed()
-      if (this.options.busy()) return
+      if (waiting) return
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -139,7 +152,10 @@ export class AutoUpdate {
       stage = 'verify dependencies'
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
-      if (this.options.busy() || await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before) return
+      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before || this.options.busy()) return
+      stage = 'back up database'
+      const database = this.options.backupDatabase?.(before)
+      stage = 'activate checkout'
       await git('merge', '--ff-only', target)
       stage = 'activate build'
       const swapped: string[] = []
@@ -166,12 +182,12 @@ export class AutoUpdate {
       }
       stage = 'start recovery watchdog'
       const watchdog = join(temporary, 'watchdog.cjs')
-      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog }))
+      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database }))
       await run(this.options.root, 'node', ['-e', `const child = require('node:child_process').spawn(process.execPath, [${JSON.stringify(watchdog)}], { detached: true, stdio: 'ignore', env: process.env }); child.once('error', e => { throw e }); child.once('spawn', () => child.unref());`])
       stage = 'relaunch'
       ready = true
     } catch (error) {
-      await rollback?.()
+      await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
       if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
       this.failed = { target, at: Date.now() }
@@ -181,8 +197,8 @@ export class AutoUpdate {
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
-      if (!ready && (!this.options.busy() || this.status.updateError)) delete this.status.updatingTo
-      this.running = ready
+      if (!ready && !waiting) delete this.status.updatingTo
+      this.installing = this.running = ready
       this.options.changed()
     }
     if (ready) {
@@ -190,11 +206,11 @@ export class AutoUpdate {
         this.options.log?.('update.relaunched', { target })
         await this.options.relaunch()
       } catch (error) {
-        await rollback?.()
-        if (temporary) await rm(temporary, { recursive: true, force: true })
+        await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
+        if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
-        this.running = false
+        this.installing = this.running = false
         delete this.status.updatingTo
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.options.changed()
@@ -204,11 +220,11 @@ export class AutoUpdate {
 }
 
 /** Runs outside Electron so quitting or a broken new binary cannot stop recovery. */
-export function recoveryScript(config: { root: string; temporary: string; before: string; port: number; parent: number; folders: string[]; logFile: string }): string {
+export function recoveryScript(config: { root: string; temporary: string; before: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup }): string {
   return `
-const { root, temporary, before, port, parent, folders, logFile } = ${JSON.stringify(config)};
+const { root, temporary, before, port, parent, folders, logFile, database } = ${JSON.stringify(config)};
 const fs = require('node:fs/promises');
-const { join } = require('node:path');
+const { dirname, join } = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 (async () => {
@@ -227,21 +243,56 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     } catch {}
     await sleep(1000);
   }
-  // A live owner may be starting slowly or have remote access disabled. Never roll it back.
+  // Hold the same lock as the app while changing its checkout and database.
+  const dataDir = dirname(logFile);
+  const lockFile = join(dataDir, 'runtime.pid');
   try {
-    const pid = Number(await fs.readFile(join(require('node:path').dirname(logFile), 'runtime.pid'), 'utf8'));
+    const pid = Number(await fs.readFile(lockFile, 'utf8'));
     if (!Number.isSafeInteger(pid) || pid <= 0) return;
     try { process.kill(pid, 0); return; } catch (error) { if (error.code !== 'ESRCH') return; }
+    await fs.unlink(lockFile);
   } catch (error) { if (error.code !== 'ENOENT') return; }
-  await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
-  for (const folder of folders) {
-    await fs.rm(join(root, folder), { recursive: true, force: true });
-    await fs.rename(join(temporary, folder), join(root, folder));
+  try {
+    await fs.writeFile(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code === 'EEXIST') return;
+    throw error;
   }
-  execFileSync('git', ['reset', '--hard', before], { cwd: root });
-  const child = spawn('npm', ['run', 'start'], { cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, PERKOS_DATA_DIR: require('node:path').dirname(logFile), ELECTRON_RUN_AS_NODE: undefined, ELECTRON_RENDERER_URL: undefined } });
+  try {
+    await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
+    if (database) {
+      const { file, snapshot, marker } = database;
+      const discarded = join(dirname(snapshot), 'rolled-back-' + require('node:crypto').randomUUID() + '.db');
+      const staged = file + '.restore';
+      await fs.copyFile(snapshot, staged, require('node:fs').constants.COPYFILE_FICLONE);
+      await fs.chmod(staged, 0o600);
+      // Keep the failed database with its WAL for reading its last committed sequence numbers.
+      await fs.link(file, discarded);
+      for (const suffix of ['-wal', '-shm']) {
+        try { await fs.rename(file + suffix, discarded + suffix); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      await fs.writeFile(marker + '.tmp', JSON.stringify({ discarded, before }), { mode: 0o600 });
+      await fs.rename(marker + '.tmp', marker);
+      await fs.rename(staged, file);
+    }
+    for (const folder of folders) {
+      await fs.rm(join(root, folder), { recursive: true, force: true });
+      await fs.rename(join(temporary, folder), join(root, folder));
+    }
+    execFileSync('git', ['reset', '--hard', before], { cwd: root });
+    const restartFile = join(dataDir, 'update-window.json');
+    const restart = await fs.readFile(restartFile, 'utf8').then(JSON.parse).catch(() => ({}));
+    await fs.writeFile(restartFile, JSON.stringify({ ...restart, relaunched: true })).catch(() => {});
+  } finally {
+    await fs.unlink(lockFile);
+  }
+  const child = spawn('npm', ['run', 'start'], { cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, PERKOS_DATA_DIR: dataDir, ELECTRON_RUN_AS_NODE: undefined, ELECTRON_RENDERER_URL: undefined } });
   child.unref();
   await fs.rm(temporary, { recursive: true, force: true });
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(async error => {
+  process.exitCode = 1;
+  await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'rollback', reason: String(error) }) + '\\n');
+});
 `
 }

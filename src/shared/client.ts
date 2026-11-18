@@ -113,6 +113,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approve: id => call('tasks.approve', id),
       diff: id => call('tasks.diff', id),
+      reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
@@ -122,6 +123,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     checks: {
       list: () => call('checks.list'),
+      slots: () => call('checks.slots'),
+      setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
       summary: () => call('home.summary'),
@@ -159,6 +162,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    stats: {
+      get: range => call('stats.get', range),
+    },
     health: {
       report: () => call('health.report'),
     },
@@ -170,6 +176,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
+      setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
       me: () => call('remote.me'),
     },
     knowledge: {

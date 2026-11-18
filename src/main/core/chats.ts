@@ -15,7 +15,7 @@ import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView }
 import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
-import type { BotRuntime } from './runtime'
+import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -467,13 +467,19 @@ export class Chats extends Service {
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
-      this.ctx.bots.observe(botId, { model: 'default model' })
-      const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
+      const selection = { model, status }
+      let identity = resolveRuntimeIdentity(selection)
+      this.ctx.bots.observe(botId, identity)
+      const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
           if (this.disposed) return ''
-          if (chunk.type === 'identity') { this.ctx.bots.observe(botId, chunk.identity); continue }
+          if (chunk.type === 'identity') {
+            identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
+            this.ctx.bots.observe(botId, identity)
+            continue
+          }
           if (chunk.type === 'text') {
             // Text after a tool call starts a new paragraph.
             const fresh = afterTool && answer !== ''
@@ -609,7 +615,7 @@ export class Chats extends Service {
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: model => { if (!this.disposed) this.ctx.bots.observe(botId, { model }) },
+        onIdentity: model => { if (!this.disposed) this.ctx.bots.observe(botId, resolveRuntimeIdentity({ model })) },
         onUsage: (route, prompt, output) => {
           if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
         },
@@ -655,7 +661,7 @@ export class Chats extends Service {
    * @param bot - the agent.
    * @returns the runtime, its status and the model, or a sentence saying why none can answer.
    */
-  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
+  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
     if (this.disposed) return { error: 'Chat stopped.' }
@@ -675,7 +681,7 @@ export class Chats extends Service {
       }
     }
     if (ownStatus === undefined) return { error: 'This agent\'s runtime is not available. Open Settings at the bottom left, under Models.' }
-    return { error: ownStatus.local ? `${ownStatus.detail} Open Settings at the bottom left, under Models.` : ownStatus.detail }
+    return { error: ownStatus.local ? `${ownStatus.detail} Open Settings at the bottom left, under Models.` : ownStatus.detail, status: ownStatus }
   }
 
   private fileOf(chatId: string): string {
