@@ -2494,7 +2494,7 @@ export class Work extends Service {
       if (eligible.length === 0) {
         if (localReviewNotice !== undefined && !localFirst) throw new Error(localReviewNotice)
         if (task.worktree !== undefined) {
-          // If nobody can read it yet, an unreadable diff should leave the availability notice in place.
+          // Silent: an unreadable diff leaves the reviewer availability notice in place.
           const diff = await gitWorkDiff(task.worktree, Infinity).catch(() => undefined)
           if (this.gone()) return
           const size = diff === undefined ? 0 : JSON.stringify(diff).length

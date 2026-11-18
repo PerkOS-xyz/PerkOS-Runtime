@@ -64,6 +64,7 @@ it('takes away the folders and merged branches that finished and deleted tasks l
   ctx.effect(() => ctx.runtimes.add(fake))
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Site', goal: '' })
+    ctx.projects.setReview(project.id, 'person')
     ctx.projects.setFolder(project.id, repo)
     ctx.projects.setAccess(project.id, 'full')
     const names = ['Merged', 'By hand', 'Going', 'Deleted', 'Merged earlier', 'Moved away']
@@ -71,6 +72,7 @@ it('takes away the folders and merged branches that finished and deleted tasks l
     const tasks = names.map((name, index) => ctx.projects.createTask({ projectId: project.id, name, agentId: agents[index]!.id }))
     for (const task of tasks) ctx.work.start(task.id)
     await expect.poll(() => tasks.every(task => ctx.projects.task(task.id)?.status === 'Review'), { timeout: 20_000 }).toBe(true)
+    await expect.poll(() => ctx.work.states(), { timeout: 20_000 }).toEqual([])
     const [wasMergedTask, byHand, going, deleted, earlier, movedAway] = tasks.map(task => ctx.projects.task(task.id)!)
     const branches = (): string[] => git(repo, 'branch', '--format=%(refname:short)').split('\n')
     for (const task of [wasMergedTask!, byHand!, going!, deleted!, earlier!]) { expect(existsSync(task.worktree!)).toBe(true); expect(branches()).toContain(task.branch) }
