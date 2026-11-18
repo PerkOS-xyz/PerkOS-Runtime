@@ -19,7 +19,7 @@ function board(): { tasks: Task[]; messages: CoordinationMessage[] } {
     task(1, { status: 'Done', pr: 'https://github.com/shop/site/pull/12', mergeRequest: { id: 'm1', head: 'abc', pr: 'https://github.com/shop/site/pull/12', summary: '', state: 'merged', reason: '', mergedBy: 'Merged by PerkOS Runtime on Studio', mergedAt: NOW - 2 * HOUR } }),
     task(2, { status: 'Done', mergeRequest: { id: 'm2', head: 'abc', pr: 'https://github.com/shop/site/pull/3', summary: '', state: 'merged', reason: '', mergedAt: NOW - 3 * 24 * HOUR } }),
     task(3, { reviewNotice: 'The pull request has conflicts with the default branch.', pr: 'https://github.com/shop/site/pull/14' }),
-    task(4, { reviewNotice: 'Waiting for you: size: 1400 changed lines is larger than the merge limit of 600.' }),
+    task(4, { reviewNotice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit' }),
     task(5, { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review.' }),
     task(6, { reviewNotice: 'Waiting for you: checks: npm test' }),
     task(7, { reviewNotice: 'Review was interrupted when PerkOS Runtime closed.' }),
