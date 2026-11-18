@@ -121,6 +121,23 @@ it('sums up a run that lasts every 10 minutes, and does not fold a line that car
   expect(ctx.log.query({ eventPrefix: 'task.finished' })).toHaveLength(2)
 })
 
+it('folds 208 identical lines of TASK-71 into 1 line, even when their data changes', async () => {
+  const { ctx, clock, file } = await journal()
+  for (let n = 0; n < 208; n++) {
+    ctx.log.write('warn', 'review.failed', { taskId: 'TASK-71', reviewId: 'r-1', msg: 'diff too large for every reviewer', data: { chars: 1000 + n } })
+    clock.at += 2_000
+  }
+  ctx.log.flush()
+  const written = lines(file)
+  expect(written.filter(entry => entry.event === 'review.failed')).toHaveLength(1)
+  expect(written).toHaveLength(1)
+  // The key is event, level, task, review and message: another level or message is another line.
+  ctx.log.write('error', 'review.failed', { taskId: 'TASK-71', reviewId: 'r-1', msg: 'diff too large for every reviewer' })
+  ctx.log.write('warn', 'review.failed', { taskId: 'TASK-72', reviewId: 'r-1', msg: 'diff too large for every reviewer' })
+  ctx.log.flush()
+  expect(lines(file).filter(entry => entry.event === 'review.failed')).toHaveLength(3)
+})
+
 it('journals the errors nobody caught in the process, and flushes at once', async () => {
   const { ctx, file } = await journal()
   const proc = new EventEmitter()

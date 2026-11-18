@@ -113,10 +113,8 @@ export class Log extends Service {
   /** Count a line that repeats one written lately. @returns whether it was only counted. */
   private fold(now: number, level: LogLevel, event: string, fields: LogFields): boolean {
     const group = `${event}\0${fields.taskId ?? ''}\0${fields.reviewId ?? ''}`
-    // Same line means same message and same data: a line that carries a different state is a different line.
-    let dataKey = ''
-    try { dataKey = fields.data === undefined ? '' : JSON.stringify(fields.data) ?? '' } catch { dataKey = String(Math.random()) }
-    const msg = `${fields.msg ?? ''}\0${dataKey}`
+    // The key is event, level, task, review and message. The data (a count, a size) may change and the line is still the same.
+    const msg = fields.msg ?? ''
     const run = this.runs.get(group)
     if (run !== undefined) {
       if (run.level === level && run.msg === msg && now - run.since < FOLD_MS) { run.count += 1; run.last = now; return true }
