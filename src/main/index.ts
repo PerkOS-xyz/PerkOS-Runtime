@@ -19,8 +19,9 @@ import { keepRunning } from './lifecycle'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
-import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
-import { startCore } from './core/app'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { noteStopping, startCore } from './core/app'
+import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import type { SecretBox } from './core/secrets'
 
@@ -66,8 +67,12 @@ async function main(): Promise<void> {
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })
   crashes.attach(ctx.log)
+  // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
+  journalProcessErrors(process, () => ctx.get('log'))
+  journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
   void remote.start()
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
@@ -163,7 +168,7 @@ async function main(): Promise<void> {
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir)
+            return restartAfterUpdate(app, root, dataDir, process.env, () => noteStopping(ctx, 'update'))
           },
         })
         ctx.nodes.updater = updater
@@ -196,7 +201,9 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
     dispose: async () => {
+      noteStopping(ctx, 'quit')
       stopNotices()
       stopSpeech()
       disconnect()

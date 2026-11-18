@@ -262,3 +262,49 @@ it('counts the last day of this computer from its event log', async () => {
   })
 })
 
+it('counts a failure once per task and reason in the day, not once per line', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  // 208 lines of one task and one reason; only the number in them changes.
+  for (let n = 0; n < 208; n++) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, data: { reason: `Waiting for you: diff too large for every reviewer (${30_000 + n} characters)` } })
+  for (let n = 0; n < 5; n++) ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[1]!.id, data: { message: `default branch changed during checks (${n})` } })
+  const day = ctx.health.report().day!
+  expect(day.reviewsFailed).toBe(1)
+  expect(day.mergesStopped).toBe(1)
+  expect(day.causes).toEqual([{ text: 'diff too large for every reviewer (# characters)', count: 1, tasks: 1 }, { text: 'default branch changed during checks (#)', count: 1, tasks: 1 }])
+  // Another task with the same reason is another failure.
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[2]!.id, data: { reason: 'Waiting for you: diff too large for every reviewer (31000 characters)' } })
+  expect(ctx.health.report().day!.reviewsFailed).toBe(2)
+})
+
+it('lists the errors of the last 24 hours in one row for each code and place, repeats counted', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start - 30 * 60 * 60_000 })
+  // Older than a day: not listed.
+  ctx.log.error('sync.oplog', 'oplog-sync.ts sync', new Error('old one'))
+  vi.setSystemTime(start - 3 * 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('first'), { projectId: made.id, taskId: tasks[0]!.id })
+  vi.setSystemTime(start - 2 * 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('second'), { projectId: made.id, taskId: tasks[1]!.id })
+  vi.setSystemTime(start - 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('third'), { projectId: made.id, taskId: tasks[1]!.id })
+  ctx.log.error('link.socket', 'node-link.ts socket', new Error('dropped'), { expected: true })
+  vi.setSystemTime(start)
+  const errors = ctx.health.report().errors!
+  expect(errors.map(row => `${row.code} ${row.where}`).sort()).toEqual(['link.socket node-link.ts socket', 'work.reconcile work.ts reviewTasks'])
+  const row = errors.find(each => each.code === 'work.reconcile')!
+  expect(row).toMatchObject({ count: 3, message: 'third', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
+  expect(row.tasks.sort()).toEqual([tasks[0]!.id, tasks[1]!.id].sort())
+})
+
+it('counts the repeats folded into one line in the errors list', async () => {
+  const { ctx } = await machine()
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start - 20 * 60_000 })
+  // The same error again and again: one line is written, the rest are counted.
+  for (let n = 0; n < 40; n++) ctx.log.error('work.merge_check', 'work.ts checkMerges', new Error('same'))
+  vi.setSystemTime(start)
+  const [row] = ctx.health.report().errors!
+  expect(row).toMatchObject({ code: 'work.merge_check', where: 'work.ts checkMerges', count: 40, message: 'same' })
+})
+

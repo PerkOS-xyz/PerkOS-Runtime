@@ -6,6 +6,8 @@ export function keepRunning(window: BrowserWindow, options: {
   count: () => number
   subscribe: (update: () => void) => () => void
   dispose: () => Promise<void>
+  /** Told when the stop failed, so it reaches the journal: the console is lost in the packaged app. */
+  failed?: (error: unknown) => void
   /** More entries for the icon's menu, between Open and Quit. */
   places?: MenuItemConstructorOptions[]
 }): void {
@@ -53,7 +55,7 @@ export function keepRunning(window: BrowserWindow, options: {
     quitting = true
     unsubscribe()
     tray.destroy()
-    void options.dispose().catch(error => console.error('[quit]', error)).finally(() => app.quit())
+    void options.dispose().catch(error => { options.failed?.(error); console.error('[quit]', error) }).finally(() => app.quit())
   }
   app.on('before-quit', event => {
     if (quitting) return

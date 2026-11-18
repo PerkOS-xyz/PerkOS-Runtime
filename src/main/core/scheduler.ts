@@ -67,7 +67,7 @@ export class Scheduler extends Service {
     if (this.timer !== undefined) return
     this.timer = setTimeout(() => {
       this.timer = undefined
-      void this.look().catch(() => undefined)
+      void this.look().catch((error: unknown) => { this.ctx.get('log')?.error('scheduler.look', 'scheduler.ts look', error) })
     }, SETTLE_MS)
     this.timer.unref()
   }

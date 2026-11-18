@@ -56,7 +56,7 @@ export function appFrames(stack: string | undefined, limit = 3): Array<{ name: s
 }
 
 /** One fold run: the same line repeating, counted instead of written. */
-interface Run { level: LogLevel; msg: string; ids: LogFields; event: string; first: number; last: number; since: number; count: number; extra: Record<string, unknown> }
+interface Run { level: LogLevel; msg: string; text: string; ids: LogFields; event: string; first: number; last: number; since: number; count: number; extra: Record<string, unknown> }
 
 declare module '@deepseek-ai/cordis' {
   interface Context { log: Log }
@@ -85,9 +85,9 @@ export class Log extends Service {
    * environment: the message goes through `redact`, the stack is cut to three app frames. Never throws.
    * @param where - the module and function, such as `work.ts reviewTasks`.
    */
-  error(code: ErrorCode, where: string, error: unknown, fields: Omit<LogFields, 'data' | 'msg'> & { expected?: boolean } = {}): void {
+  error(code: ErrorCode, where: string, error: unknown, fields: Omit<LogFields, 'data' | 'msg'> & { expected?: boolean; /** Small plain facts to keep with the error, such as the view of a window error. Never arguments or contents. */ extra?: Record<string, unknown> } = {}): void {
     try {
-      const { expected, ...ids } = fields
+      const { expected, extra, ...ids } = fields
       const real = error instanceof Error ? error : undefined
       const name = real?.name ?? (error === null ? 'null' : typeof error)
       const raw = real?.message ?? (typeof error === 'string' ? error : '')
@@ -97,21 +97,26 @@ export class Log extends Service {
       const stackHash = createHash('sha1').update(hashed).digest('hex').slice(0, 12)
       this.write(expected === true ? 'warn' : 'error', ERROR_EVENT, {
         ...ids, msg: `${code} at ${where}`,
-        data: { code, where, errorName: name, message, stackHash, frames: frames.map(frame => `${frame.name} ${frame.file}:${frame.line}`.trim()) },
+        data: { ...extra, code, where, errorName: name, message, stackHash, frames: frames.map(frame => `${frame.name} ${frame.file}:${frame.line}`.trim()) },
       })
     } catch { /* Journalling an error must never cause one. */ }
   }
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
-      if (!event.endsWith('.repeated') && this.fold(now, level, event, fields)) return
-      this.put(level, event, fields, now)
+      // A task's own steps (`task.*`) are state changes that can come back after other steps, and are never folded.
+      const folded = !event.endsWith('.repeated') && !event.startsWith('task.') && this.fold(now, level, event, fields)
+      // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
+      this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }
   }
   /** Count a line that repeats one written lately. @returns whether it was only counted. */
   private fold(now: number, level: LogLevel, event: string, fields: LogFields): boolean {
     const group = `${event}\0${fields.taskId ?? ''}\0${fields.reviewId ?? ''}`
-    const msg = fields.msg ?? ''
+    // Same line means same message and same data: a line that carries a different state is a different line.
+    let dataKey = ''
+    try { dataKey = fields.data === undefined ? '' : JSON.stringify(fields.data) ?? '' } catch { dataKey = String(Math.random()) }
+    const msg = `${fields.msg ?? ''}\0${dataKey}`
     const run = this.runs.get(group)
     if (run !== undefined) {
       if (run.level === level && run.msg === msg && now - run.since < FOLD_MS) { run.count += 1; run.last = now; return true }
@@ -122,14 +127,14 @@ export class Log extends Service {
     const data = typeof fields.data === 'object' && fields.data !== null ? fields.data as Record<string, unknown> : {}
     const extra: Record<string, unknown> = {}
     for (const key of ['code', 'where']) if (typeof data[key] === 'string') extra[key] = data[key]
-    this.runs.set(group, { level, msg, ids: fields, event, first: now, last: now, since: now, count: 0, extra })
+    this.runs.set(group, { level, msg, text: fields.msg ?? '', ids: fields, event, first: now, last: now, since: now, count: 0, extra })
     return false
   }
   private endRun(group: string, run: Run, now: number): void {
     this.runs.delete(group)
     if (run.count === 0) return
     const { by: _by, data: _data, msg: _msg, ...ids } = run.ids
-    this.put(run.level, `${run.event}.repeated`, { ...ids, msg: run.msg, data: { ...run.extra, count: run.count, firstAt: new Date(run.first).toISOString(), lastAt: new Date(run.last).toISOString() } }, now)
+    this.put(run.level, `${run.event}.repeated`, { ...ids, msg: run.text, data: { ...run.extra, count: run.count, firstAt: new Date(run.first).toISOString(), lastAt: new Date(run.last).toISOString() } }, now)
   }
   /** Sum up the runs that stopped (nothing for ten minutes), or all of them. */
   private endRuns(all: boolean, now = (this.config.now?.() ?? new Date()).getTime()): void {
@@ -139,7 +144,7 @@ export class Log extends Service {
       else if (run.count > 0 && now - run.since >= FOLD_MS) { this.endRun(group, run, now); this.runs.set(group, { ...run, count: 0, first: now, since: now }) }
     }
   }
-  private put(level: LogLevel, event: string, fields: LogFields, now: number): void {
+  private put(level: LogLevel, event: string, fields: LogFields, now: number, write = true): void {
     try {
       const ts = new Date(now).toISOString()
       const self = this.ctx.get('nodes')?.self()
@@ -149,8 +154,9 @@ export class Log extends Service {
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
       const clean = redact(entry) as LogEntry
-      this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(clean) + '\n' })
-      this.ctx.emit('log/entry', clean)
+      if (write) this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(clean) + '\n' })
+      // A sum-up of repeats is not said again: its lines were each said when they came.
+      if (!event.endsWith('.repeated')) this.ctx.emit('log/entry', clean)
       // Bound memory when a disk stays unavailable.
       if (this.pending.length > 2000) this.pending.shift()
     } catch { /* Logging must never interrupt work. */ }

@@ -28,6 +28,8 @@ export interface LinkEvents {
   unpaired(): void
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
   refused?(reason: string): void
+  /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
+  failed?(error: Error): void
 }
 
 export interface LinkOptions {
@@ -267,7 +269,8 @@ export class NodeLink {
       end()
     })
     // A failed connection also closes; the close decides what comes next.
-    socket.on('error', () => undefined)
+    // The close that follows ends the attempt and schedules the next; the error is only journalled.
+    socket.on('error', error => { try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ } })
     socket.on('close', end)
   }
 

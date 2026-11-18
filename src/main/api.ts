@@ -26,6 +26,7 @@ import type {} from './core/plan'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
+import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
@@ -82,7 +83,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'diagnostics.report', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -384,6 +385,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     opened.add(id)
     return id
   }
+  /** The window's own errors: at most 20 a minute, each cut short, journalled as `error.caught`. */
+  const reportWindowError = windowErrors(() => ctx.get('log'))
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -725,6 +728,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // An error the app's own window showed or survived. Refused to any other device by WINDOW_ONLY.
+    'diagnostics.report': report => { reportWindowError(report) },
     // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
     'health.saveReport': async () => {
       const health = ctx.get('health')

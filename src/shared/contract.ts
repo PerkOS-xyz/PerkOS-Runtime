@@ -912,10 +912,36 @@ export interface HealthCrash {
   versions: number
 }
 
+/** An error the app survived (`error.caught` in the last 24 hours), one row per code and place. */
+export interface HealthError {
+  code: string
+  where: string
+  /** Times it happened, repeats counted. */
+  count: number
+  /** Codes of the tasks it touched. */
+  tasks: string[]
+  firstAt: number
+  lastAt: number
+  /** The last message, already redacted and cut. */
+  message: string
+}
+
+/** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowErrorReport {
+  code: 'window.render' | 'window.uncaught' | 'window.rejection'
+  /** The main view it happened in, such as `board`. */
+  view: string
+  message: string
+  /** Names of the components, with no props. */
+  components: string[]
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** This computer's survived errors of the last 24 hours, the latest first. */
+  errors?: HealthError[]
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
@@ -1434,6 +1460,10 @@ export interface PerkosApi {
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
+  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  diagnostics: {
+    report(report: WindowErrorReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

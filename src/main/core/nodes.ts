@@ -683,6 +683,7 @@ export class Nodes extends Service {
         this.changed()
       },
       event: event => this.receive(nodeId, event),
+      failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
       reset: () => this.ctx.emit('nodes/reset', nodeId),
       unpaired: () => {
         this.links.delete(nodeId)

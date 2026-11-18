@@ -161,7 +161,7 @@ export class Coordinator extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
       ctx.emit('coordination/changed', projectId, this.lead(projectId), this.messages(projectId))
-      void this.decide().catch(() => undefined)
+      void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
       this.escalate(projectId, tasks)
@@ -507,7 +507,7 @@ export class Coordinator extends Service {
       this.deciding = undefined
       if (this.again) {
         this.again = false
-        void this.decide().catch(() => undefined)
+        void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
       }
     })
     return this.deciding

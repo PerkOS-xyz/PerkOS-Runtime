@@ -1,4 +1,5 @@
 import { agentModel } from '../../shared/model'
+import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
@@ -531,6 +532,7 @@ export function App() {
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
+  setCurrentView(view)
   const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view === 'remote-project-chat' ? 'projects' : view
   const chatNode = nodes.find(item => item.id === nodeChat?.nodeId)
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
@@ -773,6 +775,8 @@ export function App() {
           }}
         />
 
+      {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
+      <ViewBoundary key={view} view={view}>
       {view === 'home'
         ? (
           <HomeView
@@ -919,6 +923,7 @@ export function App() {
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
+      </ViewBoundary>
     </AppShell>
   )
 }
