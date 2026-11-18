@@ -1,9 +1,11 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { hostname } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { looksSecret } from './knowledge/note'
 import { type Initiator, initiatorText } from '../../shared/initiator'
+import { ERROR_EVENT, type ErrorCode } from '../../shared/error-codes'
 
 export const LOG_RETENTION = { days: 30, bytes: 200 * 1024 * 1024 }
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
@@ -33,6 +35,29 @@ export function redact(value: unknown, key = '', seen = new Set<object>(), depth
   return result
 }
 
+/** How long a line is counted instead of written again, and how often a run that lasts is summed up. */
+export const FOLD_MS = 10 * 60_000
+const FOLD_RUNS = 500
+const MESSAGE_CHARS = 300
+
+/** The first app frames of a stack: paths relative to the app, without Node's or a package's own code. */
+export function appFrames(stack: string | undefined, limit = 3): Array<{ name: string; file: string; line: string }> {
+  const frames: Array<{ name: string; file: string; line: string }> = []
+  for (const raw of (stack ?? '').split('\n').slice(1)) {
+    const found = /^\s*at (?:(.*?) \()?(.*?):(\d+):\d+\)?\s*$/.exec(raw)
+    if (!found) continue
+    const path = found[2]!.replace(/^file:\/\//, '').replace(/\\/g, '/')
+    if (path.startsWith('node:') || path.includes('node_modules') || !path.includes('/')) continue
+    const file = /^.*\/(?:src|out|dist)\//.test(path) ? path.replace(/^.*\/(src|out|dist)\//, '$1/') : path.replace(/^.*app\.asar\//, '').split('/').slice(-2).join('/')
+    frames.push({ name: found[1] ?? '', file, line: found[3]! })
+    if (frames.length >= limit) break
+  }
+  return frames
+}
+
+/** One fold run: the same line repeating, counted instead of written. */
+interface Run { level: LogLevel; msg: string; ids: LogFields; event: string; first: number; last: number; since: number; count: number; extra: Record<string, unknown> }
+
 declare module '@deepseek-ai/cordis' {
   interface Context { log: Log }
   interface Events {
@@ -44,18 +69,79 @@ declare module '@deepseek-ai/cordis' {
 /** Local JSON Lines journal. All public operations tolerate storage failures. */
 export class Log extends Service {
   private pending: Array<{ day: string; line: string }> = []
+  private readonly runs = new Map<string, Run>()
   private readonly dir: string
   constructor(ctx: Context, private readonly config: { dataDir: string; retention?: typeof LOG_RETENTION; now?: () => Date }) {
     super(ctx, 'log')
     this.dir = join(config.dataDir, 'logs')
     const timer = setInterval(() => this.flush(), 1000)
     timer.unref()
-    ctx.effect(() => () => { clearInterval(timer); this.flush() })
+    ctx.effect(() => () => { clearInterval(timer); try { this.endRuns(true) } catch { /* Best effort. */ } this.flush() })
     this.flush()
+  }
+  /**
+   * Journal an error the app survived, as `error.caught` with a stable code and the place it came from. At
+   * `warn` when the failure is expected, like a dropped network. Keeps no arguments, prompts, notes or
+   * environment: the message goes through `redact`, the stack is cut to three app frames. Never throws.
+   * @param where - the module and function, such as `work.ts reviewTasks`.
+   */
+  error(code: ErrorCode, where: string, error: unknown, fields: Omit<LogFields, 'data' | 'msg'> & { expected?: boolean } = {}): void {
+    try {
+      const { expected, ...ids } = fields
+      const real = error instanceof Error ? error : undefined
+      const name = real?.name ?? (error === null ? 'null' : typeof error)
+      const raw = real?.message ?? (typeof error === 'string' ? error : '')
+      const message = String(redact(raw.slice(0, 2000))).slice(0, MESSAGE_CHARS)
+      const frames = appFrames(real?.stack)
+      const hashed = frames.length > 0 ? frames.map(frame => `${frame.name}@${frame.file}`).join('|') : `${code}|${where}|${name}`
+      const stackHash = createHash('sha1').update(hashed).digest('hex').slice(0, 12)
+      this.write(expected === true ? 'warn' : 'error', ERROR_EVENT, {
+        ...ids, msg: `${code} at ${where}`,
+        data: { code, where, errorName: name, message, stackHash, frames: frames.map(frame => `${frame.name} ${frame.file}:${frame.line}`.trim()) },
+      })
+    } catch { /* Journalling an error must never cause one. */ }
   }
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
-      const ts = (this.config.now?.() ?? new Date()).toISOString()
+      const now = (this.config.now?.() ?? new Date()).getTime()
+      if (!event.endsWith('.repeated') && this.fold(now, level, event, fields)) return
+      this.put(level, event, fields, now)
+    } catch { /* Logging must never interrupt work. */ }
+  }
+  /** Count a line that repeats one written lately. @returns whether it was only counted. */
+  private fold(now: number, level: LogLevel, event: string, fields: LogFields): boolean {
+    const group = `${event}\0${fields.taskId ?? ''}\0${fields.reviewId ?? ''}`
+    const msg = fields.msg ?? ''
+    const run = this.runs.get(group)
+    if (run !== undefined) {
+      if (run.level === level && run.msg === msg && now - run.since < FOLD_MS) { run.count += 1; run.last = now; return true }
+      // A different line, or ten minutes of the same one: the run so far is summed up.
+      this.endRun(group, run, now)
+    }
+    if (this.runs.size >= FOLD_RUNS) this.endRuns(false, now)
+    const data = typeof fields.data === 'object' && fields.data !== null ? fields.data as Record<string, unknown> : {}
+    const extra: Record<string, unknown> = {}
+    for (const key of ['code', 'where']) if (typeof data[key] === 'string') extra[key] = data[key]
+    this.runs.set(group, { level, msg, ids: fields, event, first: now, last: now, since: now, count: 0, extra })
+    return false
+  }
+  private endRun(group: string, run: Run, now: number): void {
+    this.runs.delete(group)
+    if (run.count === 0) return
+    const { by: _by, data: _data, msg: _msg, ...ids } = run.ids
+    this.put(run.level, `${run.event}.repeated`, { ...ids, msg: run.msg, data: { ...run.extra, count: run.count, firstAt: new Date(run.first).toISOString(), lastAt: new Date(run.last).toISOString() } }, now)
+  }
+  /** Sum up the runs that stopped (nothing for ten minutes), or all of them. */
+  private endRuns(all: boolean, now = (this.config.now?.() ?? new Date()).getTime()): void {
+    for (const [group, run] of [...this.runs]) {
+      if (all || now - run.last >= FOLD_MS) this.endRun(group, run, now)
+      // A run that lasts is summed up every ten minutes, and goes on counting.
+      else if (run.count > 0 && now - run.since >= FOLD_MS) { this.endRun(group, run, now); this.runs.set(group, { ...run, count: 0, first: now, since: now }) }
+    }
+  }
+  private put(level: LogLevel, event: string, fields: LogFields, now: number): void {
+    try {
+      const ts = new Date(now).toISOString()
       const self = this.ctx.get('nodes')?.self()
       const entry: Record<string, unknown> = { ts, level, event, nodeId: self?.id ?? '', computer: self?.name ?? hostname(), msg: '', data: null }
       for (const id of ids) entry[id] = fields[id] ?? null
@@ -70,6 +156,7 @@ export class Log extends Service {
     } catch { /* Logging must never interrupt work. */ }
   }
   flush(): void {
+    try { this.endRuns(false) } catch { /* Folding is best effort. */ }
     try {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 })
       while (this.pending.length) {
