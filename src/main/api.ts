@@ -12,10 +12,11 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { Bot, BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
@@ -233,6 +234,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const taskWithWarning = (task: Task): Task & { warning?: string } => {
+    if (!coordinate) return task
+    const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
+    return warning === undefined ? task : { ...task, warning: warning.instead }
+  }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
   // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
   const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
@@ -492,14 +498,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
-    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by),
+    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
       if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return ctx.projects.updateTask(taskId, update, by)
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
