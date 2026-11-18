@@ -6,6 +6,7 @@
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
+import { needsYou } from '../shared/needs-you'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
@@ -28,31 +29,24 @@ function sendBackReason(task: Task): string | undefined {
 export type WaitingKind = 'review' | 'questions' | 'stopped' | 'conflicts'
 
 /** The current work only the person can settle, grouped into one project notice. */
-export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind }> } {
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind }> } {
   const prefs = input.prefs ?? DEFAULT_NOTICE_PREFS
-  const mine = (task: Task): boolean => input.hub || task.ownerNode === undefined || task.ownerNode === input.self
-  // Each waiting task once, by id, whatever makes it wait; the first reason found is the one told.
-  const found = new Map<string, { kind: WaitingKind; reason: string }>()
-  const add = (id: string, kind: WaitingKind, reason: string): void => { if (!found.has(id)) found.set(id, { kind, reason }) }
-  for (const task of input.tasks) {
-    if (prefs.conflicts && task.conflicts !== undefined && task.conflicts.length > 0 && mine(task)) add(task.id, 'conflicts', 'Changed on two computers')
-  }
   // A stop is the lead Sparky's to decide while its escalation is open; it is the person's after that, as a question or not.
   const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true && message.taskId !== undefined).map(message => message.taskId))
-  for (const task of input.tasks) {
-    if (prefs.stopped && task.dispatchState === 'failed' && task.status !== 'Done' && mine(task) && !deciding.has(task.id)) add(task.id, 'stopped', `Stopped trying: ${task.error ?? 'no reason given'}`.slice(0, 240))
-  }
-  const questions = input.messages.filter(message => message.to === 'person' && message.ok !== true && (input.hub || message.from === input.self))
-  const reviewing = input.tasks.filter(task => task.status === 'Review' && reviewNotices({ ...input, tasks: [task], told: new Told(), seeding: false }).some(notice => !notice.body.startsWith('Merged by PerkOS Runtime')))
-  const waiting = prefs.review ? reviewing : []
-  for (const task of waiting) add(task.id, 'review', task.reviewNotice === undefined ? 'Ready for your review' : noticeLine(task.reviewNotice, input.sparky ?? true, task.repair).slice(0, 240))
-  if (prefs.questions) {
-    for (const message of questions) {
-      if (message.taskId !== undefined && input.tasks.some(task => task.id === message.taskId && task.status !== 'Done')) add(message.taskId, 'questions', message.text.slice(0, 240))
-    }
+  const byId = new Map(input.tasks.map(task => [task.id, task]))
+  const texts = new Map(input.messages.map(message => [message.id, message.text.replace(/\s+/g, ' ').trim().slice(0, 160)]))
+  // Each waiting task once, by id, whatever makes it wait.
+  const found = new Map<string, { kind: WaitingKind; reason: string }>()
+  let questionsCount = 0
+  for (const item of needsYou({ id: input.projectId, selfRepair: input.sparky !== false, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
+    if (item.taskId === undefined) { if (prefs.questions) questionsCount++; continue }
+    const task = byId.get(item.taskId)
+    const kind: WaitingKind = task?.conflicts?.length ? 'conflicts' : task?.dispatchState === 'failed' ? 'stopped' : item.questionId !== undefined && texts.get(item.questionId) === item.reason ? 'questions' : 'review'
+    if (!prefs[kind]) continue
+    if (kind === 'stopped' && deciding.has(item.taskId)) continue
+    found.set(item.taskId, { kind, reason: item.reason })
   }
   const ids = new Set(found.keys())
-  const questionsCount = prefs.questions ? questions.filter(message => message.taskId === undefined).length : 0
   const count = ids.size + questionsCount
   const hold = reviewHold(input, input.tasks)
   const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))

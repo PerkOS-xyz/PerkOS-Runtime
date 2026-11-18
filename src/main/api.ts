@@ -10,7 +10,7 @@ import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
@@ -35,6 +35,8 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
+  saveReport?(name: string, json: string): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -81,7 +83,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -142,7 +144,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
@@ -177,6 +179,7 @@ function draft(value: unknown): BotDraft {
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }
@@ -502,6 +505,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
+    'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
@@ -725,6 +729,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
+    'health.saveReport': async () => {
+      const health = ctx.get('health')
+      if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
+      const file = health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
+    },
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId } = asked

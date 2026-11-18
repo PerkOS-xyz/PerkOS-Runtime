@@ -84,24 +84,32 @@ export async function listModels(provider: FreeProvider, key: string | undefined
   if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response)}. Try again in a minute.`, response.status)
   const data = field(await response.json().catch(() => undefined), 'data')
   const sizes = new Map<string, number>()
+  const efforts = new Map<string, string[]>()
   const ids = (Array.isArray(data) ? data : [])
     .flatMap(entry => {
       const raw = field(entry, 'id')
       if (typeof raw !== 'string') return []
       const id = provider.stripPrefix !== undefined && raw.startsWith(provider.stripPrefix) ? raw.slice(provider.stripPrefix.length) : raw
       if (!(provider.freeOnly?.(id, entry) ?? true) || NOT_CHAT.test(id) || !answersInText(entry)) return []
+      // OpenRouter publishes each model's effort allowlist; absence means no selector.
+      if (provider.id === 'openrouter') {
+        const supported = field(field(entry, 'reasoning'), 'supported_efforts')
+        const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+        const accepted = supported === null ? levels : Array.isArray(supported) ? levels.filter(level => supported.includes(level)) : []
+        if (accepted.length) efforts.set(id, accepted)
+      }
       const size = windowOf(entry)
       if (size !== undefined) sizes.set(id, size)
       return [id]
     })
   const models = [...new Set(ids)]
   if (models.length === 0) throw new ProviderError(`${provider.label} lists no free chat models right now. Try again later.`)
-  windows.set(provider.id, { at: Date.now(), sizes })
+  windows.set(provider.id, { at: Date.now(), sizes, efforts })
   return models
 }
 
 /** The context window each provider gave for its models, from the last time its list was read. */
-const windows = new Map<string, { at: number; sizes: Map<string, number> }>()
+const windows = new Map<string, { at: number; sizes: Map<string, number>; efforts: Map<string, string[]> }>()
 /** How long a list of windows is good for before it is read again. */
 const WINDOWS_MS = 6 * 60 * 60_000
 /** What a free model is given when its provider says nothing about its window. */
@@ -176,6 +184,14 @@ class FreeRuntime implements BotRuntime {
       detail: `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
       defaultModel: `${first.free.id}/${first.model}`,
+      modelCatalog: (await Promise.all(attempts.map(async attempt => {
+        await modelWindow(attempt.free, attempt.connection.key, attempt.model)
+        return attempt.connection.models.map(model => ({
+          slug: `${attempt.free.id}/${model}`, displayName: `${attempt.free.id}/${model}`,
+          contextWindow: windows.get(attempt.free.id)?.sizes.get(model) ?? UNKNOWN_WINDOW,
+          effortLevels: windows.get(attempt.free.id)?.efforts.get(model),
+        }))
+      }))).flat(),
     }
   }
 
@@ -202,6 +218,7 @@ class FreeRuntime implements BotRuntime {
       model: attempt.model,
       // The model's own window when its provider gives one: free models run from 65 thousand to a million tokens.
       contextWindow: await modelWindow(attempt.free, attempt.connection.key, attempt.model),
+      effortLevels: windows.get(attempt.free.id)?.efforts.get(attempt.model),
       maxTokens: 8192,
       ...(attempt.free.headers === undefined ? {} : { headers: attempt.free.headers }),
     }

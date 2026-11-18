@@ -1,3 +1,4 @@
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
@@ -11,7 +12,7 @@ export type BuilderLimit = 'auto' | number
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -36,6 +37,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Preferred reasoning level; applied only when the selected model advertises levels. */
+  effort?: string
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
@@ -261,6 +264,10 @@ export interface Task {
   /** What the agent should do. */
   prompt: string
   status: TaskStatus
+  /** When the task entered its current column, in milliseconds. */
+  statusAt?: number
+  /** Used to attribute an unassigned task to one computer. */
+  createdOn?: string
   priority: TaskPriority
   /** The agent, on the owner computer. */
   agentId?: string
@@ -464,6 +471,7 @@ export interface ProjectOverview {
   working: number
   /** What waits for the person: approvals its agents asked for, and finished work in Review. */
   waiting: number
+  waitingSince?: number
   /** Its conversations, the ones with something happening first, then the newest. */
   threads: ProjectThread[]
   updatedAt: number
@@ -634,6 +642,7 @@ export interface ProjectProgress {
   name: string
   total: number
   done: number
+  doneToday: number
   review: number
   working: number
   /** The agents with tasks on the board. */
@@ -659,7 +668,7 @@ export interface HomeSummary {
   projects: ProjectProgress[]
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
-  review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
+  review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 
@@ -759,6 +768,7 @@ export interface RuntimeModel {
   slug: string
   displayName: string
   contextWindow: number
+  effortLevels?: string[]
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */
@@ -782,6 +792,8 @@ export interface RuntimeStatus {
   detail: string
   models: string[]
   cliVersion?: string
+  /** Levels accepted by the installed CLI for explicit and alias model ids. */
+  effortLevels?: string[]
   aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
@@ -890,11 +902,31 @@ export interface HealthDay {
   causes: Array<{ text: string; count: number; tasks: number }>
 }
 
+/**
+ * A crash of this computer's app: a window or helper process that went, or an error the main process did not
+ * expect. The same crash in other versions is one cause, shown with the latest time it happened.
+ */
+export interface HealthCrash {
+  id: string
+  kind: 'window_gone' | 'child_gone' | 'main_error'
+  /** What happened, in one sentence. */
+  text: string
+  /** The latest time, and the app version and commit it happened in. */
+  at: number
+  version: string
+  commit: string
+  times: number
+  /** How many app versions it happened in. */
+  versions: number
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
+  crashes?: HealthCrash[]
   updateRollback?: { text: string; at: number }
 }
 
@@ -1141,7 +1173,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1319,6 +1352,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
@@ -1416,6 +1450,12 @@ export interface PerkosApi {
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    /**
+     * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
+     * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
+     * @returns false when the person cancelled.
+     */
+    saveReport(): Promise<boolean>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {

@@ -1,3 +1,4 @@
+import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
@@ -135,6 +136,20 @@ export function App() {
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
+  const boardRef = useRef<BoardSnapshot | undefined>(undefined)
+  const showBoard = (board: BoardSnapshot): void => {
+    if (projectRef.current !== board.projectId) return
+    const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
+    if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
+    boardRef.current = board
+    setTasks(board.tasks)
+  }
+  const loadBoard = (id: string): void => {
+    void window.perkos.tasks.snapshot(id).then(showBoard, () => {
+      // Before revisioned snapshots, the host's regular board call is the full board.
+      void window.perkos.tasks.list(id).then(tasks => showBoard({ type: 'tasks', projectId: id, tasks }), () => undefined)
+    })
+  }
   // The conversation shown beside the board, so its answers land there.
   const projectChatRef = useRef<string | undefined>(undefined)
   projectChatRef.current = projectId === undefined ? undefined : projectChatId(projectId, projectSpeaker)
@@ -229,8 +244,17 @@ export function App() {
           setProjects(event.projects)
           return
         case 'tasks':
-          if (event.projectId === projectRef.current) setTasks(event.tasks)
+          showBoard(event)
           return
+        case 'tasks/delta': {
+          if (event.projectId !== projectRef.current) return
+          const previous = boardRef.current
+          if (previous?.projectId === event.projectId && previous.epoch === event.epoch && (previous.revision ?? 0) >= event.revision) return
+          const board = applyBoardEvent(previous, event)
+          if (board === undefined) loadBoard(event.projectId)
+          else showBoard(board)
+          return
+        }
         case 'work':
           setWork(event.work)
           return
@@ -323,11 +347,11 @@ export function App() {
     // Opening a project from a thread can carry the agent whose chat to open beside the board.
     setProjectSpeaker(pendingSpeakerRef.current)
     pendingSpeakerRef.current = undefined
-    if (projectId === undefined) {
+    if (boardRef.current?.projectId !== projectId) {
+      boardRef.current = undefined
       setTasks([])
-      return
     }
-    void window.perkos.tasks.list(projectId).then(setTasks)
+    if (projectId !== undefined) loadBoard(projectId)
   }, [projectId])
 
   const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
@@ -403,7 +427,7 @@ export function App() {
     }
     load()
     const off = window.perkos.onEvent(event => {
-      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'turn/done' || event.type === 'runtimes') load()
+      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'turn/done' || event.type === 'runtimes') load()
     })
     return () => {
       alive = false
@@ -841,7 +865,7 @@ export function App() {
             bots={bots}
             elsewhere={projectsElsewhere(allProjects)}
             onOpen={id => openProject(id, activeOrgId)}
-            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, working: item.working }]))}
+            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, waitingSince: item.waitingSince, working: item.working }]))}
             waitingElsewhere={allProjects.filter(item => item.waiting && item.orgId !== activeOrgId && projects.some(each => each.id === item.projectId)).map(item => ({ projectId: item.projectId, orgId: item.orgId, name: item.name, business: orgs.find(org => org.id === item.orgId)?.name ?? 'another business' }))}
             onOpenIn={openProject}
             onOpenElsewhere={item => {

@@ -106,6 +106,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       list: projectId => call('tasks.list', projectId),
+      snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: id => call('tasks.remove', id),
@@ -169,6 +170,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     health: {
       report: () => call('health.report'),
+      saveReport: () => call('health.saveReport'),
     },
     remote: {
       status: () => call('remote.status'),

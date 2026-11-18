@@ -1139,7 +1139,7 @@ export class Work extends Service {
       }
       if ('error' in picked) throw new Error(picked.error)
       if (this.gone()) throw new Error('Review stopped.')
-      const selection = { model: picked.model, status: picked.status }
+      const selection = { model: picked.model, status: picked.status, effort: agent.effort }
       let identity = resolveRuntimeIdentity(selection)
       const observe = (update?: RuntimeIdentity): void => {
         identity = resolveRuntimeIdentity(selection, identity, update)
@@ -1948,7 +1948,7 @@ export class Work extends Service {
       runtime = ready?.runtime.id ?? agent?.runtime
       if (runtime !== undefined) {
         const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
-        identity = resolveRuntimeIdentity({ model, status: picked?.status })
+        identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: agent?.effort })
       }
       this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
       if (agent !== undefined && picked !== undefined) {
@@ -2165,7 +2165,7 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const selection = { model: picked.model, status: picked.status }
+    const selection = { model: picked.model, status: picked.status, effort: agent.effort }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
       if (this.gone()) return
@@ -2190,12 +2190,13 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
+        effort: agent.effort,
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
         earlier: '',
         signal,
-        onIdentity: model => observe({ model, modelSource: 'flag' }),
+        onIdentity: (model, effort) => observe({ model, modelSource: 'flag', effort, ...(agent.effort && !effort ? { effortUnavailable: true } : {}) }),
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
         onText: add,
         onTool: showTool,
@@ -2352,7 +2353,7 @@ export function reviewDiffWasCut(prompt: string): boolean {
 
 /** Hash submitted work separately from the task text supplied to the reviewer. */
 export function reviewSource(task: Task): string {
-  // Only the work and the task text count, so writing lookAfterMerge never cancels a review or a merge.
+  // Only the work and the task text count, so writing lookAfterMerge, statusAt or createdOn never cancels a review or a merge.
   const work = createHash('sha256').update(JSON.stringify([task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
   const text = createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.splitFrom])).digest('hex')
   return `${work}:${text}`
