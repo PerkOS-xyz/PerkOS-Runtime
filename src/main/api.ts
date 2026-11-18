@@ -32,6 +32,7 @@ import type {} from './core/sparky-desk'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
+import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
@@ -95,7 +96,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -408,6 +409,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     opened.add(id)
     return id
   }
+  /** The window's own errors: at most 20 a minute, each cut short, journalled as `error.caught`. */
+  const reportWindowError = windowErrors(() => ctx.get('log'))
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -835,6 +838,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       health.setWatchdog(enabled)
     },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // An error the app's own window showed or survived. Refused to any other device by WINDOW_ONLY.
+    'diagnostics.report': report => { reportWindowError(report) },
     // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
     'health.saveReport': async () => {
       const health = ctx.get('health')

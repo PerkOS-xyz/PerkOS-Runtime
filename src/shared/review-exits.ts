@@ -95,6 +95,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
+  // The owner brings the latest main into an approved task itself: nobody is asked and no repair try is spent.
+  { match: /^Bringing the latest main into it: it conflicts with main\.$/, kind: 'none', reason: 'the owner is bringing the latest main into it' },
+  { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
+  { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
@@ -181,6 +185,8 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'it may add a secret': 'Take the secret out, then start it again.',
   'it is larger than the merge limit': 'Merge it yourself, or raise the limit in Project settings.',
   'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
+  'the latest main could not be brought in': 'Bring the latest main into it yourself, or send it back with your note.',
+  'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
 }

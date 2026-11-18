@@ -161,6 +161,10 @@ export interface ReviewRecord {
   changedLines?: number
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
+  covers?: { chars: number; sha: string } | null
+  /** Reviewer’s digest of the diff supplied to its model. */
+  read?: { chars: number; sha: string }
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
 }
@@ -305,7 +309,7 @@ export interface Task {
   changeSize?: { chars: number; lines: number; files: number }
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
-  splitFrom?: { name: string; prompt: string }
+  splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
@@ -332,6 +336,8 @@ export interface Task {
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string
@@ -972,10 +978,36 @@ export interface HealthCrash {
   versions: number
 }
 
+/** An error the app survived (`error.caught` in the last 24 hours), one row per code and place. */
+export interface HealthError {
+  code: string
+  where: string
+  /** Times it happened, repeats counted. */
+  count: number
+  /** Codes of the tasks it touched. */
+  tasks: string[]
+  firstAt: number
+  lastAt: number
+  /** The last message, already redacted and cut. */
+  message: string
+}
+
+/** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowErrorReport {
+  code: 'window.render' | 'window.uncaught' | 'window.rejection'
+  /** The main view it happened in, such as `board`. */
+  view: string
+  message: string
+  /** Names of the components, with no props. */
+  components: string[]
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** This computer's survived errors of the last 24 hours, the latest first. */
+  errors?: HealthError[]
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
@@ -1568,6 +1600,10 @@ export interface PerkosApi {
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
+  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  diagnostics: {
+    report(report: WindowErrorReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

@@ -198,6 +198,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     stats: {
       get: range => call('stats.get', range),
     },
+    diagnostics: {
+      report: async report => { await call('diagnostics.report', report) },
+    },
     health: {
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),

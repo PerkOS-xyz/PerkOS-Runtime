@@ -3,7 +3,7 @@ import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 
 import { scratchPush } from './scratch-push'
@@ -36,6 +36,29 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('reads the whole work diff with Infinity and cuts it by default', async () => {
+    const change = 'x'.repeat(250_000)
+    writeFileSync(join(repo, 'README.md'), `${change}\n`)
+    writeFileSync(join(repo, 'menu.md'), '- Soup\n')
+    const whole = await gitWorkDiff(repo, Infinity)
+    expect(whole).toContain(`+${change}\n`)
+    expect(whole).toContain('+- Soup\n')
+    expect(await gitWorkDiff(repo)).toBe(`${whole.slice(0, 200_000)}\n… (the rest is too long to show here)\n`)
+  })
+
+  it('requires a work base with Infinity and falls back to HEAD by default', async () => {
+    sh(repo, 'config', 'branch.main.perkos-base', 'missing-base')
+    writeFileSync(join(repo, 'README.md'), '# Committed change\n')
+    sh(repo, 'commit', '-qam', 'Change the readme')
+    await expect(gitWorkDiff(repo, Infinity)).rejects.toThrow('Waiting for you: diff: the change could not be read for review')
+    expect(await gitWorkDiff(repo)).toBe('')
+  })
+
+  it('rejects a failed tracked diff command with Infinity', async () => {
+    await expect(gitDiff(repo, undefined, 'missing-ref', Infinity)).rejects.toThrow('Waiting for you: diff: the change could not be read for review')
+    expect(await gitDiff(repo, undefined, 'missing-ref')).toBe('')
+  })
+
   it('reads the branch line and every kind of change', () => {
     const parsed = parseStatus('## feat/menu...origin/feat/menu [ahead 2, behind 1]\0 M src/app.ts\0A  menu.md\0R  new.md\0old.md\0?? notes/today.md\0UU conflict.txt\0')
     expect(parsed).toMatchObject({ branch: 'feat/menu', upstream: 'origin/feat/menu', ahead: 2, behind: 1 })

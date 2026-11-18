@@ -21,8 +21,9 @@ import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
-import { startCore } from './core/app'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { noteStopping, startCore } from './core/app'
+import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import type { SecretBox } from './core/secrets'
 
@@ -77,8 +78,12 @@ async function main(): Promise<void> {
       return { cpuPercent, memoryBytes }
     },
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })
   crashes.attach(ctx.log)
+  // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
+  journalProcessErrors(process, () => ctx.get('log'))
+  journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
   void remote.start()
   const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
@@ -201,7 +206,7 @@ async function main(): Promise<void> {
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, watchdog.stop)
+            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
           },
         })
         ctx.nodes.updater = updater
@@ -234,9 +239,11 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
     stopping: watchdog.stop,
     stopServer: shutdownBuiltinEngines,
     dispose: async () => {
+      noteStopping(ctx, 'quit')
       stopNotices()
       stopSpeech()
       disconnect()

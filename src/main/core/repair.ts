@@ -161,6 +161,8 @@ export class Repair extends Service {
       .some(message => message.taskId === task.id && message.kind === 'question' && message.to === 'person' && message.review && message.ts >= since)) return
     const exit = reviewExit(notice)
     if (exit.kind === 'none') return
+    // The owner brings the latest main into a reviewer-approved task itself: no repair try, no daily budget.
+    if (task.approvalBy === 'reviewer' && task.dispatchState === 'awaiting_merge' && exit.reason === 'the pull request has conflicts') return
     const version = this.version()
     const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
     // One action per time the notice appeared: the same cause coming back later is a new one to act on.

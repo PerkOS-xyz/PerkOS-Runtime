@@ -39,6 +39,11 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
 })
+it('writes both task.finished lines for the same task', async () => {
+  const { ctx } = await setup()
+  for (let n = 0; n < 2; n++) ctx.log.write('info', 'task.finished', { taskId: 'task-1' })
+  expect((await ctx.log.query({ eventPrefix: 'task.finished' })).entries.map(entry => entry.event)).toEqual(['task.finished', 'task.finished'])
+})
 it('redacts nested secrets, short prompt and diff bodies, and long strings', async () => {
   const { ctx, dir } = await setup()
   const secret = 'sk-' + 'a'.repeat(30)

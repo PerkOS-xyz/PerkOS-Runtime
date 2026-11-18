@@ -123,7 +123,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
     optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
   }
-  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
+  for (const key of ['reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
@@ -136,7 +136,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const sizeRepair = fields['sizeRepair']
   if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
-  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
+  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') {
+    const original = splitFrom as Record<string, unknown>
+    optional.splitFrom = { name: original['name'] as string, prompt: original['prompt'] as string,
+      ...(typeof original['acceptance'] === 'string' ? { acceptance: original['acceptance'] } : {}) }
+  }
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
   return {
     id,

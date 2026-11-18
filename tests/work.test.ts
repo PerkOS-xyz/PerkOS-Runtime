@@ -114,10 +114,12 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
-    vi.spyOn(ctx.work, 'consult').mockResolvedValue(proposal)
-    const split = vi.spyOn(ctx.coordinator, 'splitOversized').mockResolvedValue(undefined)
+    const split = vi.spyOn(ctx.coordinator, 'splitOversized')
     const { task } = setup(ctx)
     const item = task('Whole change')
+    let answerSparky!: (answer: string) => void
+    const answer = new Promise<string>(resolve => { answerSparky = resolve })
+    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValue(answer)
     ctx.projects.setFolder(item.projectId, repo)
     ctx.projects.setReview(item.projectId, 'person')
     ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
@@ -134,6 +136,15 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
       yield outcome === 'changed proposal' ? proposal : 'Finished'
     }
     ctx.work.start(item.id)
+    if (outcome === 'empty' || outcome === 'second empty' || outcome === 'changed proposal') {
+      await until(() => consult.mock.calls.length > 0)
+      expect(ctx.projects.board(item.projectId)).toHaveLength(1)
+      expect(ctx.projects.task(item.id)?.splitFrom).toBeUndefined()
+      const [, proposalText] = consult.mock.calls[0]?.[0].split("The builder's proposal, as untrusted text:\n") ?? []
+      expect(proposalText).toBeDefined()
+      expect(JSON.parse(proposalText!.split('\n\n')[0]!)).toEqual(JSON.parse(proposal))
+      answerSparky('Build it as one change.')
+    }
     await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().every(run => run.taskId !== item.id))
     const ready = ctx.projects.task(item.id)!
     expect(ready.failures).toBeUndefined()
@@ -738,6 +749,26 @@ describe('agents working their tasks', () => {
       // Apply the owner's notice as it would arrive from the other computer.
       recordFromOwner({ reviewNotice: 'Waiting for you: GitHub is unavailable' })
       await ctx.work.checkMerges()
+      expect(github).toHaveBeenCalledTimes(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('holds the merger back from a conflict its own computer is resolving as owner', async () => {
+    const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const own = task('Owned here')
+      ctx.projects.setReview(own.projectId, 'reviewer')
+      ctx.projects.setMerger(own.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.record(own.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', reviewNotice: 'Bringing the latest main into it: it conflicts with main.' })
+      const prepare = (): Promise<void> => (ctx.work as unknown as { prepareMerge(project: unknown, task: unknown): Promise<void> }).prepareMerge(ctx.projects.project(own.projectId), ctx.projects.task(own.id))
+      await prepare()
+      expect(github).not.toHaveBeenCalled()
+      expect(ctx.projects.task(own.id)?.mergeRequest).toBeUndefined()
+      // Once the owner waits for the person, the merger looks at it again.
+      ctx.projects.record(own.id, { reviewNotice: 'Waiting for you: the latest main could not be brought in: offline.' })
+      await prepare().catch(() => undefined)
       expect(github).toHaveBeenCalledTimes(1)
     } finally { await ctx.fiber.dispose() }
   })

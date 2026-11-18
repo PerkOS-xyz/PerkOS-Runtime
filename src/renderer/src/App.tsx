@@ -1,5 +1,6 @@
 import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
+import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
@@ -580,6 +581,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
+  setCurrentView(view)
   const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view === 'remote-project-chat' ? 'projects' : view
   const chatNode = nodes.find(item => item.id === nodeChat?.nodeId)
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
@@ -830,6 +832,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           }}
         />
 
+      {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
+      <ViewBoundary key={view} view={view}>
       {view === 'home'
         ? (
           <LiveHome
@@ -961,19 +965,19 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           />
         )
         : view === 'nodes'
-        ? <NodesView
-            nodes={nodes}
-            teams={teams}
-            activity={nodeAgentActivity}
-            loads={nodeLoads}
-            local={{ team: { bots: agents, runtimes }, activity: localAgentActivity, onEdit: bot => setDialog({ bot }) }}
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+            local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
+            projects={projects}
             onChat={(nodeId, botId) => {
-              if (nodeId === undefined) openChat(botId)
-              else {
-                setNodeChat({ nodeId, botId })
-                setView('node-chat')
+              // An agent here opens in its own business; one on a linked computer in that computer's chat.
+              if (nodeId === undefined) {
+                openChat(botId, bots.find(item => item.id === botId)?.orgId)
+                return
               }
+              setNodeChat({ nodeId, botId })
+              setView('node-chat')
             }}
+            onEditLocal={bot => setDialog({ bot })}
           />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined
@@ -1008,6 +1012,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
+      </ViewBoundary>
     </AppShell>
   )
 }
