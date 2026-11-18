@@ -313,6 +313,21 @@ export interface Task {
   ownerName?: string
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
+  route?: {
+    moves: number
+    at: number
+    runtime?: string
+    last: Array<{
+      at: number
+      from: string
+      fromName: string
+      to: string
+      toName: string
+      agentName?: string
+      rule: string
+      text: string
+    }>
+  }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
