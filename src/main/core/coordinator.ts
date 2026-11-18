@@ -45,6 +45,7 @@ const LEAD = 'lead'
 const MESSAGE = 'coordination'
 /** Marks a task Sparky already rethought (`at`), so it does so once, and a part of a split (`part`), which is never split again. */
 const RETHINK = 'rethink'
+export const RETHINK_NOTICE = 'Sparky is rethinking this task after two send-backs.'
 /** How long the lead holds the turn after it last planned or decided. */
 export const LEAD_MS = 24 * 60 * 60_000
 /** The most messages a project keeps showing; older settled ones are left in the log. */
@@ -154,6 +155,7 @@ export class Coordinator extends Service {
   private again = false
   private settling = false
   private finishing = false
+  private readonly rethinking = new Set<string>()
 
   constructor(ctx: Context) {
     super(ctx, 'coordinator')
@@ -357,18 +359,61 @@ export class Coordinator extends Service {
    * split again.
    * @param taskId - a task in Review this computer owns.
    * @param note - the reviewer's latest note.
-   * @returns whether Sparky handled it; otherwise the caller sends it back as usual.
+   * @param sendBack - the normal reviewer send-back if Sparky does not handle it.
+   * @returns whether Sparky handled it.
    */
-  async rethink(taskId: string, note: string): Promise<boolean> {
+  async rethink(taskId: string, note: string, sendBack?: () => void): Promise<boolean> {
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined || !this.ctx.projects.owns(task)) return false
     const scope = projectScope(project.id)
     const before = this.ctx.oplog.get(scope, RETHINK, task.id)
-    if (this.ctx.oplog.get(scope, PROJECT, project.id)?.['selfRepair'] === false || before?.['at'] !== undefined) return false
+    if (this.ctx.oplog.get(scope, PROJECT, project.id)?.['selfRepair'] === false || before?.['at'] !== undefined) {
+      sendBack?.()
+      return false
+    }
+    this.rethinking.add(taskId)
+    try {
+      this.ctx.oplog.write(scope, RETHINK, taskId, { at: Date.now() })
+      let handled: boolean
+      try {
+        handled = await this.decideRethink(task, project, note, before?.['part'] === true)
+      } catch (error) {
+        if (sendBack === undefined) throw error
+        handled = false
+      }
+      if (!handled) sendBack?.()
+      if (handled || sendBack === undefined || this.ctx.projects.task(taskId)?.reviewNotice !== RETHINK_NOTICE) {
+        this.ctx.oplog.write(scope, RETHINK, taskId, { endedAt: Date.now() })
+      }
+      return handled
+    } finally {
+      this.rethinking.delete(taskId)
+    }
+  }
+
+  /** Return an interrupted rethink to its builder on the owning computer. */
+  recoverRethink(task: Task, reviewFinishedAt: number, sendBack: () => void): void {
+    if (this.rethinking.has(task.id) || task.ownerNode !== this.ctx.nodes.self().id) return
+    const scope = projectScope(task.projectId)
+    const record = this.ctx.oplog.get(scope, RETHINK, task.id)
+    if (record?.['endedAt'] !== undefined) return
+    const at = typeof record?.['at'] === 'number' ? record['at'] : reviewFinishedAt
+    try {
+      sendBack()
+    } catch {
+      // A start can fail after sendBack has already saved the feedback.
+      if (this.ctx.projects.task(task.id)?.reviewNotice === RETHINK_NOTICE) return
+    }
+    const endedAt = Date.now()
+    this.ctx.oplog.write(scope, RETHINK, task.id, { at, endedAt, endReason: 'restart' })
+    this.ctx.get('log')?.write('warn', 'repair.rethink_lost', {
+      projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { waitedMs: Math.max(0, endedAt - at) },
+    })
+  }
+
+  private async decideRethink(task: Task, project: Project, note: string, part: boolean): Promise<boolean> {
     // One split per task: what came out of a split is rewritten, reassigned or asked about, never split again.
-    const part = before?.['part'] === true
-    this.ctx.oplog.write(scope, RETHINK, task.id, { at: Date.now() })
     const notes = (task.reviews ?? []).filter(review => review.state === 'sent back' && review.note !== '').map(review => review.note).slice(-2)
     if (!notes.includes(note)) notes.push(note)
     const { roster, computers } = this.team(project)
@@ -431,7 +476,7 @@ export class Coordinator extends Service {
       const codes: string[] = []
       for (const each of rest) {
         const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents: [previous] })
-        this.ctx.oplog.write(scope, RETHINK, made.id, { part: true })
+        this.ctx.oplog.write(projectScope(project.id), RETHINK, made.id, { part: true })
         previous = made.id
         codes.push(made.code ?? made.name)
       }

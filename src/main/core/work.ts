@@ -35,6 +35,7 @@ import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, g
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
+import { RETHINK_NOTICE } from './coordinator'
 import { DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -1337,9 +1338,14 @@ export class Work extends Service {
             coordinator?.reviewEscalation(task, note)
           } else if (rounds === 2 && coordinator !== undefined) {
             // Before a third round, Sparky may fix the task itself instead.
-            this.ctx.projects.record(task.id, { reviewNotice: 'Sparky is rethinking this task after two send-backs.' })
-            const sendBack = (): void => { if (this.gone()) return; try { this.sendBack(task.id, note, 'reviewer') } catch { /* The task changed meanwhile. */ } }
-            void coordinator.rethink(task.id, note).then(handled => { if (!handled) sendBack() }, sendBack)
+            this.ctx.projects.record(task.id, { reviewNotice: RETHINK_NOTICE })
+            const sendBack = (): void => {
+              if (this.gone()) return
+              const current = this.ctx.projects.task(task.id)
+              if (current?.status !== 'Review' || current.reviewNotice !== RETHINK_NOTICE || !this.ctx.projects.owns(current)) return
+              try { this.sendBack(task.id, note, 'reviewer') } catch { /* The task changed meanwhile. */ }
+            }
+            void coordinator.rethink(task.id, note, sendBack).catch(sendBack)
           } else this.sendBack(task.id, note, 'reviewer')
         } else if (record.state === 'asked the person' && record.finishedAt !== undefined && record.decision !== undefined) {
           // Nothing for the builder to change: running it again would only repeat the work. The person decides.
@@ -1361,8 +1367,18 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
-      if (project.review !== 'reviewer') continue
+      const coordinator = this.ctx.get('coordinator')
+      if (project.review !== 'reviewer' && coordinator === undefined) continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
+        if (snapshot.status === 'Review' && snapshot.reviewNotice === RETHINK_NOTICE) {
+          const review = snapshot.reviews?.findLast(each => each.state === 'sent back' && each.finishedAt !== undefined && each.note.trim() !== '')
+          if (review?.finishedAt !== undefined) {
+            const note = withoutPublicationRequests(review.note, snapshot) || review.note
+            coordinator?.recoverRethink(snapshot, review.finishedAt, () => this.sendBack(snapshot.id, note, 'reviewer'))
+          }
+          continue
+        }
+        if (project.review !== 'reviewer') continue
         const task = this.ctx.projects.task(snapshot.id)
         if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
         if (task.reviewNotice === REVIEW_AGAIN) {
