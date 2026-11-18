@@ -70,6 +70,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  waitNotice: string | null
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
@@ -874,7 +875,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -922,7 +923,7 @@ export class Projects extends Service {
   reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 

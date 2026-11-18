@@ -264,6 +264,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
   cycleId?: string
@@ -1575,7 +1576,7 @@ export interface PerkosApi {
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
-    builderStatus(): Promise<{ cores: number; limit: number; running: number }>
+    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>

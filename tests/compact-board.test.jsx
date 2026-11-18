@@ -413,3 +413,18 @@ it('shows the move reason on full and compact cards', async () => {
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task').textContent).toContain(rebalanceNotice)
 })
+
+it('shows and refreshes the Backlog slot wait on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const notice = 'Waits: every builder slot is taken (3 of 3 working)'
+  const render = waitNotice => act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, waitNotice }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await render()
+  await render(notice)
+  expect(host.querySelector('.board-card-waits').textContent).toBe(notice)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-waits').textContent).toBe(notice)
+  await render()
+  expect(host.querySelector('.board-compact-task .board-card-waits')).toBeNull()
+})

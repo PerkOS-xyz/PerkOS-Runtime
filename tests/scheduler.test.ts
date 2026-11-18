@@ -460,3 +460,90 @@ it('holds new tasks under memory pressure and starts when it passes', async () =
     await ctx.fiber.dispose()
   }
 })
+
+it('keeps ready tasks in Backlog once builder slots are reserved and records each wait once', async () => {
+  const ctx = await core()
+  try {
+    ctx.work.setBuilderLimit(1)
+    await ctx.plugin(Log, { dataDir })
+    const journal = vi.spyOn(ctx.log, 'write')
+    const record = vi.spyOn(ctx.projects, 'record')
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Slots' })
+    const tasks = ['First', 'Second', 'Third'].map(name => {
+      const bot = ctx.bots.create({ ...agent, name })
+      return ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
+    })
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([tasks[0]!.id])
+    await expect.poll(() => took).toContain('First')
+    for (const task of tasks.slice(1)) expect(ctx.projects.task(task.id)).toMatchObject({
+      status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (1 of 1 working)',
+    })
+    await ctx.scheduler.look()
+    await ctx.scheduler.look()
+    expect(record.mock.calls.filter(([, fields]) => typeof fields.waitNotice === 'string')).toHaveLength(2)
+    expect(journal.mock.calls.filter(([, event]) => event === 'scheduler.slot_wait')).toHaveLength(2)
+    releases.get('First')!()
+    await expect.poll(() => ctx.work.builderStatus().running).toBe(0)
+    expect(await ctx.scheduler.look()).toEqual([tasks[1]!.id])
+    expect(ctx.projects.task(tasks[1]!.id)?.waitNotice).toBeUndefined()
+    await expect.poll(() => took).toContain('Second')
+    // A person may still put another task in the queue above the limit.
+    ctx.work.start(tasks[2]!.id, { kind: 'person' })
+    expect(ctx.projects.task(tasks[2]!.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })
+    expect(ctx.projects.task(tasks[2]!.id)?.waitNotice).toBeUndefined()
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 1, queued: 1 })
+  } finally {
+    vi.restoreAllMocks()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('clears a slot notice when capacity is free but the assigned agent is busy', async () => {
+  const ctx = await core()
+  try {
+    ctx.work.setBuilderLimit(1)
+    const bot = ctx.bots.create({ ...agent, name: 'Busy' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other wait' })
+    ctx.projects.setRebalanceWaiting(project.id, false)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', agentId: bot.id })
+    ctx.projects.record(task.id, { waitNotice: 'Waits: every builder slot is taken (1 of 1 working)' })
+    vi.spyOn(ctx.work, 'busy').mockReturnValue(true)
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog' })
+    expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+    ctx.projects.record(task.id, { waitNotice: 'Old slot wait' })
+    ctx.projects.reassign(task.id, { ownerNode: 'elsewhere', ownerName: 'Elsewhere', agentId: 'other', agentName: 'Other' })
+    expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+  } finally {
+    vi.restoreAllMocks()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reserves capacity across local reassignments without widening the busy-agent condition', async () => {
+  const ctx = await core()
+  try {
+    ctx.work.setBuilderLimit(1)
+    const busy = ctx.bots.create({ ...agent, name: 'Busy' })
+    ctx.bots.create({ ...agent, name: 'Free one' })
+    ctx.bots.create({ ...agent, name: 'Free two' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local moves' })
+    const tasks = ['One', 'Two'].map(name => ctx.projects.createTask({ projectId: project.id, name, agentId: busy.id }))
+    vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
+    const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([tasks[0]!.id])
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(ctx.projects.task(tasks[1]!.id)).toMatchObject({ status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (1 of 1 working)' })
+    // A different wait replaces the stale capacity notice when capacity opens.
+    const parent = ctx.projects.createTask({ projectId: project.id, name: 'Parent', agentId: busy.id })
+    ctx.projects.updateTask(tasks[1]!.id, { parents: [parent.id] })
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(tasks[1]!.id)?.waitNotice).toBeUndefined()
+  } finally {
+    vi.restoreAllMocks()
+    await ctx.fiber.dispose()
+  }
+})
