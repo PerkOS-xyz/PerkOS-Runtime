@@ -116,7 +116,16 @@ export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
 
+export interface TaskAttempt {
+  attemptId: string
+  runId: string
+  runNumber: number
+  agentId: string
+}
+
 export interface ReviewRecord {
+  attempt?: TaskAttempt
+  taskCode?: string
   observedRuntime?: RuntimeIdentity
   id: string
   projectId: string
@@ -276,6 +285,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -400,6 +410,8 @@ export interface Task {
 
 /** A task an agent is on now, or waiting for its turn. Gone once the run ends. */
 export interface WorkState {
+  attemptId?: string
+  runId?: string
   taskId: string
   projectId: string
   agentId: string

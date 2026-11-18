@@ -1,3 +1,5 @@
+import { logTaskFields } from './attempt-journal'
+import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -128,18 +130,19 @@ export class Log extends Service {
       })
     } catch { /* Journalling an error must never cause one. */ }
   }
-  write(level: LogLevel, event: string, fields: LogFields = {}): void {
+  write(level: LogLevel, event: JournalEvent, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
+      try { if (event !== ERROR_EVENT) fields = logTaskFields(this.ctx, fields) } catch { /* Keep the event if the board is unavailable. */ }
       const folded = FOLD_EVENTS.has(event) && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }
   }
   /** Count a line that repeats one written lately. @returns whether it was only counted. */
-  private fold(now: number, level: LogLevel, event: string, fields: LogFields): boolean {
-    const group = `${event}\0${fields.taskId ?? ''}\0${fields.reviewId ?? ''}`
-    // The key is event, level, task, review and message only: data is not part of it.
+  private fold(now: number, level: LogLevel, event: JournalEvent, fields: LogFields): boolean {
+    const group = `${event}\0${fields.taskId ?? ''}\0${fields.attemptId ?? ''}\0${fields.reviewId ?? ''}`
+    // The key is event, level, task, attempt, review and message only: data is not part of it.
     const msg = fields.msg ?? ''
     const run = this.runs.get(group)
     if (run !== undefined) {
@@ -158,7 +161,9 @@ export class Log extends Service {
     this.runs.delete(group)
     if (run.count === 0) return
     const { by: _by, data: _data, msg: _msg, ...ids } = run.ids
-    this.put(run.level, `${run.event}.repeated`, { ...ids, msg: run.text, data: { ...run.extra, count: run.count, firstAt: new Date(run.first).toISOString(), lastAt: new Date(run.last).toISOString() } }, now)
+    const event = `${run.event}.repeated`
+    if (!isJournalEvent(event)) return
+    this.put(run.level, event, { ...ids, msg: run.text, data: { ...run.extra, count: run.count, firstAt: new Date(run.first).toISOString(), lastAt: new Date(run.last).toISOString() } }, now)
   }
   /** Sum up the runs that stopped (nothing for ten minutes), or all of them. */
   private endRuns(all: boolean, now = (this.config.now?.() ?? new Date()).getTime()): void {
@@ -168,13 +173,12 @@ export class Log extends Service {
       else if (run.count > 0 && now - run.since >= FOLD_MS) { this.endRun(group, run, now); this.runs.set(group, { ...run, count: 0, first: now, since: now }) }
     }
   }
-  private put(level: LogLevel, event: string, fields: LogFields, now: number, write = true): void {
+  private put(level: LogLevel, event: JournalEvent, fields: LogFields, now: number, write = true): void {
     try {
       const ts = new Date(now).toISOString()
       const self = this.ctx.get('nodes')?.self()
       const entry: Record<string, unknown> = { ts, level, event, nodeId: self?.id ?? '', computer: self?.name ?? hostname(), msg: '', data: null }
       for (const id of logIds) entry[id] = fields[id] ?? null
-      if (fields.attemptId !== undefined) entry.attemptId = fields.attemptId
       entry.by = fields.by === undefined ? null : initiatorText(fields.by)
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
@@ -201,7 +205,7 @@ export class Log extends Service {
         if (bytes + Buffer.byteLength(item.line) > 25 * 1024 * 1024 && entry.event !== 'log.sizes' && (entry.level === 'debug' || entry.level === 'info')) {
           const dropped = existsSync(marker) ? Number(readFileSync(marker, 'utf8')) : 0
           if (!existsSync(marker) && !recorded(path, 'log.capped')) {
-            const capped = JSON.stringify({ ...entry, level: 'warn', event: 'log.capped', msg: 'Daily journal cap reached.', data: null }) + '\n'
+            const capped = JSON.stringify({ ...entry, level: 'warn', event: 'log.capped' satisfies JournalEvent, msg: 'Daily journal cap reached.', data: null }) + '\n'
             appendFileSync(path, capped, { mode: 0o600 })
             bytes += Buffer.byteLength(capped)
           }

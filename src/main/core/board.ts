@@ -1,3 +1,4 @@
+import { readTaskAttempt } from './attempt-journal'
 import { validProofImage } from '../../shared/proof'
 import { readRuntimeIdentity } from '../../shared/model'
 /**
@@ -89,6 +90,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
+  const attempt = readTaskAttempt(id, fields.attempt)
+  if (attempt !== undefined) optional.attempt = attempt
   const pin = fields['pin']
   if (typeof pin === 'object' && pin !== null && 'nodeId' in pin && typeof pin.nodeId === 'string' && pin.nodeId !== '') {
     optional.pin = { nodeId: pin.nodeId, ...('agentId' in pin && typeof pin.agentId === 'string' && pin.agentId !== '' ? { agentId: pin.agentId } : {}) }

@@ -1,3 +1,5 @@
+import { taskJournal } from './attempt-journal'
+import type { JournalEvent } from '../../shared/journal-events'
 /**
  * The `repair` service: Sparky moves stuck work on its own.
  *
@@ -77,7 +79,7 @@ const CARD: Record<RepairKind, string> = {
   'local reviewer': 'Sparky asks a reviewer on this computer',
   'send back': 'Sparky sent it back',
 }
-const EVENT: Record<RepairKind, string> = {
+const EVENT: Record<RepairKind, JournalEvent> = {
   retry: 'repair.retried',
   'another reviewer': 'repair.reviewer',
   'local reviewer': 'repair.reviewer',
@@ -199,9 +201,9 @@ export class Repair extends Service {
    * Journal one repair with why and how long the work stood stuck, for the self-repair score.
    * @param since - when the notice appeared, in milliseconds.
    */
-  private journal(event: string, task: Task, reason: string, since: number, fields: { msg?: string; data?: Record<string, unknown> } = {}): void {
+  private journal(event: JournalEvent, task: Task, reason: string, since: number, fields: { msg?: string; data?: Record<string, unknown> } = {}): void {
     this.ctx.get('log')?.write('info', event, {
-      projectId: task.projectId, taskId: task.id, taskCode: task.code,
+      ...taskJournal(task),
       ...(fields.msg === undefined ? {} : { msg: fields.msg }),
       data: { ...fields.data, reason, stuckMs: Math.max(0, Date.now() - since) },
     })
