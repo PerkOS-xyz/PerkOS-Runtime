@@ -91,7 +91,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -776,6 +776,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
+    'health.setWatchdog': enabled => {
+      const health = ctx.get('health')
+      if (!host.local || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
+      health.setWatchdog(enabled)
+    },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
     // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
     'health.saveReport': async () => {
@@ -850,6 +856,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
       return { report: ctx.oplog.apply(shared, Array.isArray(ops) ? ops : []), vector: ctx.oplog.vector(shared) }
+    },
+    'nodes.updateNow': () => {
+      if (!host.local) throw new Error('Update on this computer.')
+      return ctx.nodes.updateNow()
     },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')

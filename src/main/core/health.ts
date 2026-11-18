@@ -18,6 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { reviewExit } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
@@ -51,7 +52,7 @@ const DAY_MS = 24 * 60 * 60_000
 const CRASHES = 'crashes.jsonl'
 const CRASHES_KEPT = 2000
 const CRASH_DAYS = 30
-const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error']
+const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error', 'hung', 'ended', 'gave_up']
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
@@ -281,6 +282,7 @@ export class Health extends Service {
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
       day: await this.day(now),
       crashes: this.crashes(now),
+      watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
   }
@@ -378,10 +380,11 @@ export class Health extends Service {
   /** Keep a crash the journal just told of. Only as it happens: a restart does not count it again. */
   private keepCrash(entry: LogEntry): void {
     const data = (entry.data ?? {}) as Record<string, unknown>
-    const kind = entry.event.slice('crash.'.length) as HealthCrash['kind']
+    const watchdog = entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up'
+    const kind = (watchdog ? data['kind'] : entry.event.slice('crash.'.length)) as HealthCrash['kind']
     if (!CRASH_KINDS.includes(kind)) return
     const said = (name: string): string | undefined => typeof data[name] === 'string' && data[name] !== '' ? data[name] : undefined
-    const text = kind === 'main_error'
+    const text = watchdog ? entry.msg ?? kind : kind === 'main_error'
       ? `The app hit an error it did not expect: ${said('message') ?? 'no message'}`
       : kind === 'window_gone'
         ? `The window stopped (${said('reason') ?? 'unknown'})${data['action'] === 'reload_page' ? ' and showed the Reload page' : ' and was reloaded'}.`
@@ -401,7 +404,7 @@ export class Health extends Service {
 
   private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
-    if (tell && entry.event.startsWith('crash.')) this.keepCrash(entry)
+    if (tell && (entry.event.startsWith('crash.') || entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up')) this.keepCrash(entry)
     const now = Date.parse(entry.ts)
     const window = this.config.windowMs ?? 60 * 60_000
     for (const rule of RULES) {
@@ -430,8 +433,9 @@ export class Health extends Service {
       const legacy = this.ctx.oplog.list(scope, RECORD).find(each => each.fields['rule'] === rule.id && typeof each.fields['cause'] === 'string' && causeOf(each.fields['cause']) === cause && (each.fields['node'] === self.id || (each.fields['node'] === undefined && each.fields['computer'] === self.name)))
       const signature = this.ctx.oplog.get(scope, RECORD, stableSignature) !== undefined ? stableSignature : legacy?.id ?? stableSignature
       const before = this.ctx.oplog.get(scope, RECORD, signature)
-      const versions = [...new Set([...(Array.isArray(before?.['versions']) ? before['versions'] as string[] : typeof before?.['version'] === 'string' ? [before['version']] : []), version])]
-      if (before !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { versions, version, cause, node: self.id })
+      const previousVersions = Array.isArray(before?.['versions']) ? before['versions'] as string[] : []
+      const newVersion = !previousVersions.includes(version)
+      const versions = newVersion ? [...new Set([...previousVersions, ...(typeof before?.['version'] === 'string' ? [before['version']] : []), version])] : previousVersions
       const covered = rule.appTask && this.isApp(project) ? this.ctx.projects.board(project.id).find(task => task.status !== 'Done' && (task.healthCause === cause || task.name.includes(cause) || task.prompt.includes(cause))) : undefined
       if (covered !== undefined) {
         const noteId = `health:${cause}:${self.id}:${new Date().toISOString().slice(0, 10)}`
@@ -440,7 +444,15 @@ export class Health extends Service {
       if (before !== undefined && before['quiet'] !== true) {
         // Already told: only note, now and then, that it still happens, so the Health view does not call it over.
         const last = Math.max(typeof before['at'] === 'number' ? before['at'] : 0, typeof before['seenAt'] === 'number' ? before['seenAt'] : 0)
-        if (Date.now() - last >= STILL_MS) this.ctx.oplog.write(scope, RECORD, signature, { seenAt: Date.now() })
+        const now = Date.now()
+        const stillHappening = now - last >= STILL_MS
+        const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
+        if (metadataChanged || stillHappening) {
+          this.ctx.oplog.write(scope, RECORD, signature, {
+            ...(metadataChanged ? { versions, version, cause, node: self.id } : {}),
+            ...(stillHappening ? { seenAt: now } : {}),
+          })
+        }
         continue
       }
       this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, versions, text, at: Date.now(), quiet: false })
@@ -490,8 +502,12 @@ export class Health extends Service {
     }
   }
 
+  setWatchdog(enabled: boolean): void {
+    setWatchdogEnabled(this.config.dataDir, enabled)
+  }
+
   /** A project this computer does work for. */
-  private worksOn(project: Project, self: string): boolean {
+  worksOn(project: Project, self: string): boolean {
     return this.ctx.projects.board(project.id).some(task => task.ownerNode === self && task.status !== 'Done')
   }
 

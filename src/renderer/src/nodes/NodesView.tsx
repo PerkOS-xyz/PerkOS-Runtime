@@ -23,7 +23,7 @@ interface SavedAgent {
 export function nodeLine(node: NodeView): string {
   const waiting = node.queued.filter(item => item.state === 'waiting').length
   const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
-  if (node.updatingTo) return `Updating to ${node.updatingTo}`
+  if (node.updatingTo) return node.updatePending ? `Update to ${node.updatingTo} waits for merges to settle` : `Updating to ${node.updatingTo} after the current runs`
   if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem
   return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
@@ -43,6 +43,7 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
   onChat: (nodeId: string | undefined, botId: string) => void
 }) {
   const computer = useComputer()
+  const [updateError, setUpdateError] = useState('')
   const [adding, setAdding] = useState(false)
   const onDevice = useOnDevice()
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
@@ -82,7 +83,12 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
             <div>
               <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
               <span>This computer</span>
+              {onDevice && computer.keepLatest && computer.updatingTo && <button type="button" className="ghost" onClick={() => {
+                setUpdateError('')
+                void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
+              }}>Update now</button>}
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+              {updateError && <p role="alert">{updateError}</p>}
             </div>
             {loads !== undefined && <NodeLoadPanel load={loads.local} />}
           </header>
