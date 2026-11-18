@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Wrench } from 'lucide-react'
 import type { NodeView } from '../../../shared/contract'
-import { type RepairStep, selfRepairLine, selfRepairScore, type SelfRepairProjectInfo } from '../../../shared/self-repair'
+import { type RepairStep, selfRepairLine, selfRepairScore, type SelfRepairProjectInfo, sizeScore, sizeScoreLine } from '../../../shared/self-repair'
 import type { StatFacts } from '../../../shared/stats'
 
 /** How many days the card looks back, today included. */
@@ -35,14 +35,19 @@ export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: re
     for (const project of fact.projects) if (!projects.has(project.id)) projects.set(project.id, project)
     steps.push(...(fact.repairs ?? []))
   }
-  const week = selfRepairScore(steps, [...projects.values()], { from: dayStart(now, DAYS - 1), to: now })
+  const range = { from: dayStart(now, DAYS - 1), to: now }
+  const week = selfRepairScore(steps, [...projects.values()], range)
   const today = new Map(selfRepairScore(steps, [...projects.values()], { from: dayStart(now, 0), to: now }).map(each => [each.projectId, each.total]))
-  if (week.length === 0 && missing.length === 0) return null
+  const sizes = sizeScore(steps, range)
+  const scored = new Set(week.map(project => project.projectId))
+  const measuredOnly = [...projects.values()].filter(project => !scored.has(project.id) && (sizes.get(project.id)?.measured ?? 0) > 0)
+  if (week.length === 0 && measuredOnly.length === 0 && missing.length === 0) return null
   return (
     <div className="home-pick-group self-repair" aria-label="Self-repair">
       <h3><Wrench aria-hidden="true" />Self-repair</h3>
       {week.map(project => {
         const day = today.get(project.projectId)
+        const size = sizes.get(project.projectId)
         const most = Math.max(1, ...project.days.map(each => each.repaired + each.handed + each.byHand))
         return (
           <div key={project.projectId} className="self-repair-project">
@@ -66,9 +71,16 @@ export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: re
                 {project.total.topHanded.map(reason => <li key={reason.reason} className="resume-meta">{reason.reason}: {reason.tasks.join(', ')}</li>)}
               </ul>
             )}
+            {size !== undefined && size.measured > 0 && <span className="resume-meta">{sizeScoreLine(size)}</span>}
           </div>
         )
       })}
+      {measuredOnly.map(project => (
+        <div key={project.id} className="self-repair-project">
+          <span className="resume-name">{project.name}</span>
+          <span className="resume-meta">{sizeScoreLine(sizes.get(project.id)!)}</span>
+        </div>
+      ))}
       {missing.length > 0 && <span className="resume-meta" role="note">Without {missing.join(', ')}: {missing.length === 1 ? 'it' : 'they'} did not answer.</span>}
     </div>
   )
