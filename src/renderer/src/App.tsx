@@ -6,7 +6,7 @@ import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
-import { projectChatId } from '../../shared/chats'
+import { projectChatId, sparkyChatId } from '../../shared/chats'
 import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { withoutAction, withoutActions } from '../../shared/sparky-actions'
@@ -32,10 +32,12 @@ import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
 import { type ChatRow, chatGroups, findChat, isLocalKey, localKey, nodeKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
-import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
+import { type DeskAsk, ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { useBoardMaximized } from './work/useBoardMaximized'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
+import { SparkyPanel } from './work/SparkyPanel'
+import { useSparkyUnread } from './work/useSparkyDesk'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
@@ -83,6 +85,7 @@ export function App() {
     try { window.localStorage.setItem('perkos.rail.minimized', minimized ? '1' : '0') } catch { /* The choice then lasts for this window. */ }
   }
   const [boardMaximized, setBoardMaximized] = useBoardMaximized()
+  const { unread: sparkyUnread, markRead: markSparkyRead } = useSparkyUnread()
   const [summary, setSummary] = useState<HomeSummary | undefined>()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [activeOrgId, setActiveOrgId] = useState('')
@@ -93,6 +96,8 @@ export function App() {
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
   const [chatHidden, setChatHidden] = useState(readChatHidden)
+  // The latest ask for the team's chat, or for Sparky, beside a project's board.
+  const [deskAsk, setDeskAsk] = useState<DeskAsk | undefined>()
   const [work, setWork] = useState<WorkState[]>([])
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
@@ -268,6 +273,8 @@ export function App() {
         case 'turn/done':
           if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
           if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
+          // A card the app drew in a Sparky chat never ends the answer streaming there.
+          if (event.message.card !== undefined) return
           setLive(turns => {
             const { [event.chatId]: _finished, ...rest } = turns
             return rest
@@ -450,6 +457,7 @@ export function App() {
       setChatHidden(false)
       saveChatHidden(false)
     }
+    setDeskAsk({ projectId: id, open: 'chat' })
     setView('project')
   }
   /** Open a project chat on a linked node. */
@@ -552,6 +560,12 @@ export function App() {
       setChatHidden(false)
       saveChatHidden(false)
     }
+    if (project !== undefined) setDeskAsk({ projectId: project.id, open: 'chat' })
+  }
+  /** Open a project with Sparky's panel showing beside its board. */
+  const openSparky = (id: string, orgId: string): void => {
+    if (projectRef.current !== id || view !== 'project') openProject(id, orgId)
+    setDeskAsk({ projectId: id, open: 'sparky' })
   }
   const inProject = view === 'project' && project !== undefined
   const maximizeProject = inProject && boardMaximized
@@ -667,6 +681,8 @@ export function App() {
           onOpenLocal={openLocalThread}
           onOpenRemote={openRemoteThread}
           onAdopt={adoptOnNode}
+          sparkyUnread={sparkyUnread}
+          onSparky={item => openSparky(item.projectId, item.orgId)}
         />
       )}
       userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />}
@@ -768,7 +784,7 @@ export function App() {
           onAgent={id => openChat(id)}
           onNewAgent={() => setDialog({})}
           onSparky={() => {
-            if (inProject) talkInProject(undefined)
+            if (inProject) setDeskAsk({ projectId: project.id, open: 'sparky' })
             else { setHomeVisit(visit => visit + 1); setView('home') }
           }}
         />
@@ -833,6 +849,7 @@ export function App() {
             bots={bots}
             elsewhere={projectsElsewhere(allProjects)}
             onOpen={id => openProject(id, activeOrgId)}
+            sparkyUnread={sparkyUnread}
             states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, working: item.working }]))}
             waitingElsewhere={allProjects.filter(item => item.waiting && item.orgId !== activeOrgId && projects.some(each => each.id === item.projectId)).map(item => ({ projectId: item.projectId, orgId: item.orgId, name: item.name, business: orgs.find(org => org.id === item.orgId)?.name ?? 'another business' }))}
             onOpenIn={openProject}
@@ -861,6 +878,26 @@ export function App() {
             onToggleChat={() => {
               setChatHidden(!chatHidden)
               saveChatHidden(!chatHidden)
+            }}
+            desk={{
+              ...(deskAsk === undefined ? {} : { ask: deskAsk }),
+              unread: sparkyUnread[project.id] ?? 0,
+              sparky: collapse => (
+                <SparkyPanel
+                  key={project.id}
+                  project={project}
+                  sparky={sparky}
+                  runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
+                  tasks={tasks}
+                  work={work.filter(run => run.projectId === project.id)}
+                  computers={crews.filter(crew => !crew.offline).length}
+                  live={live[sparkyChatId(project.id)]}
+                  notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
+                  onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}
+                  onRead={() => markSparkyRead(project.id)}
+                  onCollapse={collapse}
+                />
+              ),
             }}
             chat={(
               <ProjectChat

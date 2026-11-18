@@ -1,4 +1,5 @@
-import { taskFolder, taskFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
+import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -23,6 +24,7 @@ import type {} from './core/account'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
+import type {} from './core/sparky-desk'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
@@ -96,6 +98,12 @@ export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
+/** What a coordinator is told when it asks to write in the person's Sparky chat what was done. */
+export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only what the person did."
+
+/** What a phone, a browser or a linked computer is told when it asks the Sparky chat to say an approval. */
+export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
 /**
  * The two calls of `COMPUTER_ONLY` a coordinator makes when the person let that device manage agents, in Settings,
  * Devices. Removing an agent, its reach, folders and Git stay on the computer.
@@ -119,7 +127,7 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
 export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
 
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
-const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh'])
+const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read'])
 
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
@@ -140,14 +148,14 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
-  'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
+  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'projects.folder', 'projects.file', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
-  // Not reads, and still looking: which business is open is where the person is looking, and asking the models
-  // again whether they are ready changes nothing an agent does.
-  'orgs.setActive', 'runtimes.refresh',
+  // Not reads, and still looking: which business is open is where the person is looking, asking the models
+  // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
+  'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
 ])
 
 /** What a device that may only look is told when it asks for anything else. */
@@ -485,6 +493,39 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
     'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
+    // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
+    // its own rule: here Sparky only answers and the chat only says what was done.
+    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project')),
+    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message')),
+    'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project')),
+    'projects.sparky.did': async (id, action, taskIds, failed, note) => {
+      const projectId = text(id, 'project')
+      const done = Array.isArray(taskIds) ? taskIds.map(each => text(each, 'task')) : []
+      if (action === 'approve') {
+        // Only the window approves, so only the window says it approved.
+        if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+        // An approval made on the computer that does the task is read from there before the chat says it.
+        const owners = new Set(done.flatMap(taskId => {
+          const task = ctx.projects.task(taskId)
+          return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
+        }))
+        for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
+      }
+      ctx.sparkyDesk.did(
+        projectId,
+        text(action, 'action') as DeskAction,
+        done,
+        Array.isArray(failed) ? failed.map(each => ({ taskId: text(field(each, 'taskId'), 'task'), reason: text(field(each, 'reason'), 'reason') })) : [],
+        optionalText(note, 'note'),
+      )
+    },
+    'projects.sparky.read': id => ctx.sparkyDesk.read(text(id, 'project')),
+    'projects.sparky.unread': () => ctx.sparkyDesk.unread(),
+    'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
+    'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
+    // The project's folder on this computer, read only and kept inside it, as a task's folder is.
+    'projects.folder': (id, path) => projectFolder(folderOf(id), path),
+    'projects.file': (id, path) => projectFile(folderOf(id), path),
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.
     'plans.get': projectId => ctx.plans.get(text(projectId, 'project')),
     // Asked by a linked computer, it is planned here: a request goes to the lead once, never around.
@@ -879,6 +920,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
+  // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
+  if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }
   // A coordinator creates and edits agents, under its own rules, only when the person let that device.
   if (coordinate) {
     handlers['bots.create'] = managesAgents ? value => coordinatorCreate(value) : () => { throw new Error(COORDINATOR_NO_AGENTS) }

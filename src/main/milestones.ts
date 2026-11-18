@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
 import { reviewNotices, Told } from './notices'
+import { reviewExit } from '../shared/review-exits'
 import { readJson, writeJson } from './core/store'
 import type {} from './core/log'
 
@@ -11,6 +12,9 @@ export type TaskMilestone = Extract<CoreEvent, { type: 'task/milestone' }>
 declare module '@deepseek-ai/cordis' {
   interface Events { 'task/milestone'(event: TaskMilestone): void }
 }
+
+/** The causes that count as a review cancelled: it stopped before its verdict, and runs again. */
+const CANCELLED = ['the review was cancelled', 'the review was interrupted']
 
 /** Persist only hashes; no results, notice bodies or question text. */
 export class Milestones {
@@ -43,6 +47,7 @@ export class Milestones {
         'needs-you': person,
         'sent-back': task.status === 'Backlog' && task.feedback !== undefined,
         failed: task.error !== undefined || task.dispatchState === 'failed',
+        'review-cancelled': task.reviewNotice !== undefined && CANCELLED.includes(reviewExit(task.reviewNotice).reason),
       }
       for (const [milestone, active] of Object.entries(flags)) {
         const value = active && milestone === 'needs-you' ? task.reviewNotice ?? true : active

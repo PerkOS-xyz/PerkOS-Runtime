@@ -11,7 +11,7 @@ import { cycleTasks, pastCycleLine } from '../../shared/cycles'
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { createHash, randomUUID } from 'node:crypto'
-import { groupRepeats, projectChatId } from '../../shared/chats'
+import { groupRepeats, projectChatId, sparkyChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { manualMergeLine } from '../../shared/review'
@@ -293,6 +293,8 @@ export class ProjectChat extends Service {
   /** @param projectId - project whose chats all go, as the project does. */
   remove(projectId: string): void {
     this.clear(projectId)
+    // The person's own chat with Sparky about the project goes with it.
+    this.ctx.chats.clear(sparkyChatId(projectId))
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 

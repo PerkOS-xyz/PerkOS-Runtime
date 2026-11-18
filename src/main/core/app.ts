@@ -24,6 +24,7 @@ import { Home } from './home'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
+import { SparkyDesk } from './sparky-desk'
 import { Projects } from './projects'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -112,6 +113,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)
+  await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(OplogSync)

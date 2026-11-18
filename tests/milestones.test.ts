@@ -178,3 +178,17 @@ it('forwards local milestones and passes linked milestones in their existing env
   off()
   await ctx.fiber.dispose()
 })
+
+it('says once when a review was cancelled, and again after the notice clears', async () => {
+  const { detector, events } = setup()
+  detector.board(project, [task], true)
+  const cancelled = { ...task, status: 'Review' as const, result: 'result', reviewNotice: 'Review was cancelled because the task or project changed.' }
+  detector.board(project, [cancelled])
+  detector.board(project, [cancelled])
+  detector.board(project, [{ ...cancelled, reviewNotice: undefined }])
+  detector.board(project, [{ ...cancelled, reviewNotice: 'Review was interrupted when PerkOS Runtime closed.' }])
+  // A review that stopped for another reason is not a cancelled one.
+  detector.board(project, [{ ...cancelled, reviewNotice: 'Stopped after 3 reviewer rounds.' }])
+  await Promise.resolve()
+  expect(events.filter(e => e.milestone === 'review-cancelled')).toHaveLength(2)
+})
