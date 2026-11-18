@@ -11,6 +11,8 @@ const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
   'turn/approval',
   'projects',
   'tasks',
+  'tasks/delta',
+  'coordination',
   'work',
 ])
 

@@ -4,6 +4,7 @@
  * once with the computer's one-time code and keeps its token here.
  */
 import { buildApi } from '../../../shared/client'
+import { BOARD_VERSION } from '../../../shared/board-events'
 import type { CoreEvent, PerkosApi } from '../../../shared/contract'
 
 const TOKEN_KEY = 'perkos-device-token'
@@ -59,7 +60,7 @@ const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 
 function socketUrl(ticket: string, since: number, boot: string | undefined): string {
-  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`
+  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}&boardVersion=${BOARD_VERSION}`
   if (boot !== undefined) return `${base}&since=${since}&boot=${encodeURIComponent(boot)}`
   return since > 0 ? `${base}&since=${since}` : base
 }
@@ -111,6 +112,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
   let run: string | undefined
   let heard = Date.now()
   let socket: WebSocket | undefined
+  let watchingLoad = false
   let attempt = 0
   let retry: ReturnType<typeof setTimeout> | undefined
 
@@ -166,6 +168,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
         socket = next
         heard = Date.now()
         attempt = 0
+        if (watchingLoad) void call('nodes.watchLoad', true).catch(() => undefined)
         onState('open')
         resolve('open')
       }
@@ -218,6 +221,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
   if (first !== 'open') throw new ConnectError(first === 'unpaired' ? 'unpaired' : 'unreachable')
 
   const call = async <T,>(name: string, ...args: unknown[]): Promise<T> => new Promise<T>((resolve, reject) => {
+    if (name === 'nodes.watchLoad') watchingLoad = args[0] === true
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) {
       reject(new Error('Not connected to the computer right now. It reconnects by itself.'))
       return

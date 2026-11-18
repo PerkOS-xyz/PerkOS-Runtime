@@ -102,7 +102,7 @@ describe('the checks a task goes through', () => {
     await ctx.plugin(Chats, { dataDir })
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+    await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
     ctx.effect(() => ctx.runtimes.add(fake))
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })

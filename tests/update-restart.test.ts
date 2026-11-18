@@ -52,6 +52,7 @@ it('waits for the old PID, folder owner and port before launching', async () => 
   const { runInNewContext } = await import('node:vm')
   const { restartScript } = await import('../src/main/update-restart')
   const events: string[] = []
+  const launched: string[] = []
   let tick = 0
   class Server extends EventEmitter {
     listen() {
@@ -70,7 +71,7 @@ it('waits for the old PID, folder owner and port before launching', async () => 
         const listen = server.listen.bind(server)
         return Object.assign(server, { callback: () => {}, listen: (port: number, callback: () => void) => { server.once('listening', callback); listen() } })
       } }
-      return { spawn: () => { events.push('spawn'); return { once() {}, unref() {} } } }
+      return { spawn: (command: string, args: string[]) => { events.push('spawn'); launched.push([command, ...args].join(' ')); return { once() {}, unref() {} } } }
     },
     process: { env: {}, kill: (pid: number) => {
       if ((pid === 123 && tick < 1) || (pid === 456 && tick < 2)) return
@@ -79,4 +80,6 @@ it('waits for the old PID, folder owner and port before launching', async () => 
     setTimeout: (done: () => void) => { tick++; events.push('wait'); done() }, console,
   })
   expect(events).toEqual(['wait', 'wait', 'port', 'wait', 'port', 'spawn'])
+  // The built files, not the development server.
+  expect(launched).toEqual(['npm run start'])
 })

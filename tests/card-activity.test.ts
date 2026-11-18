@@ -1,3 +1,5 @@
+/// <reference lib="dom" />
+// @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
 import { afterEach, expect, it, vi } from 'vitest'
 import { activityParts, fitActivityBudget, activityDisplay, boardActivityVisible, activityBudget, ActivityThrottle, cardActivity, cutMiddle, incomingActivity } from '../src/shared/activity'
@@ -83,13 +85,35 @@ it('wires polite status, measured middle cut and reduced motion in real card sou
   expect(card).toContain('cardActivity('); expect(card).toContain('activityDisplay(state, budget)')
   expect(card).toContain('ResizeObserver'); expect(card).not.toContain('title=')
   expect(app).toContain('activityStore.handle(event)')
-  expect(css).toMatch(/prefers-reduced-motion: reduce[^}]+board-card-current[^}]+animation: none/s)
-  expect(css).toContain(':has(.board-card-current[data-quiet="true"]) { animation: none; }')
+  expect(css).toMatch(/prefers-reduced-motion: reduce[^}]+board-card-current[^}]+animation: none; will-change: auto/s)
+  expect(css).not.toMatch(/work-pulse|card-activity-shimmer|step-now/)
+  const effect = css.match(/@keyframes card-working \{(.+)/)?.[1]
+  expect(effect).toBeDefined()
+  expect(effect?.match(/[a-z-]+(?=:)/g)).toEqual(['opacity', 'opacity'])
   for (const width of [144, 230]) {
     const text = cutMiddle('Reading src/renderer/src/work/ProjectBoard.tsx', Math.floor(width / 6.9) * 2 - 3)
     expect(text).toContain('ProjectBoard.tsx')
     expect(text.length * 6.9).toBeLessThan(width * 2)
   }
+})
+
+it('stops applying the dot animation when the card becomes quiet', () => {
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const selector = css.match(/^([^\n]+)::after\s*\{[^}]*\banimation:\s*card-working\b/m)?.[1]
+  expect(selector).toBeDefined()
+  const card = document.createElement('div')
+  card.className = 'board-card'
+  const activity = document.createElement('span')
+  activity.className = 'board-card-current'
+  card.append(activity)
+  activity.dataset.moving = 'false'
+  activity.dataset.quiet = 'false'
+  expect(card.matches(selector!)).toBe(false)
+  activity.dataset.moving = 'true'
+  expect(card.matches(selector!)).toBe(true)
+  // Keep moving set to prove the CSS gate independently stops the animation.
+  activity.dataset.quiet = 'true'
+  expect(card.matches(selector!)).toBe(false)
 })
 
 it('drops activity when a board reports the task stopped', () => {
