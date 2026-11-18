@@ -84,6 +84,7 @@ it('keeps the draft after refusal and sends the hash with the edited text', asyn
   window.perkos.tasks.file = vi.fn().mockResolvedValue(file)
   const writeFile = vi.fn().mockRejectedValueOnce(new Error('This file changed on disk. Reopen it before saving.'))
   window.perkos.tasks.writeFile = writeFile
+  window.perkos.tasks.finishEditing = vi.fn().mockResolvedValue(undefined)
   await act(async () => root.render(<TaskChanges taskId="task-one" />))
   await click('All files')
   await click('one.txt')
@@ -107,6 +108,8 @@ it('keeps the draft after refusal and sends the hash with the edited text', asyn
   expect(container.querySelector('[role="alert"]')).toBeNull()
   expect(container.querySelector('.cm-content').textContent).toContain('saved')
   expect(container.querySelector('.cm-content').getAttribute('contenteditable')).toBe('false')
+  await click('Finish editing')
+  expect(window.perkos.tasks.finishEditing).toHaveBeenCalledWith('task-one')
 })
 
 it('shows task files without editing controls on a paired device', async () => {

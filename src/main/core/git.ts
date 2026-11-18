@@ -561,15 +561,14 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
   const matches: Array<{ path: string; lines: number[] }> = []
   let complete = true
   for (const path of stagedPaths) {
-    const staged = await git(folder, ['diff', '--cached', '--', literal(path)])
+    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--cached', '--', literal(path)])
     if (staged.code !== 0) {
       if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
       complete = false
       break
     }
     const diffLines = staged.stdout.split('\n')
-    const additions = diffLines.filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
-    if (!looksSecret(additions)) continue
+    if (!looksSecret(addedText(staged.stdout))) continue
 
     let lineNumber = 0
     const lines: number[] = []
@@ -591,6 +590,36 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
   const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
   return gitStatus(folder)
+}
+
+/** The added text of a diff, read from its hunks, so an added line that itself starts with ++ still counts. */
+function addedText(diff: string): string {
+  return diff.split(/^diff --git /m).flatMap(file => {
+    const lines = file.split('\n')
+    const hunk = lines.findIndex(line => line.startsWith('@@ '))
+    return hunk < 0 ? [] : lines.slice(hunk).filter(line => line.startsWith('+')).map(line => line.slice(1))
+  }).join('\n')
+}
+
+function checkCommitSecrets(path: string, diff: string): void {
+  if (looksSecret(addedText(diff))) throw new Error(`These changes in ${path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+}
+
+/** Record only the saved files, leaving all other index and worktree changes alone. */
+export async function gitCommitTaskEdit(folder: string, branch: string, files: readonly string[]): Promise<string[]> {
+  await requireTaskBranch(folder, branch)
+  const changed: string[] = []
+  for (const path of files) {
+    const diff = await git(folder, ['diff', '--no-color', '--text', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--', `:(literal)${path}`])
+    if (diff.code !== 0) throw failure(diff, 'Git could not read the edit.')
+    if (!diff.stdout) continue
+    checkCommitSecrets(path, diff.stdout)
+    changed.push(path)
+  }
+  if (changed.length === 0) return []
+  const commit = await git(folder, ['commit', '-q', '--only', '-m', 'Edited by the person', '--', ...changed.map(path => `:(literal)${path}`)])
+  if (commit.code !== 0) throw failure(commit, 'Git could not record the edit.')
+  return changed
 }
 
 /**
@@ -633,17 +662,22 @@ export async function gitPush(folder: string, destination?: { github: string; br
 /** What bringing a task branch up to date with its base did. */
 export type MergeBaseResult = { kind: 'current' | 'merged' } | { kind: 'dirty'; reason?: string } | { kind: 'conflicts'; files: string[]; kept?: true }
 
-/** Record unfinished work locally, restoring the index if recording fails. */
-export async function gitRecordTaskWork(folder: string, branch: string): Promise<void> {
+async function requireTaskBranch(folder: string, branch: string): Promise<GitStatus> {
   const status = await gitStatus(folder)
   if (!status.repo || status.branch !== branch || status.branch === status.base) throw new Error('The folder is not on the task’s own branch')
+  return status
+}
+
+/** Record unfinished work locally, restoring the index if recording fails. */
+export async function gitRecordTaskWork(folder: string, branch: string, message = 'Record unfinished task work before updating main'): Promise<void> {
+  const status = await requireTaskBranch(folder, branch)
   if (status.files.length === 0) return
   const where = await git(folder, ['rev-parse', '--git-path', 'index'])
   if (where.code !== 0) throw failure(where, 'Git could not find the task index.')
   const index = resolve(folder, where.stdout.trim())
   const before = await readFile(index).catch(error => { if (error.code === 'ENOENT') return undefined; throw error })
   try {
-    await gitCommit(folder, 'Record unfinished task work before updating main')
+    await gitCommit(folder, message)
   } catch (error) {
     if (before === undefined) await rm(index, { force: true })
     else await writeFile(index, before)
