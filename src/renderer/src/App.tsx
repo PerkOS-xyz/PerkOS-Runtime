@@ -895,7 +895,10 @@ export function App() {
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+          computer: computer.name ?? "this computer",
+          peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
+        }} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>

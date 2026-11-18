@@ -6,6 +6,7 @@
 import type { Project, Task, TaskReview } from './contract'
 import { checksOf } from './proof'
 import { manualMergeLine, waitingForReviewer } from './review'
+import { REVIEW_AGAIN } from './review-exits'
 
 export type StepState = 'done' | 'now' | 'stopped' | 'todo'
 
@@ -52,6 +53,7 @@ export function taskSteps(mode: Project['review'], task: StepTask, pending?: Pic
   const approved = task.reviewedBy !== undefined || task.dispatchState === 'awaiting_merge' || manual
   const mergeNotice = notice !== undefined && (approved || notice.startsWith('Waiting for you:'))
   const review: TaskStep = working ? { id: 'review', label: 'Review', state: 'todo', note: mode === 'person' ? 'You review it when the work is finished.' : 'A reviewer agent reads it when the work is finished.' }
+    : mode === 'reviewer' && notice === REVIEW_AGAIN ? { id: 'review', label: 'Review', state: 'now', note: REVIEW_AGAIN }
     : pending !== undefined ? { id: 'review', label: 'Review', state: 'now', note: `${pending.agentName} ${pending.state === 'queued' ? 'is queued to review it' : 'is reviewing it'}.` }
     : approved || mergeNotice ? { id: 'review', label: 'Review', state: 'done', note: task.reviewedBy === undefined ? 'Approved.' : `Approved by ${task.reviewedBy}.` }
     : notice !== undefined && !waitingForReviewer(notice) ? { id: 'review', label: 'Review', state: 'stopped', note: notice.startsWith('The reviewer asks you to look:') ? 'The reviewer asks you to look at it.' : 'The review stopped.' }

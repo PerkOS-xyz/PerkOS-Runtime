@@ -9,7 +9,7 @@ import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
-import { RuntimeSection } from './RuntimeSection'
+import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 
@@ -25,11 +25,12 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> 
 ]
 
 /** Settings: the models agents think with (on this computer and free online), the voice, and the person's profile. */
-export function SettingsView({ tab, onTab, runtimes, connections, bots, profile, onProfile, onRunSetup }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup }: {
   tab: SettingsTab
   bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
+  cliComparison?: CliComparison
   connections: ConnectionView[]
   profile: Profile
   onProfile: (profile: Profile) => void
@@ -82,6 +83,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
               <RuntimeSection
                 id="subscriptions"
+                cliComparison={cliComparison}
                 title="Your subscriptions"
                 lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
                 runtimes={runtimes.filter(runtime => runtime.subscription === true)}
