@@ -79,7 +79,7 @@ export interface StatFacts {
   coldDayMs?: number
 }
 
-export interface StatSpread { median: number; p90: number }
+export interface StatSpread { median: number; p90: number; n: number }
 export type StatCell = number | StatSpread | null
 export interface StatColumn { id: string; name: string }
 export interface StatRow {
@@ -89,6 +89,8 @@ export interface StatRow {
   kind: 'count' | 'ms' | 'spread'
   values: Record<string, StatCell>
   combined: StatCell
+  /** Sample counts for rows that sum durations. */
+  n?: { values: Record<string, number>; combined: number }
 }
 export interface StatAgent { id: string; name: string; busyMs: number; share: number }
 export interface StatsTable { columns: StatColumn[]; rows: StatRow[]; agents: StatAgent[] }
@@ -160,10 +162,14 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
       : list.reduce((sum, sample) => sum + sample.v, 0)
     const values: Record<string, StatCell> = {}
     for (const column of columns) values[column.id] = total(samples.filter(sample => columnOf(sample) === column.id))
-    rows.push({ metric, label, kind, values, combined: total(samples) })
+    const n = kind === 'ms' ? {
+      values: Object.fromEntries(columns.map(column => [column.id, samples.filter(sample => columnOf(sample) === column.id).length])),
+      combined: samples.length,
+    } : undefined
+    rows.push({ metric, label, kind, values, combined: total(samples), ...(n === undefined ? {} : { n }) })
   }
   const spreadRow = (metric: string, label: string, samples: Sample[]): void => {
-    const cell = (list: Sample[]): StatCell => list.length === 0 ? null : { median: median(list.map(sample => sample.v))!, p90: p90(list.map(sample => sample.v))! }
+    const cell = (list: Sample[]): StatCell => list.length === 0 ? null : { median: median(list.map(sample => sample.v))!, p90: p90(list.map(sample => sample.v))!, n: list.length }
     const values: Record<string, StatCell> = {}
     for (const column of columns) values[column.id] = cell(samples.filter(sample => columnOf(sample) === column.id))
     rows.push({ metric, label, kind: 'spread', values, combined: cell(samples) })
@@ -315,6 +321,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   spreadRow('waitForReviewer', 'Waiting for a reviewer', waitingForReviewer)
   spreadRow('reviewing', 'Reviewing', reviewing)
   spreadRow('reviewToApproval', 'Review to approval', pair('task.approved', 'task.finished'))
+  spreadRow('inReview', 'In Review', pair('task.done', 'task.finished'))
   spreadRow('approvalToDone', 'Approval to Done', pair('task.done', 'task.approved'))
   spreadRow('startToDone', 'Start to Done', pair('task.done', 'task.started'))
 

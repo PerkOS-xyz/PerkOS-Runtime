@@ -15,7 +15,7 @@ import { waitingFor } from '../../shared/tasks'
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffSize, waitingForReviewer, reviewTimeout, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { changedLineCount, diffBudget, diffSize, waitingForReviewer, reviewTimeout, REVIEW_MERGE_DIFF_CAP, REVIEW_ROUND_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1318,8 +1318,8 @@ export class Work extends Service {
           const rounds = (task.reviewRounds ?? 0) + 1
           this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
           const coordinator = this.ctx.get('coordinator')
-          if (rounds >= 3) {
-            this.ctx.projects.record(task.id, { feedback: note, feedbackBy: 'reviewer', reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+          if (rounds >= REVIEW_ROUND_CAP) {
+            this.ctx.projects.record(task.id, { feedback: note, feedbackBy: 'reviewer', reviewNotice: `Stopped after ${REVIEW_ROUND_CAP} reviewer rounds. The person needs to review this task.` })
             coordinator?.reviewEscalation(task, note)
           } else if (rounds === 2 && coordinator !== undefined) {
             // Before a third round, Sparky may fix the task itself instead.
@@ -1412,7 +1412,7 @@ export class Work extends Service {
     let source = reviewSource(task)
     let attempt: string | undefined
     try {
-      if ((task.reviewRounds ?? 0) >= 3) throw new Error('Stopped after 3 reviewer rounds. The person needs to review this task.')
+      if ((task.reviewRounds ?? 0) >= REVIEW_ROUND_CAP) throw new Error(`Stopped after ${REVIEW_ROUND_CAP} reviewer rounds. The person needs to review this task.`)
       const self = this.ctx.nodes.self()
       const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
@@ -1523,7 +1523,7 @@ export class Work extends Service {
         if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
         this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, model: picked?.model, contextWindow: window }, reviewDiffSize: diffSize(diff) })
         source = reviewSource(this.ctx.projects.task(task.id)!)
-        const round = Math.min(3, (task.reviewRounds ?? 0) + 1)
+        const round = Math.min(REVIEW_ROUND_CAP, (task.reviewRounds ?? 0) + 1)
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
         attempt = id
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return

@@ -117,7 +117,7 @@ export function App() {
   useEffect(() => { if (screen === 'app') { setFirstRun(false); setNamesStart('you') } }, [screen])
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
-  const { nodes, teams, updateBot } = useNodes()
+  const { nodes, teams, busyAgents, updateBot } = useNodes()
   const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && view === 'agents')
   const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
@@ -393,7 +393,7 @@ export function App() {
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -402,6 +402,8 @@ export function App() {
       local: false,
       offline: chip.offline,
       updatingTo: nodes.find(node => node.id === chip.nodeId)?.updatingTo,
+      runtimes: teams[chip.nodeId]?.runtimes,
+      busyAgents: busyAgents?.[chip.nodeId],
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
     }])),
   ]

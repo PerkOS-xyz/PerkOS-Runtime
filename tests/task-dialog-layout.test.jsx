@@ -44,6 +44,15 @@ it('header holds the title and stays outside the scrollable main area', async ()
   expect(header.querySelector('h2').textContent).toContain('Fix login')
 })
 
+it('shows the current Review pace in the summary and the completed round duration in its headline', async () => {
+  const min = 60_000
+  const now = Date.now()
+  const review = { id: 'r1', round: 1, agentName: 'Reviewer', nodeName: "Taylor's Mac mini", state: 'sent back', note: '', createdAt: now - 80 * min, startedAt: now - 79 * min, finishedAt: now - 75 * min }
+  await mount({ id: 't1', name: 'Fix login', status: 'Review', projectId: 'p1', statusAt: now - 70 * min, reviewRounds: 1, reviews: [review] }, { reviewTypical: 54 * min })
+  expect(node.querySelector('.task-summary-line').textContent).toContain('Round 2 of 3 · in Review 1 h 10 min (typical 54 min)')
+  expect(node.querySelector('.review-round > p').textContent).toBe('Round 1 · Reviewer on Mac mini · sent back · 4 min')
+})
+
 it('the Actions section holds the approve and send back actions when in review, not the header', async () => {
   const task = { id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1' }
   await mount(task)

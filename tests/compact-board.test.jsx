@@ -64,7 +64,7 @@ it('switches and remembers each project, counts queues, limits Done, opens tasks
   await click(toggle())
   expect(toggle().textContent).toBe('Full')
   const column = status => host.querySelector(`[data-status="${status}"]`)
-  expect(column('In progress').querySelector('header').textContent).toContain('In progress2· 1 working · 1 queued')
+  expect(column('In progress').querySelector('header').textContent).toContain('In progress 2· 1 working · 1 queued')
   expect(column('Backlog').querySelector('header').textContent).toContain('2· 1 waiting')
   expect(column('Done').querySelectorAll('.board-compact-task')).toHaveLength(10)
   expect(column('Done').querySelector('.compact-title').textContent).toBe('TASK-42 Done 36')
@@ -220,4 +220,48 @@ it('hides the header control at zero and opens a standalone coordinator question
   }))
   await act(async () => host.querySelector('.project-head .needs-you').click())
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
+})
+
+it('shows column pace only with enough samples and refreshes when a task reaches Done', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const min = 60_000
+  const now = Date.now()
+  const working = { ...task, id: 'work', status: 'In progress', dispatchState: 'queued', statusAt: now - 31 * min }
+  const reviewing = { ...task, id: 'review', status: 'Review', statusAt: now - 130 * min }
+  let samples = 4
+  const get = vi.fn(async range => ({
+    ...range, nodeId: 'local', projects: [project], agents: [], reviews: [], tasks: [],
+    steps: Array.from({ length: samples }, (_, i) => [
+      { step: 'task.run_finished', taskId: String(i), projectId: project.id, at: now - 60 * min, ms: 8 * min },
+      { step: 'task.finished', taskId: String(i), projectId: project.id, at: now - 60 * min },
+      { step: 'task.done', taskId: String(i), projectId: project.id, at: now - 6 * min },
+    ]).flat(),
+  }))
+  window.perkos = { stats: { get }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const completing = { ...task, id: 'completing', status: 'Review' }
+  const render = async done => act(async () => root.render(<ProjectBoard project={project} tasks={[working, reviewing, { ...completing, ...(done ? { status: 'Done' } : {}) }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const head = status => host.querySelector(`[data-status="${status}"] header`).textContent
+  await render(false)
+  expect(head('In progress')).toBe('In progress 1')
+  expect(head('Review')).toBe('Review 2')
+  expect(host.querySelector('.board-slow')).toBeNull()
+  expect(get).toHaveBeenCalledTimes(1)
+  const [{ from, to, projectId }] = get.mock.calls[0]
+  expect(to - from).toBe(7 * 86_400_000)
+  expect(projectId).toBe(project.id)
+  samples = 5
+  await render(false)
+  expect(get).toHaveBeenCalledTimes(1)
+  await render(true)
+  expect(get).toHaveBeenCalledTimes(2)
+  expect(head('In progress')).toBe('In progress 1 · typical 8 min')
+  expect(head('Review')).toBe('Review 1 · typical 54 min')
+  const slowReview = () => host.querySelector('[data-status="Review"] .board-slow').textContent
+  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  expect(get).toHaveBeenCalledTimes(2)
+  await act(async () => host.querySelector('.board-queue').click())
+  expect(host.querySelector('[role="dialog"]').textContent).toBe(working.name)
 })

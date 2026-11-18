@@ -1,3 +1,5 @@
+import { boardPace, queueSummary, slowCardLine } from '../../../shared/board-pace'
+import type { StatFacts } from '../../../shared/stats'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
@@ -225,10 +227,40 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
     else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
   }, [open, tasks, project.id, onOpened])
+  const previousStatuses = useRef<{ projectId: string; statuses: Map<string, TaskStatus> }>(undefined)
+  const [doneRevision, setDoneRevision] = useState(0)
+  useEffect(() => {
+    const own = tasks.filter(task => task.projectId === project.id)
+    const previous = previousStatuses.current
+    previousStatuses.current = { projectId: project.id, statuses: new Map(own.map(task => [task.id, task.status])) }
+    if (previous?.projectId === project.id && own.some(task => {
+      const before = previous.statuses.get(task.id)
+      return task.status === 'Done' && before !== undefined && before !== 'Done'
+    })) setDoneRevision(revision => revision + 1)
+  }, [project.id, tasks])
+  const statsPeers = useRef(crews)
+  statsPeers.current = crews
+  const [pace, setPace] = useState<{ projectId: string; typical: ReturnType<typeof boardPace> }>()
+  useEffect(() => {
+    const api = window.perkos
+    if (api.stats === undefined) return
+    let active = true
+    const to = Date.now()
+    const range = { projectId: project.id, from: to - 7 * 86_400_000, to }
+    const reads = [api.stats.get(range), ...statsPeers.current.filter(crew => !crew.local && !crew.offline).map(crew =>
+      api.nodes.call<StatFacts>(crew.nodeId, 'stats.get', [range]))]
+    void Promise.allSettled(reads).then(results => {
+      if (active) setPace({ projectId: project.id, typical: boardPace(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []), project.id) })
+    })
+    return () => { active = false }
+  }, [project.id, doneRevision])
+  const typical = pace?.projectId === project.id ? pace.typical : undefined
+  const now = Date.now()
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
+  const queue = readOnly ? undefined : queueSummary(tasks.filter(task => task.projectId === project.id), crews, work)
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -343,6 +375,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
           <div className="board-columns" data-compact={compact} inert={maximized && knowledge}>
             {STATUSES.map(status => {
+              const typicalMs = typical?.[status]
               const column = visible.filter(task => task.status === status)
               const states = new Map(column.map(task => [task.id, compactTaskState(project, task, crews, work.find(item => item.taskId === task.id), waiting.get(task.id), attentionTasks.has(task.id))]))
               const breakdown = ['working', 'queued', 'waiting', 'reviewing', 'merging', 'attention'].flatMap(kind => {
@@ -364,13 +397,19 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                 >
                   <header className="board-col-head">
                     <i aria-hidden="true" />
-                    <span>{status}</span>
+                    <span>{status}</span>{' '}
                     <span className="board-count">{column.length}</span>
+                    {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
+                  {status === 'In progress' && queue !== undefined && (
+                    <button type="button" className="board-queue" onClick={() => setDialog({ task: queue.first })}>{queue.line}</button>
+                  )}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <ul className="board-cards">
                     {rows.map((task, index) => {
+                      const slow = slowCardLine(task, typicalMs, now)
+                      const slowLine = slow === undefined ? undefined : <span className="board-slow">{slow}</span>
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
                       const repairNote = repairLine(task, questions)
                       const ownerMerge = ownerMergeLine(project, task)
@@ -434,7 +473,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}{slowLine}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
                       }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
@@ -449,6 +488,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                             onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) setDialog({ task }) }}
                           >
                             <button type="button" className="board-card-name board-card-open" onClick={() => setDialog({ task })}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+                            {slowLine}
                             {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}
@@ -540,6 +580,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
           projectId={project.id}
           sparky={project.selfRepair !== false}
           crews={crews}
+          {...(typical?.Review === undefined ? {} : { reviewTypical: typical.Review })}
           {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
           onOpen={task => setDialog({ task })}
           onClose={() => setDialog(undefined)}
