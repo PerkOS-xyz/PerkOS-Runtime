@@ -1,5 +1,5 @@
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
-import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -82,7 +82,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove',
+  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -654,6 +654,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const task = ctx.projects.task(taskId)
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
+    }),
+    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      const refusal = ctx.work.taskFileSaveRefusal(task)
+      if (refusal) throw new Error(refusal)
+      return taskWriteFile(task.worktree, path, hash, contents)
     }),
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))

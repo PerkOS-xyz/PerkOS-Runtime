@@ -131,6 +131,10 @@ export interface ReviewRecord {
   agentName: string
   nodeId: string
   nodeName: string
+  /** Runtime of the reviewing agent when the review was queued; absent on older records. */
+  runtime?: string
+  /** Milliseconds from start to the first line of output; absent when none came. */
+  firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
@@ -234,6 +238,7 @@ export interface TaskFolderEntry {
 export interface TaskFileRead {
   path: string
   text?: string
+  hash?: string
   reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
   changedLines?: number[]
 }
@@ -334,7 +339,7 @@ export interface Task {
   healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   firstStartedAt?: number
@@ -1470,6 +1475,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>

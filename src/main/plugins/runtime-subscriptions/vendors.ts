@@ -742,7 +742,7 @@ export const GROK: Vendor = {
   chat: ({ system, prompt, model, cwd }) => ({
     // The `=` form keeps a message that starts with a dash from being read as a flag.
     args: [
-      `--single=${prompt}`, '--output-format', 'streaming-messages-json',
+      `--single=${prompt}`, '--output-format', 'streaming-messages-json', '--include-partial-messages',
       '--tools', '', '--max-turns', '1', `--system-prompt-override=${system}`, '--cwd', cwd,
       ...(model === '' ? [] : ['-m', model]),
     ],
