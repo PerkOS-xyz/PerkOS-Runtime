@@ -311,6 +311,8 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Stable failure reason covered by this health task. */
+  healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
@@ -611,7 +613,7 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance'>>
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>>
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {

@@ -584,7 +584,7 @@ export class Coordinator extends Service {
    * health of a computer, as one question in the project.
    * @returns the message id.
    */
-  notify(projectId: string, text: string): string {
-    return this.send(projectId, { kind: 'question', to: 'person', text })
+  notify(projectId: string, text: string, action?: CoordinationAction): string {
+    return this.send(projectId, { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) })
   }
 }
