@@ -286,7 +286,7 @@
   color-scheme: dark;
 }
 
-[data-theme='ember-day'] {
+[data-theme='ember-day'], [data-theme-scheme='light'] {
   color-scheme: light;
   --bg-rgb: 255, 248, 239;
   --bg-raised-rgb: 255, 252, 247;
@@ -369,7 +369,7 @@
   --primary-ink: #fff7df;
 }
 
-[data-theme='ember-day'], [data-theme='golden-hour'] {
+[data-theme='ember-day'], [data-theme='golden-hour'], [data-theme-scheme='light'] {
   --text-strong: var(--text);
   --terminal-bg: var(--bg);
   --popover-bg: var(--bg-raised);
@@ -425,6 +425,12 @@
 .theme-system span span { color: var(--text-muted); font-size: 13px; }
 .theme-system-pickers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; margin-bottom: 16px; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; }
+.theme-entry, .theme-form { display: grid; gap: 8px; }
+.theme-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.theme-form { margin-bottom: 16px; }
+.theme-colors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; }
+.theme-color { display: flex; gap: 8px; align-items: center; }
+.theme-color input { flex: 0 0 36px; }
 .theme-card { display: grid; gap: 8px; text-align: left; padding: 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); color: var(--text); }
 .theme-card:hover { background: var(--surface-hover); }
 .theme-card[aria-pressed='true'], .theme-card:focus-visible { outline: 2px solid var(--ember); outline-offset: 1px; }
