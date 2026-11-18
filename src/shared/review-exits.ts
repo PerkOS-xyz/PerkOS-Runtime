@@ -58,6 +58,7 @@ export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
