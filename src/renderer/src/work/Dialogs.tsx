@@ -658,6 +658,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+                {task?.route?.last && [...task.route.last].sort((a, b) => b.at - a.at).map(move =>
+                  <p key={move.at} className="field-hint">Moved from {move.fromName} to {move.toName}{move.agentName === undefined ? '' : `, ${move.agentName}`}: {move.text}</p>
+                )}
               </div>
 
               {task !== undefined && ['Predecessors', 'Successors'].map(label => {

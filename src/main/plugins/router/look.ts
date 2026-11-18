@@ -10,6 +10,9 @@ import type {} from '../../core/roster'
 const SETTLE_MS = 300
 const EVERY_MS = 15_000
 const STATUS_MS = 3_000
+const HANDOVER_MS = 3_000
+const PROMISE_MS = 60_000
+const REFUSAL_MS = 300_000
 const BETWEEN_MS = 3_000
 const SLOW_MS = 5_000
 const HOUR_MS = 3_600_000
@@ -44,6 +47,8 @@ export class RouterLook {
   private readonly moved = new Map<string, Set<string>>()
   private readonly kept = new Map<string, Set<string>>()
   private decisions: number[] = []
+  private promises: Array<{ nodeId: string; agentId: string; until: number }> = []
+  private readonly refused = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly localStatus: () => RouterStatus) {
     ctx.on('tasks/changed', () => this.soon())
@@ -155,9 +160,28 @@ export class RouterLook {
 
     const now = Date.now()
     const agents = Object.fromEntries((this.ctx.get('roster')?.list() ?? []).map(node => [node.nodeId, node.agents]))
-    const plans = active.map(({ project, board }) => ({
-      project, board, ...routeMoves({ project, board, statuses, agents, promised: {}, refused: new Set(), now }),
-    }))
+    this.promises = this.promises.filter(promise => promise.until > now)
+    const promised: Record<string, { slots: number; agents: string[] }> = Object.create(null)
+    for (const { nodeId, agentId } of this.promises) {
+      const destination = promised[nodeId] ??= { slots: 0, agents: [] }
+      destination.slots++
+      destination.agents.push(agentId)
+    }
+    for (const [taskId, until] of this.refused) {
+      if (until <= now) this.refused.delete(taskId)
+    }
+    const refused = new Set(this.refused.keys())
+    const usedDestinations = new Set<string>()
+    const plans = active.map(({ project, board }) => {
+      const moving = project.router?.moves === true
+      const plan = routeMoves({
+        project, board, statuses, agents, now,
+        ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
+          : { promised: {}, refused: new Set<string>() }),
+      })
+      if (moving) for (const move of plan.moves) usedDestinations.add(move.to.nodeId)
+      return { project, board, ...plan }
+    })
     const durationMs = Date.now() - at
     if (durationMs > SLOW_MS) {
       this.write('router.slow', { data: { durationMs } }, 'warn')
@@ -186,6 +210,59 @@ export class RouterLook {
     const ready = new Map<string, number>()
     for (const plan of plans) this.journalPlan(plan.project, plan.board, plan, ready, now)
     this.ready = ready
+
+    for (const { project, board, moves } of plans) {
+      if (project.router?.moves !== true) continue
+      const byId = new Map(board.map(task => [task.id, task]))
+      for (const move of moves) {
+        if (this.disposed || this.ctx.brakes.stopped) return
+        const currentProject = this.ctx.projects.project(project.id)
+        if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
+          || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false) break
+        const before = byId.get(move.taskId)!
+        const task = this.ctx.projects.task(move.taskId)
+        if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId
+          || task.status !== before.status || task.pin?.nodeId !== before.pin?.nodeId
+          || task.pin?.agentId !== before.pin?.agentId || task.dispatchState !== before.dispatchState) continue
+
+        const reason = await this.handover(move, self, before.agentId)
+        const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
+        // The winner also appears in candidates. Keep both in the journal.
+        const data = { ...move, to: { ...move.to } }
+        this.decisions.push(Date.now())
+        if (reason !== undefined) {
+          this.refused.set(task.id, Date.now() + REFUSAL_MS)
+          this.write('router.move_refused', { ...fields, msg: reason, data: { ...data, reason } })
+          continue
+        }
+        this.promises.push({ nodeId: move.to.nodeId, agentId: move.to.agentId, until: Date.now() + PROMISE_MS })
+        this.write('router.moved', { ...fields, msg: move.text, data })
+        const from = statuses[move.from]?.name ?? task.ownerName ?? move.from
+        this.ctx.get('projectChat')?.note(project.id,
+          `${task.code ?? task.name} moved from ${from} to ${move.to.agentName} on ${move.to.name}: ${move.text}`)
+      }
+    }
+  }
+
+  private async handover(move: ReturnType<typeof routeMoves>['moves'][number], self: string, agentId: string | undefined): Promise<string | undefined> {
+    const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
+    const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, deadline: Date.now() + HANDOVER_MS }
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const result = move.from === self
+        ? this.ctx.router.handover(move.taskId, to, why)
+        : await Promise.race([
+          this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<ReturnType<Context['router']['handover']>>,
+          new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
+        ])
+      if (move.from !== self && Date.now() >= why.deadline) return 'owner did not answer within 3 seconds'
+      if (result?.moved === true) return undefined
+      return result?.reason ?? 'owner did not answer within 3 seconds'
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private journalPlan(project: Project, board: Task[], plan: ReturnType<typeof routeMoves>, ready: Map<string, number>, now: number): void {
@@ -196,9 +273,10 @@ export class RouterLook {
       if (since === undefined || task.status !== 'In progress' || task.statusAt === undefined) continue
       this.write('router.started', { ...fields(task.id), data: { waitedMs: task.statusAt - since, wouldMove: this.moved.has(task.id) } })
     }
+    const shadow = project.router?.moves !== true && this.ctx.projects.router(project.id)?.moves !== true
     for (const move of plan.moves) {
       ready.set(move.taskId, readySince(byId.get(move.taskId)!, byId))
-      if (!this.remember(this.moved, move.taskId, JSON.stringify([move.to.nodeId, move.to.agentId]))) continue
+      if (!shadow || !this.remember(this.moved, move.taskId, JSON.stringify([move.to.nodeId, move.to.agentId]))) continue
       // The winning destination is also a candidate. Give the journal separate
       // objects so its circular-reference guard retains both.
       this.write('router.would_move', { ...fields(move.taskId), msg: move.text, data: { ...move, to: { ...move.to } } })

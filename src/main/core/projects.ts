@@ -401,12 +401,12 @@ export class Projects extends Service {
 
   router(id: string): Project['router'] {
     const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['router'] as Project['router']
-    return value && typeof value.nodeId === 'string' && typeof value.name === 'string' ? value : undefined
+    return value && typeof value.nodeId === 'string' && typeof value.name === 'string' ? { ...value, moves: value.moves === true } : undefined
   }
 
   setRouter(id: string, router: NonNullable<Project['router']> | null): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { router })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { router: router === null ? null : { ...router, moves: router.moves === true } })
     return this.project(id)!
   }
 

@@ -105,6 +105,12 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         </select>
         {Array.from(unlinkedOwners, ([owner, name]) => <p key={owner}>{name} is not linked to this computer, so its tasks are not routed.</p>)}
       </>}</Setting>
+      {project.router && <Setting label="Move tasks" hint="Off: the router only writes in the journal what it would move.">{(save, id) =>
+        <input id={id} type="checkbox" role="switch" aria-describedby={`${id}-hint`} checked={project.router?.moves === true} disabled={onDevice} onChange={event => {
+          const moves = event.target.checked
+          save(() => window.perkos.projects.setRouter(project.id, { moves }))
+        }} />
+      }</Setting>}
       <Setting label="After you approve" hint="Automatic merging still follows your merge limits.">{(save, id) => <select id={id} value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => { const automatic = event.target.value === 'auto'; save(() => window.perkos.projects.setMergeAfterApproval(project.id, automatic)) }}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
       <p className="project-merge-summary">{reviewMergeSummary(project.review, project.mergeAfterApproval === true, mergerName)}</p>
       <Setting label="Stuck work" hint="Choose whether Sparky moves stuck work or asks you first.">{(save, id) => <select id={id} value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => { const enabled = event.target.value === 'sparky'; save(() => window.perkos.projects.setSelfRepair(project.id, enabled)) }}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>

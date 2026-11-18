@@ -23,6 +23,8 @@ interface HandoverTarget {
 interface HandoverWhy {
   rule: string
   text: string
+  expectedAgentId?: string | null
+  deadline?: number
 }
 
 type HandoverResult = { moved: true } | { moved: false; reason: string }
@@ -86,6 +88,8 @@ export class RouterHand extends Service {
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
     if (task.ownerNode !== self.id) return refuse('not the owner')
+    if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
+    if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
     if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')

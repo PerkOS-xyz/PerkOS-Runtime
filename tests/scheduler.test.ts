@@ -428,18 +428,24 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
 })
 
 describe('waiting task rebalancing', () => {
-  it('hands a waiting task to a free builder on the same computer and starts it', async () => {
+  it.each([false, true])('starts on a free local builder with router moves = %s', async moves => {
     const ctx = await core()
     try {
       const busy = ctx.bots.create({ ...agent, name: 'Busy' })
       const free = ctx.bots.create({ ...agent, name: 'Free' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const call = vi.spyOn(ctx.nodes, 'call').mockRejectedValue(new Error('Unexpected peer call'))
+      if (moves) {
+        ctx.projects.setRouter(project.id, { nodeId: 'studio', name: 'Studio', moves })
+        vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'studio', name: 'Studio', url: '', state: 'online', linkedAt: 0, queued: [] }])
+      }
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: busy.id })
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
       const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
       ctx.projects.setAutoRun(project.id, true)
       expect(await ctx.scheduler.look()).toEqual([task.id])
-      expect(ctx.projects.task(task.id)?.agentId).toBe(free.id)
+      expect(ctx.projects.task(task.id)).toMatchObject({ agentId: free.id, ownerNode: ctx.nodes.self().id })
+      expect(call).not.toHaveBeenCalled()
       expect(start).toHaveBeenCalledWith(task.id, { kind: 'sparky' })
     } finally {
       vi.restoreAllMocks()

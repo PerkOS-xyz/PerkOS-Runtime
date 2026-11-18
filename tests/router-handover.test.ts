@@ -96,6 +96,16 @@ it('moves a ready task in one write and journals where it went and why', async (
   expect(ctx.work.states()).toEqual([])
 })
 
+it.each([
+  [{ deadline: 0 }, 'handover expired'],
+  [{ expectedAgentId: 'old-agent' }, 'agent changed'],
+] as const)('refuses an automated request with stale details %j', (details, reason) => {
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const api = createApi(ctx, peer)
+  expect(api.handlers['router.handover']!(task.id, target, { ...why, ...details })).toEqual({ moved: false, reason })
+  expect(write).not.toHaveBeenCalled()
+})
+
 it('clears the old agent, retains the original runtime and keeps the latest three moves', () => {
   const at = Date.now() - 301_000
   const last = [3, 2, 1].map(offset => ({

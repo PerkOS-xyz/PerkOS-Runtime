@@ -66,6 +66,8 @@ export interface RouteInput {
   }
   promised: Readonly<Record<string, Promised | undefined>>
   refused: ReadonlySet<string>
+  usedDestinations?: ReadonlySet<string>
+  moveLimit?: number
   now: number
 }
 
@@ -173,7 +175,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
   const kept: Array<{ taskId: string; reason: KeptReason }> = []
   const promised = { ...input.promised }
   const current = { ...input, promised }
-  const used = new Set<string>()
+  const used = new Set(input.usedDestinations)
   const waiting = waitingFor(input.board)
   const ready = input.board.filter(task => task.status === 'Backlog' && task.dispatchState === undefined
     && waiting.get(task.id)?.length === 0)
@@ -205,7 +207,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       keep(reason)
       continue
     }
-    if (moves.length >= 3 || eligible.length === 0) {
+    if (moves.length >= (input.moveLimit ?? 3) || eligible.length === 0) {
       keep(eligible.length === 0 ? 'no computer can take it' : 'move limit reached')
       continue
     }
