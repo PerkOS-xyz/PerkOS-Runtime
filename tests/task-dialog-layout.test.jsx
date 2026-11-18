@@ -44,13 +44,20 @@ it('header holds the title and stays outside the scrollable main area', async ()
   expect(header.querySelector('h2').textContent).toContain('Fix login')
 })
 
-it('header holds the approve and send back actions when in review', async () => {
+it('the Actions section holds the approve and send back actions when in review, not the header', async () => {
   const task = { id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1' }
   await mount(task)
-  const header = node.querySelector('.task-dialog-header')
-  const buttons = [...header.querySelectorAll('button')].map(b => b.textContent)
+  const actions = node.querySelector('.task-dialog-actions')
+  const buttons = [...actions.querySelectorAll('button')].map(b => b.textContent)
   expect(buttons.some(t => t.includes('Approve'))).toBe(true)
   expect(buttons.some(t => t === 'Send back')).toBe(true)
+  expect(node.querySelector('.task-dialog-header').querySelector('button')).toBeNull()
+  expect(actions.nextElementSibling.className).toBe('task-dialog-main')
+})
+
+it('the Actions section says what to do when no button shows', async () => {
+  await mount(undefined)
+  expect(node.querySelector('.task-dialog-actions').textContent).toContain('Choose an agent below to start this task.')
 })
 
 it('side column holds agent, blocked-by, priority and column', async () => {
@@ -143,7 +150,7 @@ it('task name and prompt inputs are in the main column', async () => {
   expect(main.querySelector('#task-prompt')).not.toBeNull()
 })
 
-it('header has data-failed="true" when a check failed', async () => {
+it('Actions section has data-failed="true" when a check failed', async () => {
   const task = {
     id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1',
     proof: [
@@ -152,8 +159,7 @@ it('header has data-failed="true" when a check failed', async () => {
     ],
   }
   await mount(task)
-  const header = node.querySelector('.task-dialog-header')
-  expect(header.getAttribute('data-failed')).toBe('true')
+  expect(node.querySelector('.task-dialog-actions').getAttribute('data-failed')).toBe('true')
 })
 
 it('Done task opens with Task and What to do folded under Edit the task', async () => {
@@ -175,6 +181,27 @@ it('header and footer are outside the scrolling body regardless of viewport', as
   const footer = node.querySelector('.task-dialog-footer')
   expect(body.contains(header)).toBe(false)
   expect(body.contains(footer)).toBe(false)
+})
+
+it('a long reviewer notice is two lines high with its full text in the title, and the dialog has nothing before its Actions', async () => {
+  const { WorkNotice } = await import('../src/renderer/src/work/WorkNotice')
+  const { readFileSync } = await import('node:fs')
+  const long = 'The reviewer asks you to look: ' + Array.from({ length: 10 }, (_, i) => `line ${i} of the note`).join('\n')
+  await mount({ id: 't1', code: 'TASK-86', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: long })
+  expect(node.querySelector('.task-dialog-body').firstElementChild.className).toBe('task-dialog-actions')
+  expect(node.querySelector('.task-dialog-header').nextElementSibling.querySelector('.notice')).toBeNull()
+  expect(node.querySelector('.task-dialog').firstElementChild.className).toBe('task-dialog-header')
+  const holder = document.createElement('div')
+  document.body.appendChild(holder)
+  const other = createRoot(holder)
+  await act(async () => other.render(<WorkNotice text={long} />))
+  expect(holder.querySelector('.notice').getAttribute('title')).toBe(long)
+  expect(holder.querySelector('.notice').classList.contains('work-notice')).toBe(true)
+  act(() => other.unmount())
+  holder.remove()
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
+  expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
 })
 
 it.each(['In progress', 'Review'])('shows the agent note controls and queued history in %s', async status => {
