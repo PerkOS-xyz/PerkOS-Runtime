@@ -1,6 +1,6 @@
 import { identityLabel } from './model'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
-import type { Project, Task, TaskReview } from './contract'
+import type { Bot, Org, Project, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
  * One char per token also allows for dense code and escaped JSON. */
@@ -11,6 +11,21 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
 export const REVIEW_MERGE_DIFF_CAP = 60_000
+
+type ReviewProject = Pick<Project, 'orgId' | 'sharedBusiness'>
+type ReviewOrg = Pick<Org, 'id' | 'name'>
+
+export function reviewBusiness(project: ReviewProject, orgs: readonly ReviewOrg[]): string | undefined {
+  return (project.sharedBusiness ?? orgs.find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
+}
+
+export function matchesReviewerBusiness(agent: Pick<Bot, 'orgId'>, business: string | undefined, orgs: readonly ReviewOrg[]): boolean {
+  return agent.orgId === undefined || orgs.find(org => org.id === agent.orgId)?.name.trim().toLowerCase() === business
+}
+
+export function localReviewerBusiness(business: string | undefined, orgs: readonly ReviewOrg[]): string | undefined {
+  return orgs.find(org => org.name.trim().toLowerCase() === business)?.id
+}
 
 /** Availability failures are temporary, including notices saved by older versions. */
 export function waitingForReviewer(notice: string | undefined): boolean {

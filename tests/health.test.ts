@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -292,6 +293,35 @@ it('proposes one reviewer after ten minutes across projects and versions, then c
   ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'ollama', model: 'model', instructions: '' })
   expect(ctx.health.settle(start + 660_000)).toBe(1)
   expect(open()).toEqual([])
+})
+
+it('adds a reachable reviewer from the window when an adopted project has no matching local business', async () => {
+  const { ctx, dir } = await machine()
+  vi.spyOn(ctx.runtimes, 'known').mockReturnValue([{
+    id: 'ollama', label: 'Ollama', where: 'Here', local: true, state: 'ready',
+    detail: '', models: ['model'], defaultModel: 'model', actions: [],
+  }])
+  const review = vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const adopted = ctx.projects.adopt({ id: 'legacy-project', name: 'Project' })
+  ctx.oplog.write(`project:${adopted.id}`, 'project', adopted.id, { business: 'Shared business' })
+  ctx.projects.setReview(adopted.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: adopted.id, name: 'Task', ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { status: 'Review', reviewNotice: NO_REVIEWER })
+  const project = ctx.projects.project(adopted.id)!
+  expect(project).toMatchObject({ orgId: ctx.orgs.defaultOrg().id, sharedBusiness: 'Shared business' })
+  expect(ctx.work.hasReviewer(project, task)).toBe(false)
+
+  ctx.health.settle(Date.now() + 600_000)
+  const question = questions(ctx, project.id)[0]!
+  expect(question.action).toMatchObject({ kind: 'add-reviewer', agent: { runtime: 'ollama' } })
+  const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+  await window.handlers['coordination.act']?.(project.id, question.id)
+  expect(ctx.work.hasReviewer(project, task)).toBe(true)
+  expect(review).toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(JSON.parse(readFileSync(join(dir, 'bots.json'), 'utf8'))).toContainEqual(
+    expect.objectContaining({ role: 'Reviewer', orgId: null }),
+  )
 })
 
 it('gives sign-in instructions without a button when no review runtime is ready', async () => {

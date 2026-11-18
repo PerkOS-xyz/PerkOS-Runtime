@@ -9,23 +9,34 @@ const reviewer: Bot = {
   id: 'reader', name: 'Reviewer', role: 'Reviewer', orgId: 'business', runtime: 'codex', model: '', instructions: '', createdAt: 0,
 }
 
+const orgs = [{ id: 'business', name: 'Business' }, { id: 'other', name: 'Other' }]
+const project = { orgId: 'business' }
+
 it('prefers a ready review runtime different from the author and uses an available name', () => {
   expect(proposeReviewer([{ ...reviewer, role: 'Builder' }], [
     runtime('builtin'), runtime('claude-code', 'needs-setup'), runtime('codex'), runtime('ollama'),
-  ], 'builtin', 'business')).toEqual({
+  ], 'builtin', project, orgs)).toEqual({
     name: 'Reviewer 2', role: 'Reviewer', orgId: 'business', runtime: 'ollama', model: 'ollama-default',
   })
 })
 
 it('changes the business reviewer that cannot review and never chooses the author for that change', () => {
   const runtimes = [runtime('builtin')]
-  expect(proposeReviewer([reviewer], runtimes, 'builtin', 'business')).toEqual({
+  expect(proposeReviewer([reviewer], runtimes, 'builtin', project, orgs)).toEqual({
     id: reviewer.id, name: reviewer.name, role: 'Reviewer', orgId: 'business', runtime: 'builtin', model: 'builtin-default',
   })
-  expect(proposeReviewer([reviewer], runtimes, 'codex', 'business', new Set([reviewer.id]))?.id).toBeUndefined()
-  expect(proposeReviewer([reviewer], runtimes, 'codex', 'other')?.id).toBeUndefined()
+  expect(proposeReviewer([reviewer], runtimes, 'codex', project, orgs, new Set([reviewer.id]))?.id).toBeUndefined()
+  expect(proposeReviewer([reviewer], runtimes, 'codex', { ...project, sharedBusiness: 'Other' }, orgs)?.id).toBeUndefined()
 })
 
 it('returns nothing without a ready runtime that can review', () => {
-  expect(proposeReviewer([reviewer], [runtime('codex'), runtime('ollama', 'busy')], 'builtin', 'business')).toBeUndefined()
+  expect(proposeReviewer([reviewer], [runtime('codex'), runtime('ollama', 'busy')], 'builtin', project, orgs)).toBeUndefined()
+})
+
+it('uses the shared business name to find a reviewer or proposes an unscoped agent', () => {
+  const runtimes = [runtime('builtin')]
+  expect(proposeReviewer([reviewer], runtimes, 'codex', { orgId: 'other', sharedBusiness: ' BUSINESS ' }, orgs))
+    .toMatchObject({ id: reviewer.id, orgId: 'business' })
+  const proposal = proposeReviewer([reviewer], runtimes, 'codex', { ...project, sharedBusiness: 'Missing' }, orgs)
+  expect(proposal).toEqual({ name: 'Reviewer 2', role: 'Reviewer', runtime: 'builtin', model: 'builtin-default' })
 })
