@@ -581,6 +581,8 @@ export interface TaskRepair {
   done: string[]
   /** When each recent repair happened, for the project's daily budget. */
   times: number[]
+  /** Files already sent back after a commit secret check refused them. */
+  secretFiles?: string[]
   /** What Sparky did last, in one sentence, shown on the card. */
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */

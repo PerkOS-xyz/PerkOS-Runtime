@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { commitSecretDetails, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -41,6 +41,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  *   this task, the line asks the person instead of promising a retry.
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
+  if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`

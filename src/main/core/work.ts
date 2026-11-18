@@ -33,10 +33,10 @@ import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { CommitSecretError, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
 import { CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -839,6 +839,17 @@ export class Work extends Service {
     this.shipping.set(taskId, (this.shipping.get(taskId) ?? 0) + 1)
     try {
       return await this.ship(taskId, reviewer, by)
+    } catch (error) {
+      if (!(error instanceof CommitSecretError) || this.gone()) throw error
+      const task = this.ctx.projects.task(taskId)
+      if (task?.status !== 'Review' || !this.ctx.projects.owns(task)) throw error
+      const previouslyRefused = task.repair?.secretFiles ?? []
+      const matches = error.matches.map(match => ({ ...match, displayPath: JSON.stringify(match.path).slice(1, -1) }))
+      const locations = matches.map(({ displayPath, lines }) => `${displayPath}:${lines.map(line => line || '?').join(',')}`)
+      const repairable = error.complete && task.agentId !== undefined && matches.every(({ path, displayPath, lines }) =>
+        (/(?:^|\/)(?:tests?|__tests__)\//.test(path) || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path))
+        && lines.every(line => line > 0) && !previouslyRefused.includes(displayPath))
+      return this.ctx.projects.record(taskId, { reviewNotice: commitSecretNotice(locations, repairable) })
     } finally {
       const remaining = (this.shipping.get(taskId) ?? 1) - 1
       if (remaining === 0) this.shipping.delete(taskId)
@@ -1388,7 +1399,7 @@ export class Work extends Service {
           void (async () => { try {
             const shipped = await this.approve(task.id, true)
             if (this.gone()) return
-            if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge') {
+            if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge' && commitSecretDetails(shipped.reviewNotice) === undefined) {
               const source = reviewSource(shipped)
               const folder = shipped.worktree
               const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {

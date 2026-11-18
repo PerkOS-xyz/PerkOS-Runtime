@@ -506,6 +506,13 @@ export async function gitBranch(folder: string, name: string): Promise<GitStatus
   return gitStatus(folder)
 }
 
+/** A refused commit can report locations without retaining the matching text. */
+export class CommitSecretError extends Error {
+  constructor(readonly matches: readonly { path: string; lines: number[] }[], readonly complete: boolean) {
+    super(`These changes in ${matches[0]!.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+  }
+}
+
 /**
  * Commit selected changes, or every change by default, with the person's message.
  * The author comes from Git's configuration on this computer.
@@ -551,14 +558,34 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
   const stagedPaths = stagedFiles.stdout.split('\0').filter(path => path !== '' && (paths === undefined || committedPaths.has(path)))
   if (stagedPaths.length === 0) throw new Error('There is nothing to commit: no selected file changed.')
   const stagedSpecs = stagedPaths.map(literal)
+  const matches: Array<{ path: string; lines: number[] }> = []
+  let complete = true
   for (const path of stagedPaths) {
     const staged = await git(folder, ['diff', '--cached', '--', literal(path)])
-    if (staged.code !== 0) throw failure(staged, 'Git could not read the staged changes.')
-    const additions = staged.stdout.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
-    if (looksSecret(additions)) {
-      await git(folder, ['reset', '-q', '--', ...stagedSpecs])
-      throw new Error(`These changes in ${path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+    if (staged.code !== 0) {
+      if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
+      complete = false
+      break
     }
+    const diffLines = staged.stdout.split('\n')
+    const additions = diffLines.filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
+    if (!looksSecret(additions)) continue
+
+    let lineNumber = 0
+    const lines: number[] = []
+    for (const line of diffLines) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+      if (hunk !== null) lineNumber = Number(hunk[1])
+      else if (line.startsWith('+') && !line.startsWith('+++')) {
+        if (looksSecret(line.slice(1))) lines.push(lineNumber)
+        if (lineNumber > 0) lineNumber += 1
+      } else if (lineNumber > 0 && (line.startsWith(' ') || line.startsWith('+++'))) lineNumber += 1
+    }
+    matches.push({ path, lines: lines.length > 0 ? lines : [0] })
+  }
+  if (matches.length > 0) {
+    await git(folder, ['reset', '-q', '--', ...stagedSpecs])
+    throw new CommitSecretError(matches, complete)
   }
   // A path-limited commit preserves the index entries for other files.
   const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
