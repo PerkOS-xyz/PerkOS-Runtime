@@ -96,7 +96,7 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
                   <span className="recap-wait-name">{item.code === undefined ? '' : <b>{item.code} </b>}{item.name}</span>
                   <span className="recap-meta">{[item.reason, item.ownerNode === undefined ? undefined : names.get(item.ownerNode), duration(Math.max(0, now - item.since))].filter(Boolean).join(' · ')}</span>
                 </div>
-                <button type="button" className="ghost" onClick={() => onOpenProject(item.projectId, item.orgId)}>{item.action === 'open-pull-request' ? 'Open the pull request' : 'Open'}</button>
+                <button type="button" className="ghost" onClick={() => { if (item.action === 'open-pull-request' && item.pr !== undefined) void window.perkos.openExternal(item.pr); else onOpenProject(item.projectId, item.orgId) }}>{item.action === 'open-pull-request' ? 'Open the pull request' : 'Open'}</button>
               </li>
             ))}
           </ul>

@@ -26,9 +26,9 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
-async function home(api, shown = summary) {
+async function home(api, shown = summary, handlers = {}) {
   window.perkos = { desks: { list: async () => [] }, knowledge: { scopes: async () => [] }, onEvent: () => () => {}, ...api }
-  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={shown} firstDay={false} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={() => {}} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={() => {}} onNewProject={() => {}} onNewAgent={() => {}} onStartDesk={() => {}} />) })
+  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={shown} firstDay={false} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={() => {}} {...handlers} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={() => {}} onNewProject={() => {}} onNewAgent={() => {}} onStartDesk={() => {}} />) })
   await act(async () => {})
 }
 
@@ -73,6 +73,39 @@ it('names a computer it could not reach, and shows "?" for it in the 7 days tabl
   // Seven bars, with a table for screen readers.
   expect(container.querySelectorAll('.recap-chart rect')).toHaveLength(7)
   expect(container.querySelectorAll('.recap-chart table tbody tr')).toHaveLength(7)
+})
+
+const nodes = { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } }
+const recap = { seen: async () => Date.now() - 6 * 3_600_000, markSeen: async () => Date.now() }
+
+it('opens Nodes on the computer whose part of the Done bar was clicked', async () => {
+  const done = [{ taskId: 'd1', projectId: 'p1', at: Date.now() - 1000, name: 'Done one', ownerNode: 'n1', code: 'P-9' }]
+  const onOpenNodes = vi.fn()
+  await home({ recap, stats: { get: async () => facts({ done }) }, nodes }, summary, { onOpenNodes })
+  await act(async () => { container.querySelector('.recap-bar button.recap-part').click() })
+  expect(onOpenNodes).toHaveBeenCalledWith('n1')
+})
+
+it('opens Project settings at Review limit from Change the limit', async () => {
+  const held = [{ projectId: 'p1', ms: 35 * 60_000, limit: 5 }]
+  const onOpenProjectSettings = vi.fn()
+  const onOpenProject = vi.fn()
+  await home({ recap, stats: { get: async () => facts({ held }) }, nodes }, summary, { onOpenProjectSettings, onOpenProject })
+  const button = [...container.querySelectorAll('.recap-held button')].find(item => item.textContent === 'Change the limit')
+  await act(async () => { button.click() })
+  expect(onOpenProjectSettings).toHaveBeenCalledWith('p1', 'o1')
+  expect(onOpenProject).not.toHaveBeenCalled()
+})
+
+it('opens the pull request, not the project, from Open the pull request', async () => {
+  const openExternal = vi.fn(async () => {})
+  const onOpenProject = vi.fn()
+  const shown = { ...summary, review: summary.review.map(item => item.action === 'open-pull-request' ? { ...item, pr: 'https://github.com/o/r/pull/7' } : item) }
+  await home({ recap, stats: { get: async () => facts() }, nodes, openExternal }, shown, { onOpenProject })
+  const button = [...container.querySelectorAll('.recap-wait button')].find(item => item.textContent === 'Open the pull request')
+  await act(async () => { button.click() })
+  expect(openExternal).toHaveBeenCalledWith('https://github.com/o/r/pull/7')
+  expect(onOpenProject).not.toHaveBeenCalled()
 })
 
 it('starts folded when nothing is Done and nothing waits', async () => {

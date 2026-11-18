@@ -14,6 +14,8 @@ export interface NeedsYouItem {
   ownerNode?: string
   since: number
   action: 'open' | 'open-pull-request'
+  /** The task's pull request, for the 'open-pull-request' action. */
+  pr?: string
 }
 
 function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean): string | undefined {
@@ -79,6 +81,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
       ...(question === undefined ? {} : { questionId: question.id }),
       reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
       since: Number.isFinite(since) ? since : task.updatedAt,
+      ...(task.pr === undefined ? {} : { pr: task.pr }),
       action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false) !== undefined ? 'open-pull-request' : 'open',
     })
   }
