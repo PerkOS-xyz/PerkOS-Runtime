@@ -1268,6 +1268,7 @@ it('prevents a second merge while the first owner merge is pending', async () =>
   await new Promise(resolve => setTimeout(resolve, 50))
   expect(merge).toHaveBeenCalledTimes(1)
   release('Waiting for you: test')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
 })
 it.each(['approve', 'send back'])('revokes automatic merge when the person chooses %s during gates', async decision => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -1289,6 +1290,7 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   else ctx.work.sendBack(t.id, 'Person correction')
   expect(valid()).toBe(false)
   release('Waiting for you: task or project changed during checks')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: task or project changed during checks')
 })
 
 it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {

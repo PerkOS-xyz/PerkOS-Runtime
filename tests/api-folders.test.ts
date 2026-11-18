@@ -159,6 +159,46 @@ describe('a project\'s terminal', () => {
   })
 })
 
+describe('a task’s terminal', () => {
+  it('starts the shell in the task worktree', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    const worktree = join(dataDir, 'menu-worktree')
+    mkdirSync(worktree)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree })
+    const open = vi.spyOn(ctx.terminals, 'open').mockReturnValue('shell')
+    const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'terminal.openTask', task.id, 80, 24)).toBe('shell')
+    expect(open).toHaveBeenCalledExactlyOnceWith(worktree, 80, 24)
+  })
+
+  it('refuses a task with no worktree or one that is gone', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    const { handlers } = createApi(ctx, windowHost(site))
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('This task has no working folder yet.')
+    ctx.projects.record(task.id, { worktree: join(dataDir, 'gone') })
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('This task no longer has a working folder on this computer.')
+  })
+
+  it('names the owning computer and refuses to open or forward its task terminal', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree: site })
+    ctx.oplog.write(`project:${project.id}`, 'task', task.id, { ownerNode: 'studio', ownerName: 'Old name' })
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+      { id: 'studio', name: 'Studio Mac', url: 'http://studio', state: 'online', linkedAt: 0, queued: [] },
+    ])
+    const forward = vi.spyOn(ctx.nodes, 'call')
+    const open = vi.spyOn(ctx.terminals, 'open')
+    const { handlers } = createApi(ctx, windowHost(site))
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('Studio Mac')
+    expect(forward).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+  })
+})
+
 describe('what only a computer does', () => {
   const linked: ApiHost = { ...device, peer: 'linked-node' }
   const refused = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -166,9 +206,13 @@ describe('what only a computer does', () => {
   it('refuses a terminal to a paired device and to a linked computer', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree: site })
     for (const host of [device, linked]) {
       const { handlers } = createApi(ctx, host)
       await expect(call(handlers, 'terminal.openProject', project.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'nodes.call', 'studio', 'terminal.openTask', [task.id, 80, 24])).rejects.toThrow(refused)
       await expect(call(handlers, 'terminal.open', bot.id, 80, 24)).rejects.toThrow(refused)
       await expect(call(handlers, 'terminal.write', 'any', 'whoami\r')).rejects.toThrow(refused)
     }
