@@ -148,6 +148,13 @@ it('asks for another review when the attached attempt has ended', async () => {
   expect(reviewAgain).toHaveBeenCalledWith(reviewTask.id)
 })
 
+it('shows Edited and offers another review when files changed since the last review', async () => {
+  const now = Date.now()
+  const { node } = await mount({ ...reviewTask, statusAt: now - 100, reviewedAt: now - 50, editedAt: now })
+  expect(node.querySelector('[title="Edited after the review"]')?.textContent).toBe('Edited')
+  expect(reviewAgainButton(node)).toBeDefined()
+})
+
 it('hides Review again while a review is running', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [{ ...attempt, state: 'reviewing' }] })
   expect(reviewAgainButton(node)).toBeUndefined()

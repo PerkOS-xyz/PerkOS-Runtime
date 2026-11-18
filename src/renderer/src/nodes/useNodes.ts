@@ -51,7 +51,7 @@ export function useNodes() {
           setNodes(current => current.map(node => {
             if (node.id !== event.nodeId) return node
             // Version reports are snapshots: discard update status left by the old process.
-            const { version, updatesSupported, keepLatest, updatePending, updatingTo, updateError, ...identity } = node
+            const { version, updatesSupported, keepLatest, updateEvenWhenBusy, updateDraining, updatePending, updatingTo, updateError, ...identity } = node
             return { ...identity, ...inner.computer }
           }))
         }

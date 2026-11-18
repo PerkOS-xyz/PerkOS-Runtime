@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectSettings, reviewMergeSummary } from '../src/renderer/src/work/ProjectSettings'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { CloseCycleConfirm } from '../src/renderer/src/work/CloseCycleConfirm'
 
 let root, container, api, close
@@ -13,7 +14,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -78,6 +79,11 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   expect(api.setMergePolicy).toHaveBeenCalledWith('p', ['private/**', '.env'], 600)
   await change(field('Maximum changed lines'), '900', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 900)
+  const maxDiff = field('Maximum diff size')
+  expect(maxDiff.value).toBe('60000')
+  expect(maxDiff.parentElement.textContent).toContain('In characters. A reviewed change above this size waits for you.')
+  await change(maxDiff, '80000', true)
+  expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 600, 80_000)
   expect(field('Review limit').value).toBe('5')
   await change(field('Review limit'), '3', true)
   expect(api.setReviewLimit).toHaveBeenCalledWith('p', 3)
@@ -124,4 +130,42 @@ it('enables moving waiting tasks by default and saves the switch', async () => {
   expect(api.setRebalanceWaiting).toHaveBeenCalledWith('p', false)
   await render({ project: { ...project, rebalanceWaiting: false } })
   expect(field('Move waiting tasks to free agents').checked).toBe(false)
+})
+
+it('saves this computer or nobody as the project router', async () => {
+  await render({ localId: 'mac' })
+  expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
+  await change(field('Who routes'), 'here')
+  expect(api.setRouter).toHaveBeenCalledWith('p', true)
+
+  await render({ localId: 'mac', project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
+  expect(field('Who routes').selectedOptions[0].text).toBe('This computer')
+  await change(field('Who routes'), 'nobody')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', null)
+})
+
+it('shows the selected remote router on a paired device with the control disabled', async () => {
+  const shared = { ...project, router: { nodeId: 'kitchen', name: 'Kitchen Mac' } }
+  await act(async () => root.render(<OnDevice.Provider value>
+    <ProjectSettings project={shared} crews={crews} localId="mac" readOnly={false} onCloseCycle={close} />
+  </OnDevice.Provider>))
+  expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
+  expect(field('Who routes').disabled).toBe(true)
+  expect(field('Maximum diff size').disabled).toBe(true)
+})
+
+it('warns once per unlinked task owner when this computer routes', async () => {
+  const projectTasks = [
+    { projectId: 'p', ownerNode: 'studio', ownerName: 'Studio Mac' },
+    { projectId: 'p', ownerNode: 'kitchen', ownerName: 'Kitchen Mac' },
+    { projectId: 'p', ownerNode: 'kitchen', ownerName: 'Kitchen Mac' },
+    { projectId: 'p', ownerNode: 'mac', ownerName: 'Mac Studio' },
+  ]
+  const props = { localId: 'mac', linkedNodes: [{ id: 'studio', state: 'offline' }], projectTasks }
+  const warning = 'Kitchen Mac is not linked to this computer, so its tasks are not routed.'
+  await render(props)
+  expect(container.textContent).not.toContain(warning)
+
+  await render({ ...props, project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
+  expect([...container.querySelectorAll('p')].filter(line => line.textContent.includes('its tasks are not routed.')).map(line => line.textContent)).toEqual([warning])
 })

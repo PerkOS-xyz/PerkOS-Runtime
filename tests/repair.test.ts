@@ -1,9 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Health } from '../src/main/core/health'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Log, type LogEntry } from '../src/main/core/log'
@@ -16,10 +18,11 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
+import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { decideNotice, reviewExit } from '../src/shared/review-exits'
+import { decideNotice, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -78,6 +81,67 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it.each(['tests', 'source', 'mixed', 'across added lines'] as const)('routes a refused task commit containing matches in %s', async scenario => {
+  const ctx = await machine()
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const { project, task } = board(ctx)
+  if (scenario === 'source') ctx.projects.setReview(project.id, 'person')
+  const folder = join(machines.at(-1)!.dir, 'worktree')
+  mkdirSync(folder)
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  sh('init', '-q', '-b', 'task')
+  sh('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'Base')
+  const head = sh('rev-parse', 'HEAD')
+  const fake = ['sk', '-', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('')
+  const testFile = 'tests/fixture.test.ts'
+  const sourceFile = 'src/settings.ts'
+  const acrossLines = scenario === 'across added lines'
+  const multiline = '// synthetic credential marker\n// synthetic credential value'
+  if (acrossLines) {
+    // Exercise a matcher that needs the joined input without adding a production pattern.
+    vi.spyOn(knowledgeNote, 'looksSecret').mockImplementation(text => text === multiline)
+  }
+  const files = scenario === 'mixed' ? [testFile, sourceFile] : [scenario === 'source' ? sourceFile : testFile]
+  for (const file of files) {
+    mkdirSync(join(folder, file.split('/')[0]!), { recursive: true })
+    writeFileSync(join(folder, file), acrossLines ? `${multiline}\n` : `// fixture\nconst value = "${fake}"\nconst another = "${fake}"\n`)
+  }
+  ctx.projects.record(task.id, { status: 'Review', worktree: folder, branch: 'task', reviewRounds: 1 })
+  const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+  const approved = await ctx.work.approve(task.id, scenario !== 'source')
+  expect(sh('rev-parse', 'HEAD')).toBe(head)
+  expect(approved.reviewNotice).not.toContain(fake)
+  await ctx.repair.pass()
+  if (scenario !== 'tests') {
+    const location = acrossLines ? `${testFile}:?` : `${sourceFile}:2,3`
+    expect(reviewExit(approved.reviewNotice).kind).toBe('person')
+    expect(noticeLine(approved.reviewNotice!)).toContain(location)
+    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(location) })])
+    if (acrossLines) expect(questions(ctx, project.id)[0]?.detail).not.toContain('synthetic credential')
+    expect(start).not.toHaveBeenCalled()
+    expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
+    return
+  }
+  expect(start).toHaveBeenCalledOnce()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({
+    feedbackBy: 'sparky', feedback: expect.stringContaining(`${testFile}:2,3`), repair: { count: 1 }, reviewRounds: 1,
+  })
+  const feedback = ctx.projects.task(task.id)!.feedback
+  expect(feedback).toContain('build it at run time')
+  expect(feedback).toContain('Unchanged lines are not checked.')
+  expect(feedback).not.toContain(fake)
+
+  writeFileSync(join(folder, testFile), `// moved to line two\n// fixture\nconst value = "${fake}"\n`)
+  const refusedAgain = await ctx.work.approve(task.id, true)
+  expect(reviewExit(refusedAgain.reviewNotice).kind).toBe('person')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(`${testFile}:3`) })])
+  expect(questions(ctx, project.id)[0]?.detail).not.toContain(fake)
+  expect(start).toHaveBeenCalledOnce()
+  expect(ctx.projects.task(task.id)).toMatchObject({ repair: { count: 1 }, reviewRounds: 1 })
+})
+
 it('applies a carried keep-latest request only on its named computer and once', async () => {
   const ctx = await machine()
   const { project } = board(ctx)
@@ -102,7 +166,7 @@ it('knows a way out of every notice the code writes', () => {
     'Reviewer returned an invalid verdict. The person needs to review this task.', 'Reviewer timed out.', 'Review stopped or timed out.',
     'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
-    'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
+    'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
@@ -259,6 +323,23 @@ it('tells the person when no reviewer has been reachable for two hours', async (
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NO_REVIEWER_MS)
   await ctx.repair.pass()
   expect(questions(ctx, project.id)[0]?.text).toContain('Has had no reviewer for')
+  ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+})
+
+it('leaves an open Health proposal as the only question after two hours', async () => {
+  const ctx = await machine()
+  const { project, task, reviewer } = board(ctx)
+  ctx.bots.remove(reviewer.id)
+  await ctx.plugin(Health, { dataDir: machines.at(-1)!.dir, everyMs: 0 })
+  await ctx.health.ready
+  stuck(ctx, task.id, 'No reachable reviewer other than the author. The person needs to review this task.', NO_REVIEWER_MS + 1)
+  ctx.health.settle()
+  const proposal = questions(ctx, project.id)[0]
+  expect(proposal?.action?.kind).toBe('add-reviewer')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id).map(message => message.id)).toEqual([proposal?.id])
 })
 
 it('asks whether to drop the wait on a parent stuck for hours, and drops it on the button', async () => {
@@ -337,6 +418,17 @@ it('sends a task back for a failed merge check with what the check printed', asy
   expect(note).toContain('Failed: Tests.')
   expect(note).toContain('What the failed check printed:')
   expect(note).toContain('AssertionError: expected 86 to be 90')
+})
+
+it('leaves a base check failure with the approved task without asking about it', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  const notice = 'Checks fail without this change: Typecheck: error TS2688'
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', reviewNotice: notice })
 })
 
 it('reviews a task again when the person asks, with three fresh rounds', async () => {

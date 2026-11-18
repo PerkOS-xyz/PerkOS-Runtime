@@ -1,5 +1,5 @@
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
-import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -82,7 +82,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
+  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile', 'tasks.finishEditing',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -95,14 +95,14 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
  * review to an agent, changing merge safeguards, and internal merge forwarding.
  * Coordination currently has no approval/merge action: coordination.get reads,
- * coordination.done acknowledges a message, and coordination.act supports only
- * drop-wait (remove a dependency) and review-again (request a review).
+ * coordination.done acknowledges a message, and coordination.act carries out
+ * questions without approving work.
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
@@ -490,7 +490,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.status': id => gitStatus(folderOf(id)),
     'projects.git.diff': (id, path) => gitDiff(folderOf(id), optionalText(path, 'file')),
     'projects.git.branch': (id, name) => gitBranch(folderOf(id), text(name, 'branch')),
-    'projects.git.commit': (id, message) => gitCommit(folderOf(id), text(message, 'message')),
+    'projects.git.commit': (id, message, paths) => {
+      if (paths !== undefined && !Array.isArray(paths)) throw new Error('Commit paths must be a list.')
+      return gitCommit(folderOf(id), text(message, 'message'), paths?.map(path => text(path, 'path')))
+    },
     'projects.git.push': id => gitPush(folderOf(id)),
     'projects.git.pull': id => gitPull(folderOf(id)),
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
@@ -498,7 +501,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
+      if (maxDiff !== undefined && !host.local) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(id, 'project')
+      const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
+      const lines = typeof maxLines === 'number' ? maxLines : 600
+      return maxDiff === undefined
+        ? ctx.projects.setMergePolicy(projectId, globs, lines)
+        : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
+    },
     'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
     'projects.setSelfRepair': (id, on) => {
       onThisComputer()
@@ -512,6 +523,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
       return ctx.projects.setMerger(text(id, 'project'), merger)
+    },
+    'projects.setRouter': (id, value) => {
+      const self = ctx.nodes.self()
+      return ctx.projects.setRouter(text(id, 'project'), value == null ? null : { nodeId: self.id, name: self.name })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
@@ -563,20 +578,29 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'brakes.stop': () => ctx.brakes.stop(),
     'brakes.resume': () => ctx.brakes.resume(),
     'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
-    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message'), by),
+    'coordination.act': (projectId, messageId) => {
+      const args = [text(projectId, 'project'), text(messageId, 'message')] as const
+      const fromWindow = host.local || (behind?.for.kind === 'person' && behind.for.device === undefined)
+      return ctx.coordinator.act(...args, by, fromWindow || managesAgents ? {
+        forward: nodeId => ctx.nodes.call(nodeId, 'coordination.act', [...args], through()),
+      } : undefined)
+    },
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
-    'tasks.update': (id, patch) => {
+    'tasks.update': (id, patch, project) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
-      if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
+      const projectId = project === undefined ? undefined : text(project, 'project')
+      if (coordinate && update.status !== undefined && update.status !== (projectId === undefined
+        ? ctx.projects.task(taskId)
+        : ctx.projects.resolveTask(projectId, taskId))?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
@@ -590,15 +614,26 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ? ctx.work.stop(text(id, 'task'), by)
       : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by)),
     // The person asks for another review of a task stuck in Review; its owner starts it.
-    'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], taskId => {
+    'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], async taskId => {
+      const editing = ctx.work.finishTaskEditing(taskId)
+      if (editing) await editing
       const task = ctx.projects.task(taskId)
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
     'tasks.sendBack': (id, note) => {
-      ctx.projects.decide(text(id, 'task'), {})
-      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person', by))
+      const taskId = text(id, 'task')
+      const feedback = text(note, 'note')
+      const task = ctx.projects.task(taskId)
+      // Cancel any review on this computer immediately when the builder is elsewhere.
+      if (task && !ctx.projects.owns(task)) ctx.projects.decide(taskId, {})
+      return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
+        const editing = ctx.work.finishTaskEditing(taskId)
+        if (editing) await editing
+        ctx.projects.decide(taskId, {})
+        ctx.work.sendBack(taskId, feedback, 'person', by)
+      })
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
@@ -655,13 +690,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
     }),
-    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => {
-      const task = ctx.projects.task(taskId)
-      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
-      const refusal = ctx.work.taskFileSaveRefusal(task)
-      if (refusal) throw new Error(refusal)
-      return taskWriteFile(task.worktree, path, hash, contents)
-    }),
+    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
+    'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -901,6 +931,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
+    },
+    'nodes.updateEvenWhenBusy': enabled => {
+      if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
+      return ctx.nodes.updateEvenWhenBusy(enabled)
     },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
