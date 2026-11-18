@@ -1,8 +1,11 @@
 import { expect, it } from 'vitest'
 import {
-  cellTitle, idleSince, inProgressLabel, inProgressLine, isIdle, MoveLog, reviewLabel, reviewLine, settledWord,
+  cellTitle, idleSince, inProgressDetails, inProgressLabel, inProgressLine, isIdle, MoveLog, reviewDetails, reviewLabel, reviewLine, settledWord,
 } from '../src/shared/column-progress'
 import type { CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
+
+import { needsYou } from '../src/shared/needs-you'
+import { detailsCrews, detailsProject as project, detailsTasks, now as fixtureNow, task as fixtureTask } from './fixtures/column-progress-board'
 
 const minute = 60_000
 const now = 100 * minute
@@ -123,4 +126,35 @@ it('does not revive an expired move when a nearby duplicate arrives after the ho
   log.counts(now)
   log.add(event('one', 'started', now - 60 * minute + 1))
   expect(log.counts(now).started).toEqual({ moves: 0, tasks: 0 })
+})
+
+it('explains cards, activity, and why an idle computer has no work', () => {
+  const input = { project, tasks: detailsTasks.filter(task => task.code !== 'TASK-109'), computers: detailsCrews, runs: [],
+    states: new Map([['122', { kind: 'working', label: 'Building' }]]), needsYou: needsYou(project, detailsTasks) }
+  const details = inProgressDetails(input, fixtureNow)
+  const mini = details.computers.find(computer => computer.nodeId === 'mini')
+  expect(mini?.cells.map(cell => cell.task.code)).toEqual(['TASK-122', 'TASK-124'])
+  expect(mini?.cells[0]).toMatchObject({ reason: 'Building', age: '2m' })
+  expect(mini?.dots).toMatchObject([{ task: { code: 'TASK-73' }, kind: 'merge', state: 'running' }])
+  expect(details.computers.find(computer => computer.nodeId === 'office')?.cells[0]?.reason)
+    .toBe(input.needsYou.find(item => item.taskId === '110')?.reason)
+  const idleReason = (result: typeof details) => result.computers.find(computer => computer.nodeId === 'idle')?.idleReason
+  expect(idleReason(details)).toBe('TASK-124 waits on its own computer: a task runs where its agent is')
+  expect(idleReason(inProgressDetails({ ...input, project: { ...project, reviewLimit: 5 } }, fixtureNow)))
+    .toBe('New tasks do not start while Review is at its limit')
+  expect(idleReason(inProgressDetails({ ...input, tasks: [] }, fixtureNow))).toBe('Nothing ready for it in Backlog')
+  expect(details.oldest?.code).toBe('TASK-124')
+})
+
+it('orders Review groups and counts completions by their finishing computer and time', () => {
+  const input = { project, tasks: [...detailsTasks, fixtureTask(156, 'Review', { statusAt: undefined })],
+    states: new Map(), needsYou: needsYou(project, detailsTasks) }
+  const details = reviewDetails({ ...input, tasks: detailsTasks }, fixtureNow)
+  expect(details.groups.map(group => group.label)).toEqual([
+    'Needs you', 'Being reviewed', 'Waiting for a reviewer', 'Merging', 'Waiting to merge',
+  ])
+  expect(details.freePlaces).toBe(5)
+  expect(reviewDetails(input, fixtureNow).oldest?.code).toBe('TASK-73')
+  expect(details.reviews.map(({ nodeId, count }) => [nodeId, count])).toEqual([['mini', 2], ['laptop', 1]])
+  expect(inProgressDetails({ ...input, computers: detailsCrews, runs: [] }, fixtureNow).reviews).toEqual(details.reviews)
 })

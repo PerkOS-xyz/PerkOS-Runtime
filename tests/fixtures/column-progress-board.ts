@@ -39,3 +39,23 @@ export const board = [
   })),
 ]
 export const tasks = [...board.map(entry => entry.task), task(150, 'Backlog'), task(151, 'Done'), task(1, 'Done', { cycleId: 'earlier', statusAt: 1 })]
+
+export const detailsProject = { ...project, merger: { nodeId: 'local', agentId: 'merger', name: 'Merger' } }
+const minute = 60_000
+const finished = (number: number, nodeId: string, minutesAgo: number) => {
+  const card = reviewing(number, 'approved')
+  return { ...card, status: 'Done' as const, reviews: card.reviews?.map(review => ({
+    ...review, nodeId, nodeName: nodeId === 'mini' ? 'Mac mini' : review.nodeName, createdAt: now - 90 * minute, finishedAt: now - minutesAgo * minute,
+  })) }
+}
+export const detailsCrews = [...crews,
+  { nodeId: 'mini', name: 'Mac mini', short: 'Mac mini', local: false, offline: false, agents: [] },
+  { nodeId: 'idle', name: 'Idle', short: 'Idle', local: false, offline: false, agents: [] },
+]
+export const detailsTasks = [...tasks,
+  task(122, 'In progress', { ownerNode: 'mini', dispatchState: 'working', statusAt: now - 2 * minute }),
+  task(124, 'In progress', { ownerNode: 'mini', dispatchState: 'queued', statusAt: now - 8 * minute }),
+  task(73, 'Review', { ownerNode: 'mini', approvalBy: 'reviewer', dispatchState: 'awaiting_merge',
+    reviewNotice: 'Running merge checks', statusAt: now - 10 * minute }),
+  finished(152, 'mini', 10), finished(153, 'mini', 60), finished(154, 'laptop', 5), finished(155, 'office', 61),
+]

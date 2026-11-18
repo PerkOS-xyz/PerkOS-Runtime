@@ -1,6 +1,7 @@
 import { boardPace, slowCardLine } from '../../../shared/board-pace'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
-import { ColumnProgress, useProgressClock } from './ColumnProgress'
+import { useProgressClock } from './ColumnProgress'
+import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
@@ -11,7 +12,6 @@ import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
-import { BoardQueue } from './BoardQueue'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
@@ -120,7 +120,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -144,6 +144,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   knowledge?: boolean
   onToggleKnowledge?: () => void
   onEdit: () => void
+  onOpenNodes?: () => void
   /**
    * The project's desk around the board: its files on the left (with the team's chat as a second tab), the board,
    * the code editor or the project's knowledge in the middle, and Sparky on the right. Each side folds away and the
@@ -250,7 +251,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const settingsId = useId()
   const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsRef = useRef<HTMLElement>(null)
+  const openReviewLimit = (): void => {
+    const panel = settingsRef.current
+    if (!panel) return
+    if (panel.showPopover) panel.showPopover()
+    else panel.dataset.reviewLimitFallback = 'true'
+    panel.querySelector<HTMLInputElement>('[data-review-limit]')?.focus()
+  }
   const closeSettings = (): void => {
+    settingsRef.current?.removeAttribute('data-review-limit-fallback')
     settingsRef.current?.hidePopover?.()
     moreRef.current?.hidePopover?.()
   }
@@ -362,7 +371,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
   const projectTasks = tasks.filter(task => task.projectId === project.id)
-  const hasQueue = !readOnly && projectTasks.some(task => task.status === 'In progress' && task.dispatchState === 'queued')
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -379,12 +387,22 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const states = new Map(visible.map(task => [task.id, marked.has(task.id) ? { kind: 'attention', label: 'needs you' }
     : compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id), today)]))
   const progressInput = { project, tasks: visible, states, needsYou: attention }
-  const progressGroups = inProgressLine({ ...progressInput, runs: work,
-    computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] })
+  const workProgressInput = { ...progressInput, runs: work,
+    computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] }
+  const progressGroups = inProgressLine(workProgressInput)
   const reviewProgress = reviewLine(progressInput)
-  const progressClock = useProgressClock(`${project.id}:${shown}`, visible, progressGroups, reviewProgress)
+  const scope = `${project.id}:${shown}`
+  const progressClock = useProgressClock(scope, visible, progressGroups, reviewProgress)
+  const [details, setDetails] = useState<{ scope: string; column: string }>()
+  const detailsOpen = (column: string) => details?.scope === scope && details.column === column
+  const toggleDetails = (column: string, open: boolean) => {
+    setDetails(current => open ? { scope, column } : current?.column === column ? undefined : current)
+  }
   const [pointed, setPointed] = useState<string>()
-  useEffect(() => setPointed(undefined), [project.id, shown])
+  useEffect(() => {
+    setPointed(undefined)
+    setDetails(current => current?.scope === scope ? current : undefined)
+  }, [scope])
   const oldest = attention[0]
   const holding = holdNotice === undefined ? 0 : tasks.filter(task => task.status === 'Backlog').length
   const finishedToday = doneToday(visible)
@@ -467,8 +485,9 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
             <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
           </>}
         </section>
-        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
-          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
+        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings"
+          onKeyDown={event => { if (event.key === 'Escape' && event.currentTarget.dataset.reviewLimitFallback) closeSettings() }}>
+          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" onClick={() => settingsRef.current?.removeAttribute('data-review-limit-fallback')} aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
         </section>
@@ -541,13 +560,14 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                     {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
-                  {!readOnly && status === 'In progress' && <ColumnProgress column={status} groups={progressGroups} clock={progressClock}
-                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
-                  {!readOnly && status === 'Review' && <ColumnProgress column={status} review={reviewProgress} clock={progressClock}
-                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
-                  {status === 'In progress' && hasQueue && (
-                    <BoardQueue tasks={projectTasks} crews={crews} work={work} onOpen={task => setDialog({ task })} />
-                  )}
+                  {!readOnly && status === 'In progress' && <InProgressPanel key={scope} input={workProgressInput}
+                    crews={crews} projectTasks={projectTasks} open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
+                    line={{ column: status, groups: progressGroups, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
+                    onOpenTask={openTask} onOpenNodes={onOpenNodes} />}
+                  {!readOnly && status === 'Review' && <ReviewPanel key={scope} input={progressInput}
+                    open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
+                    line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
+                    onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
                     renderCard={(task, index) => (
