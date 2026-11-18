@@ -929,6 +929,7 @@ export interface ComputerVersion {
   version?: string
   updatesSupported?: boolean
   keepLatest?: boolean
+  updatePending?: boolean
   updatingTo?: string
   updateError?: string
 }
@@ -1388,6 +1389,7 @@ export interface PerkosApi {
     self(): Promise<{ id: string; name: string } & ComputerVersion>
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
+    updateNow(): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     list(): Promise<NodeView[]>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */

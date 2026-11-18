@@ -190,6 +190,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     nodes: {
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
+      updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
       list: () => call('nodes.list'),
       link: (address, code) => call('nodes.link', address, code),

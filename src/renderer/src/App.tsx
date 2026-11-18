@@ -359,7 +359,7 @@ export function App() {
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -367,7 +367,7 @@ export function App() {
       name: chip.name,
       local: false,
       offline: chip.offline,
-      updatingTo: nodes.find(node => node.id === chip.nodeId)?.updatingTo,
+      updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
     }])),
   ]

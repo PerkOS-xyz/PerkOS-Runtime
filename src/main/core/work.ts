@@ -253,7 +253,7 @@ export class Work extends Service {
     }
     ctx.on('bots/changed', reviewersChanged)
     ctx.on('nodes/changed', reviewersChanged)
-    ctx.on('nodes/version', () => this.resumeDeferred())
+    ctx.on('nodes/version', () => { this.deferQueued(); this.resumeDeferred() })
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
     this.runtimeGraceMs = config.runtimeGraceMs ?? 0
@@ -471,6 +471,19 @@ export class Work extends Service {
   private logStartRefused(taskId: string, error: unknown, by?: Initiator): void {
     const task = this.ctx.projects.task(taskId)
     this.ctx.get('log')?.write('warn', 'task.start_refused', { taskId, taskCode: task?.code, projectId: task?.projectId, by, msg: error instanceof Error ? error.message : String(error) })
+  }
+
+  private deferQueued(): void {
+    if (!this.ctx.nodes.updater?.updating) return
+    for (const [id, run] of this.runs) {
+      if (run.state.state !== 'queued') continue
+      const task = this.ctx.projects.task(id)
+      if (!task || !this.ctx.projects.owns(task) || this.ctx.projects.reviewRecord(run.state.projectId, id)) continue
+      this.runs.delete(id)
+      this.deferred.add(id)
+      this.ctx.projects.record(id, { dispatchState: 'after_update' })
+    }
+    this.push(true)
   }
 
   private resumeDeferred(): void {
@@ -1119,7 +1132,7 @@ export class Work extends Service {
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       // A computer whose update waits goes after every other reviewer, so it is soon free to restart; the rules
       // above still order the reviewers within each group.
-      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined).map(node => node.id))
+      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined && !node.updatePending).map(node => node.id))
       if (this.ctx.nodes.updater?.updating === true) updateWaits.add(self.id)
       candidates.sort((a, b) => Number(updateWaits.has(a.node.nodeId)) - Number(updateWaits.has(b.node.nodeId)))
       let chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
@@ -1444,11 +1457,15 @@ export class Work extends Service {
   }
 
   private async startNext(agentId: string): Promise<void> {
-    if (this.braked() || await this.ctx.nodes.updater?.beforeWork(true) || this.braked()) return
+    if (this.braked()) return
+    const held = await this.ctx.nodes.updater?.beforeWork()
+    if (this.braked()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')
     if (run === undefined) return
+    const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
+    if ((held && !review) || this.ctx.nodes.updater?.applying) return
     run.state.state = 'working'
     this.movement(run, THINKING)
     // Linked computers that show this board see the task being worked here.
@@ -1456,7 +1473,6 @@ export class Work extends Service {
     if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(run.state.taskId, { dispatchState: 'working' })
     this.push(true)
     const runId = randomUUID()
-    const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
     const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
     const runStarted = performance.now()
     if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)

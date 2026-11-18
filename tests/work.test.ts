@@ -807,3 +807,32 @@ it('stops a run and restarts it with the queued note', async () => {
     await ctx.fiber.dispose()
   }
 })
+
+
+it('defers an owned queued run while draining and resumes it when the hold ends', async () => {
+  const ctx = await core()
+  let finish!: () => void
+  const waiting = new Promise<void>(resolve => { finish = resolve })
+  reply = async function* () { await waiting; yield 'Done' }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Working')
+    const second = task('Queued')
+    ctx.work.start(first.id)
+    await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
+    ctx.work.start(second.id)
+    await until(() => ctx.projects.task(second.id)?.dispatchState === 'queued')
+    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    ctx.nodes.updater = updater as never
+    ctx.nodes.publishVersion()
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe('after_update')
+    finish()
+    await until(() => ctx.projects.task(first.id)?.status === 'Review')
+    await until(() => !ctx.work.computerBusy())
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe('after_update')
+    updater.updating = false
+    updater.beforeWork = async () => false
+    ctx.nodes.publishVersion()
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+  } finally { finish(); await ctx.fiber.dispose() }
+})

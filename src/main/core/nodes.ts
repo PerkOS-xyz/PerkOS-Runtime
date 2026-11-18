@@ -176,13 +176,16 @@ export class Nodes extends Service {
       if (origin === this.updateOrigin) await this.updater.check(true, true)
     } catch { /* The project may have been removed. */ }
   }
+  async updateNow(): Promise<void> {
+    if (this.ctx.get('brakes')?.stopped === true) return
+    await this.updater?.updateNow()
+  }
   updateOrigin = ''
 
   keepLatest(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
     writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
-    this.version.keepLatest = enabled
-    if (!enabled && !this.updater.applying) delete this.version.updatingTo
+    this.updater.setEnabled(enabled)
     this.publishVersion()
     if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
