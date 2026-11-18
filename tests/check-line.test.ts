@@ -41,10 +41,12 @@ it('runs two checks at once with 2 slots and a third waits', async () => {
   const c = line.run({ code: 'C', waiting }, async () => { order.push('C') })
   await Promise.resolve()
   expect(order).toEqual(['A', 'B'])
+  expect(line.running).toBe(2)
   expect(waiting).toHaveBeenCalledWith('A')
   second.release(); await b
   expect(order).toEqual(['A', 'B', 'C'])
   first.release(); await Promise.all([a, c])
+  expect(line.running).toBe(0)
 })
 
 it('gives the next free slot to a merge check before an older build check', async () => {

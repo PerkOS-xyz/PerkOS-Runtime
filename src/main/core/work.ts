@@ -25,7 +25,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, BuilderLimit, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
@@ -579,6 +579,23 @@ export class Work extends Service {
 
   private available(): void {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
+  }
+
+  load(): NodeWorkLoad {
+    let agents = 0
+    // reviewing tracks dispatch/preparation by task ID, not executing reviews.
+    // A local review may already be in runs while its dispatch is finishing.
+    let reviews = 0
+    let queued = 0
+    for (const run of this.runs.values()) {
+      if (run.state.state === 'queued') {
+        if (!run.review) queued += 1
+      } else if (run.review) reviews += 1
+      else agents += 1
+    }
+    let merges = this.merging.size
+    for (const taskId of this.mergeBusy) if (!this.merging.has(taskId)) merges += 1
+    return { agents, checks: checkLine.running, reviews, merges, queued }
   }
 
   /** @returns the tasks agents are on now or waiting for. */
@@ -2086,6 +2103,7 @@ export class Work extends Service {
       if (this.gone()) return
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
+      if (this.disposed) return
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
       if (stopped) {

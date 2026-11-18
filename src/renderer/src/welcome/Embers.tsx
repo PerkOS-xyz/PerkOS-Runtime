@@ -1,4 +1,4 @@
-import { readTheme, useThemeId, withAlpha } from '../theme'
+import { readTheme, useThemeRevision, withAlpha } from '../theme'
 import { useEffect, useRef } from 'react'
 
 /** The PerkOS ember colours, as PerkOS Runtime draws them. */
@@ -8,7 +8,7 @@ const EMBER_TOKENS = ['--sparky', '--ember-rose', '--ember-light'] as const
 export function Embers() {
   const ref = useRef<HTMLCanvasElement>(null)
 
-  const themeId = useThemeId()
+  const themeRevision = useThemeRevision()
   useEffect(() => {
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
     const canvas = ref.current
@@ -61,7 +61,7 @@ export function Embers() {
       cancelAnimationFrame(frame)
       window.removeEventListener('resize', resize)
     }
-  }, [themeId])
+  }, [themeRevision])
 
   return <canvas ref={ref} className="embers" aria-hidden="true" />
 }

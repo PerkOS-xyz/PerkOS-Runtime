@@ -4,11 +4,11 @@ const { resolve, dirname } = require('node:path')
 const { mkdir, writeFile } = require('node:fs/promises')
 const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
-const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const view = option('--view')
+const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const maximized = view === 'board-maximized'
-if (!size || !option('--out') || !['board', 'board-maximized', 'agents', 'themes'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|agents|themes [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'agents', 'themes'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|nodes|agents|themes [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
