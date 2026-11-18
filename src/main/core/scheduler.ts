@@ -12,7 +12,11 @@
  */
 import { reviewHold, reviewHoldLine } from '../../shared/review-limit'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { TaskPriority } from '../../shared/contract'
+import type { Bot, NodeLoad, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
+import { BY_ITSELF } from '../../shared/initiator'
+import { sparkyOf } from '../../shared/setup'
+import type {} from '../plugins/node-load/sampler'
+import type {} from './project-chat'
 import { waitingFor } from '../../shared/tasks'
 
 export { waitingFor }
@@ -33,7 +37,7 @@ const EVERY_MS = 60_000
 const RANK: Record<TaskPriority, number> = { High: 0, Medium: 1, Low: 2 }
 
 export class Scheduler extends Service {
-  static readonly inject = ['projects', 'work', 'nodes']
+  static readonly inject = ['projects', 'work', 'nodes', 'bots', 'orgs']
 
   private timer: NodeJS.Timeout | undefined
   private looking: Promise<string[]> | undefined
@@ -95,6 +99,63 @@ export class Scheduler extends Service {
   /** The projects whose new tasks wait for the review or merge queue to shrink, to log each hold once. */
   private readonly holding = new Set<string>()
 
+  private async rebalance(task: Task, project: Project, reserved: Map<string, Set<string>>): Promise<boolean> {
+    if (project.rebalanceWaiting === false || !this.ctx.work.canRebalance(task)) return false
+    const self = this.ctx.nodes.self()
+    const assigned = this.ctx.bots.get(task.agentId ?? '')
+    const runtime = assigned?.runtime
+    const agentName = assigned?.name ?? task.agentName ?? 'Assigned agent'
+    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
+    const computers = [self, ...this.ctx.nodes.list().filter(node => node.state === 'online')]
+    const results = await Promise.allSettled(computers.map(async computer => {
+      const local = computer.id === self.id
+      const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
+      const [bots, states, capacity, orgs, load] = await Promise.all([
+        local ? this.ctx.bots.list() : call('bots.list') as Promise<Bot[]>,
+        local ? this.ctx.work.states() : call('tasks.work') as Promise<WorkState[]>,
+        local ? this.ctx.work.builderStatus() : call('nodes.builderStatus') as Promise<{ cores: number; limit: number; running: number }>,
+        local ? this.ctx.orgs.list() : (call('orgs.list') as Promise<{ orgs: Org[] }>).then(result => result.orgs),
+        local ? this.ctx.get('nodeLoad')?.read() : call('nodes.load').catch(() => undefined) as Promise<NodeLoad | undefined>,
+      ])
+      const reservations = reserved.get(computer.id) ?? new Set<string>()
+      if (capacity.running + reservations.size >= capacity.limit) return []
+      const sample = load?.latest
+      const use = sample && Date.now() - sample.at < 60_000 ? sample.cpuBusy : 100 * capacity.running / Math.max(1, capacity.cores)
+      const sparky = sparkyOf(bots)
+      return bots.filter(bot => bot.id !== sparky?.id && bot.role.trim().toLowerCase() !== 'reviewer'
+        && !(local && this.ctx.work.busy(bot.id))
+        && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
+        && !states.some(state => state.agentId === bot.id) && !reservations.has(bot.id))
+        .map(bot => ({ computer, bot, use }))
+    }))
+    let candidates = results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
+    // Keep the merger's CPU available whenever another computer can take the task.
+    if (candidates.some(candidate => candidate.computer.id !== project.merger?.nodeId)) {
+      candidates = candidates.filter(candidate => candidate.computer.id !== project.merger?.nodeId)
+    }
+    candidates.sort((a, b) => Number(b.bot.runtime === runtime) - Number(a.bot.runtime === runtime) || a.use - b.use || a.bot.id.localeCompare(b.bot.id))
+    const chosen = candidates[0]
+    const current = this.ctx.projects.task(task.id)
+    if (this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.updating
+      || this.ctx.projects.project(project.id)?.autoRun !== true) return false
+    if (!chosen || !current || current.ownerNode !== self.id || current.agentId !== task.agentId
+      || current.dispatchState !== undefined || !this.ctx.work.canRebalance(current)
+      || (waitingFor(this.ctx.projects.board(project.id)).get(task.id)?.length ?? 0) > 0
+      || (chosen.computer.id !== self.id && !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online'))
+      || this.ctx.projects.project(project.id)?.rebalanceWaiting === false
+      || !this.ctx.work.busy(task.agentId ?? '')) return false
+    const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
+    const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
+    const why = `${agentName} was busy`
+    this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}` })
+    this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why } })
+    this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
+    const reservations = reserved.get(to.ownerNode) ?? new Set<string>()
+    reservations.add(to.agentId)
+    reserved.set(to.ownerNode, reservations)
+    return true
+  }
+
   private async startReady(): Promise<string[]> {
     // The emergency stop: nothing starts on its own until Resume.
     if (this.ctx.get('brakes')?.stopped === true || this.ctx.get('nodeLoad')?.pressure === true) return []
@@ -102,6 +163,7 @@ export class Scheduler extends Service {
     if (await this.ctx.nodes.updater?.beforeWork()) return []
     const self = this.ctx.nodes.self().id
     const started: string[] = []
+    const reserved = new Map<string, Set<string>>()
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
@@ -124,7 +186,18 @@ export class Scheduler extends Service {
           const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id)).agentId
           if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
-          if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) continue
+          if (agentId === undefined) continue
+          if (taken.has(agentId) || this.ctx.work.busy(agentId)) {
+            if (await this.rebalance(task, project, reserved)) {
+              const moved = this.ctx.projects.task(task.id)!
+              if (moved.ownerNode === self) {
+                taken.add(moved.agentId!)
+                this.ctx.work.start(task.id, { kind: 'sparky' })
+                started.push(task.id)
+              }
+            }
+            continue
+          }
           taken.add(agentId)
           // The board that runs on its own: nobody pressed Start.
           this.ctx.work.start(task.id, { kind: 'sparky' })

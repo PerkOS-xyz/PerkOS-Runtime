@@ -402,3 +402,14 @@ it('hides the header control at zero and opens a standalone coordinator question
   await act(async () => host.querySelector('.project-head .needs-you').click())
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
+
+it('shows the move reason on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const rebalanceNotice = 'Moved from Opus on Studio: Opus was busy'
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, rebalanceNotice }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain(rebalanceNotice)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain(rebalanceNotice)
+})

@@ -22,7 +22,7 @@ import { changedLineCount, diffBudget, diffSize, waitingForReviewer, reviewTimeo
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
-import { readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -597,6 +597,18 @@ export class Work extends Service {
 
   private available(): void {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
+  }
+
+  builderStatus(): { cores: number; limit: number; running: number } {
+    const cores = cpus().length
+    // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
+    return { cores, limit: builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure).limit, running: this.load().agents }
+  }
+
+  canRebalance(task: Task): boolean {
+    return task.status === 'Backlog' && task.firstStartedAt === undefined && (task.statusAt === undefined || task.statusAt <= task.createdAt) && task.startedBy === undefined && task.branch === undefined
+      && task.worktree === undefined && task.result === undefined && task.failures === undefined
+      && !this.runs.has(task.id) && !existsSync(join(this.dataDir, 'worktrees', task.projectId, task.id))
   }
 
   load(): NodeWorkLoad {
