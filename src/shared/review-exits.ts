@@ -123,6 +123,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   { match: /diff too large for every reviewer/i, kind: 'person', reason: 'diff too large for every reviewer' },
+  { match: /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },

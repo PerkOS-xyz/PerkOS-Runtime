@@ -1940,9 +1940,14 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: OLD_LOOK_VERDICT, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: true } }) })
           this.ctx.get('log')?.write('info', 'review.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: OLD_LOOK_VERDICT })
         } else if (record.state === 'failed' && record.finishedAt !== undefined) {
+          const retry = task.reviewRetry
+          if (this.refusedLargeReview(record)) {
+            this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: null,
+              ...(retry === undefined ? {} : { reviewRetry: { ...retry, attempts: Math.max(0, retry.attempts - 1) } }) })
+            continue
+          }
           const updateDraining = record.note === REVIEW_UPDATE_DRAINING
           const timedOut = /timed out|before the deadline/i.test(record.note)
-          const retry = task.reviewRetry
           const timeoutReviewers = [...(retry?.source === retrySource(task) ? retry.timeoutReviewers ?? [] : []), ...(timedOut ? [`${record.nodeId}:${record.agentId}`] : [])]
           const timeoutRuntimes = [...(retry?.source === retrySource(task) ? retry.timeoutRuntimes ?? [] : []), ...(timedOut ? [record.runtime ?? this.ctx.bots.get(record.agentId)?.runtime ?? `${record.nodeId}:${record.agentId}`] : [])]
           // Only reviewers of two runtimes running out of time end the retries; one reviewer twice has no other to try.
@@ -2105,6 +2110,12 @@ export class Work extends Service {
     return budgets.length === 0 ? undefined : Math.max(...budgets)
   }
 
+  private refusedLargeReview(record: TaskReview): boolean {
+    if (record.state !== 'failed' || record.finishedAt === undefined || record.nodeId === this.ctx.nodes.self().id || !/^(diff|prompt) is larger than \d+ KB\.$/.test(record.note)) return false
+    const diff = this.ctx.projects.reviewRecord(record.projectId, record.id)?.diff
+    return diff !== undefined && JSON.stringify(diff).length > MAX_VALUE
+  }
+
   private async reviewTask(task: Task, project: Project): Promise<void> {
     let source = reviewSource(task)
     let attempt: string | undefined
@@ -2165,7 +2176,7 @@ export class Work extends Service {
       if (this.ctx.nodes.updater?.draining) draining.add(self.id)
       const available = candidates.filter(candidate => !draining.has(candidate.node.nodeId))
       let eligible = available.filter(candidate => supportsReview(candidate.agent.runtime ?? ''))
-      let chosen = eligible[0]
+      const chosen = eligible[0]
       if (chosen === undefined && localReviewNotice !== undefined) throw new Error(localReviewNotice)
       if (chosen === undefined) this.waitForReviewer(task)
       else this.reviewerWait.delete(task.id)
@@ -2199,12 +2210,17 @@ export class Work extends Service {
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       const diffLength = JSON.stringify(diff).length
       if (diffLength > MAX_REVIEW_VALUE) throw new Error(`diff is larger than ${MAX_REVIEW_VALUE / 1024} KB.`)
-      if (diffLength > MAX_VALUE) {
-        const remoteIds = new Set(eligible.filter(candidate => candidate.node.nodeId !== self.id).map(candidate => candidate.node.nodeId))
+      const largeDiff = diffLength > MAX_VALUE
+      const reviewerCount = eligible.length
+      const computerCount = new Set(eligible.map(candidate => candidate.node.nodeId)).size
+      const storageNotice = () => new Error(`diff is larger than ${MAX_VALUE / 1024} KB. Tried ${reviewerCount} reviewers on ${computerCount} computers; none can receive it.`)
+      if (largeDiff) {
+        const currentSource = reviewSource({ ...task, reviewTree: tree })
+        const refused = new Set(records.filter(record => record.taskId === task.id && record.source === currentSource && this.refusedLargeReview(record)).map(record => record.nodeId))
+        const remoteIds = new Set(eligible.filter(candidate => candidate.node.nodeId !== self.id && !refused.has(candidate.node.nodeId)).map(candidate => candidate.node.nodeId))
         const compatible = new Set(await Promise.all([...remoteIds].map(async id => await this.ctx.nodes.supportsLargeReviewDiffs(id) ? id : undefined)))
         eligible = eligible.filter(candidate => candidate.node.nodeId === self.id || compatible.has(candidate.node.nodeId))
-        chosen = eligible[0]
-        if (chosen === undefined) throw new Error(`diff is larger than ${MAX_VALUE / 1024} KB.`)
+        if (eligible.length === 0) throw storageNotice()
       }
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
@@ -2212,30 +2228,6 @@ export class Work extends Service {
         if (this.gone() || route === undefined) return undefined
         const { picked, window } = route
         return { candidate, picked, window, prompt: reviewPrompt({ ...task, rules: this.ctx.get('knowledge')?.rules(project.id) }, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
-      }
-      let selected = await resolve(chosen)
-      let largest = selected?.window ?? 0
-      if (selected === undefined || reviewDiffWasCut(selected.prompt)) {
-        const alternatives = []
-        for (const candidate of eligible) {
-          if (candidate === chosen) continue
-          // Silent: an alternative that cannot be prepared is skipped; the chosen reviewer's own failure is said.
-          const option = await resolve(candidate).catch(() => undefined)
-          if (option) alternatives.push(option)
-        }
-        // A computer whose update waits still goes last; the largest window wins within each group.
-        const sentBack = (candidate: (typeof candidates)[number]): number => Number(uncounted !== undefined && candidate.node.nodeId === uncounted.nodeId && candidate.agent.id === uncounted.agentId)
-        alternatives.sort((a, b) => cancelledNode(a.candidate) - cancelledNode(b.candidate) || group(a.candidate) - group(b.candidate) || sentBack(a.candidate) - sentBack(b.candidate) || Number(updateWaits.has(a.candidate.node.nodeId)) - Number(updateWaits.has(b.candidate.node.nodeId)) || (b.window ?? 0) - (a.window ?? 0))
-        largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
-        selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
-      }
-      if (this.disposed) return
-      const fresh = this.ctx.projects.task(task.id)
-      if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
-      if (selected === undefined) {
-        if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
-        if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
-        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters, ${changedLineCount(diff)} changed lines; ${largest === 0 ? "no reviewer's reading size is known" : `the largest reviewer reads ${diffBudget(largest)} characters in all`}). Split the task or review it yourself.`)
       }
       const queue = ({ candidate, picked, window, prompt }: NonNullable<Awaited<ReturnType<typeof resolve>>>): void => {
         const version = self.version ?? 'unknown'
@@ -2248,32 +2240,68 @@ export class Work extends Service {
         }
         const fresh = this.ctx.projects.task(task.id)
         if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
-        this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, timeoutRuntimes: previous?.source === key && previous.version === version ? previous.timeoutRuntimes : undefined, model: picked?.model, contextWindow: window }, reviewDiffSize: diffSize(diff) })
-        source = reviewSource(this.ctx.projects.task(task.id)!)
         const round = Math.min(task.reviewRoundLimit ?? 3, (task.reviewRounds ?? 0) + 1)
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
-        attempt = id
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
+        const create = (source: string) => this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), covers: diffDigest(diff), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+        const sendFirst = largeDiff && candidate.node.nodeId !== self.id
+        // A rejected large write leaves the task and its retry count untouched.
+        if (sendFirst) create(reviewSource({ ...fresh, reviewTree: tree }))
+        attempt = id
+        this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, timeoutRuntimes: previous?.source === key && previous.version === version ? previous.timeoutRuntimes : undefined, model: picked?.model, contextWindow: window }, reviewDiffSize: diffSize(diff) })
         this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
         source = reviewSource(this.ctx.projects.task(task.id)!)
-        this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), covers: diffDigest(diff), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+        if (!sendFirst) create(source)
         this.ctx.get('log')?.write('info', 'reviewer.chosen', { ...taskJournal(task), agentId: candidate.agent.id, reviewId: id, data: { reviewerNode: candidate.node.nodeId, chosenWaiting: waitingFor(candidate), chosenExpectedWaitMs: waitOf(candidate), skipped: eligible.filter(c => c !== candidate).map(c => ({ nodeId: c.node.nodeId, agentId: c.agent.id, waiting: waitingFor(c), expectedWaitMs: waitOf(c) })) } })
       }
-      try {
-        queue(selected)
-      } catch (error) {
-        if (selected.picked !== undefined || !(error instanceof Error) || !REVIEW_STORAGE_LIMIT.test(error.message)) throw error
-        for (const candidate of eligible) {
-          if (candidate.node.nodeId !== self.id) continue
-          // Silent: a local reviewer that cannot be prepared is skipped; the storage error above is thrown if none is.
-          const localReview = await resolve(candidate).catch(() => undefined)
-          if (localReview === undefined || reviewDiffWasCut(localReview.prompt) || JSON.stringify(localReview.prompt).length > MAX_REVIEW_VALUE) continue
-          // The failed log transaction left no request. Reuse the same attempt for the local reviewer.
-          queue(localReview)
-          return
+      while (eligible[0] !== undefined) {
+        const chosen = eligible[0]
+        let selected = await resolve(chosen)
+        let largest = selected?.window ?? 0
+        if (selected === undefined || reviewDiffWasCut(selected.prompt)) {
+          const alternatives = []
+          for (const candidate of eligible) {
+            if (candidate === chosen) continue
+            // Silent: an alternative that cannot be prepared is skipped; the chosen reviewer's own failure is said.
+            const option = await resolve(candidate).catch(() => undefined)
+            if (option) alternatives.push(option)
+          }
+          // A computer whose update waits still goes last; the largest window wins within each group.
+          const sentBack = (candidate: (typeof candidates)[number]): number => Number(uncounted !== undefined && candidate.node.nodeId === uncounted.nodeId && candidate.agent.id === uncounted.agentId)
+          alternatives.sort((a, b) => cancelledNode(a.candidate) - cancelledNode(b.candidate) || group(a.candidate) - group(b.candidate) || sentBack(a.candidate) - sentBack(b.candidate) || Number(updateWaits.has(a.candidate.node.nodeId)) - Number(updateWaits.has(b.candidate.node.nodeId)) || (b.window ?? 0) - (a.window ?? 0))
+          largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
+          selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
         }
-        throw error
+        if (this.disposed) return
+        const fresh = this.ctx.projects.task(task.id)
+        if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
+        if (selected === undefined) {
+          if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
+          if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
+          throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters, ${changedLineCount(diff)} changed lines; ${largest === 0 ? "no reviewer's reading size is known" : `the largest reviewer reads ${diffBudget(largest)} characters in all`}). Split the task or review it yourself.`)
+        }
+        try {
+          queue(selected)
+          return
+        } catch (error) {
+          if (selected.picked !== undefined || !(error instanceof Error) || !REVIEW_STORAGE_LIMIT.test(error.message)) throw error
+          if (largeDiff) {
+            eligible = eligible.filter(each => each.node.nodeId !== selected.candidate.node.nodeId)
+            continue
+          }
+          for (const candidate of eligible) {
+            if (candidate.node.nodeId !== self.id) continue
+            // Silent: a local reviewer that cannot be prepared is skipped; the storage error above is thrown if none is.
+            const localReview = await resolve(candidate).catch(() => undefined)
+            if (localReview === undefined || reviewDiffWasCut(localReview.prompt) || JSON.stringify(localReview.prompt).length > MAX_REVIEW_VALUE) continue
+            // The failed log transaction left no request. Reuse the same attempt for the local reviewer.
+            queue(localReview)
+            return
+          }
+          throw error
+        }
       }
+      throw storageNotice()
     } catch (error) {
       if (this.disposed) return
       const fresh = this.ctx.projects.task(task.id)

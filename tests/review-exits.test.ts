@@ -68,7 +68,7 @@ it('treats the catch-up notices as the owner at work or as the person’s to set
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
 })
 
-it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
+it.each(['diff is larger than 64 KB.', 'diff is larger than 64 KB. Tried 3 reviewers on 2 computers; none can receive it.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
   expect(reviewExit(notice)).toEqual({ kind: 'local reviewer', reason: 'the review was too large to share with another computer' })
   expect(noticeLine(notice)).toBe('The review was too large to share with another computer. Sparky asks a reviewer on this computer.')
 })
