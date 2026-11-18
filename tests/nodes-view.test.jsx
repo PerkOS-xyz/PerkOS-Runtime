@@ -216,8 +216,13 @@ it('offers advertised effort levels from the linked computer and saves its own s
   const remote = { ...runtime, id: 'codex', defaultModel: 'thinking', models: ['thinking', 'plain'],
     modelCatalog: [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 1000, effortLevels: ['low', 'high'] },
       { slug: 'plain', displayName: 'Plain', contextWindow: 1000 }] }
-  call.mockImplementation(async (_id, method, args) => method === 'runtimes.list' ? [remote] : { id: 'new', ...args[0] })
+  call.mockImplementation(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
+    if (method === 'runtimes.list') return [remote]
+    return { id: 'new', ...args[0] }
+  })
   await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
   await change('#bot-name', 'Thinker')
   expect([...container.querySelector('#bot-effort').options].map(each => each.value)).toEqual(['', 'low', 'high'])
   await change('#bot-effort', 'high')
