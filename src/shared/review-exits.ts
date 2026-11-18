@@ -102,8 +102,8 @@ export const REVIEW_EXIT_WAIT_MS = 15 * 60_000
 const REBASE = mergeMainNote()
 
 /** What a builder is asked when the app merged the latest main into its folder and left the conflicts there to resolve. */
-export function resolveConflictsNote(files: readonly string[]): string {
-  return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests. Do not run git and do not copy files from main: the app records the merge when you finish.`
+export function resolveConflictsNote(files: readonly string[], approved = false): string {
+  return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests.${approved ? ' Change only these files: the rest of the change is already approved, and a change anywhere else is reviewed again in full.' : ''} Do not run git and do not copy files from main: the app records the merge when you finish.`
 }
 
 export const REVIEW_AGAIN = 'Edited. A new review follows.'
