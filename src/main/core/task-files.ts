@@ -3,6 +3,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readS
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path'
 import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
+import { changedLinesOf } from '../../shared/diff-lines'
 import { gitListed, gitTaskDiff } from './git'
 
 export const TASK_FILE_LIMIT = 200_000
@@ -126,14 +127,7 @@ async function readFile(folder: string, value: unknown, where: Where = 'task'): 
   // A rename can have a protected source even when its current name is ordinary.
   const diff = entry?.oldPath && protectedPath(entry.oldPath) ? ''
     : (await gitTaskDiff(folder, undefined, false, path)).files[0]?.diff ?? ''
-  const changedLines: number[] = []
-  let line = 0
-  for (const row of diff.split('\n')) {
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(row)
-    if (hunk) line = Number(hunk[1])
-    else if (line && row.startsWith('+')) { changedLines.push(line); line++ }
-    else if (line && row.startsWith(' ')) line++
-  }
+  const changedLines = changedLinesOf(diff)
   return { path, text, hash, changedLines }
 }
 
