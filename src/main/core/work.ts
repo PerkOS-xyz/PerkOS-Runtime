@@ -1266,7 +1266,10 @@ export class Work extends Service {
     if (task.reviewAttempt == null) return { reason: 'attempt mismatch', wait: true }
     const [work, text] = reviewSource(task).split(':')
     const [oldWork, oldText] = record.source.split(':')
-    return { reason: 'source mismatch', wait: true, half: work !== oldWork ? 'work' : text !== oldText || settling ? 'text' : undefined }
+    const half = work !== oldWork ? 'work' : text !== oldText ? 'text' : undefined
+    // Same source but the task is settling after an edit: nothing differs to wait for, so the review is cancelled as before.
+    if (half === undefined) return { reason: settling ? 'source mismatch' : 'attempt mismatch', wait: false }
+    return { reason: 'source mismatch', wait: true, half }
   }
 
   private async reviewPass(): Promise<void> {
@@ -1291,7 +1294,7 @@ export class Work extends Service {
             why.reason = 'waited 60 seconds'
           }
           this.reviewWaits.delete(record.id)
-          if (why !== undefined) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskCode: task?.code, node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
+          if (why !== undefined && task !== undefined && !this.ctx.projects.owns(task)) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskCode: task?.code, node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
           const run = this.runs.get(record.id)
           run?.controller.abort()
           if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }
