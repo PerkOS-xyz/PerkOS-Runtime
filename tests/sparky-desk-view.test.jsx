@@ -63,7 +63,7 @@ async function mount({ desktop = true, shown = project } = {}) {
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root.render(<SparkyPanel project={shown} sparky={sparky} runtime={{ id: 'echo', label: 'Echo', defaultModel: 'm1' }} tasks={tasks} work={[]} computers={2} live={undefined} notice={undefined} onNotice={vi.fn()} onRead={vi.fn()} />))
+  await act(async () => root.render(<SparkyPanel project={shown} sparky={sparky} runtime={{ id: 'echo', label: 'Echo', defaultModel: 'm1' }} tasks={tasks} computers={2} live={undefined} notice={undefined} onNotice={vi.fn()} onRead={vi.fn()} />))
 }
 const buttons = (within = container) => [...within.querySelectorAll('button')]
 const button = (label, within = container) => buttons(within).find(element => element.textContent === label)

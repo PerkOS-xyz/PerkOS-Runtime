@@ -168,11 +168,30 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
     return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.' }
   }
   if (task.status === 'Backlog') {
-    // A wait on a task that is stuck in Review lasts until someone moves it: the same rule Sparky asks about.
-    const stuck = (task.parents ?? []).map(id => board.find(each => each.id === id)).find(parent => parent !== undefined && parent.status === 'Review' && parent.reviewNotice !== undefined && reviewExit(parent.reviewNotice).kind !== 'none')
+    const stuck = stuckParent(task, board)
     if (stuck !== undefined) return { decision: 'waiting', reason: `Waits for ${taskLabel(stuck)}, which is stuck in Review.`, parentId: stuck.id }
   }
   return undefined
+}
+
+/**
+ * The task a task waits for that is stuck in Review. Such a wait lasts until someone moves it: the same rule
+ * Sparky asks about.
+ * @param board - the project's board.
+ */
+export function stuckParent(task: Pick<Task, 'parents'>, board: readonly Task[]): Task | undefined {
+  return (task.parents ?? []).map(id => board.find(each => each.id === id)).find(parent => parent !== undefined && parent.status === 'Review' && parent.reviewNotice !== undefined && reviewExit(parent.reviewNotice).kind !== 'none')
+}
+
+/**
+ * The tasks of a project that run now or wait for their turn, as its status lists them.
+ * @param board - the project's board, every cycle.
+ */
+export function runningTasks(project: Project, board: readonly Task[]): Task[] {
+  return cycleTasks(project, board)
+    .filter(task => task.status !== 'Done' && !wasMerged(task) && (task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'))
+    .sort(byCode)
+    .slice(0, MOST_RUNNING)
 }
 
 export interface StatusInput {
@@ -211,16 +230,13 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     .sort((a, b) => b.at - a.at || byCode(a, b))
     .slice(0, MOST_MERGED)
 
-  const running: RunningItem[] = tasks
-    .filter(task => task.status !== 'Done' && !wasMerged(task) && (task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'))
+  const running: RunningItem[] = runningTasks(project, board)
     .map(task => {
       const run = work.find(each => each.taskId === task.id)
       const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId)) ?? task.agentName ?? 'An agent'
       const state: RunningItem['state'] = (run?.state ?? task.dispatchState) === 'queued' ? 'queued' : 'working'
       return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(task.ownerName ?? input.here), state, ...(run?.activity === undefined ? {} : { activity: cut(run.activity) }) }
     })
-    .sort(byCode)
-    .slice(0, MOST_RUNNING)
   const runningIds = new Set(running.map(each => each.taskId))
 
   const items = new Map<string, StatusItem & { decision: Decision }>()

@@ -512,16 +512,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
       const projectId = text(id, 'project')
       const done = Array.isArray(taskIds) ? taskIds.map(each => text(each, 'task')) : []
-      if (action === 'approve') {
-        // Only the window approves, so only the window says it approved.
-        if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
-        // An approval made on the computer that does the task is read from there before the chat says it.
-        const owners = new Set(done.flatMap(taskId => {
-          const task = ctx.projects.task(taskId)
-          return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
-        }))
-        for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
-      }
+      // Only the window approves, so only the window says it approved.
+      if (action === 'approve' && !host.local) throw new Error(NOT_AT_THE_WINDOW)
+      // What was done on the computer that does the task is read from there before the chat says it.
+      const owners = new Set(done.flatMap(taskId => {
+        const task = ctx.projects.task(taskId)
+        return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
+      }))
+      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
       ctx.sparkyDesk.did(
         projectId,
         text(action, 'action') as DeskAction,

@@ -17,12 +17,12 @@ import type { ChatMessage, CoordinationMessage, CoreEvent, Project, Task } from 
 import { deskSparky } from '../../shared/desks'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
-import { noticeParts } from '../../shared/sparky-notes'
-import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText } from '../../shared/sparky-status'
+import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
+import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
 import { computerName } from './computer'
-import { manualMergeNoteId } from './project-chat'
+import { isReportNote, manualMergeNoteId } from './project-chat'
 import { readJson, writeJson } from './store'
 import type {} from './bots'
 import type {} from './chats'
@@ -55,10 +55,21 @@ const GAP_MS = 60_000
 const MOST_TASKS = 100
 const MOST_NOTE = 1_000
 const MOST_REASON = 300
+/** How much of a note sent back a task keeps. */
+const MOST_FEEDBACK = 4_000
 /** How many news keys are remembered, so the same news is said once. */
 const MOST_SEEN = 5_000
 
 const ACTIONS: readonly DeskAction[] = ['approve', 'review-again', 'drop-wait', 'start', 'send-back']
+
+/** Why the chat does not say a button was pressed for a task: the task does not show it. */
+const UNSHOWN: Readonly<Record<DeskAction, string>> = {
+  approve: 'It does not show as approved yet.',
+  'review-again': 'It does not show that another review was asked for yet.',
+  'drop-wait': 'It still waits for a task that is stuck in Review.',
+  start: 'It does not show as started yet.',
+  'send-back': 'It does not show as sent back with that note yet.',
+}
 
 /**
  * What Sparky knows when it answers in the person's own chat about a project.
@@ -122,9 +133,11 @@ export class SparkyDesk extends Service {
     ctx.on('nodes/event', (_nodeId, event) => {
       if (event.type === 'task/milestone') this.milestone(event)
     })
-    // What Sparky says about the work in the team's chat (a repair, a merge to do by hand) is said here too.
+    // What Sparky says about the work in the team's chat (a repair, a merge to do by hand) is said here too. Its
+    // report of a finished task is not: that it merged or was approved is already said here, by the task's own
+    // milestone or by the person's button.
     ctx.on('turn/event', event => {
-      if (event.type !== 'turn/done' || event.message.source !== 'Sparky' || !event.chatId.startsWith('project-')) return
+      if (event.type !== 'turn/done' || event.message.source !== 'Sparky' || !event.chatId.startsWith('project-') || isReportNote(event.turnId)) return
       const project = this.ctx.projects.list().find(each => projectChatId(each.id) === event.chatId)
       if (project !== undefined) this.queue(project.id, { what: 'sparky', name: 'Sparky', line: event.message.content.slice(0, 600), key: `note:${event.turnId}` })
     })
@@ -195,9 +208,9 @@ export class SparkyDesk extends Service {
       if (task === undefined || task.projectId !== projectId) throw new Error('That task is not in this project.')
       return taskLabel(task)
     }
-    // An approval is the person's record: a task is said to be approved only when it shows here as approved.
-    const shown = action === 'approve' ? taskIds.filter(taskId => approved(this.ctx.projects.task(taskId))) : taskIds
-    const unshown = taskIds.filter(taskId => !shown.includes(taskId)).map(taskId => ({ taskId, reason: 'It does not show as approved yet.' }))
+    // The chat is the person's record: a task is said only when it shows here what the button did.
+    const shown = taskIds.filter(taskId => this.shows(action, this.ctx.projects.task(taskId), note))
+    const unshown = taskIds.filter(taskId => !shown.includes(taskId)).map(taskId => ({ taskId, reason: UNSHOWN[action] }))
     const done = shown.map(taskId => ({ label: named(taskId) }))
     const missed = [...failed, ...unshown].map(each => ({ label: named(each.taskId), reason: withoutUnseen(each.reason).slice(0, MOST_REASON) }))
     const said = note === undefined ? undefined : withoutUnseen(note).slice(0, MOST_NOTE)
@@ -211,6 +224,22 @@ export class SparkyDesk extends Service {
       at: Date.now(),
       card: { kind: 'done', action, taskIds: [...shown] },
     })
+  }
+
+  /**
+   * Whether a task shows what a button says it did: its approval, the note it went back with, its run, the review
+   * asked for again, the wait that is gone.
+   * @param note - the note sent back with the work.
+   */
+  private shows(action: DeskAction, task: Task | undefined, note?: string): boolean {
+    if (task === undefined) return false
+    if (action === 'approve') return approved(task)
+    if (action === 'send-back') return note !== undefined && task.feedbackBy === 'person' && task.feedback === note.trim().slice(0, MOST_FEEDBACK)
+    if (action === 'start') return task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working'
+    // A button on one of Sparky's questions settles the question; pressed without one, the task itself keeps it.
+    if (this.messages(task.projectId).some(message => message.taskId === task.id && message.ok === true && message.action?.kind === action)) return true
+    if (action === 'review-again') return task.repair?.note === ASKED_AGAIN
+    return stuckParent(task, this.ctx.projects.board(task.projectId)) === undefined
   }
 
   /** The person read the project's Sparky chat. */

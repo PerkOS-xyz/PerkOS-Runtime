@@ -34,8 +34,14 @@ const NOTE = 'chat-note'
 /** The most of those lines a chat shows. */
 const NOTES_SHOWN = 200
 
+const REPORT = 'report-'
 const reportId = (taskId: string, pr?: string): string =>
-  `report-${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
+  `${REPORT}${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
+
+/** Whether a line of Sparky's is a finished task's report, by its id: one per task and pull request. */
+export function isReportNote(id: string): boolean {
+  return id.startsWith(REPORT)
+}
 
 /** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40

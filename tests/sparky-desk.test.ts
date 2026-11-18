@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import type { ChatMessage } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
+import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -18,7 +19,7 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { Work } from '../src/main/core/work'
-import { Milestones } from '../src/main/milestones'
+import { Milestones, watchMilestones } from '../src/main/milestones'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -138,6 +139,7 @@ describe("a project's own chat with Sparky", () => {
     restarted.sparkyDesk.read(project.id)
     expect(restarted.sparkyDesk.unread()).toEqual({})
     // What the person's own button did is said in the chat, and is never news to them.
+    restarted.projects.record(task.id, { status: 'In progress', feedback: 'Fix the failing test', feedbackBy: 'person', reviewNotice: null })
     restarted.sparkyDesk.did(project.id, 'send-back', [task.id], [], 'Fix the failing test')
     const line = restarted.sparkyDesk.history(project.id).at(-1)
     expect(line).toMatchObject({ content: `You sent ${task.code} Checkout page back with your note: Fix the failing test.`, card: { kind: 'done', action: 'send-back', taskIds: [task.id] } })
@@ -231,6 +233,31 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it('says a merge once, though Sparky also reports the finished task in the team chat', async () => {
+    const ctx = await core(true)
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page', ownerNode: ctx.nodes.self().id })
+    const other = ctx.projects.createTask({ projectId: project.id, name: 'Price list', ownerNode: ctx.nodes.self().id })
+    // As the app does it: each merge is reported in the team's chat, then told as the task's milestone.
+    watchMilestones(ctx, dataDir)
+    ctx.projects.record(task.id, { status: 'Done', result: 'Built it.', pr: 'https://github.com/o/r/pull/12', reviewNotice: 'Merged by PerkOS Runtime.' })
+    ctx.projects.record(other.id, { status: 'Done', result: 'Listed them.', pr: 'https://github.com/o/r/pull/13', reviewNotice: 'Merged by PerkOS Runtime.' })
+
+    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+    const reports = ctx.projectChat.history(project.id).map(message => message.content)
+    expect(reports).toHaveLength(2)
+    expect(reports[0]).toContain(`${task.code} merged: `)
+    expect(reports[1]).toContain(`${other.code} merged: `)
+    const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
+    if (news.card?.kind !== 'news') throw new Error('No news card.')
+    expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['merged', task.id], ['merged', other.id]])
+    expect(news.content).toBe(`${task.code} Checkout page: Merged (PR #12).\n${other.code} Price list: Merged (PR #13).`)
+    // The reports do not come as a message of their own later either.
+    await wait(400)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
+    await ctx.fiber.dispose()
+  })
+
   it('says each question about a computer once, under Computer health as its card does', async () => {
     const ctx = await core(true)
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
@@ -311,9 +338,43 @@ describe("a project's own chat with Sparky", () => {
     await did(windowHost, project.id, 'approve', [task.id], [])
     expect(last()).toMatchObject({ content: `You approved ${task.code} Checkout page.`, card: { kind: 'done', action: 'approve', taskIds: [task.id] } })
 
-    // A phone the person paired still says what its other buttons did.
+    // A phone the person paired still says what its other buttons did, and only what the task shows.
     await did(phone, project.id, 'send-back', [task.id], [], 'Check it on a small phone')
-    expect(last()?.content).toBe(`You sent ${task.code} Checkout page back with your note: Check it on a small phone.`)
+    expect(last()).toMatchObject({ content: `${task.code} Checkout page could not: It does not show as sent back with that note yet.`, card: { kind: 'done', action: 'send-back', taskIds: [] } })
+    ctx.projects.record(task.id, { status: 'In progress', dispatchState: 'queued', approvedHead: null, feedback: 'Check it on a small phone', feedbackBy: 'person', reviewNotice: null })
+    await did(phone, project.id, 'send-back', [task.id], [], 'Another note')
+    expect(last()?.content).toBe(`${task.code} Checkout page could not: It does not show as sent back with that note yet.`)
+    await did(phone, project.id, 'send-back', [task.id], [], 'Check it on a small phone')
+    expect(last()).toMatchObject({ content: `You sent ${task.code} Checkout page back with your note: Check it on a small phone.`, card: { kind: 'done', action: 'send-back', taskIds: [task.id] } })
+    await ctx.fiber.dispose()
+  })
+
+  it('says a start, another review and a dropped wait only for a task that shows it', async () => {
+    const ctx = await core(true)
+    const { project, task } = stuck(ctx)
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Cart' })
+    ctx.projects.record(second.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
+    const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Price list', parents: [task.id] })
+    const said = (...args: Parameters<SparkyDesk['did']>): ChatMessage | undefined => {
+      ctx.sparkyDesk.did(...args)
+      return ctx.sparkyDesk.history(project.id).at(-1)
+    }
+
+    // Nothing was started, reviewed again or freed yet: the chat says that, not the button's line.
+    expect(said(project.id, 'start', [waiting.id])).toMatchObject({ content: `${waiting.code} Price list could not: It does not show as started yet.`, card: { taskIds: [] } })
+    expect(said(project.id, 'review-again', [task.id, second.id])).toMatchObject({ content: `${task.code} Checkout page could not: It does not show that another review was asked for yet. ${second.code} Cart could not: It does not show that another review was asked for yet.`, card: { taskIds: [] } })
+    expect(said(project.id, 'drop-wait', [waiting.id])).toMatchObject({ content: `${waiting.code} Price list could not: It still waits for a task that is stuck in Review.`, card: { taskIds: [] } })
+
+    // Review again from Sparky's question settles the question; from the card, the task keeps the ask.
+    const question = ctx.coordinator.ask(task, 'Review it again?', { kind: 'review-again', label: 'Review again' })
+    ctx.coordinator.act(project.id, question, { kind: 'person' })
+    ctx.projects.record(second.id, { repair: { version: '1', count: 0, done: [], times: [], note: ASKED_AGAIN }, reviewNotice: null })
+    expect(said(project.id, 'review-again', [task.id, second.id])).toMatchObject({ content: `You asked for another review of ${task.code} Checkout page and ${second.code} Cart.`, card: { taskIds: [task.id, second.id] } })
+
+    ctx.projects.updateTask(waiting.id, { parents: [] })
+    expect(said(project.id, 'drop-wait', [waiting.id])).toMatchObject({ content: `${waiting.code} Price list no longer waits.`, card: { taskIds: [waiting.id] } })
+    ctx.projects.record(waiting.id, { status: 'In progress', dispatchState: 'queued' })
+    expect(said(project.id, 'start', [waiting.id])).toMatchObject({ content: `You started ${waiting.code} Price list.`, card: { taskIds: [waiting.id] } })
     await ctx.fiber.dispose()
   })
 })

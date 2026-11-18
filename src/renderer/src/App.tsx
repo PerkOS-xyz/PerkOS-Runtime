@@ -947,7 +947,6 @@ export function App() {
                   sparky={sparky}
                   runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
                   tasks={tasks}
-                  work={work.filter(run => run.projectId === project.id)}
                   computers={crews.filter(crew => !crew.offline).length}
                   live={live[sparkyChatId(project.id)]}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
