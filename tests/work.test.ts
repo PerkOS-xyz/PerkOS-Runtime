@@ -299,6 +299,32 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each(['answer', 'error'])('handles a pending agent %s after the runtime is disposed', async outcome => {
+  const ctx = await core()
+  let release!: () => void
+  let started!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const asking = new Promise<void>(resolve => { started = resolve })
+  reply = async function* () {
+    started()
+    await pending
+    if (outcome === 'error') throw new Error('Runtime stopped')
+    yield 'Finished'
+  }
+  try {
+    const item = setup(ctx).task('Finish after shutdown')
+    ctx.work.start(item.id)
+    await asking
+    await ctx.fiber.dispose()
+    release()
+    // Flush the reply and completion callbacks after their services are gone.
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('allows approval while an update waits for the computer', async () => {
   const ctx = await core()
   try {

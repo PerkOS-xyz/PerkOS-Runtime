@@ -65,8 +65,10 @@ function notice(send: () => void): void {
  */
 export class CheckLine {
   setting: CheckSlotSetting = 'auto'
-  private running: CheckTurn[] = []
+  private active: CheckTurn[] = []
   private pending: Entry[] = []
+
+  get running(): number { return this.active.length }
 
   constructor(private readonly machine: CheckMachine = thisComputer) {}
 
@@ -130,7 +132,7 @@ export class CheckLine {
       turn.signal?.throwIfAborted()
       return await checks(slot)
     } finally {
-      this.running = this.running.filter(item => item !== turn)
+      this.active = this.active.filter(item => item !== turn)
       this.pump()
       this.tell()
     }
@@ -138,7 +140,7 @@ export class CheckLine {
 
   /** The task whose checks hold the slot a waiting turn waits for: the one running longest. */
   private holder(): string {
-    return this.running[0]?.code ?? ''
+    return this.active[0]?.code ?? ''
   }
 
   /**
@@ -160,7 +162,7 @@ export class CheckLine {
   private pump(): void {
     while (this.pending.length > 0) {
       const slots = this.slots()
-      if (this.running.length >= slots) break
+      if (this.active.length >= slots) break
       const index = Math.max(0, this.pending.findIndex(entry => entry.turn.kind === 'merge'))
       const entry = this.pending.splice(index, 1)[0]!
       if (entry.settled) continue
@@ -168,7 +170,7 @@ export class CheckLine {
         entry.fail(entry.turn.signal.reason)
         continue
       }
-      this.running.push(entry.turn)
+      this.active.push(entry.turn)
       entry.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
     }
   }

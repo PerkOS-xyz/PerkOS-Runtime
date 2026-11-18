@@ -107,6 +107,32 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   expect(asked[0]!.messages[0]!.content).toContain('Result')
   expect(asked[0]!.messages[0]!.content).toContain('Tests')
 })
+it('counts newly dispatched reviews while queued and running', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  let releaseStart!: (blocked: boolean) => void
+  let releaseAnswer!: (answer: string) => void
+  const start = new Promise<boolean>(resolve => { releaseStart = resolve })
+  const result = new Promise<string>(resolve => { releaseAnswer = resolve })
+  ctx.nodes.updater = { applying: false, beforeWork: () => start } as never
+  answer = () => result
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await expect.poll(() => ctx.work.states().length).toBe(1)
+    expect(ctx.work.states()[0]?.state).toBe('queued')
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
+    releaseStart(false)
+    await expect.poll(() => asked.length).toBe(1)
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
+    releaseAnswer('Checked.\nVERDICT: approve')
+    await expect.poll(() => ctx.work.states().length).toBe(0)
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
+  } finally {
+    releaseStart(false)
+    releaseAnswer('Checked.\nVERDICT: approve')
+  }
+})
 it('no reviewer waits without choosing the author', async () => {
   const ctx = await machine(); const { task: t } = task(ctx, 'reviewer')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
