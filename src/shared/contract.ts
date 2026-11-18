@@ -1,5 +1,6 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { StatFacts } from './stats'
 
 /**
  * The contract between the core (Electron main) and every client (the window
@@ -884,6 +885,7 @@ export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -1377,6 +1379,10 @@ export interface PerkosApi {
   }
   usage: {
     report(): Promise<UsageReport>
+  }
+  stats: {
+    /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
+    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
