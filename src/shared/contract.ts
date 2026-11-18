@@ -1227,7 +1227,7 @@ export type CoreEvent =
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
-  | { type: 'work'; work: WorkState[] }
+  | { type: 'work'; work: WorkState[]; assignmentsChanged?: boolean }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
