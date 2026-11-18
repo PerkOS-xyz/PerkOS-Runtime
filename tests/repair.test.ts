@@ -8,7 +8,7 @@ import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, STUCK_MS } from '../src/main/core/repair'
+import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUCK_MS } from '../src/main/core/repair'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -76,6 +76,22 @@ function stuck(ctx: Context, taskId: string, notice: string, after: number) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it('applies a carried keep-latest request only on its named computer and once', async () => {
+  const ctx = await machine()
+  const { project } = board(ctx)
+  ctx.oplog.write(`project:${project.id}`, 'project', project.id, { selfRepair: false })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', id, { carry: true, ok: true })
+  const other = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'another' })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', other, { carry: true, ok: true })
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(keep).toHaveBeenCalledExactlyOnceWith(true)
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carried: true })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', other)?.['carried']).not.toBe(true)
+})
 
 it('knows a way out of every notice the code writes', () => {
   const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
@@ -505,4 +521,78 @@ it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', a
     await ctx.repair.pass()
     expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: 'Fix src/own.ts.' })])
   }
+})
+
+it('keeps a standing question across an app update', async () => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  const first = ctx.projects.task(task.id)!.repair!
+  for (const message of questions(ctx, project.id)) ctx.coordinator.close(project.id, message.id, 'Read it')
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'version-B' }))
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  expect(ctx.projects.task(task.id)!.repair!.done).toEqual(first.done)
+})
+
+it('resets the two tries in a new version and keeps the repair times', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const times = [Date.now(), Date.now()]
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done: ['earlier'], times, note: '' } })
+  vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, 'Review cancelled because the task or project changed.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ count: 1, done: expect.arrayContaining(['earlier']), times: expect.arrayContaining(times) })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  ctx.projects.record(task.id, { reviewedBy: null })
+  stuck(ctx, task.id, 'Paused by the emergency stop.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(2)
+})
+
+it('counts the daily budget across app versions', async () => {
+  const ctx = await machine(); const { task, project, author } = board(ctx)
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  let version = 'version-A'
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version }))
+  // Seed repairs from earlier updates, then perform one repair in each version.
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 0, done: [], times: Array.from({ length: 18 }, () => Date.now()), note: '' } })
+  const repairReview = vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, 'Review cancelled because the task or project changed.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-A', count: 1 })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  version = 'version-B'
+  ctx.projects.record(task.id, { reviewedBy: null })
+  stuck(ctx, task.id, 'Paused by the emergency stop.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-B', count: 1 })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+
+  const next = ctx.projects.createTask({ projectId: project.id, name: 'Next repair', prompt: 'x', agentId: author.id })
+  stuck(ctx, next.id, 'Reviewer timed out.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(repairReview).toHaveBeenCalledTimes(2)
+  expect(questions(ctx, project.id)[0]?.detail).toContain('20 repairs')
+})
+
+it.each([true, false])('only skips Person decided when approved and awaiting merge: %s', async approved => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  if (approved) ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'person' })
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(approved ? 0 : 1)
+})
+
+
+it('recognizes a standing question saved with the old versioned signature', async () => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  const since = ctx.oplog.changedAt(`project:${project.id}`, 'task', 'reviewNotice').get(task.id)!
+  const done = [repairSignature(task.id, 'person', 'the person stopped it', 'version-A', since)]
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done, times: [], note: '' } })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
 })

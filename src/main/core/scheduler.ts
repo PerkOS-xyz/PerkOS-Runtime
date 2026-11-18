@@ -105,7 +105,7 @@ export class Scheduler extends Service {
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
-      // Hold automatic starts when either the review or merge queue reaches its limit.
+      // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
       if (hold.held !== this.holding.has(project.id)) {
         if (hold.held) this.holding.add(project.id)

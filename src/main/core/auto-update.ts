@@ -3,11 +3,16 @@ import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { projectEnvironment } from './project-env'
 import type { DatabaseBackup } from './update-backup'
 import type { ComputerVersion } from '../../shared/contract'
 
+/**
+ * What an update's commands start with. Not the build mode of the app that runs them: an install that takes it
+ * for a production one leaves out Electron and the build tools the next step needs.
+ */
 export const updateEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !/^npm_/i.test(key) && key !== 'ELECTRON_RUN_AS_NODE'),
+  Object.entries(projectEnvironment()).filter(([key]) => !/^npm_/i.test(key) && key !== 'ELECTRON_RUN_AS_NODE'),
 )
 export const assertInstallScripts = (output: string): void => {
   if (/npm warn install-scripts|(?:scripts?.*(?:skipped|blocked|not allowed))|(?:skipped.*scripts?)/i.test(output)) {
@@ -75,6 +80,7 @@ export class AutoUpdate {
   private retryAt = 0
   private manual = false
   private readonly pendingLogged = new Set<string>()
+  private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
 
   setEnabled(enabled: boolean): void {
@@ -161,7 +167,16 @@ export class AutoUpdate {
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
-      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '') return
+      const blocked = await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      if (blocked) {
+        this.status.updateBlocked = blocked
+        if (!this.blockedLogged.has(blocked)) {
+          this.blockedLogged.add(blocked)
+          this.options.log?.('update.blocked', { reason: blocked })
+        }
+        return
+      }
+      delete this.status.updateBlocked
       if (fetchDue) {
         this.lastFetch = Date.now()
         await git('fetch', 'origin')
@@ -292,6 +307,7 @@ export class AutoUpdate {
         this.drainingAt = undefined
       }
       this.installing = this.running = ready
+      // Publish checkout blocks and their clearance even if the check returns early.
       this.options.changed()
     }
     if (ready) {

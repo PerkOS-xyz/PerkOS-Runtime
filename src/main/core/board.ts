@@ -111,6 +111,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
+  if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
   for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }

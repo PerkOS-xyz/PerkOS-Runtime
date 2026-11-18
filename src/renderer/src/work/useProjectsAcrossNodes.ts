@@ -1,6 +1,8 @@
 import { computerLabel, useComputer } from '../nodes/useComputer'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
+import { runAssignments, sameAssignments, type RunAssignment } from '../../../shared/work-assignments'
+import { sameSnapshot } from '../snapshots'
 import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
 
 /** Inner events that change what `projects.overview()` would return. */
@@ -13,16 +15,39 @@ const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
   'tasks',
   'tasks/delta',
   'coordination',
-  'work',
 ])
 
 /** How long to hold refreshes, so a burst of events reads once, not every tick. */
 const SETTLE_MS = 400
 
+type OverviewSource = {
+  timer?: ReturnType<typeof setTimeout>
+  request: number
+  snapshot: ProjectOverview[]
+  assignments: RunAssignment[]
+}
+
+function overviewSource(): OverviewSource {
+  return { request: 0, snapshot: [], assignments: [] }
+}
+
+function linkedAssignmentsChanged(event: Extract<CoreEvent, { type: 'work' }>, source: OverviewSource): boolean {
+  const assignments = runAssignments(event.work)
+  const changed = event.assignmentsChanged ?? !sameAssignments(source.assignments, assignments)
+  source.assignments = assignments
+  return changed
+}
+
+function cancelSource(source: OverviewSource): void {
+  clearTimeout(source.timer)
+  source.timer = undefined
+  source.request++
+}
+
 /**
  * Join `projects.overview()` from this computer and every linked node into
  * one list of projects, keyed by project id. The list follows live events
- * (this computer's and each node's) and refreshes at most every few seconds.
+ * (this computer's and each node's) and coalesces bursts of refreshes.
  */
 export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedProject[]; localName: string; localId: string } {
   const computer = useComputer()
@@ -44,61 +69,85 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
   const linked = useRef(new Set<string>())
   linked.current = new Set(nodes.map(node => node.id))
 
-  // One pending refresh per source, so a burst of events reads once.
-  const localTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const remoteTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const localSource = useRef(overviewSource())
+  const remoteSources = useRef(new Map<string, OverviewSource>())
 
-  const readLocal = (): void => {
-    if (localTimer.current !== undefined) return
-    localTimer.current = setTimeout(() => {
-      localTimer.current = undefined
-      window.perkos.projects.overview().then(setLocal, () => undefined)
-    }, SETTLE_MS)
+  const read = (source: OverviewSource, nodeId?: string, immediate = false): void => {
+    if (source.timer !== undefined) return
+    const refresh = () => {
+      source.timer = undefined
+      const request = ++source.request
+      const answer = nodeId === undefined
+        ? window.perkos.projects.overview()
+        : window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview')
+      void answer.then(list => {
+        if (source.request !== request || (nodeId !== undefined && !linked.current.has(nodeId))) return
+        if (sameSnapshot(source.snapshot, list)) return
+        source.snapshot = list
+        if (nodeId === undefined) setLocal(list)
+        else setRemote(current => ({ ...current, [nodeId]: list }))
+      }, () => undefined)
+    }
+    if (immediate) refresh()
+    else source.timer = setTimeout(refresh, SETTLE_MS)
   }
-  const readRemote = (nodeId: string): void => {
-    if (remoteTimers.current.has(nodeId)) return
-    const timer = setTimeout(() => {
-      remoteTimers.current.delete(nodeId)
-      window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview').then(
-        list => setRemote(current => ({ ...current, [nodeId]: list })),
-        () => undefined,
-      )
-    }, SETTLE_MS)
-    remoteTimers.current.set(nodeId, timer)
-  }
 
   useEffect(() => {
-    void window.perkos.projects.overview().then(setLocal, () => undefined)
-  }, [])
-
-  // The linked nodes: read each on mount and whenever the list changes.
-  useEffect(() => {
-    const ids = new Set(nodes.map(node => node.id))
-    for (const node of nodes) readRemote(node.id)
-    // Drop a node that was unlinked, so stale overviews do not haunt the list.
-    setRemote(current => {
-      const next: Record<string, ProjectOverview[]> = {}
-      for (const [id, list] of Object.entries(current)) if (ids.has(id)) next[id] = list
-      return next
-    })
-  }, [nodes.map(node => node.id).join(',')])
-
-  useEffect(() => {
+    read(localSource.current, undefined, true)
+    const readAll = () => {
+      read(localSource.current)
+      for (const [id, source] of remoteSources.current) {
+        if (linked.current.has(id)) read(source, id)
+      }
+    }
     const off = window.perkos.onEvent((event: CoreEvent) => {
-      if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
-      else if (event.type === 'node/reset') readRemote(event.nodeId)
-      else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
-      // A linked computer that was off when its projects were read has them now: read them again. A computer that
-      // only links into this one says it is online too, and it cannot be asked.
-      else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online && linked.current.has(event.nodeId)) readRemote(event.nodeId)
+      if (event.type === 'node/reset' || event.type === 'node/event') {
+        const source = remoteSources.current.get(event.nodeId)
+        if (source === undefined || !linked.current.has(event.nodeId)) return
+        if (event.type === 'node/reset') {
+          cancelSource(source)
+          source.assignments = []
+          read(source, event.nodeId)
+        } else {
+          const inner = event.event
+          if (inner.type === 'work') {
+            if (linkedAssignmentsChanged(inner, source)) readAll()
+          } else if (AFFECTS_OVERVIEW.has(inner.type) || (inner.type === 'activity/link' && inner.online)) {
+            read(source, event.nodeId)
+          }
+        }
+      } else if (event.type === 'work') {
+        if (event.assignmentsChanged === true) readAll()
+      } else if (AFFECTS_OVERVIEW.has(event.type)) {
+        read(localSource.current)
+      }
     })
     return () => {
       off()
-      if (localTimer.current !== undefined) clearTimeout(localTimer.current)
-      for (const timer of remoteTimers.current.values()) clearTimeout(timer)
-      remoteTimers.current.clear()
+      cancelSource(localSource.current)
+      for (const source of remoteSources.current.values()) cancelSource(source)
     }
   }, [])
+
+  // Read linked computers when the list changes and discard unlinked sources.
+  useEffect(() => {
+    for (const [id, source] of remoteSources.current) {
+      if (linked.current.has(id)) continue
+      cancelSource(source)
+      remoteSources.current.delete(id)
+      setRemote(current => {
+        if (!Object.hasOwn(current, id)) return current
+        const next = { ...current }
+        delete next[id]
+        return next
+      })
+    }
+    for (const node of nodes) {
+      const source = remoteSources.current.get(node.id) ?? overviewSource()
+      remoteSources.current.set(node.id, source)
+      read(source, node.id)
+    }
+  }, [nodes.map(node => node.id).join(',')])
 
   const projects = useMemo(() => joinProjectOverviews({
     local,

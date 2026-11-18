@@ -6,6 +6,7 @@ import { postReviewEscalation } from './coordinator'
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
+import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
  * planning them. A started task goes to In progress, its agent works on it
@@ -51,7 +52,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A task was queued, started, progressed or finished. */
-    'work/changed'(work: WorkState[]): void
+    'work/changed'(work: WorkState[], assignmentsChanged: boolean): void
     'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
@@ -249,6 +250,7 @@ export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes', 'oplog']
 
+  private publishedAssignments: RunAssignment[] = []
   private readonly runs = new Map<string, Run>()
   private readonly deferred = new Set<string>()
   private readonly journal: string
@@ -457,6 +459,10 @@ export class Work extends Service {
     }
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
+        if (this.ctx.projects.owns(task) && task.status === 'Review' && task.dispatchState === undefined && task.reviewNotice === 'Person decided.') {
+          this.ctx.projects.record(task.id, { reviewNotice: null, reviewRetry: null })
+          this.ctx.get('log')?.write('info', 'review.person_decided_cleared', { taskId: task.id, taskCode: task.code, projectId: project.id })
+        }
         if (this.ctx.projects.owns(task) && task.status === 'Review' && task.reviewAttempt !== undefined && !(task.reviews ?? []).some(record => record.id === task.reviewAttempt) && !this.reviewing.has(task.id)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Review was interrupted. The person needs to review this task.' })
         }
@@ -774,7 +780,10 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
-    if (!reviewer) this.ctx.projects.decide(taskId, {})
+    if (!reviewer) {
+      // Approval already belongs to the person while shipping is still asynchronous.
+      this.ctx.projects.decide(taskId, { approval: true })
+    }
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
@@ -1476,13 +1485,13 @@ export class Work extends Service {
 
   reviewCandidates(task: Task, project: Project) {
     const self = this.ctx.nodes.self()
-    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
-    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
+    const business = (project.sharedBusiness ?? this.ctx.orgs.list().find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
+    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || this.ctx.orgs.list().find(org => org.id === bot.orgId)?.name.trim().toLowerCase() === business) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
     const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
     return nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
       && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
-      && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
+      && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
   }
 
   private async reviewTask(task: Task, project: Project): Promise<void> {
@@ -2361,7 +2370,11 @@ export class Work extends Service {
     if (this.gone()) return
     if (!now && Date.now() - this.lastPush < PROGRESS_MS) return
     this.lastPush = Date.now()
-    this.ctx.emit('work/changed', this.states())
+    const work = this.states()
+    const assignments = runAssignments(work)
+    const assignmentsChanged = !sameAssignments(this.publishedAssignments, assignments)
+    this.publishedAssignments = assignments
+    this.ctx.emit('work/changed', work, assignmentsChanged)
   }
 }
 
