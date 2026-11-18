@@ -54,6 +54,18 @@ it('shows that a fresh review follows an edit even when checks passed and self-r
   expect(card.dataset.needsYou).toBe('false')
 })
 
+it('keeps a Review card waiting when its parent is unfinished', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const review = { ...task, id: 'review', status: 'Review', parents: [task.id] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[task, review]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  const column = host.querySelector('[data-status="Review"]')
+  expect(column.querySelector('header').textContent).toContain('1 waiting')
+  expect(column.querySelector('.board-compact-task').dataset.needsYou).toBe('false')
+})
+
 it('switches and remembers each project, counts queues, limits Done, opens tasks and moves focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
