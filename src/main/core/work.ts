@@ -599,10 +599,11 @@ export class Work extends Service {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
   }
 
-  builderStatus(): { cores: number; limit: number; running: number } {
+  builderStatus(): { cores: number; limit: number; running: number; queued: number } {
     const cores = cpus().length
     // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
-    return { cores, limit: builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure).limit, running: this.load().agents }
+    const { agents: running, queued } = this.load()
+    return { cores, limit: builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure).limit, running, queued }
   }
 
   canRebalance(task: Task): boolean {
@@ -719,7 +720,7 @@ export class Work extends Service {
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
+    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
     if (defer) {
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, by, msg: 'Starts after the update' })
       return
