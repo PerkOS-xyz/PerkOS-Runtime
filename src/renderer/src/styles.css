@@ -2307,6 +2307,27 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .usage-bar { width: min(36px, 70%); border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, var(--ember-soft), var(--ember-35)); transition: height 500ms cubic-bezier(.2,.8,.2,1); }
 .usage-day[data-today='true'] .usage-bar { background: linear-gradient(180deg, var(--learned), var(--ember)); box-shadow: 0 0 16px -4px var(--ember-glow); }
 .usage-day small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); padding-bottom: 6px; }
+.logs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; justify-items: start; }
+.logs-filters { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+.logs-filters .field { min-width: 0; }
+.logs-filters input, .logs-filters select { min-width: 0; }
+.logs-actions { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.logs-unanswered { font-size: 13px; color: var(--text-muted); }
+.logs-unanswered p, .logs-unanswered ul { margin: 0; }
+.logs-table-wrap { width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.logs-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+.logs-table th, .logs-table td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.logs-table th { color: var(--text-muted); background: var(--surface); white-space: nowrap; font-weight: 600; }
+.logs-table tr:last-child td { border-bottom: none; }
+.logs-table time { white-space: nowrap; }
+.logs-table td:last-child { overflow-wrap: anywhere; }
+.logs-event, .logs-level, .logs-detail pre { font-family: var(--font-mono); font-size: 12px; }
+.logs-event { border: 0; background: transparent; padding: 0; text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+.logs-level { border-radius: 4px; padding: 1px 5px; background: var(--surface); }
+.logs-level[data-level="warn"], .logs-level[data-level="error"] { font-weight: 700; }
+.logs-detail td { background: var(--surface); }
+.logs-detail pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; }
+
 .usage-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-top: 18px; }
 .usage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .usage-table caption { text-align: left; padding-bottom: 8px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }
