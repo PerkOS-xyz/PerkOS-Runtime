@@ -628,7 +628,7 @@ export class Knowledge extends Service {
 
   /** Rank safe notes by their text; refresh also supports computers without file watching. */
   search(scope: string, request: string): KnowledgeNote[] {
-    const notes = this.refresh(scope)
+    const notes = this.refresh(scope).filter(note => note.category !== 'Rules')
     const stop = new Set(['a', 'an', 'to', 'of', 'in', 'is', 'it', 'on', 'as', 'at', 'be', 'by', 'or', 'we', 'do', 'the', 'and', 'for', 'with', 'this', 'that', 'what', 'how', 'can', 'you', 'our', 'are', 'from'])
     const words = [...new Set(request.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(word => !stop.has(word)).slice(0, 64)
     if (!words.length) return []
@@ -643,6 +643,23 @@ export class Knowledge extends Service {
       const matched = words.filter(word => terms.has(word)).length
       return { note, score: matched + matched / Math.max(1, tokens.length) }
     }).filter(row => row.score > 0).sort((a, b) => b.score - a.score || a.note.path.localeCompare(b.note.path)).slice(0, 4).map(row => row.note)
+  }
+
+  ruleNotes(projectId: string): KnowledgeNote[] {
+    return this.all(`project:${projectId}`).filter(note => note.category === 'Rules' && this.safe(note))
+  }
+
+  /** Accepted rules have their own fixed context budget. */
+  rules(projectId: string): string {
+    const lines: string[] = []
+    let size = 0
+    for (const note of this.ruleNotes(projectId)) {
+      const line = `### Rules · ${note.title}\n${note.body.trim()}`
+      if (size + line.length > 2000) continue
+      lines.push(line)
+      size += line.length + 2
+    }
+    return lines.length ? `Project rules\n${lines.join('\n\n')}` : ''
   }
 
   /** Project matches, global matches, then the remaining familiar lists. */
@@ -664,14 +681,15 @@ export class Knowledge extends Service {
       const label = `${note.category} · ${note.title}`
       return lines.some(line => line === `### ${label}` || line === `- ${label}` || line.startsWith(`- ${label}: `))
     }).map(note => note.title)
-    this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles } })
+    for (const line of lines) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
+    this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles: [...new Set(titles)] } })
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */
   brief(scopeId: string, heading: string, excluded = new Set<string>()): string {
     let notes: KnowledgeNoteView[]
     try {
-      notes = this.all(scopeId).filter(note => !excluded.has(note.id) && this.safe(note))
+      notes = this.all(scopeId).filter(note => note.category !== 'Rules' && !excluded.has(note.id) && this.safe(note))
     } catch {
       return ''
     }

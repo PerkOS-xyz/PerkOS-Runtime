@@ -33,6 +33,7 @@ export type ReviewExitKind =
   | 'retry'
   /** The reviewer could not judge it: review again with someone else first. */
   | 'another reviewer'
+  | 'local reviewer'
   /** The builder must change the work: send it back with the reason. */
   | 'send back'
   /** Only the person can decide or act. */
@@ -73,9 +74,14 @@ export function resolveConflictsNote(files: readonly string[]): string {
   return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests. Do not run git and do not copy files from main: the app records the merge when you finish.`
 }
 
+export const REVIEW_AGAIN = 'Edited. A new review follows.'
+export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
+
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -94,9 +100,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
+  { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
-  { match: /diff too large for |is larger than \d+\s?KB/i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
+  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
@@ -133,6 +140,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
 const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
   retry: 'Sparky tries again by itself.',
   'another reviewer': 'Sparky asks another reviewer.',
+  'local reviewer': 'Sparky asks a reviewer on this computer.',
   'send back': 'Sparky sends it back to its builder.',
 }
 
