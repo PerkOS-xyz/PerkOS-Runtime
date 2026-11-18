@@ -2,8 +2,8 @@ import type { Initiator } from './initiator'
 
 export const logLevels = ['debug', 'info', 'warn', 'error'] as const
 export type LogLevel = typeof logLevels[number]
-export const logIds = ['projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId'] as const
-export type LogFields = Partial<Record<typeof logIds[number], string | null>> & { attemptId?: string | null; msg?: string; data?: unknown; by?: Initiator | undefined }
+export const logIds = ['projectId', 'taskId', 'taskCode', 'attemptId', 'runId', 'reviewId', 'pr', 'agentId'] as const
+export type LogFields = Partial<Record<typeof logIds[number], string | null>> & { msg?: string; data?: unknown; by?: Initiator | undefined }
 export interface LogEntry extends Omit<LogFields, 'by'> {
   ts: string
   level: LogLevel

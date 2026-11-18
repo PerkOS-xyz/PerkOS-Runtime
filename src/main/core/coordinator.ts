@@ -1,3 +1,4 @@
+import { readTaskAttempt } from './attempt-journal'
 /**
  * The `coordinator` service: who leads a project, and what happens to a task
  * that keeps failing.
@@ -180,7 +181,9 @@ export function readDecision(reply: string): Decision | undefined {
 
 function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }, id: string = randomUUID()): string {
   const self = ctx.nodes.self()
-  ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, from: self.id, fromName: self.name, ts: Date.now() })
+  const task = message.taskId === undefined ? undefined : ctx.projects.task(message.taskId, projectId)
+  const subject = task === undefined ? {} : { taskCode: task.code, taskAttempt: task.attempt ?? null }
+  ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, ...subject, from: self.id, fromName: self.name, ts: Date.now() })
   return id
 }
 
@@ -334,9 +337,15 @@ export class Coordinator extends Service {
             && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
         }
         if (answer === undefined) continue
+        const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
+        const saved = message.taskId === undefined ? undefined : this.ctx.oplog.get(projectScope(projectId), MESSAGE, message.id)
+        const attempt = message.taskId === undefined ? undefined : readTaskAttempt(message.taskId, saved?.taskAttempt)
         this.close(projectId, message.id, answer)
         settled += 1
-        this.ctx.get('log')?.write('info', 'coordination.settled', { projectId, ...(message.taskId === undefined ? {} : { taskId: message.taskId }), msg: answer })
+        this.ctx.get('log')?.write('info', 'coordination.settled', {
+          projectId, taskId: message.taskId, taskCode: typeof saved?.taskCode === 'string' ? saved.taskCode : task?.code,
+          attemptId: attempt?.attemptId ?? null, runId: attempt?.runId, agentId: attempt?.agentId ?? task?.agentId, msg: answer,
+        })
       }
     } finally { this.settling = false }
     return settled
@@ -566,7 +575,7 @@ export class Coordinator extends Service {
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
     ].filter(line => line !== '').join('\n\n')
-    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000)).catch(() => ''))
+    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id).catch(() => ''))
     if (decision === undefined || decision.action === 'continue') return false
     const current = this.ctx.projects.task(task.id)
     if (current === undefined || current.status !== 'Review' || !this.ctx.projects.owns(current)
@@ -637,7 +646,7 @@ export class Coordinator extends Service {
     let onAbort: () => void = () => undefined
     try {
       const reply = await Promise.race([
-        this.ctx.work.consult(prompt, stop).catch(() => ''),
+        this.ctx.work.consult(prompt, stop, task.id).catch(() => ''),
         new Promise<string>(resolve => {
           onAbort = () => resolve('')
           stop.addEventListener('abort', onAbort, { once: true })
@@ -776,7 +785,7 @@ export class Coordinator extends Service {
     let abort: () => void = () => undefined
     let reply: string
     try {
-      reply = await Promise.race([this.ctx.work.consult(prompt, signal), new Promise<string>(resolve => {
+      reply = await Promise.race([this.ctx.work.consult(prompt, signal, task.id), new Promise<string>(resolve => {
         abort = () => resolve('')
         signal.addEventListener('abort', abort, { once: true })
       })]).catch(() => '')
@@ -913,7 +922,7 @@ export class Coordinator extends Service {
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
     ].filter(line => line !== '').join('\n\n')
-    const reply = await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000)).catch(() => '')
+    const reply = await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id).catch(() => '')
     const decision = readDecision(reply)
     const scope = projectScope(project.id)
     this.take(project.id)

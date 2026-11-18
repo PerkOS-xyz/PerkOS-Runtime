@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
-import { Log } from '../src/main/core/log'
+import { Log, type LogFields, type LogLevel } from '../src/main/core/log'
 import * as fs from 'node:fs'
 
 vi.mock('node:fs', async importOriginal => {
@@ -12,6 +12,9 @@ vi.mock('node:fs', async importOriginal => {
 })
 
 const roots: string[] = []
+// These fixtures exercise storage with arbitrary historical event names.
+const journalContext = (): Context & { log: { write(level: LogLevel, event: string, fields?: LogFields): void } } => new Context()
+
 const contexts: Context[] = []
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
@@ -21,7 +24,7 @@ afterEach(async () => {
 async function setup(retention?: { days: number; bytes: number }) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-log-'))
   roots.push(dataDir)
-  const ctx = new Context()
+  const ctx = journalContext()
   contexts.push(ctx)
   await ctx.plugin(Log, { dataDir, retention, now: () => new Date('2026-11-11T12:00:00Z') })
   return { ctx, dir: join(dataDir, 'logs') }
@@ -36,7 +39,7 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   await ctx.fiber.dispose()
   const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event !== 'log.sizes')
   expect(entries).toHaveLength(3)
-  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
+  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'attemptId', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
 })
 it('writes both task.finished lines for the same task', async () => {
@@ -205,7 +208,7 @@ it('caps low-level lines, retains warnings and remembers drops across restart', 
   fs.truncateSync(file, 25 * 1024 * 1024)
   // Restart refreshes the retained file size.
   await ctx.fiber.dispose()
-  const next = new Context()
+  const next = journalContext()
   contexts.push(next)
   await next.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
   next.log.write('info', 'dropped.one')
@@ -213,7 +216,7 @@ it('caps low-level lines, retains warnings and remembers drops across restart', 
   next.log.write('error', 'kept.error')
   next.log.flush()
   await next.fiber.dispose()
-  const last = new Context()
+  const last = journalContext()
   contexts.push(last)
   await last.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
   last.log.write('debug', 'dropped.two')

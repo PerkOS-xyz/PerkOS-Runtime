@@ -279,6 +279,7 @@ export class ProjectChat extends Service {
       // An agent's own chat in the project works in the project's folder, when it has one.
       return this.ctx.chats.converse({
         id: projectChatId(projectId, botId),
+        projectId,
         botId: agent.id,
         brief: () => this.brief(projectId, agent.id, 'own', text),
         folder: () => this.ctx.projects.project(projectId)?.folder,
@@ -289,6 +290,7 @@ export class ProjectChat extends Service {
     if (sparky === undefined) throw new Error('Sparky coordinates the project chat. Add an agent named Sparky.')
     return this.ctx.chats.converse({
       id: projectChatId(projectId),
+      projectId,
       botId: sparky.id,
       shared: true,
       brief: speaker => this.brief(projectId, speaker, 'team', text),

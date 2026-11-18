@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
+import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
 import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
 import { proposeReviewer } from '../../shared/propose-reviewer'
@@ -740,7 +741,8 @@ export class Health extends Service {
       }
     }
     if (!told) return
-    this.ctx.get('log')?.write('warn', `health.${rule.id}`, { msg: text, data: { cause, count, version } })
+    const event = `health.${rule.id}`
+    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: text, data: { cause, count, version } })
     try {
       const dir = join(this.config.dataDir, 'health')
       mkdirSync(dir, { recursive: true, mode: 0o700 })

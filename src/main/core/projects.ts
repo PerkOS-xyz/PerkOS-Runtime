@@ -1,3 +1,4 @@
+import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
 /**
  * The `projects` service: each business's projects, kept in
@@ -70,6 +71,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  attempt: Task['attempt']
   waitNotice: string | null
   sendBackNotes: string[]
   notes: Task['notes']
@@ -407,7 +409,8 @@ export class Projects extends Service {
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
     if (!previous) this.event(task, 'merge.prepared', undefined, undefined, task.agentId, by)
-    if (previous?.state !== value.state || previous?.reason !== value.reason) this.event(task, `merge.${value.state}`, { reason: value.reason }, undefined, task.agentId, by)
+    const event = `merge.${value.state}`
+    if (isJournalEvent(event) && (previous?.state !== value.state || previous?.reason !== value.reason)) this.event(task, event, { reason: value.reason }, undefined, task.agentId, by)
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -833,8 +836,8 @@ export class Projects extends Service {
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, reasons: _reasons, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
-    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
-    this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
+    this.event(task, 'review.queued', { reviewerNode: record.nodeId, tree: record.tree ?? null }, record.id, record.agentId)
   }
 
   /**
@@ -954,7 +957,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['attempt', 'editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1077,7 +1080,7 @@ export class Projects extends Service {
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
   }
 
-  private event(task: Task, event: string, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
+  private event(task: Task, event: JournalEvent, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
     this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data, by })
   }
 
@@ -1095,7 +1098,7 @@ export class Projects extends Service {
   }
 
   /** A step of the task itself, with who set it going when the caller says. */
-  private step(task: Task, event: string, by?: Initiator): void {
+  private step(task: Task, event: JournalEvent, by?: Initiator): void {
     this.event(task, event, undefined, undefined, task.agentId, by)
   }
 

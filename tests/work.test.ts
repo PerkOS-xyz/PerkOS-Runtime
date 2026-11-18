@@ -918,6 +918,7 @@ describe('agents working their tasks', () => {
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
     try {
       const { task } = setup(ctx)
       const first = task('First')
@@ -955,7 +956,11 @@ describe('agents working their tasks', () => {
       releases.forEach(release => release())
       await until(() => ctx.work.states().length === 0)
       expect(existsSync(a.worktree!)).toBe(true)
+      const firstAttempt = ctx.projects.task(a.id)!.attempt!
+      expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
+      await ctx.log.query({ attemptId: firstAttempt.attemptId })
       const reloaded = await core()
+      await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
         reloaded.work.sendBack(a.id, 'Keep going')
@@ -969,6 +974,24 @@ describe('agents working their tasks', () => {
         expect(approved.proof).toContainEqual(expect.objectContaining({
           label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
         }))
+        const secondAttempt = approved.attempt!
+        expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
+        expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
+        for (const attempt of [firstAttempt, secondAttempt]) {
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
+          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+            'task.started', 'check.finished', 'task.finished', 'task.run_finished',
+            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'task.done']),
+          ]))
+          for (const line of entries) expect(line).toMatchObject({
+            attemptId: attempt.attemptId, runId: attempt.runId, projectId: a.projectId,
+            taskId: a.id, taskCode: a.code, agentId: a.agentId,
+          })
+        }
+        const { entries } = await reloaded.log.query({ taskId: a.id })
+        for (const line of entries.filter(line => line.event !== 'task.created')) {
+          expect([firstAttempt.attemptId, secondAttempt.attemptId]).toContain(line.attemptId)
+        }
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
