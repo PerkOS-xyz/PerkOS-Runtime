@@ -2532,6 +2532,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-tile { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--ember-08); border: 1px solid var(--ember-35); color: var(--ember); }
 .netmap-pill { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 999px; background: var(--ember); color: var(--bg); font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em; vertical-align: middle; }
 .netmap-card .netmap-pill { margin-left: 0; flex: none; }
+.netmap-card:has(.netmap-card-numbers) { gap: 4px; padding: 10px 12px; }
+.netmap-card-numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: auto; padding-top: 4px; border-top: 1px solid var(--line); color: var(--text-muted); font: 600 9px var(--font-mono); text-transform: uppercase; }
+.netmap-card-numbers strong { display: block; color: var(--text); font-size: 13px; }
+.netmap-frame[data-phone='true'] .netmap-stage { left: 50%; translate: -50% 0; transform-origin: top center; }
+.netmap-frame[data-phone='true'] .netmap-pair, .netmap-frame[data-phone='true'] .netmap-reach { display: none; }
 .netmap-sub { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .netmap-statebar { display: flex; flex-direction: column; gap: 5px; margin-top: auto; }
 .netmap-bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
@@ -2576,6 +2581,25 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-doing[data-state='working'] { color: var(--info); border-color: var(--info-45); background: color-mix(in srgb, var(--info) 8%, var(--transparent)); }
 .netmap-doing[data-state='review'] { color: var(--warn); border-color: var(--warn-45); background: var(--warn-08); }
 .netmap-row-actions { display: flex; flex-direction: column; gap: 4px; flex: none; }
+.netmap-explainer, .netmap-merger-stats { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raised); }
+.netmap-explainer h2 { margin: 0; font-size: 14px; }
+.netmap-explainer p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; }
+.netmap-range { display: flex; flex-direction: column; gap: 8px; }
+.netmap-range h4 { margin: 0; color: var(--text-muted); font-size: 12px; }
+.netmap-range-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.netmap-range-tiles > div { padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.netmap-range-tiles dt, .netmap-note, .netmap-agent-numbers { color: var(--text-muted); font-size: 12px; }
+.netmap-range-tiles dd { margin: 2px 0 0; color: var(--text); font: 600 14px var(--font-mono); }
+.netmap-note { margin: 0; }
+.netmap-live-work, .netmap-flow-bars { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; color: var(--text-muted); font-size: 12px; }
+.netmap-live-work li { padding-left: 8px; border-left: 2px solid var(--info); }
+.netmap-flow-bars li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; overflow-wrap: anywhere; }
+.netmap-flow-bars strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.netmap-flow-bar, .netmap-flow-bars small { grid-column: 1 / -1; }
+.netmap-flow-bar { height: 4px; overflow: hidden; border-radius: 4px; background: var(--line); }
+.netmap-flow-bar i { display: block; height: 100%; background: var(--warn); }
+.netmap-flow-bars[data-kind='merge'] .netmap-flow-bar i { background: var(--ok); }
+.netmap-merger-stats { display: grid; gap: 8px; border-color: var(--ember-35); }
 @media (prefers-reduced-motion: reduce) { .netmap .netmap-tether, .netmap .netmap-halo { animation: none; } }
 
 /* A chat with an agent on another computer. */

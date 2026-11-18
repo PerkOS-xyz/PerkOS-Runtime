@@ -94,6 +94,110 @@ it('remembers the stats range on reopening the map and shows network totals', as
   expect(container.querySelector('.netmap-stats-status').textContent).toContain('Mac Studio · saved 14:32')
 })
 
+it('shows the selected range, live work, and directional breakdowns from the same facts as the cards', async () => {
+  const empty = (nodeId, range) => ({ nodeId, ...range, projects: [], agents: [], tasks: [], reviews: [], steps: [] })
+  window.perkos.stats = { get: async range => ({
+    ...empty('here', range),
+    tasks: ['t', 'u', 'v'].map(taskId => ({ taskId, ownerNode: 'here', code: `TASK-${taskId}` })),
+    steps: [
+      { step: 'task.started', at: range.to - 120_000, taskId: 't', projectId: 'p', agentId: 'l1' },
+      { step: 'task.run_finished', at: range.to, ms: 120_000, taskId: 't', projectId: 'p', agentId: 'l1' },
+      { step: 'task.done', at: range.to, taskId: 't', projectId: 'p', agentId: 'l1' },
+    ],
+  }) }
+  const otherCall = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => {
+    if (method !== 'stats.get') return otherCall(id, method)
+    const [range] = args
+    return Promise.resolve({
+      ...empty(id, range),
+      reviews: ['approved', 'queued', 'reviewing'].map((state, index) => ({
+        id: `r${index}`, state, nodeId: id, taskId: ['t', 'u', 'v'][index], projectId: 'p', agentId: 's1', createdAt: range.to,
+        ...(state === 'approved' ? { finishedAt: range.to } : {}),
+      })),
+      steps: [
+        { step: 'merge.merged', at: range.to, taskId: 't', projectId: 'p', app: true },
+        { step: 'merge.merged', at: range.to, taskId: 'u', projectId: 'p', app: false },
+        { step: 'merge.merging', at: range.to, taskId: 'v', projectId: 'p' },
+      ],
+    })
+  })
+  await render({ projects: [{ id: 'p', merger: { nodeId: 'studio', agentId: 's1' } }] })
+  const input = id => container.querySelector(`input[value="${id}"]`)
+  const values = id => [...input(id).parentElement.querySelectorAll('.netmap-card-numbers > span')].map(item => item.textContent)
+  expect(values('here')).toEqual(['1 Done', '0 Reviewed', '100% First pass'])
+  expect(values('studio')).toEqual(['0 Done', '1 Reviewed', '2 Merged'])
+  expect(values('mini')).toEqual(['— Done', '— Reviewed', '— First pass'])
+  expect(input('here').getAttribute('aria-label')).toBe('MacBook Pro, This computer, 1 working · 0 reviewing · 0 free, Done 1, Reviewed 0, First pass 100%')
+  expect(input('studio').getAttribute('aria-label')).toMatch(/Mac Studio, Merger, .*Reviewed 1, Merged 2/)
+  expect(input('mini').getAttribute('aria-label')).toContain('Done unavailable')
+  const tiles = () => Object.fromEntries([...panel().querySelectorAll('.netmap-range-tiles > div')].map(item =>
+    [item.querySelector('dt').textContent, item.querySelector('dd').textContent]))
+  expect(tiles()).toMatchObject({ Done: '1', Reviewed: '0', 'First pass': '100%', 'Typical build': '2 min', 'Typical review wait': '—' })
+  const bars = label => panel().querySelector(`[aria-label="${label}"]`)
+  expect(bars('Reviews received from').textContent).toBe('Mac Studio1')
+  expect(bars('Merged into main by').textContent).toContain('Mac Studio21 by the app · 1 by hand')
+  expect(bars('Merged into main by').querySelector('i').style.width).toBe('100%')
+  expect(panel().querySelector('.netmap-merger-stats')).toBeNull()
+  expect(panel().querySelector('.netmap-live-work').textContent).toContain('Queued for review TASK-u · Mac Studio for MacBook Pro')
+  expect(panel().querySelector('.netmap-live-work').textContent).toContain('Reviewing TASK-v')
+  expect(panel().querySelector('.netmap-live-work').textContent).toContain('Merging TASK-v · MacBook Pro → Mac Studio')
+  const summary = '1 done · 0 reviewed · 0 sent back · 100% first pass · 2 min busy'
+  expect(panel().querySelector('.netmap-agent-numbers').textContent).toBe(summary)
+  expect(container.querySelector('.netmap-agent[aria-label^="Builder"]').title).toContain(summary)
+  expect(container.querySelector('.netmap-explainer h2').textContent).toBe('How work moves')
+  expect(container.querySelector('.netmap-explainer').textContent).toMatch(/reviews across computers.*merger.*Pulses.*offline/)
+  const table = container.querySelector('.netmap-sr table')
+  expect(table.caption.textContent).toBe('Work between computer pairs')
+  expect([...table.tBodies[0].rows].map(row => [...row.cells].map(cell => cell.textContent))).toEqual([
+    ['Mac Studio', 'MacBook Pro', 'Reviews given', '1'],
+    ['MacBook Pro', 'Mac Studio', 'Merges', '1 by the app · 1 by hand'],
+    ['Mac Studio', 'MacBook Pro', 'Queued for review', 'TASK-u'],
+    ['Mac Studio', 'MacBook Pro', 'Reviewing', 'TASK-v'],
+    ['MacBook Pro', 'Mac Studio', 'Merging', 'TASK-v'],
+  ])
+  await act(async () => input('studio').click())
+  expect(bars('Reviews given to').textContent).toBe('MacBook Pro1')
+  expect(panel().querySelector('.netmap-merger-stats h4').textContent).toBe('Merger · 2 merged into main')
+  expect(bars('Merges by builder computer').textContent).toContain('MacBook Pro21 by the app · 1 by hand')
+  await act(async () => radio('Today').click())
+  expect(panel().querySelector('.netmap-range h3').textContent).toBe('Today')
+})
+
+it('distinguishes pending answers, empty facts, and unavailable numbers', async () => {
+  let answer
+  window.perkos.stats = { get: vi.fn(range => {
+    if ('todayFrom' in range) return Promise.resolve(undefined)
+    return new Promise(resolve => {
+      answer = () => resolve({ nodeId: 'here', ...range, projects: [], agents: [], tasks: [], reviews: [], steps: [] })
+    })
+  }) }
+  await render()
+  expect(panel().querySelector('[role="status"]').textContent).toBe('Loading numbers…')
+  expect(panel().querySelector('.netmap-range-tiles')).toBeNull()
+  await act(async () => answer())
+  expect(panel().textContent).toContain('No work between computers in this range.')
+  expect(panel().textContent).toContain('No reviews or merges in progress.')
+  expect(panel().querySelector('.netmap-range-tiles dd').textContent).toBe('0')
+  expect(container.querySelector('.netmap-sr table')).toBeNull()
+  await act(async () => container.querySelector('input[value="studio"]').click())
+  expect(panel().querySelector('[role="status"]').textContent).toBe('Numbers not available')
+  expect(panel().querySelector('.netmap-range-tiles')).toBeNull()
+})
+
+it('stacks the computer rings at phone widths with the cards and agents still selectable', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(340)
+  await render()
+  expect(container.querySelector('.netmap-frame').dataset.phone).toBe('true')
+  const cards = [...container.querySelectorAll('.netmap-card')]
+  expect(new Set(cards.map(card => card.style.left)).size).toBe(1)
+  expect(cards.map(card => parseFloat(card.style.top))).toEqual(cards.map(card => parseFloat(card.style.top)).sort((a, b) => a - b))
+  expect(container.querySelectorAll('.netmap-agent')).toHaveLength(3)
+  await act(async () => container.querySelector('.netmap-agent[aria-label^="Codex 1"]').click())
+  expect(panel().getAttribute('aria-label')).toBe('Mac Studio')
+  expect(panel().querySelector('[data-picked="true"]').dataset.bot).toBe('s1')
+})
+
 it('reads check slots here and on online computers only, and leaves out a failed read', async () => {
   call.mockImplementation(async (id, method) => {
     if (method === 'checks.slots') throw new Error('Not allowed')
