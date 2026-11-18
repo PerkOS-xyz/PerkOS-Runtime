@@ -187,7 +187,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the person stopped it': 'Review it yourself, or start it again.',
   'it changes a sensitive path': 'Look at that change and merge it yourself.',
   'it may add a secret': 'Take the secret out, then start it again.',
-  'it is larger than the merge limit': 'Merge it yourself, or raise the limit in Project settings.',
+  'it is larger than the merge limit': 'Raise the limit in Project settings and it merges by itself, or merge it yourself.',
   'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
   'the latest main could not be brought in': 'Bring the latest main into it yourself, or send it back with your note.',
   'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',

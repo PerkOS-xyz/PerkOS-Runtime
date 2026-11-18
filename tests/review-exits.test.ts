@@ -32,7 +32,7 @@ it('routes the line limit before manual merge and drops the unused size rule', (
 
 it('shows the action for a diff over the automatic merge limit', () => {
   expect(noticeLine('Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge'))
-    .toBe('It is larger than the merge limit. Merge it yourself, or raise the limit in Project settings.')
+    .toBe('It is larger than the merge limit. Raise the limit in Project settings and it merges by itself, or merge it yourself.')
 })
 
 it('shows what happens next before the conflict repair acts', () => {

@@ -380,7 +380,7 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
 const approvalCalls = [
   { method: 'chats.answer', rest: [true], spy: () => vi.spyOn(ctx.chats, 'answer') },
   { method: 'projects.setReview', rest: ['reviewer'], spy: () => vi.spyOn(ctx.projects, 'setReview') },
-  { method: 'projects.setMergePolicy', rest: [[], 10_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
+  { method: 'projects.setMergePolicy', rest: [[], 1_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
 ]
 
 it.each(approvalCalls)('refuses a paired coordinator calling $method', async ({ method, rest, spy }) => {
@@ -420,7 +420,16 @@ it.each(approvalCalls)('refuses coordinator nodes.call forwarding for $method', 
   }
 })
 
-it.each(approvalCalls)('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
+it('allows merge policy edits in the window and refuses a paired device sending paths and lines', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge policy', goal: '' })
+  await expect(call(tablet, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).rejects.toThrow('on the computer itself')
+  expect(ctx.projects.project(project.id)?.mergeMaxLines).toBe(600)
+  await expect(call(windowHost, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).resolves.toMatchObject({
+    mergeSensitivePaths: ['private/**'], mergeMaxLines: 1500,
+  })
+})
+
+it.each(approvalCalls.filter(({ method }) => method !== 'projects.setMergePolicy'))('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approvals', goal: '' })
   const target = spy()
   try {

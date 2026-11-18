@@ -21,7 +21,7 @@ import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared
 import { projectChatId } from '../../shared/chats'
 import { canRepairTask, commitSecretDetails, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
-import { editedSinceReview, waitingForReviewer } from '../../shared/review'
+import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
@@ -139,7 +139,7 @@ export class Repair extends Service {
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
-        if (task.status === 'Review' && (project.review === 'reviewer' || commitSecretDetails(task.reviewNotice) !== undefined)) await this.stuckReview(project, task, noticeAt, budget, now)
+        if (task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
         if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
     }
@@ -149,6 +149,14 @@ export class Repair extends Service {
     if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
     if (notice === undefined || notice.startsWith(BUILD_SIZE_NOTICE) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
+    const lines = /(\d+) changed lines, over the \d+-line limit/.exec(notice)?.[1]
+    const chars = /(\d+) characters, over the \d+-character limit for automatic merge/.exec(notice)?.[1]
+    if ((lines !== undefined && Number(lines) <= (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
+      || (chars !== undefined && Number(chars) <= (project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF))) {
+      this.retryAfterLimitRaise(task)
+      return
+    }
+    if (project.review !== 'reviewer' && commitSecretDetails(notice) === undefined) return
     const since = Date.parse(noticeAt.get(task.id) ?? '')
     if (!Number.isFinite(since)) return
     const rounds = task.reviewRounds ?? 0
@@ -193,6 +201,18 @@ export class Repair extends Service {
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`, stood)
     }
     if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now, since)) budget.today += 1
+  }
+
+  private retryAfterLimitRaise(task: Task): void {
+    const note = 'The limit was raised: reviewing it again to merge.'
+    const repair = task.repair ?? this.fresh(this.version())
+    const coordinator = this.ctx.get('coordinator')
+    const open = coordinator?.messages(task.projectId).find(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
+    if (!this.ctx.work.repairReview(task.id, { ...repair, note }, true)) return
+    if (open !== undefined) coordinator?.close(task.projectId, open.id, 'The limit was raised.')
+    this.ctx.get('log')?.write('info', 'merge.retried', {
+      projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: note, data: { reason: 'merge limits changed' },
+    })
   }
 
   /**

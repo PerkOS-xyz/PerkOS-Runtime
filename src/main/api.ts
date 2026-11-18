@@ -505,7 +505,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
-      if (maxDiff !== undefined && !host.local) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       const projectId = text(id, 'project')
       const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
       const lines = typeof maxLines === 'number' ? maxLines : 600
