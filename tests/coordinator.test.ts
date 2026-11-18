@@ -19,6 +19,10 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Secrets } from '../src/main/core/secrets'
+import { Log } from '../src/main/core/log'
+import { Knowledge } from '../src/main/core/knowledge'
+import { settledBy } from '../src/shared/sparky-notes'
+import { reviewPrompt, workContext } from '../src/main/core/work'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { sharedData } from './shared-data'
@@ -169,4 +173,81 @@ describe('the lead of a project', () => {
     expect(laptop.ctx.plans.get(project.id)?.id).toBe(plan.id)
     expect(studio.ctx.coordinator.lead(project.id)?.holder).toBe(studio.ctx.nodes.self().id)
   }, 20_000)
+})
+
+describe('project rules', () => {
+  it('retains only the eight most recent bounded send-back notes', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Recent feedback' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
+    vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+    for (let index = 0; index < 12; index++) ctx.work.sendBack(task.id, `${index}:` + 'x'.repeat(4100))
+    const notes = ctx.projects.task(task.id)!.sendBackNotes!
+    expect(notes).toHaveLength(8)
+    expect(notes[0]).toMatch(/^4:/)
+    expect(notes.every(note => note.length === 4000)).toBe(true)
+  })
+  it('approves while drafting is pending and consumes the notes after proposing', async () => {
+    const { ctx } = await machine()
+    await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Pending rule' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
+    ctx.projects.record(task.id, { sendBackNotes: ['Check failed'], feedback: 'Check failed', status: 'Review' })
+    let finish!: (rule: string) => void
+    vi.spyOn(ctx.work, 'consult').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    await expect(ctx.work.approve(task.id)).resolves.toMatchObject({ status: 'Done' })
+    expect(ctx.coordinator.messages(project.id)).toHaveLength(0)
+    finish('Run the type check before handing in.')
+    await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
+    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    ctx.coordinator.proposeRule(ctx.projects.task(task.id)!)
+    expect(ctx.work.consult).toHaveBeenCalledTimes(1)
+  })
+  it('combines repeated approved feedback, requires acceptance, and carries rules to builds and reviews', async () => {
+    const { ctx } = await machine()
+    const dataDir = folders.at(-1)!
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rules project' })
+    answers = {}
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    vi.spyOn(ctx.work, 'consult').mockResolvedValue('Run the type check before handing in.')
+    for (const name of ['First', 'Second']) {
+      const task = ctx.projects.createTask({ projectId: project.id, name, agentId: builder.id })
+      ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
+      await ctx.work.approve(task.id)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
+    }
+    const proposals = ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')
+    expect(proposals).toHaveLength(1)
+    const proposal = proposals[0]!
+    expect(settledBy(proposal, id => ctx.projects.task(id))).toBeUndefined()
+    expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(0)
+    ctx.coordinator.act(project.id, proposal.id)
+    ctx.coordinator.act(project.id, proposal.id)
+    expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(1)
+    const approved = ctx.projects.createTask({ projectId: project.id, name: 'Third', agentId: builder.id })
+    ctx.projects.record(approved.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
+    await ctx.work.approve(approved.id)
+    await vi.waitFor(() => expect(ctx.projects.task(approved.id)?.sendBackNotes).toEqual([]))
+    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    const secretId = ctx.coordinator.ask(approved, 'Secret rule', { kind: 'accept-rule', label: 'Accept', rule: 'key: sk-' + 'x'.repeat(24) })
+    expect(() => ctx.coordinator.act(project.id, secretId)).toThrow(/key, a token/)
+    expect(ctx.coordinator.messages(project.id).find(message => message.id === secretId)?.ok).not.toBe(true)
+    const rules = ctx.knowledge.rules(project.id)
+    expect(rules).toContain('Run the type check')
+    expect(ctx.knowledge.relevant('type check', project.id)).not.toContain('Run the type check')
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: builder.id })
+    const parts = workContext({ project, business: 'Test', task, agent: builder, rules })
+    expect(parts.find(part => part.name === 'Project rules')).toMatchObject({ priority: 2, text: rules })
+    const prompt = reviewPrompt({ ...task, rules }, '')
+    const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
+    expect(reviewPrompt(evidence, '', 8192)).toContain('Run the type check')
+    await ctx.plugin(Log, { dataDir })
+    ctx.work.start(task.id)
+    await vi.waitFor(() => expect(ctx.projects.task(task.id)?.status).toBe('Review'), { timeout: 5000 })
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
+    const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
+    await ctx.work.reviewAnswer(reviewer.id, prompt)
+    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' }).map(entry => entry.data)).toEqual([{ titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }, { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }])
+  })
 })
