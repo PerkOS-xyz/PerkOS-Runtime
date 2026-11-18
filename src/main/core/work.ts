@@ -1351,7 +1351,7 @@ export class Work extends Service {
       } catch { /* the projects service has stopped, or the task was removed */ }
     } finally { this.merging.delete(task.id) }
     // The owner brings the latest main in itself once the reviewer's merge stopped at a conflict.
-    if (catchUp && !this.gone()) await this.catchUp(task.id, catchUp).catch(() => undefined)
+    if (catchUp && !this.gone()) await this.catchUp(task.id, catchUp).catch(this.caught('work.review', 'work.ts reviewer ship catch-up', undefined, { taskId: task.id }))
   }
 
   /**
@@ -1952,7 +1952,7 @@ export class Work extends Service {
           if (look !== undefined) this.ctx.get('log')?.write('info', 'review.look_approved', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: look.note, data: { reviewId: record.id, look: look.note } })
           // Consume the attempt before any asynchronous work: only its owner ships it once.
           if (!task.worktree || !task.pushRepo || this.merging.has(task.id)) continue
-          void this.shipAndMerge(project, task, record)
+          void this.shipAndMerge(project, task, record).catch(this.caught('work.review', 'work.ts reviewer ship and merge', undefined, { taskId: task.id }))
         } else if (record.finishedAt !== undefined && (
           (record.state === 'failed' && record.note === GIT_ONLY_REVIEW) ||
           (record.state === 'sent back' && (!countsAsRound(record, task.proof) ||
