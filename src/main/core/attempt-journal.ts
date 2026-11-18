@@ -20,6 +20,22 @@ export function taskJournal(task: Task | undefined): LogFields {
   }
 }
 
+export function mergeJournal(task: Task): LogFields {
+  const attempt = task.mergeApproval ? task.mergeApproval.attempt : task.attempt
+  return { ...taskJournal({ ...task, attempt }), pr: task.pr }
+}
+
+export interface MergeSummary {
+  via: 'reviewer' | 'automatic' | 'manual' | 'github' | 'local'
+  attempts: number
+  sinceApprovedMs: number | null
+  durationMs: number | null
+}
+
+export function mergeSummary(task: Task, via: MergeSummary['via'], attempts: number, durationMs: number | null, at = Date.now()): MergeSummary {
+  return { via, attempts, sinceApprovedMs: task.mergeApproval ? Math.max(0, at - task.mergeApproval.at) : null, durationMs }
+}
+
 export function reviewJournal(record: Pick<ReviewRecord, 'id' | 'projectId' | 'taskId' | 'taskCode' | 'attempt' | 'agentId'>, task?: Task): LogFields {
   const attempt = readTaskAttempt(record.taskId, record.attempt)
   return {

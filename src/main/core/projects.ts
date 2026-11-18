@@ -1,5 +1,6 @@
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
+import { mergeJournal, mergeSummary, type MergeSummary } from './attempt-journal'
 /**
  * The `projects` service: each business's projects, kept in
  * `<dataDir>/projects.json`, and every project's task board, kept in the
@@ -114,6 +115,7 @@ export type WorkRecord = Partial<{
   /** Who had the task started (see `initiatorText`); null when nobody is known. */
   startedBy: string | null
   approvedHead: string | null
+  mergeApproval: Task['mergeApproval']
   diffStart: string | null
   diffBase: string | null
   mergeCheckOutput: string | null
@@ -409,13 +411,22 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator): void {
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
-    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
-    if (!previous) this.event(task, 'merge.prepared', undefined, undefined, task.agentId, by)
+    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
+      ...value, mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
+    })
+    const log = this.ctx.get('log')
+    const fields = { ...mergeJournal(task), pr: value.pr, by }
+    if (!previous) log?.write('info', 'merge.prepared', fields)
     const event = `merge.${value.state}`
-    if (isJournalEvent(event) && (previous?.state !== value.state || previous?.reason !== value.reason)) this.event(task, event, { reason: value.reason }, undefined, task.agentId, by)
+    if (!isJournalEvent(event) || (previous?.id === value.id && previous.state === value.state && previous.reason === value.reason)) return
+    if (event === 'merge.merged') {
+      if (summary !== null) log?.write('info', event, { ...fields, data: summary ?? mergeSummary(task, 'github', 0, null) })
+    } else {
+      log?.write(event === 'merge.blocked' ? 'warn' : 'info', event, { ...fields, data: { reason: value.reason } })
+    }
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -973,7 +984,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['attempt', 'editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1110,7 +1121,13 @@ export class Projects extends Service {
     const scope = projectScope(task.projectId)
     if (this.ctx.oplog.get(scope, TASK, task.id)?.['prMergeRecorded'] === true) return
     this.ctx.oplog.write(scope, TASK, task.id, { prMergeRecorded: true })
-    this.event(task, 'task.pr_merged', { pr: pr.url, mergedAt: pr.mergedAt ?? null, mergedBy: pr.mergedBy ?? null })
+    const log = this.ctx.get('log')
+    const fields = { ...mergeJournal(task), pr: pr.url }
+    log?.write('info', 'task.pr_merged', { ...fields, data: { pr: pr.url, mergedAt: pr.mergedAt ?? null, mergedBy: pr.mergedBy ?? null } })
+    if (!(task.mergeRequest?.pr === pr.url && task.mergeRequest.state === 'merged' && (task.mergeRequest.mergedBy || task.mergeRequest.mergeAttemptRecorded)) && !/^(Merged by |Already merged$)/.test(task.reviewNotice ?? '')) {
+      const mergedAt = Date.parse(pr.mergedAt ?? '')
+      log?.write('info', 'merge.merged', { ...fields, by: { kind: 'sparky' }, data: mergeSummary(task, 'github', 0, null, Number.isFinite(mergedAt) ? mergedAt : Date.now()) })
+    }
   }
 
   /** A step of the task itself, with who set it going when the caller says. */

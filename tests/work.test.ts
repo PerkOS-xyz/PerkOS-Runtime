@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
-import type { Task, WorkState } from '../src/shared/contract'
+import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -1021,12 +1021,26 @@ describe('agents working their tasks', () => {
       await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
-        reloaded.work.sendBack(a.id, 'Keep going')
+        const reviewer = reloaded.nodes.self()
+        const review = (round: number, state: 'sent back' | 'approved'): void => {
+          const record: ReviewRecord = {
+            id: `review-${round}`, projectId: a.projectId, taskId: a.id, round, agentId: other.id, agentName: other.name,
+            nodeId: reviewer.id, nodeName: reviewer.name, source: reviewSource(reloaded.projects.task(a.id)!),
+            tree: reloaded.projects.task(a.id)?.proof?.find(check => check.label === command)?.tree,
+            prompt: 'Review the change', note: '', state: 'queued', createdAt: Date.now(),
+          }
+          reloaded.projects.createReview(record)
+          reloaded.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
+          reloaded.projects.recordReview(record, { state, finishedAt: Date.now() }, { kind: 'reviewer' })
+        }
+        review(1, 'sent back')
+        reloaded.work.sendBack(a.id, 'Keep going', 'reviewer')
         await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
         expect(requests[2]?.workspace?.folder).toBe(a.worktree)
         expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
+        review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
         expect(approved.proof).toContainEqual(expect.objectContaining({
@@ -1039,12 +1053,23 @@ describe('agents working their tasks', () => {
           const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
           expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
-            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'task.done']),
+            'review.queued', 'review.started', 'review.verdict',
+            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
           ]))
-          for (const line of entries) expect(line).toMatchObject({
-            attemptId: attempt.attemptId, runId: attempt.runId, projectId: a.projectId,
-            taskId: a.id, taskCode: a.code, agentId: a.agentId,
-          })
+          for (const line of entries) {
+            const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
+            expect(line).toMatchObject({
+              attemptId: attempt.attemptId, runId: attempt.runId, projectId: a.projectId,
+              taskId: a.id, taskCode: a.code, agentId: reviewEvent ? other.id : a.agentId,
+              ...(reviewEvent ? { reviewId: `review-${attempt.runNumber}` } : {}),
+            })
+          }
+          expect(entries.find(line => line.event === 'review.verdict')?.data).toMatchObject({ verdict: attempt.runNumber === 1 ? 'sent back' : 'approved' })
+          const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
+          expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'merged', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
+          ])
         }
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
