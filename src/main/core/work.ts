@@ -103,6 +103,12 @@ type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
 
 const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 
+export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
+  const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
+  const sparky = sparkyOf(eligible)
+  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }
+}
+
 /**
  * The prompt an agent works a task from: the project's goal, the task, and the person's last note.
  * @param input - the project, its business's name, the task, and the agent.
@@ -1159,9 +1165,7 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const bots = this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
-    const sparky = sparkyOf(bots)
-    const candidates = bots.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer')
+    const { sparky, candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
     const first = candidates[0]
     if (first === undefined) throw new Error('No agent on this computer can build it: add a builder here or choose another computer.')
     let chosen = first

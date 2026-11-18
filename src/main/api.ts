@@ -924,6 +924,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.status': () => {
+      const status = ctx.get('router')?.status()
+      if (status === undefined) throw new Error('The router is off on this computer.')
+      return status
+    },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
