@@ -74,14 +74,14 @@ async function core(): Promise<Context> {
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
 describe('a board that runs on its own', () => {
-  it.each(['pending', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
+  it.each(['pending', 'draining', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
     const ctx = await core()
     const bot = ctx.bots.create({ ...agent, name: 'Codex' })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update first' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
-      port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', enabled: mode !== 'off', busy: () => true,
+      port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: mode === 'draining' ? 0 : undefined, enabled: mode !== 'off', busy: () => true,
       changed: () => {}, relaunch: () => {},
       run: async (_cwd, _command, args) => {
         if (mode === 'off') throw new Error('Disabled updater must not run')
@@ -92,7 +92,7 @@ describe('a board that runs on its own', () => {
         return ''
       },
     })
-    if (mode === 'pending') {
+    if (mode === 'draining') {
       expect(await ctx.scheduler.look()).toEqual([])
       expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
       expect(ctx.nodes.updater.status.updatingTo).toBe('abcdef1')
@@ -100,6 +100,7 @@ describe('a board that runs on its own', () => {
       ctx.nodes.updater = undefined
     }
     expect(await ctx.scheduler.look()).toEqual([task.id])
+    if (mode === 'pending') expect(ctx.nodes.updater?.status.updatePending).toBe(true)
     if (mode === 'failed') expect(ctx.nodes.updater?.status.updateError).toContain('Network unavailable')
     await expect.poll(() => took).toContain('Next task')
     await ctx.fiber.dispose()

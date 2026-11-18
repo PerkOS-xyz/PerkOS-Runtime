@@ -918,7 +918,7 @@ export interface HealthDay {
  */
 export interface HealthCrash {
   id: string
-  kind: 'window_gone' | 'child_gone' | 'main_error'
+  kind: 'window_gone' | 'child_gone' | 'main_error' | 'hung' | 'ended' | 'gave_up'
   /** What happened, in one sentence. */
   text: string
   /** The latest time, and the app version and commit it happened in. */
@@ -937,6 +937,7 @@ export interface HealthReport {
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
+  watchdogEnabled?: boolean
   updateRollback?: { text: string; at: number }
 }
 
@@ -1010,6 +1011,7 @@ export interface ComputerVersion {
   version?: string
   updatesSupported?: boolean
   keepLatest?: boolean
+  updatePending?: boolean
   updatingTo?: string
   updateError?: string
 }
@@ -1094,6 +1096,8 @@ export interface ChatMessage {
   partial?: boolean
   /** In a chat where several agents speak: the agent who wrote it. */
   botId?: string
+  /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
+  card?: import('./sparky-status').SparkyCard
 }
 
 /** Events the core pushes to clients. */
@@ -1197,7 +1201,8 @@ export interface NodeLoad {
 }
 
 export type CoreEvent =
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
+  // A question names its coordination message, so one that is not a task's can be told from another.
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'review-cancelled'; at: number; by?: string; messageId?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1356,6 +1361,28 @@ export interface PerkosApi {
       stop(id: string, botId?: string): Promise<void>
       clear(id: string, botId?: string): Promise<void>
     }
+    /**
+     * The person's own chat with Sparky about the project, apart from the team's. Turns carry the `chatId` from
+     * `sparkyChatId`. Sparky's model only answers: every button on its cards is a call the window makes itself.
+     */
+    sparky: {
+      history(id: string): Promise<ChatMessage[]>
+      /** Ask Sparky; the app shows where the project stands first when it changed. */
+      send(id: string, text: string): Promise<{ turnId: string }>
+      /** Show where the project stands now, without asking the model. */
+      status(id: string): Promise<void>
+      /** Say in the chat what the person's button did, and for which tasks. */
+      did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>
+      /** The person read the chat. */
+      read(id: string): Promise<void>
+      /** How many of Sparky's messages each project's chat has that the person did not read. */
+      unread(): Promise<Record<string, number>>
+      stop(id: string): Promise<void>
+      clear(id: string): Promise<void>
+    }
+    /** Read the project's folder on this computer: nothing is changed, and nothing outside it is read. */
+    folder(id: string, path: string): Promise<TaskFolderEntry[]>
+    file(id: string, path: string): Promise<TaskFileRead>
   }
   /** The project's shared plan: Sparky drafts it, the person edits and approves it. */
   plans: {
@@ -1492,6 +1519,7 @@ export interface PerkosApi {
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    setWatchdog(enabled: boolean): Promise<void>
     /**
      * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
      * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
@@ -1521,6 +1549,7 @@ export interface PerkosApi {
     self(): Promise<{ id: string; name: string } & ComputerVersion>
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
+    updateNow(): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
