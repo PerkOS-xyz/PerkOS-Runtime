@@ -1,6 +1,9 @@
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
+import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
 import type { LogPage, LogQuery } from '../shared/logs'
+import { selfRepairScore } from '../shared/self-repair'
+import type { StatFacts } from '../shared/stats'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -11,6 +14,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
 }
 export const tools = [
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
+  tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
@@ -26,7 +30,8 @@ export const tools = [
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
-  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you and question.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+  tool('digest', 'Summarize merged tasks, running tasks and work that needs the person. Omit project for all projects. Defaults to 24 hours and caps the range at 168 hours.', { project: string, hours: { type: 'integer', minimum: 1, maximum: 168 } }),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you, question and digest.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
@@ -36,7 +41,8 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   for (const [key, value] of Object.entries(input)) {
     const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[]; minimum?: number; maximum?: number } | undefined
     if (!schema) throw new Error(`Remove unknown field ${key}.`)
-    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > (schema.maximum ?? 600000))) throw new Error(`Provide a valid ${key}.`)
+    const maximum = name === 'digest' && key === 'hours' ? Infinity : schema.maximum ?? 600000
+    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > maximum)) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
@@ -52,7 +58,29 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     }))
     return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
   }
+  if (name === 'self_repair') {
+    const days = (input.days as number | undefined) ?? 7
+    const to = Date.now()
+    const start = new Date(to)
+    start.setHours(0, 0, 0, 0)
+    start.setDate(start.getDate() - (days - 1))
+    const range = { from: start.getTime(), to, projectId: s('project') }
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const nodes = (await client.call<Array<{ id: string; name: string }>>('nodes.list')).filter(node => node.id !== self.id)
+    const answers = await Promise.all([self, ...nodes].map(async node => {
+      try { return { node, facts: await client.call<StatFacts>(node.id === self.id ? 'stats.get' : 'nodes.call', node.id === self.id ? [range] : [node.id, 'stats.get', [range]]) } } catch { return { node, facts: undefined } }
+    }))
+    const facts = answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))
+    const project = facts.flatMap(each => each.projects).find(each => each.id === range.projectId) ?? { id: range.projectId, name: range.projectId }
+    const [score] = selfRepairScore(facts.flatMap(each => each.repairs ?? []), [project], range)
+    const empty = { repaired: 0, handed: 0, byHand: 0, share: 0, stuck: null, settledMs: null, topHanded: [] }
+    return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.filter(each => each.facts === undefined).map(each => ({ id: each.node.id, name: each.node.name })) }
+  }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
+  if (name === 'digest') {
+    const range = Math.min(DIGEST_MAX_RANGE_MS, ((input.hours as number | undefined) ?? 24) * 3_600_000)
+    return client.call('reports.digest', [input.project, Date.now() - range])
+  }
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
   if (name === 'list_agents') {

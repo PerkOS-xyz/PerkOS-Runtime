@@ -55,6 +55,7 @@ const theme = EditorView.theme({
   '.cm-line[data-line="add"]': { color: 'var(--diff-add-text)', backgroundColor: 'var(--diff-add-bg)' },
   '.cm-line[data-line="remove"]': { color: 'var(--diff-remove-text)', backgroundColor: 'var(--diff-remove-bg)' },
   '.cm-line[data-line="hunk"]': { color: 'var(--lavender)' },
+  '.cm-line.cm-focus-line': { backgroundColor: 'var(--code-search-match)', boxShadow: 'inset 3px 0 0 var(--code-name)' },
   '.cm-line[data-line="file"]': { color: 'var(--text)', fontWeight: '600' },
 })
 
@@ -72,7 +73,20 @@ function marked(marksByLine: CodeMark[], doc: Text): Extension {
   return EditorView.decorations.of(builder.finish())
 }
 
+/** One line shown as the one the person came for. */
+function focused(line: number, doc: Text): Extension {
+  const number = Math.min(Math.max(1, line), doc.lines)
+  const from = doc.line(number).from
+  const builder = new RangeSetBuilder<Decoration>()
+  builder.add(from, from, Decoration.line({ attributes: { class: 'cm-focus-line', 'data-focus': 'true' } }))
+  return EditorView.decorations.of(builder.finish())
+}
+
 export interface CodeEditorProps {
+  /** A line of the file to scroll to and highlight, counted from 1. */
+  focusLine?: number
+  /** Called with the row (counted from 1) of the text that was clicked. */
+  onLineClick?: (row: number) => void
   text: string
   /** The file name, for its language. */
   path: string
@@ -81,11 +95,14 @@ export interface CodeEditorProps {
   /** Lines of a file to mark as changed, counted from 1. */
   changedLines?: number[]
   label: string
+  onChange?: (text: string) => void
 }
 
-/** A read only CodeMirror view of a file or a diff. */
-export default function CodeEditor({ text, path, diff, changedLines, label }: CodeEditorProps) {
+export default function CodeEditor({ text, path, diff, changedLines, label, onChange, focusLine, onLineClick }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null)
+  const click = useRef(onLineClick)
+  click.current = onLineClick
+  const clickable = onLineClick !== undefined
   const changedKey = changedLines?.join(',')
   const marks = useMemo(() => lineMarks(text, diff ?? false, changedLines), [text, diff, changedKey]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -93,20 +110,31 @@ export default function CodeEditor({ text, path, diff, changedLines, label }: Co
     // A very long line (a minified file) is shown plain, so the view stays smooth.
     const plain = text.split('\n').some(line => line.length > LONG_LINE)
     const language = plain || diff ? undefined : languageFor(path)
-    const doc = Text.of(text.split('\n'))
+    const separator = onChange && text.includes('\r\n') && !/(?<!\r)\n/.test(text) ? '\r\n' : '\n'
+    const doc = Text.of(text.split(separator))
     const view = new EditorView({
       parent: host.current,
       state: EditorState.create({
         doc,
         extensions: [
-          EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }),
+          ...(onChange ? [
+            EditorState.lineSeparator.of(separator),
+            EditorView.contentAttributes.of({ 'aria-label': label }),
+            EditorView.updateListener.of(update => { if (update.docChanged) onChange(update.state.sliceDoc()) }),
+          ] : [EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }), marked(marks, doc)]),
+          ...(focusLine ? [focused(focusLine, doc)] : []),
+          ...(clickable ? [EditorView.domEventHandlers({ click(event, editor) {
+            const at = editor.posAtCoords({ x: event.clientX, y: event.clientY })
+            if (at !== null && editor.state.selection.main.empty) click.current?.(editor.state.doc.lineAt(at).number)
+          } })] : []),
           lineNumbers(), drawSelection(), search({ top: true }), highlightSelectionMatches(), keymap.of(searchKeymap),
-          theme, syntaxHighlighting(colors), marked(marks, doc),
+          theme, syntaxHighlighting(colors),
           ...(language ? [language] : []),
         ],
       }),
     })
+    if (focusLine) view.dispatch({ effects: EditorView.scrollIntoView(doc.line(Math.min(Math.max(1, focusLine), doc.lines)).from, { y: 'center' }) })
     return () => view.destroy()
-  }, [text, path, diff, marks])
+  }, [text, path, diff, marks, label, onChange, focusLine, clickable])
   return <div ref={host} className="code-view" role="region" aria-label={label} />
 }

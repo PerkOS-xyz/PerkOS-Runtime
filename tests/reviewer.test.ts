@@ -1,7 +1,7 @@
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
-import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
+import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -411,6 +411,9 @@ it('third reviewer round stays for the person', async () => {
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
+  expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
+    expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
+  ])
 })
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -576,24 +579,54 @@ it('reviewers from another business are excluded', async () => {
   expect(ctx.projects.task(t.id)?.reviews).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
 })
-it('prefers a free reviewer over one on a computer whose update waits', async () => {
+it('uses the shared business for an old default-business adoption and excludes other businesses', async () => {
+  const ctx = await machine()
+  const project = ctx.projects.adopt({ id: 'legacy-shared', name: 'Runtime' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  expect(project.orgId).toBe(ctx.orgs.defaultOrg().id)
+  const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+  const t = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: author.id })
+  const localWrong = reviewer(ctx, 'Default business reviewer')
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'remote', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'remote', name: 'Remote', busy: 0, agents: [
+    { id: 'wrong', name: 'Wrong', role: 'reviewer', runtime: 'builtin', business: 'Other business' },
+    { id: 'default', name: 'Default', role: 'reviewer', runtime: 'builtin', business: 'My business' },
+    { id: 'right', name: 'Right', role: 'reviewer', runtime: 'builtin', business: 'PerkOS', contextWindow: 60000 },
+  ] }])
+  // The original computer publishes its business after updating, and ordinary project sync delivers it.
+  const origin = await machine()
+  origin.oplog.write(`project:${project.id}`, 'project', project.id, { business: 'PerkOS' })
+  ctx.oplog.apply(`project:${project.id}`, origin.oplog.since(`project:${project.id}`, {}))
+  expect(ctx.projects.project(project.id)).toMatchObject({ orgId: project.orgId, sharedBusiness: 'PerkOS' })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
+  expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'remote', agentId: 'right' })
+  expect(ctx.projects.reviews(project.id).some(review => review.agentId === localWrong.id)).toBe(false)
+})
+it.each(['update', 'pressure', 'draining'])('prefers a free reviewer over a computer with %s', async reason => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx)
-  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234', updateDraining: true }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  const waiting = { id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234', ...(reason === 'draining' ? { updateDraining: true } : {}) }) }
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([waiting, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
   // On every other rule the waiting computer's reviewer would win: it runs on another runtime than the author.
-  vi.spyOn(ctx.roster, 'list').mockReturnValue([
-    { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] },
+  const waitingRoster = { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }
+  const roster = vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    waitingRoster,
     { nodeId: 'free', name: 'Free', busy: 0, agents: [{ id: 'f', name: 'F', role: 'reviewer', runtime: 'ollama', contextWindow: 60000 }] },
   ])
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
   expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'free', agentId: 'f' })
-  // A draining computer cannot take a new review, even as the only candidate.
-  list.mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234', updateDraining: true }] as ReturnType<typeof ctx.nodes.list>)
-  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }])
+  list.mockReturnValue([waiting] as ReturnType<typeof ctx.nodes.list>)
+  roster.mockReturnValue([waitingRoster])
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', prompt: 'Do the second change', agentId: author.id })
   ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(second.id)?.reviewNotice).toContain('No reachable reviewer')
-  expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toBeUndefined()
+  if (reason === 'draining') {
+    await expect.poll(() => ctx.projects.task(second.id)?.reviewNotice).toContain('No reachable reviewer')
+    expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toBeUndefined()
+  } else {
+    await expect.poll(() => ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toMatchObject({ nodeId: 'waiting', agentId: 'w' })
+  }
 })
 it('falls back to a free reviewer before one whose update waits when the diff is cut', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx)
@@ -764,6 +797,7 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   const approved = ctx.work.approve(t.id)
   await expect.poll(() => finishShip).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Person decided.')
   releaseReview('Redo it.\nVERDICT: send back')
   await ctx.work.reviewTasks()
   finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
@@ -799,7 +833,7 @@ it('review usage limits stop work before invoking the runtime', async () => {
 it('pins vendor review arguments with empty tools and rejects Codex', () => {
   const input = { system: 'system', prompt: 'prompt', model: 'model', cwd: '/tmp' }
   expect(reviewArgs(CLAUDE_CODE, input)).toEqual({ args: ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt=system', '--model', 'model'], stdin: 'prompt' })
-  expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
+  expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--include-partial-messages', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
   expect(() => reviewArgs(CODEX, input)).toThrow('cannot guarantee')
 })
 it('verdict must occupy the last nonempty line', () => {
@@ -839,6 +873,19 @@ function pending(ctx: Context, t: ReturnType<typeof task>['task'], patch: Partia
   ctx.projects.createReview(record)
   return record
 }
+it.each([
+  ['Reviewer is signed out.', true],
+  ['Computer is draining for an app update.', false],
+] as const)('handles the retry failure flag for %s', async (note, failed) => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  ctx.projects.record(t.id, { reviewRetry: { source: 'source', attempts: 1, version: 'test', reviewer: 'remote:remote-reviewer' } })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'failed', note, finishedAt: Date.now() })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 0, failed })
+})
+
 it('ignores forged verdicts and identity from a third computer', async () => {
   const a = await machine(); const b = await machine(); const c = await machine()
   const { task: t, project } = task(a)
@@ -1114,17 +1161,27 @@ it('failed attempts do not consume or exceed the send-back round count', async (
   expect(history.every(record => record.round === 1)).toBe(true)
 })
 
-it('third send-back notifies the lead for person escalation', async () => {
+it.each([[true, 3], [false, 3], [true, 4]] as const)('takes the round-limit path with Stuck work set to %s and a limit of %i', async (selfRepair, limit) => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const escalation = vi.fn()
+  const roundLimit = vi.fn(async () => undefined)
+  ctx.projects.setSelfRepair(t.projectId, selfRepair)
   class Lead extends Service {
-    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation }) }
+    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation, roundLimit }) }
   }
   await ctx.plugin(Lead)
   answer = async () => 'Still missing.\nVERDICT: send back'
-  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 2 })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: limit - 1, ...(limit === 3 ? {} : { reviewRoundLimit: limit }) })
   await settled(ctx, t.id)
-  expect(escalation).toHaveBeenCalledWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  if (selfRepair) {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe(`Sparky is rethinking this task after ${limit} send-backs.`)
+    expect(roundLimit).toHaveBeenCalledExactlyOnceWith(t.id)
+    expect(escalation).not.toHaveBeenCalled()
+  } else {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Stopped after 3 reviewer rounds. The person needs to review this task.')
+    expect(roundLimit).not.toHaveBeenCalled()
+    expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  }
 })
 
 it('person review cards preserve the original line only when a result exists', async () => {
@@ -1970,7 +2027,7 @@ it.each([
 
 it('gives a new version of the work two fresh timeout attempts', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  reviewer(ctx, 'First'); reviewer(ctx, 'Second')
+  reviewer(ctx, 'First'); reviewer(ctx, 'Second', 'ollama')
   answer = async () => { throw new Error('Reviewer timed out.') }
   ctx.projects.record(t.id, { status: 'Review', result: 'Old result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
@@ -2047,7 +2104,7 @@ it('names a lone reviewer accurately and stops after its second timeout', async 
 
 it('preserves a non-timeout failure after old timed out reviews', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  reviewer(ctx, 'First'); reviewer(ctx, 'Second')
+  reviewer(ctx, 'First'); reviewer(ctx, 'Second', 'ollama')
   answer = async () => { throw new Error('Reviewer timed out.') }
   ctx.projects.record(t.id, { status: 'Review', result: 'Old result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
@@ -2057,9 +2114,9 @@ it('preserves a non-timeout failure after old timed out reviews', async () => {
   expect(asked).toHaveLength(3)
 })
 
-it('stops after two timed out reviewers and leaves the change for the person', async () => {
+it('stops after reviewers of two runtimes timed out and leaves the change for the person', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const first = reviewer(ctx, 'First'); const second = reviewer(ctx, 'Second')
+  const first = reviewer(ctx, 'First'); const second = reviewer(ctx, 'Second', 'ollama')
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n--- a/a\n+++ b/a\n' + '+added\n'.repeat(100))
   answer = async () => { throw new Error('Reviewer timed out.') }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
@@ -2113,7 +2170,7 @@ it('among other-computer reviewers chooses the one with fewer waiting reviews', 
   await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
   expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote2', agentId: 'r2' })
 })
-it('puts every other-computer reviewer before the task\'s own computer even when they are busier', async () => {
+it('prefers an idle reviewer on the task\'s own computer to a much busier one on another computer', async () => {
   const ctx = await machine()
   const { task: t, project, author } = task(ctx)
   reviewer(ctx, 'Local')
@@ -2123,7 +2180,7 @@ it('puts every other-computer reviewer before the task\'s own computer even when
   addBusyReview(ctx, project, author, 'remote', 'Remote', 'remote-r', 'Remote reviewer', 'busy-remote-b')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
-  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote', agentId: 'remote-r' })
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: ctx.nodes.self().id })
 })
 it('never chooses the author as reviewer even when the author is free and another computer has a reviewer', async () => {
   const ctx = await machine()
@@ -2167,6 +2224,62 @@ it('breaks ties between equal remote reviewers by preferring a different runtime
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
   expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote2', agentId: 'r-diff' })
+})
+
+// Finished reviews of one local reviewer, as the shared records of the last day would hold them.
+function finishedReviews(ctx: Context, project: ReturnType<typeof task>['project'], author: ReturnType<typeof task>['author'], agent: { id: string; name: string; runtime: string }, seconds: number[], state: 'approved' | 'failed' = 'approved'): void {
+  const node = ctx.nodes.self()
+  for (const [index, took] of seconds.entries()) {
+    const carrier = ctx.projects.createTask({ projectId: project.id, name: `History ${agent.name} ${index}`, agentId: author.id })
+    const record = { id: `history-${agent.id}-${index}-${state}`, projectId: project.id, taskId: carrier.id, round: 1, agentId: agent.id, agentName: agent.name, nodeId: node.id, nodeName: node.name, runtime: agent.runtime, source: reviewSource(carrier), prompt: 'Review', createdAt: Date.now() - 3_600_000 + index * 1000, state: 'queued' as const, note: '' }
+    ctx.projects.createReview(record)
+    const started = Date.now() - 3_000_000 + index * 10_000
+    ctx.projects.recordReview(record, { state, note: state === 'failed' ? 'Reviewer timed out.' : 'Fine.', startedAt: started, finishedAt: started + took * 1000 })
+  }
+}
+
+it('picks the faster idle reviewer and gives the slower one a longer deadline', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  // The author runs on ollama, so the runtime rule alone would pick the builtin one.
+  const fast = reviewer(ctx, 'Fast', 'ollama'); const slow = reviewer(ctx, 'Slow', 'builtin')
+  finishedReviews(ctx, project, author, fast, [60, 70, 80])
+  finishedReviews(ctx, project, author, slow, [250, 271, 290])
+  expect(reviewDeadline(reviewerHistory(ctx.projects.reviews(project.id), ctx.nodes.self().id, fast.id), 'ollama')).toBe(300_000)
+  expect(reviewDeadline(reviewerHistory(ctx.projects.reviews(project.id), ctx.nodes.self().id, slow.id), 'builtin')).toBe(422_500)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ agentId: fast.id, deadlineMs: 300_000, runtime: 'ollama' })
+  // Alone, the slow reviewer gets the longer deadline.
+  const other = await machine()
+  const again = task(other)
+  const lone = reviewer(other, 'Slow', 'builtin')
+  finishedReviews(other, again.project, again.author, lone, [250, 271, 290])
+  other.projects.record(again.task.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => other.projects.reviews(again.project.id).some(r => r.taskId === again.task.id)).toBe(true)
+  expect(other.projects.reviews(again.project.id).find(r => r.taskId === again.task.id)?.deadlineMs).toBe(422_500)
+})
+
+it('puts a reviewer that timed out on its last two reviews last', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  const failing = reviewer(ctx, 'Failing', 'builtin'); const steady = reviewer(ctx, 'Steady', 'ollama')
+  finishedReviews(ctx, project, author, failing, [300, 300], 'failed')
+  finishedReviews(ctx, project, author, steady, [100, 120, 140])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)?.agentId).toBe(steady.id)
+})
+
+it('after a timeout tries a free reviewer of another runtime and journals its first line', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx)
+  const first = reviewer(ctx, 'First', 'builtin'); reviewer(ctx, 'Second', 'builtin'); const other = reviewer(ctx, 'Other', 'ollama')
+  answer = async request => request.bot.id === first.id ? Promise.reject(new Error('Reviewer timed out.')) : 'Checked the change and test evidence.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(other.name)
+  expect(asked.map(request => request.bot.id)).toEqual([first.id, other.id])
+  expect(ctx.projects.task(t.id)?.reviewNotice ?? '').not.toContain('Both reviewers')
+  expect(ctx.projects.reviews(project.id).find(r => r.state === 'approved')?.firstLineMs).toBeGreaterThanOrEqual(0)
 })
 
 it.each(['older peer', 'write failure', 'Sparky repair'])('uses a local reviewer after %s and leaves the diff out of the record', async reason => {
@@ -2270,4 +2383,44 @@ it('restores reviewer order and drops retry guidance after a counted send-back a
   expect(builders[0]?.messages[0]?.content).not.toContain('Also open a PR.')
   expect(ctx.projects.task(t.id)).toMatchObject({ reviewRounds: 1, feedback: 'Add the missing test.' })
   expect(ctx.projects.task(t.id)?.uncountedReviews).toHaveLength(1)
+})
+
+it('queues another review after a person decision leaves the task unapproved in Review', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.', reviewRetry: { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' } })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  const createReview = vi.spyOn(ctx.projects, 'createReview')
+  const decided = ctx.projects.decide(t.id, {})
+  expect(decided.reviewNotice).toBeUndefined()
+  expect(decided.reviewRetry).toBeUndefined()
+  await ctx.work.reviewTasks()
+  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }))
+  await settled(ctx, t.id)
+})
+
+it('clears stale person decisions at startup only for owned Review tasks without a dispatch state', async () => {
+  const ctx = await machine()
+  const dir = machines.find(machine => machine.ctx === ctx)!.dir
+  await ctx.plugin(Log, { dataDir: dir })
+  const { task: t, project } = task(ctx)
+  const ids = [t.id, ...['remote', 'approved', 'backlog', 'held', 'other notice'].map(name =>
+    ctx.projects.createTask({ projectId: project.id, name }).id)]
+  const retry = { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' }
+  for (const id of ids) ctx.projects.record(id, { status: 'Review', reviewNotice: 'Person decided.', reviewRetry: retry })
+  ctx.oplog.write(`project:${project.id}`, 'task', ids[1]!, { ownerNode: 'remote' })
+  ctx.projects.record(ids[2]!, { dispatchState: 'awaiting_merge' })
+  ctx.projects.record(ids[3]!, { status: 'Backlog' })
+  ctx.projects.record(ids[4]!, { dispatchState: 'held' })
+  ctx.projects.record(ids[5]!, { reviewNotice: 'Review stopped.' })
+  ctx.work.recover()
+  for (const [index, id] of ids.entries()) {
+    const current = ctx.projects.task(id)!
+    expect(current.reviewRetry).toEqual(index === 0 ? undefined : retry)
+    expect(current.reviewNotice).toBe(index === 0 ? undefined : index === 5 ? 'Review stopped.' : 'Person decided.')
+  }
+  ctx.work.recover()
+  const entries = (await ctx.log.query({ eventPrefix: 'review.person_decided_cleared' })).entries
+  expect(entries).toEqual([expect.objectContaining({ taskId: t.id, taskCode: t.code })])
 })

@@ -81,7 +81,7 @@ export class BuiltinEngine {
   private readonly stopOnExit = (): void => this.stop()
 
   constructor(private readonly root: string, private readonly processes: ServerProcesses = serverProcesses) {
-    this.cleanServers()
+    this.sweep()
   }
 
   private get engineDir(): string {
@@ -104,9 +104,9 @@ export class BuiltinEngine {
     return undefined
   }
 
-  private cleanServers(): void {
+  sweep(): number {
     const engineRoot = join(this.root, 'engine')
-    if (!existsSync(engineRoot)) return
+    if (!existsSync(engineRoot)) return 0
     const binaries = new Set(readdirSync(engineRoot, { withFileTypes: true, recursive: true })
       .filter(entry => entry.isFile() && entry.name === SERVER_BINARY)
       .map(entry => realpathSync(join(entry.parentPath, entry.name))))
@@ -116,10 +116,11 @@ export class BuiltinEngine {
       .filter(entry => entry.orphaned && entry.pid > 1 && binaries.has(entry.binary))
     const previous = stale.find(entry => entry.pid === recorded?.pid)
     if (previous) this.processes.kill(previous.pid)
-    rmSync(this.serverRecord, { force: true })
+    if (this.child === undefined) rmSync(this.serverRecord, { force: true })
     for (const entry of stale) {
       if (entry !== previous) this.processes.kill(entry.pid)
     }
+    return stale.length
   }
 
   private releaseIfIdle(): void {
@@ -216,7 +217,7 @@ export class BuiltinEngine {
     if (binary === undefined || !this.has(model)) throw new Error(`${model.label} is not downloaded yet.`)
     const port = await freePort()
     if (this.closed) throw new Error('The built-in model engine is shutting down.')
-    this.cleanServers()
+    this.sweep()
     const apiKey = `local-${randomBytes(24).toString('hex')}`
     const { slots, context } = contextPlan(totalmem())
     const logFile = join(this.root, 'logs', 'llama-server.log')

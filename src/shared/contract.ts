@@ -3,6 +3,7 @@ import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
+import type { Digest } from './reports'
 import type { StatFacts } from './stats'
 
 export type BuilderLimit = 'auto' | number
@@ -61,6 +62,8 @@ export interface Org {
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
 export interface Project {
+  /** Business name retained in the shared project log. */
+  sharedBusiness?: string
   cycles?: Cycle[]
   currentCycleId?: string
   key?: string
@@ -77,6 +80,7 @@ export interface Project {
   /** How far its agents may reach in that folder; `ask` when absent. */
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
+  rebalanceWaiting?: boolean
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -120,6 +124,10 @@ export interface ReviewRecord {
   agentName: string
   nodeId: string
   nodeName: string
+  /** Runtime of the reviewing agent when the review was queued; absent on older records. */
+  runtime?: string
+  /** Milliseconds from start to the first line of output; absent when none came. */
+  firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
@@ -223,6 +231,7 @@ export interface TaskFolderEntry {
 export interface TaskFileRead {
   path: string
   text?: string
+  hash?: string
   reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
   changedLines?: number[]
 }
@@ -259,6 +268,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
   cycleId?: string
@@ -281,6 +291,8 @@ export interface Task {
   /** The computer whose agent does the task, and its name as last known. */
   ownerNode?: string
   ownerName?: string
+  /** Assignment explicitly pinned by a person or program. */
+  pin?: { nodeId: string; agentId?: string }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
@@ -307,15 +319,24 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  reviewRoundLimit?: number
+  /** What Sparky did when it granted one more round. */
+  reviewRoundLimitNote?: string
+  /** Last review before the rounds restarted. */
+  reviewRoundsResetAfter?: string
+  /** Stable failure reason covered by this health task. */
+  healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
+  firstStartedAt?: number
+  rebalanceNotice?: string
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
@@ -558,12 +579,15 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** The reviewer to ask first, as `nodeId:agentId`. */
+  prefer?: string
   /** This repair must run on the task owner’s computer. */
   localReviewNotice?: string
 }
 
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
+  | { kind: 'keep-latest'; label: string; nodeId: string }
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
@@ -611,7 +635,7 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance'>>
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>> & { pin?: boolean }
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
@@ -870,6 +894,7 @@ export interface HealthComputer {
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
+  updateBlocked?: 'not on main' | 'uncommitted changes'
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
   /** How many agents it announced, and the names of its reviewer agents. */
@@ -1005,6 +1030,8 @@ export interface CheckSlots {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  pressure?: boolean
+  updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
   versionDate?: string
@@ -1192,6 +1219,7 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  swapUsedPercent?: number
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
@@ -1204,7 +1232,7 @@ export interface NodeLoad {
 
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1222,7 +1250,7 @@ export type CoreEvent =
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
-  | { type: 'work'; work: WorkState[] }
+  | { type: 'work'; work: WorkState[]; assignmentsChanged?: boolean }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
@@ -1267,6 +1295,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
+  reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
@@ -1322,6 +1351,7 @@ export interface PerkosApi {
     setAccess(id: string, access: AccessMode): Promise<void>
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     closeCycle(id: string, cycleId: string): Promise<Project>
+    setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
@@ -1440,6 +1470,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
@@ -1513,6 +1544,7 @@ export interface PerkosApi {
   logs: {
     query(filter?: LogQuery): Promise<LogPage>
     queryAll(filter?: LogQuery, computers?: 'all' | string[]): Promise<LogResults>
+    export(filter?: LogQuery, computers?: 'all' | string[]): Promise<boolean>
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
@@ -1554,6 +1586,7 @@ export interface PerkosApi {
     updateNow(): Promise<void>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
+    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>

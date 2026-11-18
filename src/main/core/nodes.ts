@@ -166,6 +166,7 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
+    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }
@@ -491,7 +492,7 @@ export class Nodes extends Service {
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load') {
+    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }

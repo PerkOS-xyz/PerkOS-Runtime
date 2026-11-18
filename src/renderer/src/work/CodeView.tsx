@@ -5,7 +5,7 @@ import type { CodeEditorProps } from './CodeEditor'
 // Imported on demand: the editor builds as its own chunk and loads the first time a file or a diff opens.
 const CodeEditor = lazy(() => import('./CodeEditor'))
 
-/** The app's one code view: colors by file extension, line numbers, changed-line marks and find; read only. */
+/** The app's one code view: colors by file extension, line numbers, changed-line marks and find. */
 export function CodeView(props: CodeEditorProps) {
   const changedKey = props.changedLines?.join(',')
   const lines = useMemo(() => props.text.split('\n'), [props.text])

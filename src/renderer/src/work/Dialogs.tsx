@@ -1,8 +1,10 @@
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
+import { mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
-import { TaskFiles } from './TaskFiles'
+import { diffRowLines } from '../../../shared/diff-lines'
+import { TaskFiles, type FileJump } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
@@ -204,13 +206,14 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false }: { taskId: string; working?: boolean }) {
+export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: string; working?: boolean; editBlocked?: string }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
   const [failed, setFailed] = useState<string | undefined>()
   const [loading, setLoading] = useState(false)
   const [versionIndex, setVersionIndex] = useState(0)
+  const [jump, setJump] = useState<FileJump | undefined>()
   const show = (): void => {
     setVersionIndex(0)
     setFailed(undefined)
@@ -227,10 +230,14 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
   const version = diff?.versions?.[versionIndex]
   const files = version?.files ?? diff?.files ?? []
   const file = files.find(each => each.path === selected) ?? files[0]
+  // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
+  const isCurrent = version === undefined || version.name === 'Now in the folder'
+  const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
+  const rows = file ? diffRowLines(file.diff) : []
   return <section className="task-changes" aria-label="Task changes">
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
-    {allFiles ? <TaskFiles taskId={taskId} /> : <>
+    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} jump={jump} /> : <>
     <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
     {working && <span className="field-hint">Work in progress</span>}
     {failed && <p role="alert" className="error-line">{failed}</p>}
@@ -254,7 +261,18 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
         </button>)}</nav>
         {file && (file.diff === ''
           ? <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>No textual diff available.</pre>
-          : <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path} />)}
+          : <div>
+            <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path}
+              onLineClick={canOpen ? row => {
+                const target = rows[row - 1]
+                if (!target) return
+                setJump({ path: file.path, line: target.line })
+                setAllFiles(true)
+              } : undefined} />
+            <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
+              : file.state === 'deleted' && isCurrent ? 'This file was deleted, so there is no file to open. The full file can be read only as it is now in the task’s folder.'
+                : 'The full file can be read only as it is now in the task’s folder.'}</p>
+          </div>)}
       </div>}
     </>}
     </>}
@@ -388,6 +406,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
@@ -576,8 +595,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+                editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
+                  : merging ? 'This task’s pull request is waiting to merge.'
+                    : task.reviewAttempt ? 'This task is being reviewed.'
+                      : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+              {mergeOutput !== undefined && <details>
+                <summary>Failed merge check output</summary>
+                <pre className="proof-output">{mergeOutput}</pre>
+              </details>}
               {task && <ManualMerge task={task} sparky={sparky} />}
             </div>
 
@@ -611,6 +638,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )}
                   </select>
                 </div>
+                {task?.pin !== undefined && <p className="field-hint">
+                  Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
+                  {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
+                </p>}
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}

@@ -8,9 +8,7 @@ import type { LogEntry, LogQuery } from '../src/shared/logs'
 
 afterEach(() => vi.useRealTimers())
 const entry = (n: number): LogEntry => ({ ts: new Date(n * 1000).toISOString(), level: 'info', event: 'task.started', nodeId: '', computer: '', by: null })
-function fixture() {
-  const local = [entry(4), entry(2)]
-  const remote = [entry(3), entry(1)]
+function fixture(local = [entry(4), entry(2)], remote = [entry(3), entry(1)]) {
   const page = (lines: LogEntry[], filter: LogQuery) => {
     const offset = Number(filter.cursor ?? 0)
     const entries = lines.slice(offset, offset + (filter.limit ?? 200))
@@ -73,6 +71,60 @@ it('allows view and coordinate devices and closes direct and relayed reads to ag
     expect(() => handlers[method]!({})).toThrow()
     expect(() => handlers['nodes.call']!('remote', method, [{}])).toThrow()
   }
+})
+
+it('exports the same merged journal as queryAll, in pages of up to 2,000 lines', async () => {
+  const local = Array.from({ length: 1_100 }, (_, i) => entry(2_200 - i * 2))
+  const remote = Array.from({ length: 1_100 }, (_, i) => entry(2_199 - i * 2))
+  const { ctx, log } = fixture(local, remote)
+  const filter = { eventPrefix: 'task.' }
+  const computers = ['local', 'remote']
+  const first = await queryAll(ctx, { ...filter, limit: 2_000 }, computers)
+  const second = await queryAll(ctx, { ...filter, limit: 2_000, cursor: first.cursor }, computers)
+  const expected = [...first.entries, ...second.entries].map(line => JSON.stringify(line) + '\n')
+  expect(expected).toHaveLength(2_200)
+  log.query.mockClear()
+  const written: string[] = []
+  const { handlers } = createApi(ctx, {
+    local: true, pickFolder: async () => undefined, openExternal: async () => {},
+    saveLogs: async lines => {
+      for await (const line of lines) written.push(line)
+      return true
+    },
+  })
+  await expect(handlers['logs.export']!(filter, computers)).resolves.toBe(true)
+  expect(written).toEqual(expected)
+  expect(log.query.mock.calls.map(([request]) => request.limit)).toEqual([2_000, 2_000])
+})
+
+it('caps log export at 20,000 entries', async () => {
+  const { ctx } = fixture(Array.from({ length: 20_001 }, (_, i) => entry(20_001 - i)))
+  let count = 0
+  const { handlers } = createApi(ctx, {
+    local: true, pickFolder: async () => undefined, openExternal: async () => {},
+    saveLogs: async lines => {
+      for await (const _line of lines) count++
+      return true
+    },
+  })
+  await expect(handlers['logs.export']!({}, ['local'])).resolves.toBe(true)
+  expect(count).toBe(20_000)
+})
+
+it('only allows the app window with a save dialog to export logs', async () => {
+  const { ctx } = fixture()
+  const saveLogs = vi.fn(async () => true)
+  const base = { pickFolder: async () => undefined, openExternal: async () => {} }
+  for (const scope of ['view', 'coordinate'] as const) {
+    const { handlers } = createApi(ctx, { ...base, local: false, scope, device: 'Reader', saveLogs })
+    expect(() => handlers['logs.export']!({})).toThrow()
+    expect(() => handlers['nodes.call']!('remote', 'logs.export', [{}])).toThrow()
+  }
+  const peer = createApi(ctx, { ...base, local: false, peer: 'remote', saveLogs })
+  expect(() => peer.handlers['logs.export']!({})).toThrow()
+  const missingDialog = createApi(ctx, { ...base, local: true })
+  await expect(missingDialog.handlers['logs.export']!({})).rejects.toThrow()
+  expect(saveLogs).not.toHaveBeenCalled()
 })
 
 it('the coordinator validates fields and reads each computer through nodes.call', async () => {
