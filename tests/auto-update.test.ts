@@ -6,6 +6,10 @@ import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
 
+// Real Git subprocesses and repository copies need scheduling headroom on busy
+// check hosts, including during fixture setup and cleanup.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
+
 const folders: string[] = []
 const realNow = Date.now
 beforeEach(() => {
@@ -427,24 +431,31 @@ it('does not count looking for an update as updating', async () => {
   await f.git('reset', '--hard', f.target)
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
+  let fetched!: () => void
+  const fetching = new Promise<void>(resolve => { fetched = resolve })
   const real = f.run.getMockImplementation()!
   f.run.mockImplementation(async (cwd: string, command: string, args: string[]) => {
-    if (command === 'git' && args[0] === 'fetch') await held
+    if (command === 'git' && args[0] === 'fetch') {
+      fetched()
+      await held
+    }
     return real(cwd, command, args)
   })
   const check = f.updater.check(true)
-  await vi.waitFor(() => expect(f.run).toHaveBeenCalledWith(f.root, 'git', ['fetch', 'origin']))
+  await fetching
   // The fetch is still in flight: the person can start or send back a task meanwhile.
-  expect(f.updater.updating).toBe(false)
-  release()
-  await check
+  try {
+    expect(f.updater.updating).toBe(false)
+  } finally {
+    release()
+    await check
+  }
   expect(f.updater.updating).toBe(false)
   expect(f.updater.status.updatingTo).toBeUndefined()
 })
 
 it('restores the old build after a failed manual relaunch and limits the retry drain', async () => {
   const f = await setup(true)
-  fakeClock()
   f.relaunch.mockImplementation(() => { throw new Error('launcher failed') })
   await f.updater.updateNow()
   expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
@@ -452,11 +463,11 @@ it('restores the old build after a failed manual relaunch and limits the retry d
   expect(f.updater.updating).toBe(false)
   expect(f.updater.status.updateError).toContain('launcher failed')
   f.busy()
-  await vi.advanceTimersByTimeAsync(29 * 60_000)
+  advanceClock(29 * 60_000)
   expect(await f.updater.beforeWork()).toBe(false)
-  await vi.advanceTimersByTimeAsync(60_000)
+  advanceClock(60_000)
   expect(await f.updater.beforeWork()).toBe(true)
-  await vi.advanceTimersByTimeAsync(900_000)
+  advanceClock(900_000)
   expect(await f.updater.beforeWork()).toBe(false)
   expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 900_000 })
 })
@@ -474,49 +485,44 @@ it('rejects npm stderr warnings even when install exits successfully', async () 
 })
 
 
-function fakeClock(): void {
-  const now = Date.now()
-  vi.mocked(Date.now).mockRestore()
-  vi.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+// Policy deadlines use Date.now(). Keep subprocess and filesystem timers real.
+function advanceClock(ms: number): void {
+  vi.mocked(Date.now).mockReturnValue(Date.now() + ms)
 }
 
 describe('settling and bounded draining', () => {
   it('holds nothing until settled, releases after the limit, and retries later', async () => {
     const f = await setup(false, undefined, { settleMs: 100, drainMs: 200, retryMs: 300 })
-    fakeClock()
     f.busy()
-    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status.updatePending).toBe(true)
-    await advance(100)
+    advanceClock(100)
     expect(await f.updater.beforeWork()).toBe(true)
-    await advance(200)
+    advanceClock(200)
     await f.updater.check(true)
     expect(f.updater.updating).toBe(false)
     expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 200 })
-    await advance(299)
+    advanceClock(299)
     expect(await f.updater.beforeWork()).toBe(false)
-    await advance(1)
+    advanceClock(1)
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.relaunch).not.toHaveBeenCalled()
   })
 
   it('installs a settled target immediately when idle', async () => {
     const f = await setup(false, undefined, { settleMs: 100 })
-    fakeClock()
     expect(await f.updater.beforeWork()).toBe(false)
-    await vi.advanceTimersByTimeAsync(100)
+    advanceClock(100)
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
 
   it('update now bypasses settling and the drain limit', async () => {
     const f = await setup(false, undefined, { settleMs: 1000, drainMs: 100 })
-    fakeClock()
     f.busy()
     await f.updater.updateNow()
     expect(f.updater.updating).toBe(true)
-    await vi.advanceTimersByTimeAsync(1000)
+    advanceClock(1000)
     await f.updater.check(true)
     expect(f.updater.updating).toBe(true)
     f.idle()
@@ -527,7 +533,6 @@ describe('settling and bounded draining', () => {
   it('settles and bounds the drain for a newer target after a failed Update now', async () => {
     let busy = false
     const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => busy)
-    fakeClock()
     const original = f.run.getMockImplementation()!
     const commitTime = String(Math.floor(Date.now() / 1000))
     f.run.mockImplementation((cwd, command, args) => command === 'git' && args[0] === 'log'
@@ -541,31 +546,29 @@ describe('settling and bounded draining', () => {
     const latest = f.newer()
     await f.updater.check(true, true)
     expect(f.updater.status.updatePending).toBe(true)
-    await vi.advanceTimersByTimeAsync(599_999)
+    advanceClock(599_999)
     expect(await f.updater.beforeWork()).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
+    advanceClock(1)
     expect(await f.updater.beforeWork()).toBe(true)
-    await vi.advanceTimersByTimeAsync(900_000)
+    advanceClock(900_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
   })
 
   it('restores the drain limit when a newer tip supersedes a manual target', async () => {
     const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true)
-    fakeClock()
     await f.updater.updateNow()
-    await vi.advanceTimersByTimeAsync(60_000)
+    advanceClock(60_000)
     const latest = f.newer()
     await f.updater.check(true, true)
     expect(f.updater.updating).toBe(true)
-    await vi.advanceTimersByTimeAsync(840_000)
+    advanceClock(840_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
   })
 
   it.each([false, true])('clears pending and draining when disabled (%s)', async draining => {
     const f = await setup(false, undefined, { settleMs: draining ? 0 : 1000 })
-    fakeClock()
     f.busy()
     await f.updater.beforeWork()
     f.updater.setEnabled(false)
@@ -578,35 +581,30 @@ describe('settling and bounded draining', () => {
 
 it('restarts settling for newer tips but bounds the oldest observed wait', async () => {
   const f = await policySetup('old', false, { settleMs: 100_000, maxDelayMs: 150_000 }, () => true)
-  vi.restoreAllMocks()
-  vi.useFakeTimers()
-  try {
-    await f.updater.check(true)
-    expect(f.updater.updating).toBe(false)
-    await vi.advanceTimersByTimeAsync(60_000)
-    f.newer()
-    await f.updater.check(true, true)
-    await vi.advanceTimersByTimeAsync(40_000)
-    await f.updater.check(true)
-    expect(f.updater.updating).toBe(false)
-    await vi.advanceTimersByTimeAsync(50_000)
-    await f.updater.check(true)
-    expect(f.updater.updating).toBe(true)
-    expect(f.log.mock.calls.filter(([event]) => event === 'update.pending')).toHaveLength(2)
-  } finally { vi.useRealTimers() }
+  await f.updater.check(true)
+  expect(f.updater.updating).toBe(false)
+  advanceClock(60_000)
+  f.newer()
+  await f.updater.check(true, true)
+  advanceClock(40_000)
+  await f.updater.check(true)
+  expect(f.updater.updating).toBe(false)
+  advanceClock(50_000)
+  await f.updater.check(true)
+  expect(f.updater.updating).toBe(true)
+  expect(f.log.mock.calls.filter(([event]) => event === 'update.pending')).toHaveLength(2)
 })
 
 
 it('keeps the drain deadline when a newer target arrives and builds that target', async () => {
   let busy = true
   const f = await policySetup('old', false, { settleMs: 0, maxDelayMs: 2_700_000 }, () => busy)
-  fakeClock()
   await f.updater.check(true)
-  await vi.advanceTimersByTimeAsync(60_000)
+  advanceClock(60_000)
   const latest = f.newer()
   await f.updater.check(true, true)
   expect(f.updater.updating).toBe(true)
-  await vi.advanceTimersByTimeAsync(840_000)
+  advanceClock(840_000)
   await f.updater.check(true)
   expect(f.updater.updating).toBe(false)
   expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
@@ -617,7 +615,6 @@ it('keeps the drain deadline when a newer target arrives and builds that target'
 
 it('uses the oldest unapplied commit age to bound settling after restart', async () => {
   const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true)
-  fakeClock()
   const original = f.run.getMockImplementation()!
   f.run.mockImplementation((cwd, command, args) => args[0] === 'log'
     ? Promise.resolve(String(Math.floor((Date.now() - 2_800_000) / 1000)))
@@ -633,18 +630,17 @@ it('uses the oldest unapplied commit age to bound settling after restart', async
 
 it('retries draining on schedule when a newer tip is still settling', async () => {
   const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 4_000_000 }, () => true)
-  fakeClock()
   await f.updater.check(true)
-  await vi.advanceTimersByTimeAsync(600_000)
+  advanceClock(600_000)
   await f.updater.check(true)
-  await vi.advanceTimersByTimeAsync(900_000)
+  advanceClock(900_000)
   await f.updater.check(true)
   expect(f.updater.updating).toBe(false)
-  await vi.advanceTimersByTimeAsync(1_799_000)
+  advanceClock(1_799_000)
   f.newer()
   await f.updater.check(true, true)
   expect(f.updater.updating).toBe(false)
-  await vi.advanceTimersByTimeAsync(1_000)
+  advanceClock(1_000)
   await f.updater.check(true)
   expect(f.updater.updating).toBe(true)
 })
