@@ -95,7 +95,7 @@ it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches f
   const text = [sent.bot.instructions, ...sent.messages.map(message => message.content)].join('\n\n')
   expect(text).toContain('Quasar rollback requires a second reviewer.')
   if (kind !== 'own') expect(text).toContain('Quasar rollback restores project snapshots.')
-  const entries = ctx.log.query({ eventPrefix: 'knowledge.sent' })
+  const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()
   expect(entries).toHaveLength(1)
   if (kind === 'task') expect(entries[0]!.taskId).toBeTruthy()
   expect(entries[0]!.data).toMatchObject({ titles: expect.arrayContaining(['Shared procedure']) })
@@ -112,7 +112,7 @@ it('budgets chat history and knowledge and records one journal line without prom
   expect(request.bot.instructions).toContain(bot.instructions)
   expect(request.messages.at(-1)!.content).toBe('Answer the current question.')
   expect(contextSize([request.bot.instructions, ...request.messages.map(m => m.content)].join('\n\n'))).toBeLessThanOrEqual(4096)
-  const lines = ctx.log.query({ eventPrefix: 'context.trimmed' })
+  const lines = (await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse()
   expect(lines).toHaveLength(1)
   expect(lines[0]!.data).toMatchObject({ window: 8192, budget: 4096 })
   expect(JSON.stringify(lines)).not.toContain('oldoldold')
@@ -152,7 +152,7 @@ it('budgets reviews and journals trimmed evidence', async () => {
   await ctx.work.reviewAnswer(bot.id, prompt)
   expect(requests[0]!.bot.instructions).toBe(REVIEW_INSTRUCTIONS)
   expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + requests[0]!.messages[0]!.content)).toBeLessThanOrEqual(4096)
-  expect(ctx.log.query({ eventPrefix: 'context.trimmed' }).length).toBeGreaterThan(0)
+  expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse().length).toBeGreaterThan(0)
 })
 
 it.each([undefined, 131072])('keeps the last 40 shared messages with window %s', async window => {
@@ -165,7 +165,7 @@ it.each([undefined, 131072])('keeps the last 40 shared messages with window %s',
   await expect.poll(() => requests.length).toBe(1)
   expect(requests[0]!.messages[0]!.content).not.toContain('Earlier message 0.')
   expect(requests[0]!.messages[0]!.content).toContain('Earlier message 44.')
-  expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(0)
+  expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse()).toHaveLength(0)
 })
 
 it('fits an auxiliary turn while keeping its command and reply format', () => {
@@ -190,7 +190,7 @@ it.each([undefined, 131072, 8192])('budgets auxiliary ask calls using window %s'
   if (window === 8192) {
     expect(contextSize(sent.bot.instructions + '\n\n' + sent.messages[0]!.content)).toBeLessThanOrEqual(4096)
     expect(sent.messages[0]!.content).toContain('left out:')
-    expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(1)
+    expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse()).toHaveLength(1)
   } else expect(sent.messages[0]!.content).toBe(prompt)
 })
 
@@ -205,7 +205,7 @@ it('sends a review after the shared budget cuts its diff and acceptance', async 
   const sent = requests[0]!
   expect(sent.messages[0]!.content).toContain(task.prompt)
   expect(contextSize(sent.bot.instructions + '\n\n' + sent.messages[0]!.content)).toBeLessThanOrEqual(4096)
-  expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(1)
+  expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse()).toHaveLength(1)
 })
 
 it('uses route metadata when a runtime has no direct window', async () => {

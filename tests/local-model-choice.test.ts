@@ -60,6 +60,8 @@ function put(...models: LocalModel[]): void {
 function putEngine(script = ''): void {
   const folder = join(dir, 'local', 'engine', 'b11671', 'llama-b11671')
   mkdirSync(folder, { recursive: true })
+  // The sandbox may put TMPDIR under the app's ESM package.
+  if (script !== '') writeFileSync(join(folder, 'package.json'), '{"type":"commonjs"}')
   const binary = join(folder, process.platform === 'win32' ? 'llama-server.exe' : 'llama-server')
   writeFileSync(binary, script)
   chmodSync(binary, 0o755)
@@ -540,7 +542,7 @@ describe.skipIf(process.platform === 'win32')('the engine, one model at a time',
       expect(engine.remove(MIDDLE)).toBe(true)
       expect(engine.onDisk(MODELS)).toEqual([])
     } finally {
-      engine.stop()
+      await engine.close()
     }
   })
 
@@ -558,7 +560,7 @@ describe.skipIf(process.platform === 'win32')('the engine, one model at a time',
       expect(await who(first.baseURL)).toBeUndefined()
       expect(await who(second.baseURL)).toMatchObject({ alias: MIDDLE.id })
     } finally {
-      engine.stop()
+      await engine.close()
     }
   })
 
@@ -577,7 +579,7 @@ describe.skipIf(process.platform === 'win32')('the engine, one model at a time',
       expect(Date.now() - began).toBeLessThan(5000)
       expect(engine.running()).toBeUndefined()
     } finally {
-      engine.stop()
+      await engine.close()
     }
   })
 })

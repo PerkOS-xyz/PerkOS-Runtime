@@ -3,10 +3,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
+import { taskReport } from '../shared/reports'
 import { reviewNotices, Told } from './notices'
 import { reviewExit } from '../shared/review-exits'
 import { readJson, writeJson } from './core/store'
 import type {} from './core/log'
+import type {} from './core/project-chat'
 
 export type TaskMilestone = Extract<CoreEvent, { type: 'task/milestone' }>
 declare module '@deepseek-ai/cordis' {
@@ -32,6 +34,15 @@ export class Milestones {
   }
   private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, messageId?: string): TaskMilestone {
     const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }), ...(messageId === undefined ? {} : { messageId }) }
+    if (task !== undefined && (milestone === 'merged' || milestone === 'done')) {
+      const report = taskReport(task)
+      if (milestone === 'merged' || report.pr === undefined) {
+        event.summary = report.summary
+        if (report.pr !== undefined) event.pr = report.pr
+        event.at = report.at
+        if (report.by !== undefined) event.by ??= report.by
+      }
+    }
     // Board writes and their journal entries are synchronous. Publish afterwards
     // so a journal's actor can fill the same event, preserving lifecycle order.
     queueMicrotask(() => this.send(event))
@@ -80,9 +91,16 @@ export class Milestones {
       const event = this.emit(task.projectId, task, milestone, at, by)
       this.pending.set(key, event)
       queueMicrotask(() => { if (this.pending.get(key) === event) this.pending.delete(key) })
-    } else if (by !== undefined) {
+    } else {
       const event = this.pending.get(key)
-      if (event !== undefined && event.by === undefined) event.by = by
+      if (event === undefined) return
+      if (milestone === 'merged') {
+        const report = taskReport(task)
+        if (report.pr !== undefined) event.pr = report.pr
+        event.summary = report.summary
+        event.at = report.at
+      }
+      if (by !== undefined) event.by ??= by
     }
   }
 }
@@ -92,7 +110,13 @@ export function watchMilestones(ctx: Context, dataDir: string): void {
   const file = join(dataDir, 'milestones.json')
   const seed = readJson(file, undefined) === undefined
   if (seed) writeJson(file, {})
-  const detector = new Milestones(file, ctx.nodes.self().id, event => ctx.emit('task/milestone', event))
+  const detector = new Milestones(file, ctx.nodes.self().id, event => {
+    if (event.taskId !== undefined && (event.milestone === 'merged' || (event.milestone === 'done' && event.summary !== undefined))) {
+      const task = ctx.projects.task(event.taskId)
+      if (task !== undefined) ctx.projectChat.report(task)
+    }
+    ctx.emit('task/milestone', event)
+  })
   for (const project of ctx.projects.list()) {
     const tasks = ctx.projects.board(project.id)
     detector.board(project, tasks, seed)

@@ -21,6 +21,7 @@ function setup() {
 
 it('publishes startup changes after seeding the first board', async () => {
   const { file } = setup()
+  const reports: string[] = []
   let current = { ...task, status: 'In progress' } as Task
   const events: TaskMilestone[] = []
   async function start() {
@@ -28,9 +29,11 @@ it('publishes startup changes after seeding the first board', async () => {
     ctx.provide('nodes')
     ctx.provide('projects')
     ctx.provide('coordinator')
+    ctx.provide('projectChat')
     ctx.set('nodes', { self: () => ({ id: 'self' }) })
-    ctx.set('projects', { list: () => [project], board: () => [current] })
+    ctx.set('projects', { list: () => [project], board: () => [current], task: () => current })
     ctx.set('coordinator', { messages: () => [] })
+    ctx.set('projectChat', { report: (task: Task) => reports.push(task.id) })
     ctx.on('task/milestone', event => { events.push(event) })
     watchMilestones(ctx, dirname(file))
     await Promise.resolve()
@@ -42,6 +45,13 @@ it('publishes startup changes after seeding the first board', async () => {
   await start()
   await start()
   expect(events).toEqual([{ type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 2 }])
+  current = { ...current, status: 'Done', updatedAt: 3 }
+  await start()
+  await start()
+  current = { ...current, id: 'merged', pr: 'https://github.com/a/b/pull/1', proof: [{ label: 'Merged', status: 'passed', at: 4 }] }
+  await start()
+  await start()
+  expect(reports).toEqual(['t', 'merged'])
 })
 
 it('announces lifecycle moments once, in order, with only card metadata', async () => {
@@ -97,6 +107,30 @@ it('shares decision edges with early journal entries and rearms after they clear
     ['approved', 'person'], ['merged', 'merger'],
     ['approved', 'person'], ['merged', 'merger'],
   ])
+})
+
+it('reports merge summaries in fallback order and reports Done only for work without a PR', async () => {
+  const { detector, events, file } = setup()
+  const pr = 'https://github.com/a/b/pull/1'
+  const mergeRequest = { id: 'merge', head: 'head', pr, state: 'merged', summary: 'Legacy summary', reason: 'PRIVATE DIFF' }
+  const merged = { ...task, status: 'Done' as const, mergeRequest, result: 'PRIVATE RESULT', reviewNotice: 'Merged by PerkOS Runtime PRIVATE NOTICE' }
+  detector.board(project, [
+    { ...merged, id: 'new', changeSummary: 'The new summary' },
+    { ...merged, id: 'legacy', changeSummary: '  ' },
+    { ...merged, id: 'fallback', mergeRequest: { ...mergeRequest, summary: '' } },
+    { ...task, id: 'local', status: 'Done', result: 'PRIVATE RESULT' },
+  ])
+  await Promise.resolve()
+  expect(events.filter(e => e.milestone === 'merged').map(e => [e.summary, e.pr])).toEqual([
+    ['The new summary', pr], ['Legacy summary', pr], ['Small task', pr],
+  ])
+  expect(events.filter(e => e.milestone === 'done').map(e => [e.summary, e.pr])).toEqual([
+    [undefined, undefined], [undefined, undefined], [undefined, undefined], ['Small task', undefined],
+  ])
+  expect(JSON.stringify(events)).not.toContain('PRIVATE')
+  const persisted = Object.values(JSON.parse(readFileSync(file, 'utf8')))
+  expect(persisted.length).toBeGreaterThan(0)
+  for (const hash of persisted) expect(hash).toMatch(/^[a-f0-9]{64}$/)
 })
 
 it('uses notice rules for person stops and ignores automatic repair', async () => {

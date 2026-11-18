@@ -44,7 +44,7 @@ let studio: Context
 let dirs: string[] = []
 
 /** The journal's agent lines, as `event by computer fields`. */
-const journal = (ctx: Context): string[] => ctx.log.query({ eventPrefix: 'agent.' }).map(entry => {
+const journal = async (ctx: Context): Promise<string[]> => (await ctx.log.query({ eventPrefix: 'agent.' })).entries.reverse().map(entry => {
   const data = entry.data as { computer: string; fields: string[] }
   return `${entry.event} ${String(entry.by)} ${data.computer} ${data.fields.join(',')}`
 })
@@ -110,7 +110,7 @@ describe('a coordinator creating and editing agents', () => {
     expect(studio.bots.get(remoteBuilder.id)?.model).toBe('gpt-5.5')
     expect(names(here)).toEqual(['Builder'])
 
-    expect(journal(here)).toEqual([
+    expect((await journal(here))).toEqual([
       `agent.created coordinator:Helper ${self} name,role,runtime,daily_limit`,
       // The name was sent as it was: only the model changed.
       `agent.updated coordinator:Helper ${self} model`,
@@ -120,7 +120,7 @@ describe('a coordinator creating and editing agents', () => {
     ])
     const hereId = here.nodes.self().id
     const studioName = studio.nodes.self().name
-    expect(journal(studio)).toEqual([
+    expect((await journal(studio))).toEqual([
       `agent.created computer:${hereId}/coordinator:Helper ${studioName} name,role,runtime`,
       `agent.updated computer:${hereId}/coordinator:Helper ${studioName} model`,
     ])
@@ -138,7 +138,7 @@ describe('a coordinator creating and editing agents', () => {
     await expect(call(here, host, 'bots.create', { name: 'B', role: '', runtime: 'claude' })).rejects.toThrow('This computer has no runtime claude. Choose one of: codex.')
     expect(names(here)).toEqual(['Cook'])
     expect(names(studio)).toEqual([])
-    expect(journal(here)).toEqual([])
+    expect((await journal(here))).toEqual([])
   })
 
   it('keeps every other device out, and removing agents, access, folders and Git for every device', async () => {
@@ -226,7 +226,7 @@ describe('the switch in Settings, Devices', () => {
 
     expect(access.setManageAgents(device.id, true).devices[0]).toMatchObject({ scope: 'coordinate', manageAgents: true })
     expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).result).toMatchObject({ name: 'B' })
-    expect(ctx.log.query({ eventPrefix: 'agent.' })[0]?.by).toBe('coordinator:Helper')
+    expect((await ctx.log.query({ eventPrefix: 'agent.' })).entries.reverse()[0]?.by).toBe('coordinator:Helper')
 
     // Another scope ends it; coordinating again does not bring it back by itself.
     access.setScope(device.id, 'act')

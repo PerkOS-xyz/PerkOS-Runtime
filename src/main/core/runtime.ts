@@ -75,8 +75,8 @@ export interface EngineRoute {
 export interface BotRuntime {
   /** Stable id stored on bots, such as `ollama`. */
   readonly id: string
-  /** What this runtime reports now. Cheap enough to call every few seconds. */
-  status(): Promise<RuntimeStatus>
+  /** What this runtime reports now. Force rechecks cached sign-ins when a person opens models. */
+  status(force?: boolean): Promise<RuntimeStatus>
   /** Run one action from `status().actions`. */
   act?(actionId: string): Promise<void>
   /** Answer one turn. Throws with a sentence the person can act on. */

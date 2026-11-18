@@ -5,12 +5,13 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
-import type { Bot, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task, WorkState } from '../../../shared/contract'
+import type { Bot, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
 import { type NewsItem, sparkyStatus } from '../../../shared/sparky-status'
 import { taskLabel } from '../../../shared/tasks'
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { type Asked, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
 import { useSparkyThread } from './useSparkyDesk'
@@ -67,7 +68,8 @@ export function SparkyPanel({ project, sparky, runtime, tasks, work, computers, 
   /** What Sparky's turns run on, on this computer. */
   runtime: RuntimeStatus | undefined
   tasks: Task[]
-  work: WorkState[]
+  /** Who runs what now: the panel counts the runs, it does not follow what each one does. */
+  work: RunAssignment[]
   /** The computers that work on the project, online now: this one and the linked ones. */
   computers: number
   live: LiveTurn | undefined

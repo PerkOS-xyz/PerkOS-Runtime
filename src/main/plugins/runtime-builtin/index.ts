@@ -336,5 +336,5 @@ export function apply(ctx: Context, config: Config): void {
     void ctx.runtimes.refresh()
   })
   ctx.effect(() => ctx.runtimes.add(runtime))
-  ctx.effect(() => () => engine.stop())
+  ctx.effect(() => () => engine.close())
 }

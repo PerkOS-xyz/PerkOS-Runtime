@@ -181,8 +181,8 @@ export interface StatusInput {
   tasks: readonly Task[]
   /** The project's coordination messages. */
   messages: readonly CoordinationMessage[]
-  /** What agents work on now, on this computer. */
-  work: readonly WorkState[]
+  /** What agents work on now, on this computer: each run's task and state, and the rest of it when it is known. */
+  work: readonly (Pick<WorkState, 'taskId' | 'state'> & Partial<WorkState>)[]
   /** An agent's name by id, on this computer. */
   agentName: (id: string) => string | undefined
   /** This computer's name. */

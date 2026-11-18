@@ -530,7 +530,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
                     const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
                     const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
-                    const heading = <>{headline}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
+                    const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}

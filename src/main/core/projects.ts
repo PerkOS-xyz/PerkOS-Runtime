@@ -74,6 +74,7 @@ export type WorkRecord = Partial<{
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
   reviewRounds: number | null
+  uncountedReviews: string[] | null
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
   splitInto: string[] | null
@@ -89,6 +90,7 @@ export type WorkRecord = Partial<{
   lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
   result: string | null
+  changeSummary: string | null
   error: string | null
   feedback: string | null
   feedbackBy: FeedbackBy | null
@@ -828,11 +830,12 @@ export class Projects extends Service {
       fields.status = record.status
       fields.statusAt = Date.now()
     }
+    if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
