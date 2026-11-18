@@ -1650,6 +1650,7 @@ export class Work extends Service {
         this.movement(run, activity)
         this.push(true)
       }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }), context, taskId)
+      if (this.disposed) return
       const noted = this.ctx.projects.task(taskId)
       if (noted?.notes !== undefined) {
         this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
@@ -1676,6 +1677,7 @@ export class Work extends Service {
     } catch (error) {
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
+      if (this.disposed) return
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
       if (stopped) {

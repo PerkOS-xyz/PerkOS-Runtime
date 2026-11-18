@@ -2,7 +2,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
 import { NodeLoadSampler, type AppLoad } from '../src/main/core/node-load'
 
-it('uses under 1% of one CPU core while sampling an idle runtime', async () => {
+// The desktop benchmark includes Electron metrics and sysctl child CPU.
+// Run node scripts/measure-node-load.cjs --electron for that acceptance check.
+it('uses under 1% process CPU for OS sampling with Node stand-in app metrics', async () => {
   const sampleCount = 16
   const ctx = new Context()
   let resolveSamples!: () => void
