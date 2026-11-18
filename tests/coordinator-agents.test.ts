@@ -144,7 +144,7 @@ describe('a coordinator creating and editing agents', () => {
   it('keeps every other device out, and removing agents, access, folders and Git for every device', async () => {
     const cook = here.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: '', instructions: '' })
     const view: ApiHost = { local: false, scope: 'view', device: 'Phone', manageAgents: true, ...remote }
-    const act: ApiHost = { local: false, scope: 'act', device: 'Tablet', manageAgents: true, ...remote }
+    const act: ApiHost = { local: false, scope: 'act', device: 'Tablet', ...remote }
     await expect(call(here, view, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).rejects.toThrow(VIEW_ONLY)
     await expect(call(here, view, 'bots.update', cook.id, { model: 'gpt-5.5' })).rejects.toThrow(VIEW_ONLY)
     await expect(call(here, act, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).rejects.toThrow(NOT_FROM_A_DEVICE)
@@ -156,9 +156,21 @@ describe('a coordinator creating and editing agents', () => {
     for (const method of ['chats.setAccess', 'projects.setAccess', 'projects.setAllowed', 'chats.setFolderPath', 'projects.setFolderPath', 'projects.git.commit', 'projects.git.push']) {
       await expect(call(here, host, method, 'id', 'x')).rejects.toThrow(NOT_FROM_A_DEVICE)
     }
-    // A linked computer does not take the word of one that says an act device may manage agents.
-    expect(askingOf({ for: { kind: 'person', device: 'Tablet' }, scope: 'act', agents: true })).toBeUndefined()
+    expect(askingOf({ for: { kind: 'person', device: 'Tablet' }, scope: 'view', agents: true })).toBeUndefined()
     expect(names(here)).toEqual(['Cook'])
+  })
+
+  it('lets an authorized phone create on a linked computer while keeping editing closed', async () => {
+    const phone: ApiHost = { local: false, scope: 'act', device: 'Phone', manageAgents: true, ...remote }
+    const draft = { name: 'Mobile reviewer', role: 'reviewer', runtime: 'codex', instructions: 'Summarize the build.' }
+    expect(await call(here, phone, 'remote.me')).toEqual({ scope: 'act', manageAgents: true })
+    const bot = await call(here, phone, 'nodes.call', 'node-studio', 'bots.create', [draft]) as Bot
+    expect(studio.bots.get(bot.id)).toMatchObject(draft)
+    expect(names(here)).toEqual([])
+    await call(here, phone, 'nodes.call', 'node-studio', 'bots.list', [])
+    expect(vi.mocked(here.nodes.call).mock.lastCall?.[3]).toEqual({ for: { kind: 'person', device: 'Phone' }, scope: 'act' })
+    await expect(call(here, phone, 'nodes.call', 'node-studio', 'bots.update', [bot.id, { name: 'Other' }])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(here, phone, 'bots.update', bot.id, { name: 'Other' })).rejects.toThrow(NOT_FROM_A_DEVICE)
   })
 
   it('offers the tools: list_runtimes, agent_create and agent_update, here and on a linked computer', async () => {
@@ -234,6 +246,6 @@ describe('the switch in Settings, Devices', () => {
     access.setScope(device.id, 'coordinate')
     expect(access.status().devices[0]?.manageAgents).toBeUndefined()
     access.setScope(device.id, 'view')
-    expect(() => access.setManageAgents(device.id, true)).toThrow('Only a device that coordinates')
+    expect(() => access.setManageAgents(device.id, true)).toThrow('A device that can only look cannot create agents')
   })
 })

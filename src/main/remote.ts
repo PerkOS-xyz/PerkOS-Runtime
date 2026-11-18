@@ -391,7 +391,7 @@ export class RemoteAccess {
         ...(nodeId === undefined ? {
           scope: paired?.scope ?? 'act',
           ...(paired === undefined ? {} : { device: paired.name }),
-          ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
+          ...(paired?.scope !== 'view' && paired?.manageAgents === true ? { manageAgents: true } : {}),
         } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
@@ -501,7 +501,7 @@ export class RemoteAccess {
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
-        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
+        ...(device.nodeId === undefined && device.scope !== 'view' && device.manageAgents === true ? { manageAgents: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -585,18 +585,17 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
-    // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
-    // the person turns it on again.
+    // Changing scope clears the grant until the person explicitly enables it again.
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
       const { manageAgents: _manageAgents, ...rest } = each
-      return scope === 'coordinate' && each.manageAgents === true ? { ...rest, scope, manageAgents: true } : { ...rest, scope }
+      return scope !== 'view' && scope === (each.scope ?? 'act') && each.manageAgents === true ? { ...rest, scope, manageAgents: true } : { ...rest, scope }
     }))
     return this.restart(deviceId)
   }
 
   /**
-   * Let a device that coordinates create agents and edit them, or stop it. Its connection is closed so that it
+   * Let a device create agents, or stop it. Coordinators may also edit them. Its connection is closed so that it
    * comes back with the new limits.
    * @param deviceId - the device.
    * @param on - true to let it.
@@ -605,7 +604,7 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
-    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let create and edit agents.')
+    if (on && device.scope === 'view') throw new Error('A device that can only look cannot create agents.')
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
       const { manageAgents: _manageAgents, ...rest } = each

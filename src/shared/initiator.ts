@@ -27,7 +27,7 @@ export interface Asking {
   for: Behind
   /** A paired device always carries its scope, including a coordinator without approval rights. */
   scope?: 'view' | 'act' | 'coordinate'
-  /** Only with a coordinator: the person let it create and edit agents, at the computer it is paired to. */
+  /** The paired computer let this device create agents. Coordinators may also edit them. */
   agents?: true
 }
 
@@ -66,15 +66,14 @@ export function askingOf(value: unknown): Asking | undefined {
   // A name is one line: it is written in the journal as it is, after the computer and the kind.
   const name = (text: unknown): text is string => typeof text === 'string' && text !== '' && text === sayable(text)
   if (kind === 'coordinator') return name(coordinatorName) && scope === 'coordinate' ? { for: { kind, name: coordinatorName }, scope, ...(agents === true ? { agents } : {}) } : undefined
-  // Only a coordinator is ever let manage agents.
-  if (agents !== undefined) return undefined
   if (kind === 'person') {
-    if (device === undefined) return scope === undefined ? { for: { kind } } : undefined
+    if (device === undefined) return scope === undefined && agents === undefined ? { for: { kind } } : undefined
     // A device always says what it may do: one that does not is not taken for one that may act.
     if (!name(device) || (scope !== 'view' && scope !== 'act')) return undefined
-    return { for: { kind, device }, scope }
+    if (agents === true && scope !== 'act') return undefined
+    return { for: { kind, device }, scope, ...(agents === true ? { agents } : {}) }
   }
-  if (scope !== undefined) return undefined
+  if (scope !== undefined || agents !== undefined) return undefined
   if (kind === 'agent') return name(agentId) ? { for: { kind, agentId } } : undefined
   if (kind === 'reviewer' || kind === 'sparky') return { for: { kind } }
   return undefined

@@ -78,8 +78,8 @@ export type Handler = (...args: unknown[]) => unknown
  * Calls that widen what an agent can reach or change who the agents are: how far a chat or a project reaches, the
  * commands a project allows without asking, and the agents themselves. So is the folder an agent works in, which
  * decides what it can write, and what a project's repository keeps and sends to GitHub. A computer makes them, from
- * its own window or from a linked computer; a paired phone or browser never does, since whoever holds it would hold
- * the computer. It still reads the repository: its status, its diff and its pull request.
+ * its own window or from a linked computer. Agent creation and coordinator edits have a separate per-device grant.
+ * A paired phone or browser can still read repo status, diffs and pull requests.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile', 'tasks.finishEditing',
@@ -268,8 +268,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return warning === undefined ? task : { ...task, warning: warning.instead }
   }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
-  // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
-  const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
+  // The pairing computer grants agent creation separately from approvals.
+  const managesAgents = device && !viewOnly && (paired ? host.manageAgents === true : behind?.agents === true)
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
   const agent = behind?.for.kind === 'agent' || behind?.for.kind === 'reviewer'
   const accountHere = (): void => {
@@ -287,12 +287,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
    * What this computer says to a linked one when it carries this client's call there: the person at the window,
    * or the paired device with what it may do. A linked computer's own call is never carried on.
    */
-  const through = (): Asking => {
+  const through = (agentCreation = false): Asking => {
     if (host.peer !== undefined) throw new Error(NO_CHAINS)
     if (host.local) return AT_THE_WINDOW
     const name = sayable(host.device ?? '') || 'a paired device'
     return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate', ...(managesAgents ? { agents: true as const } : {}) }
-      : { for: { kind: 'person', device: name }, scope: host.scope ?? 'act' }
+      : { for: { kind: 'person', device: name }, scope: host.scope ?? 'act', ...(agentCreation && managesAgents ? { agents: true as const } : {}) }
   }
   const linkedOnly = (): void => {
     if (device) throw new Error('Only linked computers sync knowledge.')
@@ -981,9 +981,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'nodes.call': (nodeId, method, args) => {
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
-      // A coordinator creates and edits agents on another computer only when the person let it here; that computer
-      // checks the fields and its lists, and both journals keep it.
-      if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
+      // The destination checks agent fields and runtime choices. Both computers journal the change.
+      if ((coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) || (managesAgents && method === 'bots.create')) {
         if (!managesAgents) throw new Error(COORDINATOR_NO_AGENTS)
         const computer = text(nodeId, 'computer')
         const sent = Array.isArray(args) ? args : []
@@ -993,7 +992,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           const before = creating
             ? undefined
             : (await ctx.nodes.call(computer, 'bots.list', [], through()) as Bot[]).find(each => each.id === sent[0])
-          const bot = await ctx.nodes.call(computer, text(method, 'call'), sent, through()) as Bot
+          const bot = await ctx.nodes.call(computer, text(method, 'call'), sent, through(creating)) as Bot
           const fields = creating ? sent[0] : sent[1]
           const keys = (typeof fields === 'object' && fields !== null ? Object.keys(fields) : []) as Array<keyof Bot>
           const changed = before === undefined ? keys : keys.filter(key => bot[key] !== before[key])
@@ -1036,7 +1035,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
     },
-    'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
+    'remote.me': () => (paired ? { scope: host.scope ?? 'act', ...(managesAgents ? { manageAgents: true } : {}) } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')
@@ -1050,11 +1049,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
   if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }
-  // A coordinator creates and edits agents, under its own rules, only when the person let that device.
-  if (coordinate) {
-    handlers['bots.create'] = managesAgents ? value => coordinatorCreate(value) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
-    handlers['bots.update'] = managesAgents ? (id, patch) => coordinatorUpdate(id, patch) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
-  }
+  // A paired device can create with an explicit grant. Only a coordinator can also edit.
+  if (managesAgents) handlers['bots.create'] = value => coordinatorCreate(value)
+  else if (coordinate) handlers['bots.create'] = () => { throw new Error(COORDINATOR_NO_AGENTS) }
+  if (coordinate) handlers['bots.update'] = managesAgents ? (id, patch) => coordinatorUpdate(id, patch) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {
