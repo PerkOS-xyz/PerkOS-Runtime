@@ -71,6 +71,8 @@ export interface MergeAttempt {
 export interface MergeOptions {
   attemptFinished?: (result: MergeAttempt) => void
   checkTurn?: CheckTurn
+  /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
+  idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
   runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
   waitingToRetry?: (notice: string) => void
@@ -128,7 +130,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   }))
   const limit = options.attempts ?? 3
   let checksTried = false
-  let untouchedRetried = false
+  let untouchedRetried = options.idle === true
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
   for (let attempt = 1; ; attempt++) {

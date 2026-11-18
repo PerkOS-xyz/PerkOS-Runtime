@@ -346,6 +346,8 @@ export interface Task {
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
+  /** Times the owner merged this reviewer-approved task again by itself, and when last. Clears with the approval. */
+  mergeAgain?: { tries: number; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */

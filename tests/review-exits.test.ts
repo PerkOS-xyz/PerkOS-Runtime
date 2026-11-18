@@ -1,7 +1,30 @@
 import { expect, it } from 'vitest'
-import { commitSecretNotice, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
+import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
+
+it('gives the wait before an approved task is merged again by itself', () => {
+  const minute = 60_000
+  for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',
+    'Waiting for you: GitHub is still checking whether the pull request can merge', 'Waiting for you: GitHub refused the merge: HTTP 405', 'Waiting for you: fetch: fatal: unable to access', 'Waiting for you: rev-parse: bad', 'Waiting for you: push: rejected']) {
+    expect(mergeAgainAfter(notice, 0), notice).toBe(2 * minute)
+    expect(mergeAgainAfter(notice, 3), notice).toBe(2 * minute)
+    expect(mergeAgainAfter(notice, 4), notice).toBeUndefined()
+  }
+  const untouched = 'Merge checks failed in tests this task did not change: tests/a.test.ts'
+  expect([0, 1, 2, 3, 4].map(tries => mergeAgainAfter(untouched, tries))).toEqual([15 * minute, 30 * minute, 60 * minute, undefined, undefined])
+  expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
+  expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
+  expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()
+  // No notice: approved and never shipped.
+  expect(mergeAgainAfter(undefined, 0)).toBe(2 * minute)
+  for (const notice of ['Waiting for you: sensitive path: package.json', 'Merged by Someone', 'Merge checks keep failing in tests this task did not change: a', 'Merge stopped by the person.']) expect(mergeAgainAfter(notice, 0), notice).toBeUndefined()
+  // The card says so, only for the owner's own merge.
+  expect(noticeLine('Waiting for you: fetch: fatal', true, undefined, 0)).toBe('The merge runs again by itself.')
+  expect(noticeLine('Waiting for you: fetch: fatal', true, undefined, 4)).toBe('GitHub or git failed for a moment. Sparky tries again by itself.')
+  expect(mergeAgainTries({ approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal' })).toBeUndefined()
+  expect(mergeAgainTries({ approvalBy: 'reviewer', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal', mergeAgain: { tries: 2, at: 1 } })).toBe(2)
+})
 
 it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').waitMs).toBe(0)
