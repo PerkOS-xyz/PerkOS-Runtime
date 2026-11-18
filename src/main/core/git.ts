@@ -905,10 +905,12 @@ export async function gitIgnored(folder: string, paths: readonly string[]): Prom
   const odd = new Set(paths.filter(path => /["\\\x00-\x1f\x7f]/.test(path)))
   const plain = paths.filter(path => !odd.has(path))
   if (plain.length === 0) return odd
-  const result = await git(folder, ['-c', 'core.quotePath=false', 'check-ignore', '--', ...plain])
+  // Each path starts with ./ so that git reads it as a name: a leading ':' would otherwise be pathspec magic and git
+  // would check another name. Git prints each path back as given, so the ./ comes off again.
+  const result = await git(folder, ['-c', 'core.quotePath=false', 'check-ignore', '--', ...plain.map(path => `./${path}`)])
   if (result.code === 1 && result.stderr.trim() === '') return new Set(odd)
   if (result.code !== 0) return new Set(paths)
-  return new Set([...odd, ...result.stdout.split('\n').filter(path => path !== '')])
+  return new Set([...odd, ...result.stdout.split('\n').filter(path => path !== '').map(path => path.startsWith('./') ? path.slice(2) : path)])
 }
 
 /**

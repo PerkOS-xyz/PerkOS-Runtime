@@ -14,9 +14,9 @@ const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
 let host, root, api
 
-function Desk({ shown = project, ask, unread = 0 }) {
+function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened }) {
   const [knowledge, setKnowledge] = useState(false)
-  return <ProjectBoard project={shown} tasks={[]} agents={[]} crews={[]} work={[]} onEdit={noop}
+  return <ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop}
     knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
     chat={<div className="room">Team chat here</div>}
     desk={{ ask, unread, sparky: collapse => <section className="sparky-panel"><button type="button" onClick={collapse}>Hide Sparky</button>Sparky here</section> }} />
@@ -120,6 +120,16 @@ it("opens the team's chat, or Sparky, when something asks for it, once per ask",
   await click(button('Hide Sparky'))
   await render({ ask: { projectId: 'shop', open: 'sparky' } })
   expect(host.querySelector('.sparky-panel')).not.toBeNull()
+})
+
+it('shows the board, not the editor kept for the project, when a clicked notice marks several tasks', async () => {
+  localStorage.setItem('perkos.desk.shop', JSON.stringify({ center: 'editor', picked: 'README.md' }))
+  const tasks = ['t1', 't2'].map(id => ({ id, projectId: 'shop', name: id, prompt: '', status: 'Review', priority: 'Medium', createdAt: 0, updatedAt: 0 }))
+  const used = []
+  await render({ tasks, open: { taskIds: ['t1', 't2'], version: 1 }, onOpened: version => used.push(version) })
+  expect(used).toEqual([1])
+  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
+  expect(host.querySelectorAll('.board-card[data-needs-you="true"]')).toHaveLength(2)
 })
 
 it('says so when the project has no folder on this computer', async () => {

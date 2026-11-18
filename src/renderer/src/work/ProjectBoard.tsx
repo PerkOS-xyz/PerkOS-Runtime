@@ -245,6 +245,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   // A clicked notice, once, when its tasks are on the board.
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
   const opened = useRef(0)
+  const hasDesk = desk !== undefined
   useEffect(() => {
     if (open === undefined || opened.current === open.version) return
     const own = tasks.filter(task => task.projectId === project.id)
@@ -254,8 +255,13 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     onOpened?.(open.version)
     setSelected(undefined)
     if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
-    else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
-  }, [open, tasks, project.id, onOpened])
+    else {
+      setDialog(undefined)
+      setMarked(new Set(open.taskIds))
+      // The marked cards show: the desk's middle goes back to the board, from the editor or the changes.
+      if (hasDesk) { setLayout({ center: 'board' }); setGitOpen(false) }
+    }
+  }, [open, tasks, project.id, onOpened, hasDesk, setLayout])
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current

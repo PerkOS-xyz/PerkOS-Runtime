@@ -75,6 +75,19 @@ it('never reads out what git ignores in the project folder, such as local secret
   expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
 })
 
+it('never reads out an ignored file whose name starts with a colon', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', ':private-notes.txt\n')
+  write(':private-notes.txt', 'secret')
+  write('notes.txt', 'shared')
+
+  const listing = await projectFolder(folder, '')
+  expect(listing.find(entry => entry.name === ':private-notes.txt')?.reason).toBe('Protected')
+  expect(listing.find(entry => entry.name === 'notes.txt')?.reason).toBeUndefined()
+  expect(await projectFile(folder, ':private-notes.txt')).toEqual({ path: ':private-notes.txt', reason: 'protected' })
+  expect(await projectFile(folder, 'notes.txt')).toEqual({ path: 'notes.txt', text: 'shared' })
+})
+
 it('lists at most a bounded number of entries in one folder', async () => {
   for (let index = 0; index < PROJECT_FOLDER_LIMIT + 5; index++) write(`file-${String(index).padStart(4, '0')}.txt`, '')
   expect(await projectFolder(folder, '')).toHaveLength(PROJECT_FOLDER_LIMIT)
