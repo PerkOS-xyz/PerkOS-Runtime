@@ -151,6 +151,31 @@ function clashes(all: Placed[]): boolean {
   return false
 }
 
+/** Join the strongest pairs first, preserving adjacencies already made on the arc. */
+export function reviewOrder(computers: LayoutComputer[], mergerId: string, pairs: { builder: string; reviewer: string; count: number }[]): string[] {
+  const groups = computers.filter(computer => computer.id !== mergerId).map(computer => [computer.id])
+  const weights = new Map<string, { a: string; b: string; weight: number }>()
+  for (const { builder, reviewer, count } of pairs) {
+    const [a, b] = builder < reviewer ? [builder, reviewer] : [reviewer, builder]
+    const key = JSON.stringify([a, b])
+    const pair = weights.get(key) ?? { a, b, weight: 0 }
+    pair.weight += count
+    weights.set(key, pair)
+  }
+  for (const { a, b } of [...weights.values()].sort((left, right) => right.weight - left.weight)) {
+    const first = groups.findIndex(ids => ids[0] === a || ids.at(-1) === a)
+    const second = groups.findIndex(ids => ids[0] === b || ids.at(-1) === b)
+    if (first < 0 || second < 0 || first === second) continue
+    const left = groups[first]!
+    const right = groups[second]!
+    if (left.at(-1) !== a) left.reverse()
+    if (right[0] !== b) right.reverse()
+    groups[Math.min(first, second)] = [...left, ...right]
+    groups.splice(Math.max(first, second), 1)
+  }
+  return groups.flat()
+}
+
 /**
  * Lay the map out: the merger bottom centre with its agents below, the other computers evenly on an arc above it,
  * left to right in `order` (the computers' own order by default). The arc grows until nothing overlaps.

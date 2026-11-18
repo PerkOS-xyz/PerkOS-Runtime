@@ -26,7 +26,7 @@ import { scratchPush } from './scratch-push'
 let dir: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
+afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
@@ -408,6 +408,110 @@ it('undoes the merge while an update waits, tries again later, and never sends t
   expect(now().feedback).toBe(resolveConflictsNote(['shared.txt'], true))
   expect(now().catchUps).toBe(1)
 }, 60_000)
+
+const MERGED = "Merged by PerkOS Runtime after Reviewer's review"
+const minute = 60_000
+type Inside = { reviewerMerge(...args: unknown[]): Promise<string | undefined>; mergeAgain(id: string): Promise<boolean>; merging: Set<string>; braked(): boolean }
+const inside = (work: Context) => work.work as unknown as Inside
+const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+
+it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
+  const { ctx: work, now, journal, puts, task, project } = await approved({ notice })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  later(minute)
+  await work.work.checkMerges()
+  expect(now().reviewNotice).toBe(notice)
+  expect(puts).toHaveLength(0)
+  later(90_000)
+  await work.work.checkMerges()
+  await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe(MERGED)
+  expect(puts).toHaveLength(1)
+  expect(now()).toMatchObject({ reviewedBy: 'Reviewer', approvalBy: 'reviewer' })
+  expect(now().mergeAgain).toBeUndefined()
+  expect(work.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id)).toHaveLength(1)
+  noRepairTry(now())
+  expect(caught(journal, 'merge.again')).toHaveLength(1)
+  expect(caught(journal, 'merge.again')[0]![2]).toMatchObject({ taskId: task.id, data: { reason: notice.includes('fetch') ? 'GitHub or git failed for a moment' : 'the work changed during the review', attempt: 1, stuckMs: expect.any(Number) } })
+}, 60_000)
+
+it('tries untouched test failures again at 15, 30 and 60 minutes when the check line is idle, then tells the person', async () => {
+  const untouched = 'Merge checks failed in tests this task did not change: tests/flaky.test.ts'
+  const { ctx: work, now, journal, task } = await approved({ notice: untouched })
+  const merge = vi.spyOn(inside(work), 'reviewerMerge').mockImplementation(async (...args) => {
+    work.projects.record((args[1] as Task).id, { reviewNotice: untouched })
+    return untouched
+  })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  for (const [wait, tries] of [[15, 1], [30, 2], [60, 3]] as const) {
+    later((wait - 1) * minute)
+    await work.work.checkMerges()
+    expect(merge).toHaveBeenCalledTimes(tries - 1)
+    later(minute)
+    await work.work.checkMerges()
+    expect(merge).toHaveBeenCalledTimes(tries)
+    // Asks the check line for an idle turn.
+    expect(merge.mock.calls.at(-1)![4]).toBe(true)
+  }
+  expect(now().reviewNotice).toBe('Merge checks keep failing in tests this task did not change: tests/flaky.test.ts')
+  expect(reviewExit(now().reviewNotice).kind).toBe('person')
+  later(120 * minute)
+  await work.work.checkMerges()
+  expect(merge).toHaveBeenCalledTimes(3)
+  expect(caught(journal, 'merge.again').map(call => (call[2] as { data: { attempt: number } }).data.attempt)).toEqual([1, 2, 3])
+  expect(caught(journal, 'merge.again')[0]![2]).toMatchObject({ taskId: task.id, data: { reason: 'untouched tests failed' } })
+  noRepairTry(now())
+}, 60_000)
+
+it('merges again a task whose merge an app restart cut short', async () => {
+  const { ctx: work, now, journal, puts } = await approved({ notice: 'Running merge checks' })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  later(minute)
+  await work.work.checkMerges()
+  expect(puts).toHaveLength(0)
+  later(2 * minute)
+  await work.work.checkMerges()
+  await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe(MERGED)
+  expect(caught(journal, 'merge.again')[0]![2]).toMatchObject({ data: { reason: 'the merge was cut short', attempt: 1 } })
+  noRepairTry(now())
+}, 60_000)
+
+it('ships and merges a task a reviewer approved that was never shipped', async () => {
+  const { ctx: work, now, journal, puts, task } = await approved()
+  work.projects.record(task.id, { dispatchState: null, approvalBy: null, reviewNotice: null, pr: null, approvedHead: null })
+  expect(now()).toMatchObject({ reviewedBy: 'Reviewer' })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  later(minute)
+  await work.work.checkMerges()
+  expect(puts).toHaveLength(0)
+  later(2 * minute)
+  await work.work.checkMerges()
+  await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe(MERGED)
+  expect(now()).toMatchObject({ approvalBy: 'reviewer', dispatchState: 'awaiting_merge' })
+  expect(caught(journal, 'merge.again')[0]![2]).toMatchObject({ taskId: task.id, data: { reason: 'approved and never shipped', attempt: 1 } })
+}, 60_000)
+
+it('refuses to merge again without its approving record, for a person approval, under the emergency stop and while merging', async () => {
+  const { ctx: work, now, task } = await approved({ notice: 'Waiting for you: fetch: fatal' })
+  const merge = vi.spyOn(inside(work), 'reviewerMerge').mockResolvedValue('Waiting for you: fetch: fatal')
+  const again = () => inside(work).mergeAgain(task.id)
+  const approvedAt = now().reviewedAt!
+  work.projects.record(task.id, { reviewedAt: approvedAt + 1 })
+  expect(await again()).toBe(false)
+  work.projects.record(task.id, { reviewedAt: approvedAt, approvalBy: 'person' })
+  expect(await again()).toBe(false)
+  work.projects.record(task.id, { approvalBy: 'reviewer' })
+  const braked = vi.spyOn(inside(work), 'braked').mockReturnValue(true)
+  expect(await again()).toBe(false)
+  braked.mockRestore()
+  inside(work).merging.add(task.id)
+  expect(await again()).toBe(false)
+  inside(work).merging.delete(task.id)
+  expect(merge).not.toHaveBeenCalled()
+  expect(now().mergeAgain).toBeUndefined()
+  expect(await again()).toBe(true)
+  expect(merge).toHaveBeenCalledTimes(1)
+  expect(now().mergeAgain?.tries).toBe(1)
+})
 
 it('picks up a task that shows the old manual-merge conflict line at the merge look', async () => {
   const fixture = await approved({ notice: OLD_CONFLICT })

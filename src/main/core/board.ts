@@ -133,6 +133,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
     optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
   }
+  const again = fields['mergeAgain'] as Record<string, unknown> | null | undefined
+  if (again && typeof again.tries === 'number' && typeof again.at === 'number') optional.mergeAgain = { tries: again.tries, at: again.at }
   for (const key of ['reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }

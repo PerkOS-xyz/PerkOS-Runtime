@@ -39,6 +39,7 @@ export const journalEvents = {
   'knowledge.sent': ['titles'],
   'log.capped': [],
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
+  'merge.again': ['reason', 'attempt', 'stuckMs'],
   'merge.attempt_finished': ['attempt', 'head', 'durationMs', 'outcome', 'reason', 'permanent', 'retryAt'],
   'merge.blocked': ['reason'],
   'merge.blocked.repeated': repeatFields,
