@@ -54,7 +54,7 @@ async function machine(existing = false): Promise<Context> {
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
@@ -106,6 +106,32 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   expect(asked[0]!.workspace).toBeUndefined()
   expect(asked[0]!.messages[0]!.content).toContain('Result')
   expect(asked[0]!.messages[0]!.content).toContain('Tests')
+})
+it('counts newly dispatched reviews while queued and running', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  let releaseStart!: (blocked: boolean) => void
+  let releaseAnswer!: (answer: string) => void
+  const start = new Promise<boolean>(resolve => { releaseStart = resolve })
+  const result = new Promise<string>(resolve => { releaseAnswer = resolve })
+  ctx.nodes.updater = { applying: false, beforeWork: () => start } as never
+  answer = () => result
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await expect.poll(() => ctx.work.states().length).toBe(1)
+    expect(ctx.work.states()[0]?.state).toBe('queued')
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
+    releaseStart(false)
+    await expect.poll(() => asked.length).toBe(1)
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
+    releaseAnswer('Checked.\nVERDICT: approve')
+    await expect.poll(() => ctx.work.states().length).toBe(0)
+    expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
+  } finally {
+    releaseStart(false)
+    releaseAnswer('Checked.\nVERDICT: approve')
+  }
 })
 it('no reviewer waits without choosing the author', async () => {
   const ctx = await machine(); const { task: t } = task(ctx, 'reviewer')
@@ -161,6 +187,7 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
   expect(asked[0]?.bot.id).toBe(remote.id)
+  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other')
   a.oplog.apply(scope, b.oplog.since(scope, {}))
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
@@ -215,7 +242,7 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
 it('send back reruns the author and counts rounds', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   let rounds = 0
-  answer = async () => ++rounds === 1 ? 'Add the missing test.\nVERDICT: send back' : 'Checked the diff and tests.\nVERDICT: approve'
+  answer = async () => ++rounds === 1 ? 'Add the missing test.\nREASON: evidence, own-tests\nVERDICT: send back' : 'Checked the diff and tests.\nREASON: defect\nVERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
@@ -225,9 +252,15 @@ it('send back reruns the author and counts rounds', async () => {
   // The builder is told it was the reviewer, not the person.
   expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
+  const reviews = ctx.projects.reviews(t.projectId)
+  expect(reviews[0]).toMatchObject({ state: 'sent back', note: 'Add the missing test.', reasons: ['evidence', 'own-tests'] })
+  expect(reviews[1]).not.toHaveProperty('reasons')
 })
 
-it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.'])('retries a Git-only verdict without a send-back: %s', async note => {
+it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.',
+  'There is no pull request, so the task is not done.', 'There is no commit yet. The task is incomplete.',
+  'I cannot find a push on the remote. I cannot approve this yet.',
+  'The task is not done because the commit has not been pushed.'])('retries a Git-only verdict without a send-back: %s', async note => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   const diff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-export const count = 0\n+export const count = 1'
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
@@ -283,6 +316,14 @@ it('keeps a send-back that also identifies a real defect', async () => {
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
+})
+
+it('keeps branch feedback when branch creation is the feature', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.projects.updateTask(t.id, { name: 'Add branch creation to the app', prompt: 'Create a branch when a task starts.' })
+  answer = async () => 'Create the branch.\nVERDICT: send back'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.feedback).toBe('Create the branch.')
 })
 
 it('returns Git requirement warnings from coordinator task_create and task_update', async () => {
@@ -365,6 +406,10 @@ it('bad verdict leaves the task for the person', async () => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('invalid verdict')
+  const prompts = asked.map(request => request.messages[0]?.content)
+  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other'
+  expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
+  expect(prompts.find(prompt => prompt?.includes('Restate your review'))).toContain(reasonRule)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
@@ -1630,7 +1675,7 @@ it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VE
 })
 
 it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back  \n\n'])('reads a final send back: %s', line => {
-  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.' })
+  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
 })
 
 it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
@@ -1643,7 +1688,7 @@ it('ends only ollama review prompts with answer examples', async () => {
     const prompt = reviewPrompt(t, 'diff', undefined, runtime)
     expect(prompt.includes('Correct approve answer:')).toBe(runtime === 'ollama')
     expect(prompt.includes('Correct send back answer:')).toBe(runtime === 'ollama')
-    if (runtime === 'ollama') expect(prompt.endsWith('Add evidence for the missing test.\nVERDICT: send back')).toBe(true)
+    if (runtime === 'ollama') expect(prompt.endsWith('Add evidence for the missing test.\nREASON: evidence\nVERDICT: send back')).toBe(true)
   }
 })
 
@@ -1849,7 +1894,7 @@ it('reads the third verdict only with a decision, and offers it only to a review
   expect(readVerdict('VERDICT: ask the person')).toBeUndefined()
   // A DECISION line counts as no extra verdict, and stays in an approval's or a send back's note.
   expect(readVerdict('Checked it.\nDECISION: money\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.\nDECISION: money' })
-  expect(readVerdict('Fix it.\nDECISION: data\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.\nDECISION: data' })
+  expect(readVerdict('Fix it.\nDECISION: data\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.\nDECISION: data', reasons: ['other'] })
   const t = { id: 't', projectId: 'p', name: 'Change', prompt: 'Do the change', status: 'Review' as const, priority: 'Medium' as const, result: 'Result', createdAt: 1, updatedAt: 1 }
   const roomy = reviewPrompt(t, 'diff')
   expect(roomy).toContain(DECISIONS_ARE_THE_PERSONS)
@@ -1880,7 +1925,7 @@ it('reads the look apart from the approval note, so a long note never cuts it', 
   // An approval without a look has none.
   expect(readVerdict('Checked it.\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.' })
   // A LOOK block on another verdict stays part of its note.
-  expect(readVerdict('Fix the header.\nLOOK: Open the board.\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix the header.\nLOOK: Open the board.' })
+  expect(readVerdict('Fix the header.\nLOOK: Open the board.\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix the header.\nLOOK: Open the board.', reasons: ['other'] })
   expect(readVerdict('Pay for it?\nLOOK: Open the board.\nDECISION: money\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Pay for it?\nLOOK: Open the board.', decision: 'money' })
   // A LOOK line is never an extra verdict; another verdict line still is.
   expect(readVerdict('Checked it.\nLOOK: VERDICT: approve is shown.\nVERDICT: approve')).toMatchObject({ kind: 'approve' })
@@ -2139,4 +2184,19 @@ it.each([[100 * 1024, 64], [2 * 1024 * 1024 + 1, 2048]])('keeps the storage noti
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(`diff is larger than ${limit} KB.`)
   expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+})
+
+it.each(['defect', 'own-tests', 'evidence', 'untouched-tests', 'commit-pr', 'no-work', 'other'])('parses a send-back reason: %s', reason => {
+  expect(readVerdict(`Fix it.\nREASON: ${reason}\nVERDICT: send back`)).toEqual({ kind: 'send back', note: 'Fix it.', reasons: [reason] })
+})
+
+it('strips the reason before checking the note length and preserves valid categories in order', () => {
+  const note = 'x'.repeat(3000)
+  expect(readVerdict(`${note}\nREASON:  Own-Tests , VERDICT: approve, DEFECT  \nVERDICT: send back`)).toEqual({
+    kind: 'send back', note, reasons: ['own-tests', 'defect'],
+  })
+  expect(readVerdict('Fix it.\nREASON: unrecognized\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.', reasons: ['other'] })
+  expect(readVerdict('Decide whether to pay.\nDECISION: money\nREASON: other\nVERDICT: ask the person')).toEqual({
+    kind: 'ask the person', note: 'Decide whether to pay.', decision: 'money',
+  })
 })

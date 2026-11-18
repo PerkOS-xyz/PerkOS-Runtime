@@ -223,7 +223,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Edit name and goal', 'src/renderer/src/work/ProjectBoard.tsx'],
   ['Waiting for a reviewer', 'src/shared/review.ts'],
   ['Reviewed by', 'src/shared/review.ts'],
-  ['Waits for you', 'src/renderer/src/work/ProjectsView.tsx'],
+  ['need you', 'src/renderer/src/work/ProjectsView.tsx'],
   ['Sparky needs you', 'src/renderer/src/work/SparkyNotes.tsx'],
   ['Pull', 'src/renderer/src/work/GitPanel.tsx'],
   ['Review limit', 'src/renderer/src/work/ProjectSettings.tsx'],

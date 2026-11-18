@@ -1,28 +1,28 @@
 import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { Activity, ChartColumn, Cpu, List, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticePrefs } from '../../../shared/notice-prefs'
+import { Activity, ChartColumn, Cpu, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
-import { LogsSection } from './LogsSection'
 import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { BuilderLimitSetting } from './BuilderLimitSetting'
 
-export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'logs' | 'devices' | 'profile' | 'themes'
+export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile' | 'themes'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
   { id: 'voice', label: 'Voice', Icon: Mic },
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'health', label: 'Health', Icon: Activity },
-  { id: 'logs', label: 'Logs', Icon: List },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'themes', label: 'Themes', Icon: Palette },
   { id: 'profile', label: 'Profile', Icon: UserRound },
@@ -42,6 +42,8 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
   const [sendingNotice, setSendingNotice] = useState(false)
+  const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
+  useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
   const testNotice = async (): Promise<void> => {
     setSendingNotice(true)
     setNoticeStatus('')
@@ -76,6 +78,14 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
         {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
       </div>
+      <div className="profile-actions" style={{ padding: '0 32px' }} role="group" aria-label="Notice kinds">
+        <span className="hint">Tell me about</span>
+        {NOTICE_KINDS.map(({ id, label }) => (
+          <label key={id} className="hint">
+            <input type="checkbox" checked={noticePrefs[id]} onChange={event => { const on = event.target.checked; setNoticePrefs(previous => ({ ...previous, [id]: on })); void window.perkos.notices.setPrefs({ [id]: on }).then(setNoticePrefs, () => setNoticePrefs(previous => ({ ...previous, [id]: !on }))) }} /> {label}
+          </label>
+        ))}
+      </div>
       <ComputerUpdateSetting />
       <nav className="settings-tabs" aria-label="Settings">
         {TABS.filter(({ id }) => id !== 'voice' || hasVoice()).map(({ id, label, Icon }) => (
@@ -89,6 +99,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
           ? (
             <>
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
+              <BuilderLimitSetting />
               <RuntimeSection
                 id="subscriptions"
                 cliComparison={cliComparison}
@@ -99,7 +110,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'logs' ? <LogsSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )

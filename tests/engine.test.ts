@@ -53,6 +53,7 @@ class FakeEngine extends Service {
 
   async turn(turn: EngineTurn): Promise<{ outcome: { kind: 'completed' }; tools: ToolView[] }> {
     calls.push(turn)
+    turn.onIdentity?.('echo-reported', 'high')
     const tool: ToolView = { id: 'call-1', name: 'bash', title: '$ node test.js', state: 'running' }
     turn.onTool(tool)
     turn.onApproval({ id: 'ask-1', tool: 'bash', reason: 'Needs the network.', state: 'asking' })
@@ -126,6 +127,7 @@ describe('chats on the agent engine', () => {
     expect(forgotten).toEqual([bot.id])
 
     const events = await turnEvents(bot.id, 'Fix the test')
+    expect(ctx.bots.get(bot.id)?.observedRuntime).toMatchObject({ model: 'echo-reported', modelSource: 'reported', effort: 'high' })
     expect(calls).toHaveLength(1)
     expect(calls[0]?.folder).toBe(folder)
     expect(calls[0]?.text).toBe('Fix the test')
@@ -230,6 +232,22 @@ describe('engine turns while this computer updates', () => {
     expect(result.outcome).toEqual({ kind: 'completed' })
     expect(turns).toEqual(['Fix the test'])
     expect(texts).toEqual(['Done.'])
+  })
+
+  it('passes effort only to engine routes that advertise supported levels', async () => {
+    const { engine: running } = await engine({ updating: false, applying: false })
+    const observed = vi.fn()
+    const route = await toolRuntime.route!('echo-1')
+    const routed = { ...toolRuntime, route: async () => ({ ...route, effortLevels: ['low', 'high'] }) }
+    await running.turn(turn('Warm up'))
+    const kernel = await vi.mocked(DshKernel.start).mock.results.at(-1)!.value
+    const capture = vi.spyOn(kernel, 'turn')
+    await running.turn({ ...turn('Think'), runtime: routed, effort: 'ultra', onIdentity: observed })
+    expect(capture.mock.calls[0]![1]).toMatchObject({ route: { effort: 'high' } })
+    expect(observed).toHaveBeenLastCalledWith('echo-1', 'high')
+    await running.turn({ ...turn('Plain'), effort: 'high', onIdentity: observed })
+    expect(capture.mock.calls[1]![1]).toMatchObject({ route: { effort: undefined } })
+    expect(observed).toHaveBeenLastCalledWith('echo-1', undefined)
   })
 
   it('an engine turn is refused while the update is being applied', async () => {

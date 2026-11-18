@@ -8,6 +8,7 @@ import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi } from './api'
 import { forwardEvents } from './events'
+import { nodeLoadEvents } from './node-load-events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 
@@ -36,6 +37,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    saveReport: async (name, json) => {
+      const picked = await dialog.showSaveDialog(window, { title: 'Save a report', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (picked.canceled || !picked.filePath) return false
+      await writeFile(picked.filePath, json, { mode: 0o600 })
+      return true
+    },
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
@@ -54,14 +61,21 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       if (problem !== '') throw new Error(problem)
     },
   })
-  for (const [name, handler] of Object.entries(api.handlers)) {
+  const send = (event: CoreEvent): void => {
+    if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
+  }
+  const load = nodeLoadEvents(ctx, api.handlers['nodes.call']!, send)
+  const handlers = { ...api.handlers, 'nodes.watchLoad': load.watch }
+  for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (_event, ...args: unknown[]) => handler(...args))
   }
-  const stop = forwardEvents(ctx, (event: CoreEvent) => {
-    if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
-  })
+  const stop = forwardEvents(ctx, send)
+  window.webContents.on('did-start-loading', load.dispose)
+  window.webContents.on('render-process-gone', load.dispose)
+  window.once('closed', load.dispose)
   return () => {
-    for (const name of Object.keys(api.handlers)) ipcMain.removeHandler(`perkos:${name}`)
+    load.dispose()
+    for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()

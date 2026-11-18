@@ -1,5 +1,3 @@
-import { localJournal, queryAll } from './core/logs-query'
-import { logLevels, type LogQuery } from '../shared/logs'
 import { taskFolder, taskFile } from './core/task-files'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -12,10 +10,11 @@ import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
+import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
@@ -30,13 +29,15 @@ import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
+import type {} from './core/node-load'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
-  saveLogs?(jsonl: AsyncIterable<string>): Promise<boolean>
   saveAudit?(name: string, json: string): Promise<boolean>
+  /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
+  saveReport?(name: string, json: string): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -83,7 +84,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['logs.export', 'projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -123,7 +124,6 @@ export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A p
 
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh'])
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll'])
 
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
@@ -141,14 +141,14 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get', 'logs.query', 'logs.queryAll',
+  'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.call', 'remote.me', 'openExternal',
   // Not reads, and still looking: which business is open is where the person is looking, and asking the models
   // again whether they are ready changes nothing an agent does.
   'orgs.setActive', 'runtimes.refresh',
@@ -180,6 +180,7 @@ function draft(value: unknown): BotDraft {
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }
@@ -391,6 +392,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       console.info('[notice] Test requested')
       host.testNotice()
     },
+    'notices.prefs': () => ctx.profile.noticePrefs(),
+    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
@@ -416,7 +419,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
-      const audit = await projectAudit(ctx, text(id, 'project'))
+      const audit = projectAudit(ctx, text(id, 'project'))
       return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
     },
     'projects.list': () => ctx.projects.list(),
@@ -503,6 +506,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
+    'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
@@ -725,29 +729,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
-    'logs.query': filter => localJournal(ctx, journalFilter(filter), field(filter, 'positions') === true, field(filter, 'manifest') === true),
-    'logs.queryAll': async (filter, computers) => {
-      const { entries, computers: reports, cursor } = await queryAll(ctx, journalFilter(filter), journalComputers(computers), through())
-      return { entries, computers: reports, cursor }
-    },
-    'logs.export': async (filter, computers) => {
-      if (!host.local || !host.saveLogs) throw new Error(NOT_FROM_A_DEVICE)
-      const query = journalFilter(filter)
-      const selected = journalComputers(computers)
-      const asking = through()
-      async function* lines(): AsyncGenerator<string> {
-        let remaining = 20_000
-        let cursor: string | null = null
-        do {
-          const page = await queryAll(ctx, { ...query, cursor, limit: Math.min(2000, remaining) }, selected, asking)
-          for (const entry of page.entries) yield JSON.stringify(entry) + '\n'
-          remaining -= page.entries.length
-          cursor = page.cursor
-        } while (cursor && remaining > 0)
-      }
-      return host.saveLogs(lines())
-    },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
+    'health.saveReport': async () => {
+      const health = ctx.get('health')
+      if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
+      const file = await health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
+    },
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId } = asked
@@ -816,6 +806,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)
     },
+    'nodes.builderLimit': () => {
+      if (!host.local) throw new Error('Read this setting on this computer.')
+      return ctx.work.getBuilderLimit()
+    },
+    'nodes.setBuilderLimit': limit => {
+      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
+        throw new Error('Choose Auto or 1 to 8 builder runs.')
+      }
+      return ctx.work.setBuilderLimit(limit)
+    },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.rename': name => {
       // The window names its own computer. A paired phone, a linked computer and an agent do not.
@@ -828,6 +829,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.emit('nodes/named', host.peer, name)
     },
     'nodes.list': () => ctx.nodes.list(),
+    'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
@@ -837,7 +839,6 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
-      if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer
       // checks the fields and its lists, and both journals keep it.
@@ -914,7 +915,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name) || READS_CLOSED_TO_AGENTS.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
+      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
     }
   }
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
@@ -930,43 +931,4 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       opened.clear()
     },
   }
-}
-
-function journalFilter(value: unknown): LogQuery {
-  if (value === undefined || value === null) return {}
-  if ( typeof value !== 'object' || Array.isArray(value)) throw new Error('Provide journal filters.')
-  const result: LogQuery = {}
-  for (const key of ['from', 'to', 'eventPrefix', 'projectId', 'taskId', 'taskCode', 'task', 'attemptId', 'agentId', 'text'] as const) {
-    const item = field(value, key)
-    if (item === undefined) continue
-    if (typeof item !== 'string') throw new Error('Invalid journal filter ' + key)
-    result[key] = item
-  }
-  const level = field(value, 'level') as LogQuery['level']
-  if (level !== undefined) {
-    if (!logLevels.includes(level)) throw new Error('Invalid journal level.')
-    result.level = level
-  }
-  const prefixes = field(value, 'eventPrefixes')
-  if (prefixes !== undefined) {
-    if (!Array.isArray(prefixes) || !prefixes.every(prefix => typeof prefix === 'string')) throw new Error('Invalid journal event prefixes.')
-    result.eventPrefixes = prefixes
-  }
-  const limit = field(value, 'limit')
-  if (limit !== undefined) {
-    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) throw new Error('Invalid journal page limit.')
-    result.limit = limit
-  }
-  const cursor = field(value, 'cursor')
-  if (cursor !== undefined && cursor !== null) {
-    if (typeof cursor !== 'string') throw new Error('Invalid journal cursor.')
-    result.cursor = cursor
-  }
-  return result
-}
-
-function journalComputers(value: unknown): 'all' | string[] {
-  if (value === undefined || value === null || value === 'all') return 'all'
-  if (Array.isArray(value) && value.every(id => typeof id === 'string')) return value
-  throw new Error('Choose a linked computer or all computers.')
 }

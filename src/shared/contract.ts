@@ -1,7 +1,10 @@
-import type { LogPage, LogQuery, LogResults } from './logs'
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { NoticePrefs } from './notice-prefs'
 import type { StatFacts } from './stats'
+
+export type BuilderLimit = 'auto' | number
 
 /**
  * The contract between the core (Electron main) and every client (the window
@@ -9,7 +12,7 @@ import type { StatFacts } from './stats'
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -34,6 +37,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Preferred reasoning level; applied only when the selected model advertises levels. */
+  effort?: string
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
@@ -119,6 +124,8 @@ export interface ReviewRecord {
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
+  /** On a send-back: reason categories, main reason first. Absent on older records. */
+  reasons?: string[]
   /** On an approval: what the person may look at after the merge, at most 600 characters. */
   look?: string
   /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
@@ -257,6 +264,10 @@ export interface Task {
   /** What the agent should do. */
   prompt: string
   status: TaskStatus
+  /** When the task entered its current column, in milliseconds. */
+  statusAt?: number
+  /** Used to attribute an unassigned task to one computer. */
+  createdOn?: string
   priority: TaskPriority
   /** The agent, on the owner computer. */
   agentId?: string
@@ -460,6 +471,7 @@ export interface ProjectOverview {
   working: number
   /** What waits for the person: approvals its agents asked for, and finished work in Review. */
   waiting: number
+  waitingSince?: number
   /** Its conversations, the ones with something happening first, then the newest. */
   threads: ProjectThread[]
   updatedAt: number
@@ -497,6 +509,8 @@ export interface ProjectPlan {
   projectId: string
   state: PlanState
   tasks: PlanTask[]
+  /** Changes Sparky made when reading the draft. */
+  notes?: string[]
   /** The computer whose Sparky drafted it. */
   byName: string
   createdAt: number
@@ -630,6 +644,7 @@ export interface ProjectProgress {
   name: string
   total: number
   done: number
+  doneToday: number
   review: number
   working: number
   /** The agents with tasks on the board. */
@@ -655,7 +670,7 @@ export interface HomeSummary {
   projects: ProjectProgress[]
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
-  review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
+  review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 
@@ -755,6 +770,7 @@ export interface RuntimeModel {
   slug: string
   displayName: string
   contextWindow: number
+  effortLevels?: string[]
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */
@@ -778,6 +794,8 @@ export interface RuntimeStatus {
   detail: string
   models: string[]
   cliVersion?: string
+  /** Levels accepted by the installed CLI for explicit and alias model ids. */
+  effortLevels?: string[]
   aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
@@ -886,11 +904,31 @@ export interface HealthDay {
   causes: Array<{ text: string; count: number; tasks: number }>
 }
 
+/**
+ * A crash of this computer's app: a window or helper process that went, or an error the main process did not
+ * expect. The same crash in other versions is one cause, shown with the latest time it happened.
+ */
+export interface HealthCrash {
+  id: string
+  kind: 'window_gone' | 'child_gone' | 'main_error'
+  /** What happened, in one sentence. */
+  text: string
+  /** The latest time, and the app version and commit it happened in. */
+  at: number
+  version: string
+  commit: string
+  times: number
+  /** How many app versions it happened in. */
+  versions: number
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
+  crashes?: HealthCrash[]
   updateRollback?: { text: string; at: number }
 }
 
@@ -1123,9 +1161,38 @@ export interface AccountStatus {
   finishing?: true
 }
 
+export const NODE_LOAD_INTERVAL_MS = 2_000
+export const NODE_LOAD_HISTORY_MS = 10 * 60_000
+
+export interface NodeWorkLoad {
+  agents: number
+  checks: number
+  reviews: number
+  merges: number
+  queued: number
+}
+
+export interface NodeLoadSample {
+  at: number
+  cpuBusy: number
+  loadAverage: [number, number, number]
+  cores: number
+  memoryUsedBytes: number
+  memoryFreePercent: number
+  app?: { cpuPercent: number; memoryBytes: number }
+  work: NodeWorkLoad
+}
+
+export interface NodeLoad {
+  latest: NodeLoadSample | null
+  series: NodeLoadSample[]
+}
+
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
-  | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
+  | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
+  /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
+  | { type: 'work/open'; projectId: string; taskIds: string[] }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
@@ -1135,7 +1202,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1159,6 +1227,7 @@ export type CoreEvent =
   /** This computer was given another name. */
   | { type: 'computer-name'; name: string }
   | { type: 'nodes'; nodes: NodeView[] }
+  | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
@@ -1183,7 +1252,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
-  notices: { test(): Promise<void> }
+  notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
     create(draft: BotDraft): Promise<Bot>
@@ -1313,6 +1382,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
@@ -1407,14 +1477,15 @@ export interface PerkosApi {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
   }
-  logs: {
-    query(filter?: LogQuery): Promise<LogPage>
-    queryAll(filter?: LogQuery, computers?: 'all' | string[]): Promise<LogResults>
-    export(filter?: LogQuery, computers?: 'all' | string[]): Promise<boolean>
-  }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    /**
+     * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
+     * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
+     * @returns false when the person cancelled.
+     */
+    saveReport(): Promise<boolean>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
@@ -1439,7 +1510,13 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
+    builderLimit(): Promise<BuilderLimit>
+    setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
+    /** The latest sample and up to ten minutes of this computer’s load. */
+    load(): Promise<NodeLoad>
+    /** Start or stop sending load events to this window. */
+    watchLoad(open: boolean): Promise<void>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>

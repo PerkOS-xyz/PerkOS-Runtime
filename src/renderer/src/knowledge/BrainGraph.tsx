@@ -1,4 +1,4 @@
-import { readTheme, hueColor, useThemeId } from '../theme'
+import { readTheme, hueColor, useThemeRevision } from '../theme'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject } from 'react-force-graph-2d'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
@@ -138,7 +138,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     if (shown) fit(300)
   }, [size, shown, fit])
 
-  useThemeId()
+  useThemeRevision()
   const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const x = node.x ?? 0
