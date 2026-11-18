@@ -204,7 +204,7 @@ export class Health extends Service {
     })
     const pending: LogEntry[] = []
     let replaying = true
-    this.ready = this.remember().catch(() => {}).then(() => {
+    this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
       replaying = false
       for (const entry of pending) {
         try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
@@ -223,7 +223,7 @@ export class Health extends Service {
       ctx.effect(() => () => clearInterval(timer))
     }
     if (config.everyMs !== 0) {
-      const timer = setInterval(() => { void this.watchComputers().catch(() => {}) }, 60_000)
+      const timer = setInterval(() => { void this.watchComputers().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts watchComputers', error, { expected: true }) }) }, 60_000)
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
@@ -386,6 +386,7 @@ export class Health extends Service {
     if (log === undefined) return
     const window = Math.max(...RULES.map(rule => this.window(rule)))
     let oldest = now
+    // Silent: the window read below fails the same way and its caller journals it; this only loses the restore notice.
     const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
     for (const entry of (await this.readWindow(now, window)).reverse()) {
       const at = Date.parse(entry.ts)

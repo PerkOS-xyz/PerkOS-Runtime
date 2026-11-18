@@ -375,7 +375,7 @@ export class Chats extends Service {
     void this.runAll(thread, content, turnId, controller).finally(() => {
       this.running.delete(thread.id)
       if (!this.disposed) this.note(thread.id, undefined)
-    }).catch(() => undefined)
+    }).catch((error: unknown) => { if (!this.disposed) this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error) })
     return { turnId }
   }
 

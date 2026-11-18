@@ -740,7 +740,10 @@ export class Account extends Service {
    */
   renew(): Promise<Renewal> {
     // A keychain that refuses the new token leaves nothing to do now: it is tried again, and never thrown at a timer.
-    this.renewing ??= this.renewOnce().catch((): Renewal => 'unreachable').finally(() => { this.renewing = undefined })
+    this.renewing ??= this.renewOnce().catch((error: unknown): Renewal => {
+      this.ctx.get('log')?.error('io.step', 'account.ts renew', error, { expected: true })
+      return 'unreachable'
+    }).finally(() => { this.renewing = undefined })
     return this.renewing
   }
 
@@ -770,6 +773,7 @@ export class Account extends Service {
         return 'unreachable'
       }
     }
+    // Silent: a body that is not JSON is read as no answer, which the checks below refuse with their own message.
     const body: unknown = await response.json().catch(() => undefined)
     if (response.ok) {
       const next = field(body, 'refresh_token')
@@ -778,7 +782,7 @@ export class Account extends Service {
       await this.ctx.secrets.set(REFRESH, next)
       this.hold(body)
       // A renewal brings a new statement, good for longer. A failure here leaves the one from before.
-      await this.place(body, this.current, key).catch(() => undefined)
+      await this.place(body, this.current, key).catch((error: unknown) => { this.ctx.get('log')?.error('io.step', 'account.ts renew place', error, { expected: true }) })
       return 'renewed'
     }
     // The service no longer has this session: it was ended, it ran out, or its token was used somewhere else.
@@ -829,7 +833,7 @@ export class Account extends Service {
     writeJson(this.file, account)
     this.access = tokens.access
     // The session is kept either way: what the service says about this computer is extra.
-    await this.place({ device_id: tokens.deviceId, device_certificate: tokens.certificate }, account, key).catch(() => undefined)
+    await this.place({ device_id: tokens.deviceId, device_certificate: tokens.certificate }, account, key).catch((error: unknown) => { this.ctx.get('log')?.error('io.step', 'account.ts sign-in place', error, { expected: true }) })
     this.current = account
     this.ctx.emit('account/changed', { ...account })
     return { ...account }
@@ -928,6 +932,7 @@ export class Account extends Service {
       this.access = undefined
       throw new Error('PerkOS did not take this computer\'s session for the list. Try again in a moment.')
     }
+    // Silent: a body that is not JSON is read as no answer, which the checks below refuse with their own message.
     const body: unknown = await response.json().catch(() => undefined)
     const listed = field(body, 'devices')
     if (!response.ok || !Array.isArray(listed)) throw unreachable
@@ -1034,6 +1039,7 @@ export class Account extends Service {
       if (signal.aborted) throw new Error('The sign-in was cancelled.')
       throw new Error('Cannot reach PerkOS to start signing in. Check the connection and try again.')
     }
+    // Silent: a body that is not JSON is read as no answer, which the checks below refuse with their own message.
     const asked: unknown = await response.json().catch(() => undefined)
     if (!response.ok) throw new Error(described(asked) ?? 'PerkOS could not start the sign-in. Try again.')
     const read = readCodeAnswer(asked)
@@ -1067,6 +1073,7 @@ export class Account extends Service {
         // A connection that drops for a moment does not lose the code: it is asked again until the code runs out.
         continue
       }
+      // Silent: a body that is not JSON is read as no answer, which the checks below refuse with their own message.
       const said: unknown = await answer.json().catch(() => undefined)
       if (answer.ok) {
         // Read before anything can fail: an answer with a refresh token and no identity is a session all the same.
@@ -1139,7 +1146,7 @@ export class Account extends Service {
   private async listen(state: string, signal?: AbortSignal): Promise<{ redirect: string; code: Promise<string>; close(): void }> {
     let settle: { resolve(code: string): void; reject(error: Error): void } | undefined
     const code = new Promise<string>((resolve, reject) => { settle = { resolve, reject } })
-    // Nobody may be waiting on it when the listener itself fails to start.
+    // Silent: nobody may be waiting on it when the listener itself fails to start; whoever waits gets the error.
     code.catch(() => undefined)
     let address = ''
     const server: Server = createServer((request, response) => {
@@ -1209,6 +1216,7 @@ export class Account extends Service {
     } catch {
       throw new Error('Cannot reach PerkOS to finish signing in. Check the connection and try again.')
     }
+    // Silent: a body that is not JSON is read as no answer, which the checks below refuse with their own message.
     const body: unknown = await response.json().catch(() => undefined)
     if (!response.ok) throw new Error(described(body) ?? 'PerkOS could not finish the sign-in. Try again.')
     return this.session(body)

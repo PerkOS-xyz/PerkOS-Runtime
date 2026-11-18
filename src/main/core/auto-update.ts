@@ -333,6 +333,7 @@ export class AutoUpdate {
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
+        // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
@@ -354,6 +355,7 @@ export class AutoUpdate {
         await this.options.relaunch()
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
+        // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
         if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
@@ -435,6 +437,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     execFileSync('git', ['reset', '--hard', before], { cwd: root });
     const restartFile = join(dataDir, 'update-window.json');
+    // Silent: the restart note only spares a second relaunch; without it the app starts as after any restart.
     const restart = await fs.readFile(restartFile, 'utf8').then(JSON.parse).catch(() => ({}));
     await fs.writeFile(restartFile, JSON.stringify({ ...restart, relaunched: true })).catch(() => {});
   } finally {

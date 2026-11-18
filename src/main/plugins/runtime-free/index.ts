@@ -45,6 +45,7 @@ const refused = (status: number): boolean => status === 401 || status === 403
 
 /** The provider's own error text from a JSON error body, kept short. */
 async function errorText(response: Response): Promise<string> {
+  // Silent: an unreadable body leaves only the status, which the caller still says.
   const body = await response.text().catch(() => '')
   try {
     const parsed: unknown = JSON.parse(body)
@@ -82,6 +83,7 @@ export async function listModels(provider: FreeProvider, key: string | undefined
   const response = await get(provider.modelsUrl ?? `${provider.baseUrl}/models`, provider, key, signal)
   if (refused(response.status)) throw new ProviderError(keyRefused, response.status)
   if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response)}. Try again in a minute.`, response.status)
+  // Silent: a body that is not JSON lists no models, which is handled as an empty list.
   const data = field(await response.json().catch(() => undefined), 'data')
   const sizes = new Map<string, number>()
   const efforts = new Map<string, string[]>()
@@ -121,6 +123,7 @@ export const UNKNOWN_WINDOW = 131072
  */
 export async function modelWindow(provider: FreeProvider, key: string | undefined, model: string): Promise<number> {
   const known = windows.get(provider.id)
+  // Silent: a list that cannot be read leaves the default window; the models screen says the provider's error.
   if (known === undefined || Date.now() - known.at > WINDOWS_MS) await listModels(provider, key, AbortSignal.timeout(5_000)).catch(() => undefined)
   return windows.get(provider.id)?.sizes.get(model) ?? UNKNOWN_WINDOW
 }
