@@ -71,6 +71,7 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     to,
     ...(typeof fields['taskId'] === 'string' ? { taskId: fields['taskId'] } : {}),
     text: fields['text'],
+    ...(typeof fields['key'] === 'string' ? { key: fields['key'] } : {}),
     ...(fields['ok'] === true ? { ok: true } : {}),
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
     ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
@@ -177,9 +178,8 @@ export function readDecision(reply: string): Decision | undefined {
   return undefined
 }
 
-function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }): string {
+function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }, id: string = randomUUID()): string {
   const self = ctx.nodes.self()
-  const id = randomUUID()
   ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, from: self.id, fromName: self.name, ts: Date.now() })
   return id
 }
@@ -898,7 +898,17 @@ export class Coordinator extends Service {
    * health of a computer, as one question in the project.
    * @returns the message id.
    */
-  notify(projectId: string, text: string, action?: CoordinationAction): string {
-    return this.send(projectId, { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) })
+  notify(projectId: string, text: string, action?: CoordinationAction, key?: string): string {
+    const message = { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) } as const
+    if (key === undefined) return this.send(projectId, message)
+    const scope = projectScope(projectId)
+    const matching = this.ctx.oplog.list(scope, MESSAGE).filter(({ fields }) => fields.kind === 'question' && fields.key === key)
+    const open = matching.find(({ fields }) => fields.ok !== true)
+    if (open !== undefined) {
+      if (open.fields.text !== text) this.ctx.oplog.write(scope, MESSAGE, open.id, { text })
+      return open.id
+    }
+    // Owners on linked computers can report the same cause before their boards sync.
+    return sendMessage(this.ctx, projectId, { ...message, key }, `merge-checks:${key}:${matching.length}`)
   }
 }

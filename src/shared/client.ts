@@ -73,13 +73,16 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
+      setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
         branch: (id, name) => call('projects.git.branch', id, name),
-        commit: (id, message) => call('projects.git.commit', id, message),
+        commit: (id, message, paths) => paths === undefined
+          ? call('projects.git.commit', id, message)
+          : call('projects.git.commit', id, message, paths),
         push: id => call('projects.git.push', id),
         pull: id => call('projects.git.pull', id),
         pullRequest: id => call('projects.git.pullRequest', id),
@@ -137,6 +140,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
+      writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),

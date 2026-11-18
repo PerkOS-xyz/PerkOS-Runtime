@@ -78,6 +78,7 @@ export const REVIEW_AGAIN = 'Edited. A new review follows.'
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },

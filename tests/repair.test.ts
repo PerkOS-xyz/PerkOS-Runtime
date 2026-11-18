@@ -103,7 +103,7 @@ it('knows a way out of every notice the code writes', () => {
     'Reviewer returned an invalid verdict. The person needs to review this task.', 'Reviewer timed out.', 'Review stopped or timed out.',
     'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
-    'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
+    'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
@@ -355,6 +355,17 @@ it('sends a task back for a failed merge check with what the check printed', asy
   expect(note).toContain('Failed: Tests.')
   expect(note).toContain('What the failed check printed:')
   expect(note).toContain('AssertionError: expected 86 to be 90')
+})
+
+it('leaves a base check failure with the approved task without asking about it', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  const notice = 'Checks fail without this change: Typecheck: error TS2688'
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', reviewNotice: notice })
 })
 
 it('reviews a task again when the person asks, with three fresh rounds', async () => {

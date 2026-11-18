@@ -30,9 +30,11 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure'])('Approve through the window respects merge gates: %s', async scenario => {
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const baseFailure = scenario === 'automatic base failure'
+  const error = 'error TS2688: Cannot find type definition file'
   const failedChecks = scenario.endsWith('failed checks')
   const isolatedRetry = scenario === 'automatic isolated retry'
   const tail = 'x'.repeat(4_100) + ' final assertion'
@@ -52,6 +54,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
+    : baseFailure ? { label: 'Typecheck', command: `node -e "console.error('${error}'); process.exitCode = 1"` }
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
   if (failedChecks) writeFileSync(join(repo, untouchedFile), '')
@@ -188,6 +191,12 @@ console.log(JSON.stringify(value));
       ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
     })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
+  } else if (baseFailure) {
+    expect(card).toMatchObject({ state: 'blocked', head: approvedHead, reason: `Checks fail without this change: Typecheck: ${error}` })
+    const before = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    await ctx.work.checkMerges()
+    expect(ctx.projects.task(task.id)?.mergeRequest).toEqual(card)
+    expect((await ctx.log.query({ eventPrefix: 'merge.checks_failed' })).entries).toEqual(before.entries)
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
@@ -228,6 +237,6 @@ console.log(JSON.stringify(value));
   }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
-  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
 }, 60_000)

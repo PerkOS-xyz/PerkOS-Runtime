@@ -92,6 +92,7 @@ export interface Project {
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
   merger?: { nodeId: string; agentId: string; name: string }
+  router?: { nodeId: string; name: string }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -125,6 +126,10 @@ export interface ReviewRecord {
   agentName: string
   nodeId: string
   nodeName: string
+  /** Runtime of the reviewing agent when the review was queued; absent on older records. */
+  runtime?: string
+  /** Milliseconds from start to the first line of output; absent when none came. */
+  firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
@@ -228,6 +233,7 @@ export interface TaskFolderEntry {
 export interface TaskFileRead {
   path: string
   text?: string
+  hash?: string
   reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
   changedLines?: number[]
 }
@@ -317,6 +323,8 @@ export interface Task {
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
+  /** Merge checks that also failed on the default branch. */
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   reviewRoundLimit?: number
@@ -328,7 +336,7 @@ export interface Task {
   healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   firstStartedAt?: number
@@ -439,6 +447,8 @@ export interface KnowledgeDraft {
 /** A file that changed in a project's repository. */
 export interface GitFile {
   path: string
+  /** Original path of a rename. */
+  oldPath?: string
   status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'
   /** Already staged for the next commit. */
   staged: boolean
@@ -597,6 +607,7 @@ export interface CoordinationMessage {
   /** `lead` for whoever leads, `person` for the person. */
   to: 'lead' | 'person'
   taskId?: string
+  key?: string
   text: string
   /** Settled: the lead decided, or the person dealt with it. */
   ok?: boolean
@@ -1356,6 +1367,7 @@ export interface PerkosApi {
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
+    setRouter(id: string, router: true | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
@@ -1367,8 +1379,8 @@ export interface PerkosApi {
       /** The diff against the last commit, new files included; one file, or all. */
       diff(id: string, path?: string): Promise<string>
       branch(id: string, name: string): Promise<GitStatus>
-      /** Commit every change with this message. */
-      commit(id: string, message: string): Promise<GitStatus>
+      /** Commit the listed paths with this message, or every change when no list is given. */
+      commit(id: string, message: string, paths?: string[]): Promise<GitStatus>
       push(id: string): Promise<GitStatus>
       /** Bring the branch up to date from origin, when it can move forward without a merge. */
       pull(id: string): Promise<GitStatus>
@@ -1465,6 +1477,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>

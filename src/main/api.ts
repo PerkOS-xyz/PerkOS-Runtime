@@ -1,5 +1,5 @@
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
-import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -82,7 +82,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove',
+  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -95,7 +95,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -490,7 +490,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.status': id => gitStatus(folderOf(id)),
     'projects.git.diff': (id, path) => gitDiff(folderOf(id), optionalText(path, 'file')),
     'projects.git.branch': (id, name) => gitBranch(folderOf(id), text(name, 'branch')),
-    'projects.git.commit': (id, message) => gitCommit(folderOf(id), text(message, 'message')),
+    'projects.git.commit': (id, message, paths) => {
+      if (paths !== undefined && !Array.isArray(paths)) throw new Error('Commit paths must be a list.')
+      return gitCommit(folderOf(id), text(message, 'message'), paths?.map(path => text(path, 'path')))
+    },
     'projects.git.push': id => gitPush(folderOf(id)),
     'projects.git.pull': id => gitPull(folderOf(id)),
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
@@ -512,6 +515,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
       return ctx.projects.setMerger(text(id, 'project'), merger)
+    },
+    'projects.setRouter': (id, value) => {
+      const self = ctx.nodes.self()
+      return ctx.projects.setRouter(text(id, 'project'), value == null ? null : { nodeId: self.id, name: self.name })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
@@ -660,6 +667,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const task = ctx.projects.task(taskId)
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
+    }),
+    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      const refusal = ctx.work.taskFileSaveRefusal(task)
+      if (refusal) throw new Error(refusal)
+      return taskWriteFile(task.worktree, path, hash, contents)
     }),
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
@@ -930,6 +944,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.status': () => {
+      const status = ctx.get('router')?.status()
+      if (status === undefined) throw new Error('The router is off on this computer.')
+      return status
+    },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))

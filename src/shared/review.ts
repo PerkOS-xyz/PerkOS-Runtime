@@ -1,12 +1,14 @@
 import { identityLabel } from './model'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
-import type { Bot, Org, Project, Task, TaskReview } from './contract'
+import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
-/** Conservative chars: reserve half the tokens for instructions, evidence and reply.
- * One char per token also allows for dense code and escaped JSON. */
+/** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
+ * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
+ * (context-budget.ts). One char per token held a 65,536-token reviewer to a quarter of that, so a small task's diff
+ * was too large for every reviewer on the built-in model. */
 export function diffBudget(contextWindow?: number, fallback = 30_000): number {
   return contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.floor(contextWindow / 2) : fallback
+    ? Math.floor(contextWindow) : fallback
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
@@ -82,6 +84,50 @@ export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000
 
 export function reviewTimeout(runtime: string, changedLines = 0): number {
   return Math.min(900_000, (REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default!) + Math.ceil(Math.max(0, changedLines - 60) / 40) * 60_000)
+}
+
+const DAY_MS = 86_400_000
+
+/** What the shared review records of the last day say about one reviewer. */
+export interface ReviewerHistory {
+  /** Median and 90th percentile of the time its reviews took, in ms; absent with fewer than three reviews. */
+  median?: number
+  p90?: number
+  samples: number
+  /** Its last two reviews both ran out of time. */
+  failing: boolean
+}
+
+const percentile = (sorted: number[], p: number): number => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))]!
+
+/**
+ * How one reviewer did in the last day, from the shared review records.
+ * @param records - review records of the project.
+ * @param nodeId - the reviewer's computer.
+ * @param agentId - the reviewer.
+ * @param now - the time, in ms.
+ */
+export function reviewerHistory(records: readonly Pick<ReviewRecord, 'nodeId' | 'agentId' | 'state' | 'note' | 'startedAt' | 'finishedAt'>[], nodeId: string, agentId: string, now = Date.now()): ReviewerHistory {
+  const done = records
+    .filter(r => r.nodeId === nodeId && r.agentId === agentId && r.finishedAt !== undefined && now - r.finishedAt <= DAY_MS
+      && (r.state === 'approved' || r.state === 'sent back' || r.state === 'asked the person' || (r.state === 'failed' && /timed out|before the deadline/i.test(r.note))))
+    .sort((a, b) => a.finishedAt! - b.finishedAt!)
+  // A review that ran out of time took at least its deadline, so it counts with that time.
+  const times = done.filter(r => r.startedAt !== undefined).map(r => Math.max(0, r.finishedAt! - r.startedAt!)).sort((a, b) => a - b)
+  const last = done.slice(-2)
+  const failing = last.length === 2 && last.every(r => r.state === 'failed')
+  return times.length < 3 ? { samples: times.length, failing } : { median: percentile(times, 0.5), p90: percentile(times, 0.9), samples: times.length, failing }
+}
+
+/** Expected wait for a new review: the reviewer's median time, for each review queued ahead and once for itself. */
+export function expectedWait(history: ReviewerHistory, runtime: string, queued: number): number {
+  return (history.median ?? (REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default!) / 2) * (queued + 1)
+}
+
+/** A review's deadline from the reviewer's own 90th percentile plus headroom, within 5 to 15 minutes; the table value without history. */
+export function reviewDeadline(history: ReviewerHistory, runtime: string, changedLines = 0): number {
+  if (history.p90 === undefined) return reviewTimeout(runtime, changedLines)
+  return Math.min(900_000, Math.max(300_000, Math.ceil(history.p90 * 1.25 + 60_000)))
 }
 
 /** Added and removed lines, excluding unified diff file headers. */
