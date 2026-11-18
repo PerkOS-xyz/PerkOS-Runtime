@@ -82,11 +82,14 @@ export function SelfRepair() {
     const now = Date.now()
     const range = { from: dayStart(now, DAYS - 1), to: now }
     void (async () => {
-      const [own, nodes] = await Promise.all([
+      const [own, nodes, self] = await Promise.all([
         window.perkos.stats.get(range).catch(() => undefined),
         window.perkos.nodes.list().catch((): NodeView[] => []),
+        window.perkos.nodes.self().catch(() => undefined),
       ])
-      const answers = await Promise.all(nodes.map(node => window.perkos.nodes.call<StatFacts>(node.id, 'stats.get', [range]).then(facts => ({ node, facts }), () => ({ node, facts: undefined }))))
+      // This computer is read once, above.
+      const linked = nodes.filter(node => node.id !== self?.id)
+      const answers = await Promise.all(linked.map(node => window.perkos.nodes.call<StatFacts>(node.id, 'stats.get', [range]).then(facts => ({ node, facts }), () => ({ node, facts: undefined }))))
       if (!listening) return
       const facts = [...(own === undefined ? [] : [own]), ...answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))]
       setRead({ facts, missing: answers.filter(each => each.facts === undefined).map(each => each.node.name) })

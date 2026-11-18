@@ -14,7 +14,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
 export const tools = [
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
-  tool('pair','Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
+  tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
@@ -63,7 +63,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     start.setDate(start.getDate() - (days - 1))
     const range = { from: start.getTime(), to, projectId: s('project') }
     const self = await client.call<{ id: string; name: string }>('nodes.self')
-    const nodes = await client.call<Array<{ id: string; name: string }>>('nodes.list')
+    const nodes = (await client.call<Array<{ id: string; name: string }>>('nodes.list')).filter(node => node.id !== self.id)
     const answers = await Promise.all([self, ...nodes].map(async node => {
       try { return { node, facts: await client.call<StatFacts>(node.id === self.id ? 'stats.get' : 'nodes.call', node.id === self.id ? [range] : [node.id, 'stats.get', [range]]) } } catch { return { node, facts: undefined } }
     }))
