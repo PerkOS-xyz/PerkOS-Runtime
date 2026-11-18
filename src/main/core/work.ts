@@ -37,7 +37,7 @@ import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, g
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
-import { DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
+import { CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
@@ -551,6 +551,8 @@ export class Work extends Service {
       // An attempt still parked in the line never starts once Work is gone.
       const start = (): Promise<Result> => {
         if (this.gone()) throw new Error('Work stopped.')
+        const current = this.ctx.projects.task(task.id)
+        if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
         return run()
       }
       const attempt = this.mergeLine.then(start, start)
@@ -585,6 +587,19 @@ export class Work extends Service {
       },
       filesRetried: (files, passed) => {
         if (!this.gone()) this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: 'Retried failed test files alone', data: { files, passed } })
+      },
+      failedWithout: failure => {
+        if (this.gone()) return
+        const current = this.ctx.projects.task(task.id)
+        if (current === undefined || !this.ctx.projects.owns(current) || current.checksWithout?.key === failure.key) return
+        const { key, base, checks, firstError } = failure
+        this.ctx.projects.record(task.id, { checksWithout: { ...failure, at: Date.now() } })
+        this.ctx.get('log')?.write('warn', 'merge.checks_without', { ...about, data: { key, base, checks } })
+        const codes = this.ctx.projects.board(task.projectId).filter(each => each.checksWithout?.key === key)
+          .map(each => each.code ?? each.name).sort().join(', ')
+        this.ctx.get('coordinator')?.notify(task.projectId,
+          `Merge checks fail without the change on ${this.ctx.nodes.self().name}: ${checks.join(', ')}: ${firstError.replace(/[.!?]$/, '')}. Approved tasks wait for it: ${codes}. Fix main or the checks' setup on that computer, then press Review again on those tasks.`,
+          undefined, key)
       },
       failed: checks => {
         if (this.gone()) return
@@ -741,7 +756,7 @@ export class Work extends Service {
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
+    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
     if (defer) {
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, by, msg: 'Starts after the update' })
       return
@@ -955,7 +970,7 @@ export class Work extends Service {
         if (this.gone()) return
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}), reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
+        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}), reason: merged ? '' : notice.replace(/^Waiting for you: /, ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
@@ -979,7 +994,8 @@ export class Work extends Service {
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       const permanentBlock = old?.state === 'blocked' && (
-        /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
+        old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+        || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
         || / does this task, so only it records the work\.$/.test(old.reason)
       )
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
@@ -1099,7 +1115,7 @@ export class Work extends Service {
       if (comparison !== undefined) this.ctx.projects.record(task.id, comparison)
       // Publish the journal decision and the board's merge proof in the same turn.
       this.ctx.projects.recordPullRequestMerged(latest, pr)
-      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(latest.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, checksWithout: null, error: null, proof: [...(latest.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: url, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
       // Remove the working copy only after confirming all its work was merged.
@@ -1370,7 +1386,7 @@ export class Work extends Service {
               this.ctx.get('log')?.write(merged ? 'info' : 'warn', merged ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
               const current = this.ctx.projects.task(task.id)
               if (current === undefined || current.status === 'Done' || (merged && current.pr !== shipped.pr)) return
-              const recorded = this.ctx.projects.record(task.id, { reviewNotice: notice, ...(merged ? { mergeCheckOutput: null } : {}) })
+              const recorded = this.ctx.projects.record(task.id, { reviewNotice: notice, ...(merged ? { mergeCheckOutput: null, checksWithout: null } : {}) })
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
               if (merged) await this.reconcileReviewerMerge(recorded).catch(() => undefined)
             }
@@ -1929,7 +1945,7 @@ export class Work extends Service {
       throw error
     }
     // The person's own send back is a new start: the reviewer gets its three rounds again.
-    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null, uncountedReviews: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null, uncountedReviews: null, checksWithout: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 200) } })
     this.start(taskId, from)

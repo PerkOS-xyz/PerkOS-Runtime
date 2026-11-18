@@ -68,10 +68,11 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
 })
 
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
-it('checks fail only after merging the default branch', async () => {
+it('reports when the default branch started failing after the task pulled it', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(require(\'fs\').existsSync(\'break-check\') ? 1 : 0)"'] }))
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
-  advance('break-check', 'yes'); expect(await run()).toContain('Waiting for you: checks:'); expect(merged).toBe(false)
+  advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
 it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Needs a manual merge on GitHub: conflicts'); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })
@@ -179,8 +180,8 @@ it('runs a check that failed once more, and reports what it printed', async () =
   expect(failures).toHaveLength(1)
   expect(failures[0]![0]).toContain('boom: 1 test failed')
 })
-it('asks the person when a check fails twice in a row', async () => {
-  advance('perkos.json', JSON.stringify({ checks: ['node -e "console.error(\'still broken\'); process.exit(1)"'] }))
+it('sends a check failure back when it fails twice on the merged tree and passes on the base', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "if (require(\'node:fs\').existsSync(\'feature\')) { console.error(\'still broken\'); process.exit(1) }"'] }))
   expect(await run()).toMatch(/^Waiting for you: checks: /)
   expect(merged).toBe(false)
   expect(retries).toHaveLength(1)

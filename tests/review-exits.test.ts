@@ -38,3 +38,9 @@ it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('route
 it('leaves a stopped fourth reviewer round to the person', () => {
   expect(reviewExit('Stopped after 4 reviewer rounds. The person needs to review this task.').kind).toBe('person')
 })
+
+it('leaves checks that fail on the base with the approved task', () => {
+  expect(reviewExit('Checks fail without this change: Typecheck: error during checks')).toEqual({
+    kind: 'none', reason: 'its checks fail without this change',
+  })
+})
