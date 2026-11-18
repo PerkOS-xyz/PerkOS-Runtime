@@ -91,6 +91,7 @@ export interface Project {
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
   merger?: { nodeId: string; agentId: string; name: string }
+  router?: { nodeId: string; name: string }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -1364,6 +1365,7 @@ export interface PerkosApi {
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
+    setRouter(id: string, router: true | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
