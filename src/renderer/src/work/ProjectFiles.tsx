@@ -1,10 +1,12 @@
 /**
  * The project's folder on this computer, read only: a tree that opens a folder when it is pressed, a box that
- * filters what was opened so far, and the editor in the middle that shows the file picked here.
+ * filters what was opened so far, and the editor in the middle that shows the file picked here. Only the
+ * computer's own window reads the folder: a paired phone or browser is told so, and asks for nothing.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, FileCode, Folder, Search } from 'lucide-react'
 import type { TaskFileRead, TaskFolderEntry } from '../../../shared/contract'
+import { useOnDevice } from '../remote/device'
 import { CodeView } from './CodeView'
 
 const readError = (failure: unknown): string => (failure instanceof Error ? failure.message : String(failure)).replace(/^Error: /, '')
@@ -23,6 +25,8 @@ export function ProjectFiles({ projectId, folder, picked, onPick }: {
   const [opened, setOpened] = useState<string[]>([])
   const [filter, setFilter] = useState('')
   const [error, setError] = useState('')
+  // The computer answers these reads to its own window only, so a phone or a browser does not ask.
+  const onDevice = useOnDevice()
   const load = async (path: string): Promise<void> => {
     try {
       const entries = await window.perkos.projects.folder(projectId, path)
@@ -33,14 +37,15 @@ export function ProjectFiles({ projectId, folder, picked, onPick }: {
     setFolders({})
     setOpened([])
     setError('')
-    if (folder !== undefined) void load('')
-  }, [projectId, folder])
+    if (folder !== undefined && !onDevice) void load('')
+  }, [projectId, folder, onDevice])
   const matches = useMemo(() => {
     const wanted = filter.trim().toLowerCase()
     if (wanted === '') return undefined
     return Object.values(folders).flat().filter(entry => entry.kind === 'file' && entry.reason === undefined && entry.path.toLowerCase().includes(wanted)).sort((a, b) => a.path.localeCompare(b.path)).slice(0, MOST_MATCHES)
   }, [filter, folders])
 
+  if (onDevice) return <p className="desk-files-empty">Files show only on the computer itself.</p>
   if (folder === undefined) return <p className="desk-files-empty">This project has no folder on this computer yet. Choose one in the sidebar, under Folders, to see its files here.</p>
   const name = folder.split(/[\\/]/).filter(part => part !== '').pop() ?? folder
   const tree = (path: string) => (

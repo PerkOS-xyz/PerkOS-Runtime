@@ -85,8 +85,12 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'desks.create', 'desks.pickFolder', 'desks.look',
 ])
 
-/** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+/**
+ * A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. A
+ * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
+ * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
+ */
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -152,7 +156,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
-  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'projects.folder', 'projects.file', 'plans.get', 'coordination.get', 'brakes.get',
+  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
@@ -530,8 +534,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.sparky.unread': () => ctx.sparkyDesk.unread(),
     'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
     'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
-    // The project's folder on this computer, read only and kept inside it, as a task's folder is. What git ignores
-    // there, such as local secrets, stays on this computer.
+    // The project's folder on this computer, read only and kept inside it. Only the computer's own window reads it
+    // (see `WINDOW_ONLY`): the person there can read every file of their own folder, and nothing leaves the computer.
     'projects.folder': (id, path) => projectFolder(folderOf(id), path),
     'projects.file': (id, path) => projectFile(folderOf(id), path),
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.

@@ -910,8 +910,10 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
 /**
  * Which of these paths of a folder git itself lists: a tracked file, a file it does not track and does not ignore,
  * a folder that holds one of those or holds no file at all, and a repository or submodule inside the folder.
- * Nothing else may leave this computer, such as secrets kept beside the work: a name is looked up in what git
- * prints, and handed to git only as a literal name, so no name can pass for another one. A name the disk spells
+ * The project file viewer shows only those and labels the rest Protected, such as secrets kept beside the work.
+ * This list is a courtesy to the person looking, not the security boundary: only the computer's own window may
+ * read a project's folder (see `WINDOW_ONLY` in `api.ts`). A name is looked up in what git prints, and handed to
+ * git only as a literal name, so no name can pass for another one. A name the disk spells
  * another way than git does counts only when both are the very same file on disk. A path is asked of every
  * repository it is in: the one the folder is in, if any, and each one inside the folder on the way to it, such as
  * the repositories of a workspace or a submodule. Each repository has to list the next one on the way, and the last

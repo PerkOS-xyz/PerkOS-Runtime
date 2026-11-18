@@ -27,9 +27,11 @@ async function locate(folder: string, value: unknown, where: Where = 'task'): Pr
 }
 
 /**
- * Whether this path of a project's folder stays on this computer: inside a repository, whatever git itself does not
- * list. A task's folder holds only what its work tracks, but a project's own folder also holds what git ignores,
- * such as local secrets: that is never read out.
+ * Whether the viewer keeps this path of a project's folder closed: inside a repository, whatever git itself does
+ * not list. A task's folder holds only what its work tracks, but a project's own folder also holds what git
+ * ignores, such as local secrets: the viewer labels those Protected and does not open them. This is a label for the
+ * person, not what keeps a secret on the computer: only the computer's own window may read a project's folder at
+ * all (see `WINDOW_ONLY` in `api.ts`).
  */
 const hiddenInProject = async (folder: string, rel: string, where: Where): Promise<boolean> =>
   where === 'project' && rel !== '' && !(await gitListed(folder, [rel])).has(rel)
@@ -129,7 +131,11 @@ export const taskFolder = (folder: string, value: unknown): Promise<TaskFolderEn
 export const taskFile = (folder: string, value: unknown): Promise<TaskFileRead> =>
   safeRead(() => readFile(folder, value))
 
-/** A project's own folder on this computer, read the same way: inside it only, no link out of it, nothing protected, and in a repository only what git itself lists. */
+/**
+ * A project's own folder on this computer, read the same way: inside it only, no link out of it, nothing protected,
+ * and in a repository only what git itself lists. The api answers these two to the computer's own window only:
+ * that rule, not what is hidden here, is what keeps the folder on the computer.
+ */
 export const projectFolder = (folder: string, value: unknown): Promise<TaskFolderEntry[]> =>
   safeRead(() => readFolder(folder, value, 'project'))
 

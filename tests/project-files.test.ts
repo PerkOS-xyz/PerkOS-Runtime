@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { VIEW_CALLS } from '../src/main/api'
+import { VIEW_CALLS, WINDOW_ONLY } from '../src/main/api'
 import { PROJECT_FOLDER_LIMIT, projectFile, projectFolder } from '../src/main/core/task-files'
 
 let dir: string
@@ -351,8 +351,13 @@ it('lists at most a bounded number of entries in one folder', async () => {
   expect(await projectFolder(folder, '')).toHaveLength(PROJECT_FOLDER_LIMIT)
 })
 
-it('is a look, as a task folder is, for a device that may only look', () => {
-  for (const name of ['projects.folder', 'projects.file', 'projects.sparky.history', 'projects.sparky.unread']) expect(VIEW_CALLS.has(name), name).toBe(VIEW_CALLS.has('tasks.folder'))
+it("is read by the computer's own window only, while Sparky's chat is a look for a device that may only look", () => {
+  // The folder holds what git ignores too: the window-only rule, not the viewer's list, keeps it on the computer.
+  for (const name of ['projects.folder', 'projects.file']) {
+    expect(WINDOW_ONLY.has(name), name).toBe(true)
+    expect(VIEW_CALLS.has(name), name).toBe(false)
+  }
+  for (const name of ['projects.sparky.history', 'projects.sparky.unread']) expect(VIEW_CALLS.has(name), name).toBe(VIEW_CALLS.has('tasks.folder'))
   // Asking Sparky, and every button of his chat, are actions.
   for (const name of ['projects.sparky.send', 'projects.sparky.status', 'projects.sparky.did', 'projects.sparky.clear', 'projects.sparky.stop']) expect(VIEW_CALLS.has(name), name).toBe(false)
 })

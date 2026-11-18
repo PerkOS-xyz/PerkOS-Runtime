@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
@@ -15,12 +16,12 @@ const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
 let host, root, api
 
-function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened, maximized = false }) {
+function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened, maximized = false, onDevice = false }) {
   const [knowledge, setKnowledge] = useState(false)
-  return <ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
+  return <OnDevice.Provider value={onDevice}><ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
     knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
     chat={<div className="room">Team chat here</div>}
-    desk={{ ask, unread, sparky: collapse => <section className="sparky-panel"><button type="button" onClick={collapse}>Hide Sparky</button>Sparky here</section> }} />
+    desk={{ ask, unread, sparky: collapse => <section className="sparky-panel"><button type="button" onClick={collapse}>Hide Sparky</button>Sparky here</section> }} /></OnDevice.Provider>
 }
 
 const render = props => act(async () => root.render(<Desk {...props} />))
@@ -165,4 +166,23 @@ it('says so when the project has no folder on this computer', async () => {
   expect(api.projects.folder).not.toHaveBeenCalled()
   await click(tab('Editor'))
   expect(host.textContent).toContain('Pick a file on the left to read it here.')
+})
+
+it('shows no files on a paired phone or browser: one line says where they show, and nothing is asked', async () => {
+  // Even when the desk was left on the editor with a file picked.
+  localStorage.setItem('perkos.desk.shop', JSON.stringify({ center: 'editor', picked: 'README.md' }))
+  await render({ onDevice: true })
+  expect(tab('Files', left()).getAttribute('aria-selected')).toBe('true')
+  expect(left().querySelector('.desk-side-body').textContent).toBe('Files show only on the computer itself.')
+  expect(left().querySelector('.desk-file')).toBeNull()
+  expect(tab('Editor')).toBeUndefined()
+  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
+  expect(host.querySelector('.board-columns')).not.toBeNull()
+  expect(host.querySelector('.desk-editor')).toBeNull()
+  expect(api.projects.folder).not.toHaveBeenCalled()
+  expect(api.projects.file).not.toHaveBeenCalled()
+  // The team's chat and Sparky are there as on the computer.
+  await click(tab('Team chat', left()))
+  expect(left().textContent).toContain('Team chat here')
+  expect(right().textContent).toContain('Sparky here')
 })
