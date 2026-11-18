@@ -91,10 +91,15 @@ export class CheckLine {
     return autoSlots(cores, this.machine.load() / cores)
   }
 
+  private workers(cores: number): number {
+    // When Auto closes a slot under load, leave that slot's CPU budget free.
+    return testWorkers(cores, this.setting === 'auto' ? autoSlots(cores, 0) : this.setting)
+  }
+
   /** What Settings shows: the chosen setting and what it means here now. */
   status(): CheckSlots {
     const slots = this.slots(), cores = Math.max(1, this.machine.cores())
-    return { setting: this.setting, slots, cores, workers: testWorkers(cores, slots) }
+    return { setting: this.setting, slots, cores, workers: this.workers(cores) }
   }
 
   /** Change how many checks run at once: waiting checks take a slot this opens at once. */
@@ -200,7 +205,7 @@ export class CheckLine {
         continue
       }
       this.active.push(entry.turn)
-      entry.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
+      entry.start({ workers: this.workers(Math.max(1, this.machine.cores())) })
     }
   }
 }

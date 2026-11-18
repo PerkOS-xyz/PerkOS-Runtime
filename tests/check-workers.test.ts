@@ -10,6 +10,10 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 const scripts = (values: Record<string, string>) => writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: values }))
 
+it('honors this repository’s test worker limit when PerkOS runs npm test', async () => {
+  expect(await limitedCommand(process.cwd(), 'npm test', 8)).toBe('npm test')
+})
+
 it('passes Vitest and Jest the worker limit of the slot', async () => {
   scripts({ test: 'vitest run', jest: 'jest', typecheck: 'tsc --noEmit' })
   expect(await limitedCommand(dir, 'npm test', 6)).toBe('npm test -- --maxWorkers=6')

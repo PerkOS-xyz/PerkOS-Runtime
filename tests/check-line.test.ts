@@ -148,9 +148,10 @@ it('reads the load each time a slot is handed out', async () => {
   let load = 0
   const line = new CheckLine({ cores: () => 12, load: () => load })
   const first = latch(), order: string[] = []
-  const a = line.run({ code: 'A' }, async () => { order.push('A'); await first.promise })
+  const a = line.run({ code: 'A' }, async ({ workers }) => { expect(workers).toBe(6); order.push('A'); await first.promise })
   load = 12
-  const b = line.run({ code: 'B' }, async () => { order.push('B') })
+  expect(line.status()).toMatchObject({ slots: 1, workers: 6 })
+  const b = line.run({ code: 'B' }, async ({ workers }) => { expect(workers).toBe(6); order.push('B') })
   await Promise.resolve()
   expect(order).toEqual(['A'])
   first.release(); await Promise.all([a, b])

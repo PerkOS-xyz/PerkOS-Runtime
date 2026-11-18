@@ -35,6 +35,9 @@ import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
+// These assertions observe background reconciliation, which can pause for up to five seconds.
+vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
+
 const machines: Array<{ ctx: Context; dir: string }> = []
 it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
   const ctx = await machine()

@@ -27,6 +27,9 @@ import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../sr
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
+// Repair can hand work to the reviewer, whose reconciliation cooldown can last five seconds.
+vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
+
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
 afterEach(async () => {
