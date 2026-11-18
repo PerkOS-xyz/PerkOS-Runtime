@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process'
 import { cpus, freemem, loadavg, totalmem, type CpuInfo } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { NODE_LOAD_HISTORY_MS, NODE_LOAD_INTERVAL_MS, type NodeLoad, type NodeLoadSample } from '../../shared/contract'
-import type {} from './work'
+import { NODE_LOAD_HISTORY_MS, NODE_LOAD_INTERVAL_MS, type NodeLoad, type NodeLoadSample, type CoreEvent } from '../../../shared/contract'
+import type {} from '../../core/work'
+import type { Handler } from '../../api'
+import { nodeLoadEvents } from './events'
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
 
@@ -70,6 +72,10 @@ export class NodeLoadSampler extends Service {
       this.trim(at)
     }, NODE_LOAD_INTERVAL_MS).unref()
     ctx.effect(() => () => clearInterval(timer))
+  }
+
+  stream(call: Handler, send: (event: CoreEvent) => void) {
+    return nodeLoadEvents(this.ctx, this, call, send)
   }
 
   private trim(now: number): void {

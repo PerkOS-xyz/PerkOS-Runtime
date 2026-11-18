@@ -44,18 +44,18 @@ it('says once in the project chat what to look at after the merge, with the scre
   const ctx = await core()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   const created = ctx.projects.createTask({ projectId: project.id, name: 'Header' })
-  ctx.projects.record(created.id, { pr: 'https://github.com/a/b/pull/4', proof: shots, lookAfterMerge: { note: 'Open the board at 800 px', reviewer: 'Reviewer', at: 5 } })
+  ctx.projects.record(created.id, { status: 'Done', pr: 'https://github.com/a/b/pull/4', proof: shots, lookAfterMerge: { note: 'Open the board at 800 px', reviewer: 'Reviewer', at: 5 } })
   const task = ctx.projects.task(created.id)!
   expect(task.lookAfterMerge).toEqual({ note: 'Open the board at 800 px', reviewer: 'Reviewer', at: 5 })
-  ctx.projectChat.lookAfterMerge(task)
-  ctx.projectChat.lookAfterMerge(task)
-  const lines = ctx.projectChat.history(project.id).filter(message => message.content.includes('merged. When you have a moment'))
-  expect(lines.map(line => line.content)).toEqual([`${task.code} merged. When you have a moment, look at: Open the board at 800 px. Screenshots: 2 in its checks.`])
-  // Without screenshots the line ends with the look.
+  ctx.projectChat.report(task)
+  ctx.projectChat.report(task)
+  const lines = ctx.projectChat.history(project.id)
+  expect(lines.map(line => line.content)).toEqual([`${task.code} merged: Header https://github.com/a/b/pull/4 Look at: Open the board at 800 px. Screenshots: 2.`])
+  // The report also gives the count when there are no screenshots.
   const plain = ctx.projects.createTask({ projectId: project.id, name: 'Footer' })
-  ctx.projects.record(plain.id, { pr: 'https://github.com/a/b/pull/5', lookAfterMerge: { note: 'Restart and read the footer.', reviewer: 'Reviewer', at: 5 } })
-  ctx.projectChat.lookAfterMerge(ctx.projects.task(plain.id)!)
-  expect(ctx.projectChat.history(project.id).at(-1)?.content).toBe(`${ctx.projects.task(plain.id)!.code} merged. When you have a moment, look at: Restart and read the footer.`)
+  ctx.projects.record(plain.id, { status: 'Done', pr: 'https://github.com/a/b/pull/5', lookAfterMerge: { note: 'Restart and read the footer.', reviewer: 'Reviewer', at: 5 } })
+  ctx.projectChat.report(ctx.projects.task(plain.id)!)
+  expect(ctx.projectChat.history(project.id).map(line => line.content)).toContain(`${ctx.projects.task(plain.id)!.code} merged: Footer https://github.com/a/b/pull/5 Look at: Restart and read the footer. Screenshots: 0.`)
   // Clearing it is a write like any other.
   ctx.projects.record(plain.id, { lookAfterMerge: null })
   expect(ctx.projects.task(plain.id)!.lookAfterMerge).toBeUndefined()

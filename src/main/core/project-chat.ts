@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { groupRepeats, projectChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
+import { taskReport } from '../../shared/reports'
 import { manualMergeLine } from '../../shared/review'
 import { screenshotsOf } from '../../shared/proof'
 import { sparkyOf } from '../../shared/setup'
@@ -32,6 +33,9 @@ declare module '@deepseek-ai/cordis' {
 const NOTE = 'chat-note'
 /** The most of those lines a chat shows. */
 const NOTES_SHOWN = 200
+
+const reportId = (taskId: string, pr?: string): string =>
+  `report-${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
 
 /** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40
@@ -172,14 +176,15 @@ export class ProjectChat extends Service {
    * @param projectId - the project.
    * @param text - the line; it should name its task.
    * @param id - a stable id for a line that must be written only once.
+   * @param at - when the work happened, defaulting to now.
    */
-  note(projectId: string, text: string, id: string = randomUUID()): void {
+  note(projectId: string, text: string, id: string = randomUUID(), at = Date.now()): void {
     const scope = projectScope(projectId)
     if (this.ctx.oplog.get(scope, NOTE, id) !== undefined) return
     const self = this.ctx.nodes.self()
     // What was there before this computer wrote its first line is not news.
     if (!this.announced.has(projectId)) this.announced.set(projectId, new Set(this.notes(projectId).map(each => each.id!)))
-    this.ctx.oplog.write(scope, NOTE, id, { text: text.slice(0, 2_000), at: Date.now(), from: self.id, fromName: self.name })
+    this.ctx.oplog.write(scope, NOTE, id, { text: text.slice(0, 2_000), at, from: self.id, fromName: self.name })
   }
 
   /** @returns Sparky's shared lines for the project, oldest first. */
@@ -216,27 +221,27 @@ export class ProjectChat extends Service {
     if (botId !== undefined) this.memberOf(project, botId)
     const messages = this.ctx.chats.history(projectChatId(projectId, botId))
     if (botId !== undefined) return messages
+    const scope = projectScope(projectId)
     const merges: ChatMessage[] = this.ctx.projects.board(projectId).flatMap(task => {
       const request = task.mergeRequest
+      if (!request?.mergedBy || !request.mergedAt) return []
+      if (this.ctx.oplog.get(scope, NOTE, reportId(task.id, task.pr || request.pr)) !== undefined) return []
       // Every line names its task and pull request: the same sentence about another task is otherwise the same line.
-      const pull = pullLabel(request?.pr)
-      return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
+      const pull = pullLabel(request.pr)
+      return [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }]
     })
     // Sparky's lines come from the shared log, so they read the same on every computer; repeats show once.
     return groupRepeats([...messages, ...merges, ...this.notes(projectId)].sort((a, b) => a.at - b.at))
   }
 
-  /**
-   * Say what the reviewer left to look at once the task is merged: a report, never a question. Once per task and
-   * pull request, whichever computer says it first.
-   */
-  lookAfterMerge(task: Task): void {
-    const look = task.lookAfterMerge
-    if (look === undefined || look.note.trim() === '') return
-    const id = `look-after-merge-${createHash('sha256').update(`${task.id}:${task.pr ?? ''}`).digest('hex').slice(0, 24)}`
-    const text = look.note.trim()
-    const shots = screenshotsOf(task.proof).length
-    this.note(task.projectId, `${task.code || task.name} merged. When you have a moment, look at: ${text}${shots === 0 ? '' : `${/[.!?…]$/.test(text) ? '' : '.'} Screenshots: ${shots} in its checks.`}`, id)
+  report(task: Task): void {
+    const { taskId, code, name, summary, pr, at } = taskReport(task)
+    const label = code || name
+    const line = pr === undefined ? `${label} is done: ${summary}` : `${label} merged: ${summary} ${pr}`
+    const look = pr === undefined ? undefined : task.lookAfterMerge?.note.trim()
+    const shots = look ? screenshotsOf(task.proof).length : 0
+    const followUp = look ? ` Look at: ${look}${/[.!?…]$/.test(look) ? '' : '.'} Screenshots: ${shots}.` : ''
+    this.note(task.projectId, line + followUp, reportId(taskId, pr), at)
   }
 
   manualMerge(task: Task, line: string): void {
