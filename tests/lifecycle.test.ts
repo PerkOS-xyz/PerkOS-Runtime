@@ -23,8 +23,9 @@ function setup(count = 1, places?: Array<{ label: string }>) {
     isMinimized: () => false, restore: vi.fn(),
   })
   const dispose = vi.fn(async () => {})
-  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, dispose, ...(places === undefined ? {} : { places }) })
-  return { window, dispose }
+  const stopServer = vi.fn(async () => {})
+  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, stopServer, dispose, ...(places === undefined ? {} : { places }) })
+  return { window, dispose, stopServer }
 }
 function emitQuit() {
   const event = { preventDefault: vi.fn() }
@@ -74,9 +75,13 @@ describe('desktop background lifecycle', () => {
     expect(dispose).toHaveBeenCalledOnce()
   })
   it('quits without asking when idle', async () => {
-    const { window, dispose } = setup(0)
+    const { window, dispose, stopServer } = setup(0)
+    let stopped!: () => void
+    stopServer.mockImplementation(() => new Promise<void>(resolve => { stopped = resolve }))
     emitQuit()
     expect(window.webContents.send).not.toHaveBeenCalled()
+    expect(app.quit).not.toHaveBeenCalled()
+    stopped()
     await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
     expect(dispose).toHaveBeenCalledOnce()
   })

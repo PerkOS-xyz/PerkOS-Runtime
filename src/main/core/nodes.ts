@@ -166,6 +166,7 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
+    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }
@@ -177,13 +178,16 @@ export class Nodes extends Service {
       if (origin === this.updateOrigin) await this.updater.check(true, true)
     } catch { /* The project may have been removed. */ }
   }
+  async updateNow(): Promise<void> {
+    if (this.ctx.get('brakes')?.stopped === true) return
+    await this.updater?.updateNow()
+  }
   updateOrigin = ''
 
   keepLatest(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
     writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
-    this.version.keepLatest = enabled
-    if (!enabled && !this.updater.applying) delete this.version.updatingTo
+    this.updater.setEnabled(enabled)
     this.publishVersion()
     if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
@@ -476,7 +480,7 @@ export class Nodes extends Service {
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load') {
+    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }

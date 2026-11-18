@@ -8,11 +8,13 @@ export function scratchPush(dir: string, origin: string): string {
   const binary = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
   const bin = join(dir, 'transport')
   mkdirSync(bin)
+  // The sandbox may place this fixture beneath the app's ESM package.
+  writeFileSync(join(bin, 'package.json'), JSON.stringify({ type: 'commonjs' }))
   const log = join(dir, 'push.json')
   const wrapper = join(bin, 'git')
+  // Temporary folders can inherit either module type from their parent package.
   writeFileSync(wrapper, `#!${process.execPath}
-const {execFileSync}=require('node:child_process');
-const fs=require('node:fs');
+Promise.all([import('node:child_process'), import('node:fs')]).then(([{execFileSync}, fs]) => {
 let args=process.argv.slice(2);
 const reaches=args.some(a=>a.startsWith('https://github.com/'));
 if(args.includes('push') && reaches) fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args,cwd:process.cwd()}));
@@ -20,6 +22,7 @@ if(args.includes('push') && reaches) fs.writeFileSync(${JSON.stringify(log)},JSO
 if((args.includes('push') || args.includes('fetch') || args.includes('ls-remote')) && reaches) args=args.map(a=>a.startsWith('https://github.com/')?${JSON.stringify(origin)}:a);
 try { process.stdout.write(execFileSync(${JSON.stringify(binary)},args,{stdio:['ignore','pipe','pipe']})); }
 catch(e) { if(e.stdout) process.stdout.write(e.stdout); process.stderr.write(e.stderr||e.message); process.exit(1); }
+});
 `)
   chmodSync(wrapper, 0o755)
   vi.stubEnv('PATH', `${bin}:${process.env.PATH}`)

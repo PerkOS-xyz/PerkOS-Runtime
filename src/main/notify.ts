@@ -13,6 +13,7 @@ import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
 import type {} from './core/profile'
 import type {} from './core/projects'
+import type {} from './milestones'
 import { waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
@@ -144,6 +145,10 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     if (pending !== undefined) return
     pending = setTimeout(() => { pending = undefined; look() }, 500)
   }
+  const offDigest = ctx.on('task/milestone', event => {
+    if (event.milestone !== 'digest' || event.digest === undefined || window.isDestroyed() || !Notification.isSupported()) return
+    showNotice(window, `Today in ${event.digest.projectName}`, event.digest.text, { projectId: event.projectId, taskIds: [] })
+  })
   const offTasks = ctx.on('tasks/changed', schedule)
   const offQuestions = ctx.on('coordination/changed', schedule)
   const offProjects = ctx.on('projects/changed', schedule)
@@ -159,6 +164,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     clearInterval(timer)
     clearTimeout(pending)
     window.webContents.removeListener('did-finish-load', ready)
+    offDigest()
     offTasks()
     offQuestions()
     offProjects()

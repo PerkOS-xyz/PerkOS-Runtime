@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
-import { NodeLoadSampler } from '../src/main/core/node-load'
+import * as nodeLoad from '../src/main/plugins/node-load'
 import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -452,7 +452,7 @@ describe('who asks, said with each call to a linked computer', () => {
   it('reads ten-minute load history here and through a linked computer as a paired viewer', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
-    await home.ctx.plugin(NodeLoadSampler, { appLoad: undefined })
+    await home.ctx.plugin(nodeLoad, { appLoad: undefined })
     const latest: NodeLoadSample = {
       at: Date.now(), cpuBusy: 42, cores: 8, loadAverage: [3, 2, 1],
       memoryUsedBytes: 1_000_000, memoryFreePercent: 20,
@@ -460,12 +460,19 @@ describe('who asks, said with each call to a linked computer', () => {
       work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
     }
     const history = { latest, series: [{ ...latest, at: latest.at - 2000, cpuBusy: 50 }, latest] }
-    vi.spyOn(home.ctx.nodeLoad, 'read').mockReturnValue(history)
+    const capacity = { cores: 8, limit: 2, running: 1 }
+    home.ctx.provide('work')
+    home.ctx.set('work', { builderStatus: () => capacity, load: () => latest.work, states: () => [] } as never)
+    const read = vi.spyOn(home.ctx.nodeLoad, 'read').mockImplementation(since => since === undefined ? history : { latest, series: [latest] })
     const nodeId = await linkTo(laptop, home)
     const device = paired('Tablet', 'view')
     expect(await createApi(home.ctx, device).handlers['nodes.load']!()).toEqual(history)
     const call = createApi(laptop.ctx, device).handlers['nodes.call']!
     expect(await call(nodeId, 'nodes.load', [])).toEqual(history)
+    expect(await call(nodeId, 'nodes.builderStatus', [])).toEqual(capacity)
+    const since = latest.at - 2000
+    expect(await call(nodeId, 'nodes.load', [since])).toEqual({ latest, series: [latest] })
+    expect(read).toHaveBeenLastCalledWith(since)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
   })
 

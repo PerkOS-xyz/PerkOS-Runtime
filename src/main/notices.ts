@@ -21,7 +21,7 @@ export interface Notice {
 }
 
 function sendBackReason(task: Task): string | undefined {
-  if (!task.reviewNotice?.startsWith('Stopped after 3 reviewer rounds')) return undefined
+  if (!/^Stopped after \d+ reviewer rounds/.test(task.reviewNotice ?? '')) return undefined
   return latestSendBackReason(task)
 }
 
@@ -49,7 +49,7 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const ids = new Set(found.keys())
   const count = ids.size + questionsCount
   const hold = reviewHold(input, input.tasks)
-  const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
+  const held = input.autoRun === true && hold.held && (hold.inReview >= hold.limit || hold.waitingForPerson >= hold.personLimit) && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   const taskIds = [...ids]
   const items = [...found].map(([id, { kind }]) => ({ id, kind }))
   if (count === 0) return { notice: undefined, count, held: false, taskIds, items }

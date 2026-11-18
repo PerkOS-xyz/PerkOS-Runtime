@@ -27,7 +27,7 @@ const github = async (args: string[]) => {
 }
 /** What the merge reported while it ran; pauses between tries are skipped. */
 let pauses: number[], retries: string[], failures: string[][]
-const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ label: string; note?: string }>) => { failures.push(checks.map(check => `${check.label}: ${check.note ?? ''}`)) } }
+const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ check: { label: string; note?: string } }>) => { failures.push(checks.map(({ check }) => `${check.label}: ${check.note ?? ''}`)) } }
 const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')

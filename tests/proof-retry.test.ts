@@ -47,7 +47,7 @@ it('names both lists for a mixed failure without retrying', async () => {
   setup('FAIL tests/own.test.ts\nFAIL tests/quiet.test.ts', 'tests/own.test.ts\0')
   const write = vi.fn()
   const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: checkJournal({ write } as unknown as Log, { taskId: 'task' }) })
-  expect(proof[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: tests/quiet.test.ts') })
+  expect(proof[0]).toMatchObject({ status: 'failed', ownFailedFiles: ['tests/own.test.ts'], untouchedFailedFiles: ['tests/quiet.test.ts'], note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: tests/quiet.test.ts') })
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({ data: expect.objectContaining({ ownFailedFiles: ['tests/own.test.ts'], untouchedFailedFiles: ['tests/quiet.test.ts'] }) }))
   expect(runShell).toHaveBeenCalledTimes(1)
 })
@@ -189,7 +189,8 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   let waiting!: (value: string) => void
   const scheduled = new Promise<string>(resolve => { waiting = resolve })
   const write = vi.fn()
-  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, checkTurn: { code: 'T', log: { write } as never } })
+  const filesRetried = vi.fn()
+  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, filesRetried, checkTurn: { code: 'T', log: { write } as never } })
   expect(await scheduled).toBe(`${notice}. Retrying in 10 minutes.`)
   expect(reviewExit(`${notice}. Retrying in 10 minutes.`).kind).toBe('none')
   expect(review.state).toBe('approved')
@@ -201,6 +202,7 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   expect(reviewExit(notice).kind).toBe('none')
   expect(review.state).toBe('approved')
   expect(runShell).toHaveBeenCalledTimes(2)
+  expect(filesRetried).not.toHaveBeenCalled()
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
     taskId: task.id,
     data: expect.objectContaining({ kind: 'merge', tree: 'merged-tree', durationMs: expect.any(Number), untouchedFailedFiles: ['tests/quiet.test.ts'] }),
