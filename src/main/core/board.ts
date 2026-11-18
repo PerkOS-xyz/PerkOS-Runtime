@@ -89,7 +89,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
+  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewRoundsResetAfter', 'reviewRoundLimitNote', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
@@ -112,7 +112,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
-  for (const key of ['reviewRounds', 'reviewedAt'] as const) {
+  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
@@ -190,5 +190,6 @@ function isRepair(value: unknown): value is TaskRepair {
   return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
     && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
     && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['prefer'] === undefined || typeof each['prefer'] === 'string')
     && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

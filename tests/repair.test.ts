@@ -16,6 +16,8 @@ import type { GitPullRequest } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
+import { projectScope, TASK } from '../src/main/core/board'
+import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
 import { decideNotice, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
@@ -250,8 +252,8 @@ it('settles its own questions once the wait or the review they were about is ove
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + PARENT_STUCK_MS + 60_000)
   await ctx.repair.pass()
   ctx.coordinator.reviewEscalation(ctx.projects.task(parent.id)!, 'The reviewer note.')
-  // Sparky asked about the stuck parent too.
-  expect(new Set(questions(ctx, project.id).map(message => message.taskId))).toEqual(new Set([child.id, parent.id]))
+  // Escalating the parent leaves its existing question open without duplicating it.
+  expect(questions(ctx, project.id).map(message => message.taskId).sort()).toEqual([child.id, parent.id].sort())
   // Nothing changed yet: both still need the person.
   expect(ctx.coordinator.settle(project.id)).toBe(0)
 
@@ -261,7 +263,7 @@ it('settles its own questions once the wait or the review they were about is ove
   ctx.projects.record(parent.id, { status: 'Backlog', reviewNotice: null })
   expect(questions(ctx, project.id)).toHaveLength(0)
   // Each one once, although settling a question changes the project again.
-  expect(open).toBe(3)
+  expect(open).toBe(2)
   expect(close).toHaveBeenCalledTimes(open)
   const answers = ctx.coordinator.messages(project.id).filter(message => message.ok === true).map(message => message.answer)
   expect(answers).toContain(`${parent.code} left Review.`)
@@ -311,11 +313,13 @@ it('sends a task back for a failed merge check with what the check printed', asy
 
 it('reviews a task again when the person asks, with three fresh rounds', async () => {
   const ctx = await machine(); const { task } = board(ctx)
-  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 3, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 4, reviewRoundLimit: 4, reviewRoundLimitNote: 'Sparky focused the builder.', reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.' })
   expect(ctx.repair.reviewAgain(ctx.projects.task(task.id)!)).toBe(true)
   const again = ctx.projects.task(task.id)!
   // Without the fresh rounds the next review would stop at once, unread.
   expect(again.reviewRounds).toBeUndefined()
+  expect(again.reviewRoundLimit).toBeUndefined()
+  expect(again.reviewRoundLimitNote).toBeUndefined()
   expect(again.repair?.note).toBe('The person asked Sparky to review it again.')
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
 })
@@ -480,6 +484,44 @@ it('asks the person immediately when a conflict has exhausted the repair tries',
   expect(questions(ctx, project.id)[0]?.detail).toContain('Sparky already moved it 2 times')
 })
 
+
+it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', async rounds => {
+  const ctx = await machine()
+  const { project, task, reviewer } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  const notice = rounds === 2 ? roundTwoRethinking : roundLimitRethinking(rounds)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: notice, reviewRounds: rounds })
+  const node = ctx.nodes.self()
+  ctx.projects.createReview({
+    id: 'send-back', projectId: project.id, taskId: task.id, round: rounds, agentId: reviewer.id, agentName: reviewer.name,
+    nodeId: node.id, nodeName: node.name, source: '', prompt: '', createdAt: 1, state: 'queued', note: '',
+  })
+  ctx.projects.recordReview(ctx.projects.reviewSummaries(project.id)[0]!, { state: 'sent back', note: 'Fix src/own.ts.', finishedAt: 2 })
+  const since = Date.parse(ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice').get(task.id)!)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(since + 10 * 60_000 - 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(notice)
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+
+  const running = vi.spyOn(ctx.coordinator, 'isRethinking').mockReturnValue(true)
+  now.mockReturnValue(since + 10 * 60_000)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(notice)
+  expect(sendBack).not.toHaveBeenCalled()
+  running.mockRestore()
+
+  await ctx.repair.pass()
+  if (rounds === 2) {
+    expect(sendBack).toHaveBeenCalledExactlyOnceWith(task.id, 'Fix src/own.ts.', 'reviewer')
+    expect(questions(ctx, project.id)).toHaveLength(0)
+  } else {
+    expect(sendBack).not.toHaveBeenCalled()
+    expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+    await ctx.repair.pass()
+    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: 'Fix src/own.ts.' })])
+  }
+})
 
 it('keeps a standing question across an app update', async () => {
   const ctx = await machine(); const { task, project } = board(ctx)
