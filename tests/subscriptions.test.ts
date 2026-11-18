@@ -55,6 +55,94 @@ async function core(vendors: Vendor[], openUrl?: (url: string) => void, connecte
 
 const bot: Bot = { id: 'b1', name: 'Scout', role: 'researcher', runtime: 'claude-code', model: '', instructions: 'Be brief.', createdAt: 0 }
 
+it.each([true, false])('reuses a signedIn=%s account for ten idle minutes and checks on demand', async signedIn => {
+  fakeCli('idle-account', 'exit 0')
+  const account = vi.fn().mockResolvedValue({ signedIn, detail: '', models: [], defaultModel: '' })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'idle-account', account }])
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    await ctx.runtimes.refresh()
+    const initial = account.mock.calls.length
+    for (let elapsed = 15_000; elapsed <= 600_000; elapsed += 15_000) {
+      clock.mockReturnValue(now + elapsed)
+      await ctx.runtimes.refresh()
+    }
+    expect(account).toHaveBeenCalledTimes(initial)
+    await ctx.runtimes.refresh(undefined, true)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    clock.mockReturnValue(now + 26 * 60_000)
+    await ctx.runtimes.refresh()
+    expect(account).toHaveBeenCalledTimes(initial + 2)
+  } finally {
+    clock.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reads a terminal sign-out when models request fresh statuses', async () => {
+  fakeCli('terminal-account', 'exit 0')
+  const account = vi.fn().mockResolvedValue({ signedIn: true, detail: '', models: [], defaultModel: '' })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'terminal-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    account.mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
+    expect((await ctx.runtimes.statuses())[0]?.cli?.signedIn).toBe(true)
+    expect((await ctx.runtimes.statuses(true))[0]?.cli?.signedIn).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('checks every fifteen minutes and polls quickly only during a requested login', async () => {
+  fakeCli('waiting-account', 'sleep 30')
+  const account = vi.fn().mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'waiting-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    const initial = account.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial)
+    await ctx.runtimes.refresh(undefined, true)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial + 2)
+    await ctx.runtimes.act('claude-code', 'login')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(account).toHaveBeenCalledTimes(initial + 3)
+    await ctx.runtimes.act('claude-code', 'cancel')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(account).toHaveBeenCalledTimes(initial + 3)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('does not retry an account probe that finishes after disposal', async () => {
+  fakeCli('closing-account', 'exit 0')
+  const signedIn = { signedIn: true, detail: '', models: [], defaultModel: '' }
+  let resolveProbe!: (account: typeof signedIn) => void
+  const pending = new Promise<typeof signedIn>(resolve => { resolveProbe = resolve })
+  const account = vi.fn().mockResolvedValue(signedIn)
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'closing-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    account.mockReturnValueOnce(pending)
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    expect(account).toHaveBeenCalledTimes(2)
+    await ctx.fiber.dispose()
+    resolveProbe({ ...signedIn, signedIn: false })
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(account).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
 async function answer(ctx: Context, id: string, model = ''): Promise<string> {
   let text = ''
   const chunks: AsyncIterable<RuntimeChunk> = ctx.runtimes.get(id)?.chat({
@@ -181,9 +269,12 @@ if [ -f "${dir}/signed-in-again" ]; then
   exit 0
 fi
 echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"authentication_error\\",\\"message\\":\\"OAuth access token has been revoked.\\"}}"}'`)
-    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')])
+    const account = vi.fn(CLAUDE_CODE.account)
+    const ctx = await core([{ ...as(CLAUDE_CODE, 'fake-claude'), account }])
     expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    expect(account).toHaveBeenCalledOnce()
     await expect(answer(ctx, 'claude-code')).rejects.toThrow(/Claude Code on .+ is signed out/)
+    expect(account).toHaveBeenCalledTimes(2)
     const lapsed = await ctx.runtimes.get('claude-code')?.status()
     expect(lapsed?.state).toBe('needs-setup')
     expect(lapsed?.detail).toContain('revoked or expired')
