@@ -1207,3 +1207,9 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     vi.restoreAllMocks()
   }
 })
+
+it('offers no builder place under memory pressure for automatic or fixed limits', () => {
+  expect(builderCapacity('auto', 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, false).limit).toBe(8)
+})

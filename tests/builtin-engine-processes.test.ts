@@ -69,7 +69,10 @@ it('stops the recorded server first and sweeps only engine orphans', () => {
     { pid: 53, binary: join(root, 'another-install', 'llama-server'), orphaned: true },
     { pid: 54, binary, orphaned: false },
   ])
-  new BuiltinEngine(root, processes)
+  const engine = new BuiltinEngine(root, processes)
+  processes.kill.mockClear()
+  writeFileSync(record, JSON.stringify({ pid: 52, port: 32100 }))
+  expect(engine.sweep()).toBe(2)
   expect(processes.kill.mock.calls).toEqual([[52], [51]])
   expect(existsSync(record)).toBe(false)
 })
@@ -94,6 +97,9 @@ it('sweeps again before spawn, records the child, and kills it on process exit',
     await engine.start(SMALLEST_MODEL)
     expect(processes.kill).toHaveBeenCalledWith(52)
     expect(processes.kill).toHaveBeenCalledBefore(vi.mocked(spawn))
+    processes.list.mockReturnValue([{ pid: 55, binary, orphaned: false }])
+    expect(engine.sweep()).toBe(0)
+    expect(processes.kill).not.toHaveBeenCalledWith(55)
     expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ pid: 55, port: 32100 })
     const listener = process.listeners('exit').find(candidate => !oldListeners.includes(candidate))
     expect(listener).toBeDefined()

@@ -166,6 +166,7 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
+    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }
