@@ -142,8 +142,9 @@ it('keeps one open notice per cause when a new version reports it again', async 
   ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
   const open = questions(ctx, made.id)
   expect(open).toHaveLength(1)
-  expect(open[0]!.id).not.toBe(first[0]!.id)
-  expect(ctx.coordinator.messages(made.id).find(message => message.id === first[0]!.id)).toMatchObject({ ok: true, answer: 'A newer notice replaced it.' })
+  expect(open[0]!.id).toBe(first[0]!.id)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')[0]!.fields['versions']).toContain('next-version')
 })
 
 it('keeps its clock across a restart, so a cause long gone still settles', async () => {
@@ -291,7 +292,88 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
   expect((await ctx.health.report()).day).toEqual({
     finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
-    causes: [{ text: 'diff too large for grok (# characters)', count: 2, tasks: 2 }, { text: 'default branch changed during checks', count: 1, tasks: 1 }],
+    causes: [{ text: 'the diff was too large for the reviewer', count: 2, tasks: 2 }, { text: 'the work changed during the review', count: 1, tasks: 1 }],
   })
 })
 
+
+
+it('uses the exit reason for different reviewers', () => {
+  expect(causeOf('Waiting for you: diff too large for a')).toBe('the diff was too large for the reviewer')
+  expect(causeOf('Waiting for you: diff too large for a')).toBe(causeOf('Waiting for you: diff too large for b'))
+})
+
+it.each(['healthCause', 'prompt'] as const)('notes an existing task covered by %s once a day', async field => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = 'git@github.com:PerkOS-xyz/PerkOS-Runtime.git'
+  const { project: made, tasks } = project(ctx, 'PerkOS-xyz/PerkOS-Runtime')
+  const cause = causeOf('diff too large for a')
+  const existing = ctx.projects.createTask({ projectId: made.id, name: 'Existing fix', prompt: field === 'prompt' ? `Fix ${cause} here` : 'Fix it', ...(field === 'healthCause' ? { healthCause: cause } : {}), ownerNode: ctx.nodes.self().id })
+  for (let n = 0; n < 2; n++) for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for a' })
+  expect(ctx.projects.board(made.id)).toHaveLength(4)
+  expect(ctx.projects.task(existing.id)?.notes).toEqual([expect.objectContaining({ text: `Seen again on ${ctx.nodes.self().name} in 3 tasks.` })])
+})
+
+it('raises looping on the twentieth failure on one task and names it', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const fail = () => ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  for (let n = 0; n < 19; n++) fail()
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  fail()
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.text).toContain(tasks[0]!.code!)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')[0]!.fields['rule']).toBe('looping')
+})
+
+it('throttles health record writes while a review loop continues', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const fail = () => ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  for (let n = 0; n < 20; n++) fail()
+  expect(questions(ctx, made.id)).toHaveLength(1)
+
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const healthWrites = () => write.mock.calls.filter(([scope, table]) => scope === `project:${made.id}` && table === 'health')
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(0)
+  vi.setSystemTime(start + 10 * 60_000)
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(1)
+  expect(healthWrites()[0]?.[3]).toEqual({ seenAt: Date.now() })
+})
+
+it('tells a non-journal cause once across updates, closes it, and tells its return', async () => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  const first = questions(ctx, made.id)[0]!.id
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
+  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  ctx.health.over('connection', 'offline')
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+})
+
+
+it('keeps one repeated-cause record and notice across reviewer names and versions', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for a' })
+  const first = questions(ctx, made.id)[0]!.id
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'version-B' }))
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for b' })
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+})
+
+it('does not combine different tasks to reach the looping limit', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  for (let n = 0; n < 19; n++) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[1]!.id, msg: 'diff too large for b' })
+  expect(questions(ctx, made.id)).toHaveLength(0)
+})

@@ -5,7 +5,7 @@
  * It watches this computer's event log. When one cause crosses its limit in
  * an hour (no reviewer reachable 20 times, a vendor reading as signed out on
  * 3 reviews, or the same failure on 3 different tasks), Sparky tells the
- * person once per cause and app version, in each project this computer works
+ * person once per cause, in each project this computer works
  * on. In a project whose repository is this app's own, it also adds a board
  * task with the evidence, so the agents fix the app and every computer gets
  * the fix with its next update. Every report is also kept on this computer
@@ -19,8 +19,9 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
-import type { HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
-import { projectScope } from './board'
+import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
+import { reviewExit } from '../../shared/review-exits'
+import { projectScope, TASK } from './board'
 import type { LogEntry } from './log'
 import type {} from './coordinator'
 import type {} from './nodes'
@@ -87,6 +88,8 @@ function reasonOf(entry: LogEntry): string {
 
 /** The same failure with different numbers, ids or names is one cause. */
 export function causeOf(reason: string): string {
+  const exit = reviewExit(reason)
+  if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
   return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
@@ -124,6 +127,15 @@ export const RULES: readonly Rule[] = [
     text: (computer, cause, count) => `The same failure stopped reviews of ${count} different tasks on ${computer} in the last hour: ${cause}`,
     line: (computer, cause) => `The same failure stopped reviews of several tasks on ${computer}: ${cause.replace(/^Waiting for you:\s*/i, '')}`,
     fix: () => 'Read the notes on those tasks. When it is a fault of the app, updating that computer may already have fixed it.',
+    appTask: true,
+  },
+  {
+    id: 'looping',
+    cause: entry => entry.event === 'review.failed' && entry.taskId && reasonOf(entry) !== '' ? causeOf(reasonOf(entry)) : undefined,
+    limit: 20,
+    text: (computer, cause, count) => `One task on ${computer} failed review ${count} times in the last hour: ${cause}`,
+    line: (computer, cause) => `One task on ${computer} kept failing review: ${cause}`,
+    fix: () => 'Read the task notes and fix the cause of the review loop.',
     appTask: true,
   },
 ]
@@ -172,7 +184,7 @@ export class Health extends Service {
     const window = this.config.windowMs ?? 60 * 60_000
     if (coordinator === undefined || this.ctx.get('brakes')?.stopped === true || now - this.since < window) return 0
     const self = this.ctx.nodes.self().id
-    const active = (key?: string): boolean => (key === undefined ? [...this.seen.values()].flat() : this.seen.get(key) ?? []).some(each => now - each.at < window)
+    const active = (key?: string): boolean => (key === undefined ? [...this.seen.values()].flat() : [...this.seen.entries()].filter(([name]) => name === key || name.startsWith(key + '\0')).flatMap(([, entries]) => entries)).some(each => now - each.at < window)
     let settled = 0
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
@@ -181,6 +193,7 @@ export class Health extends Service {
         if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId !== undefined || message.from !== self || now - message.ts < window) continue
         // A notice from before notices were linked to their cause waits for every cause to be quiet.
         const record = records.find(each => each.fields['messageId'] === message.id)
+        if (record !== undefined && !RULES.some(rule => rule.id === record.fields['rule'])) continue
         if (active(record === undefined ? undefined : `${String(record.fields['rule'])}\0${String(record.fields['cause'])}`)) continue
         coordinator.close(project.id, message.id, 'It has not happened again.')
         if (record !== undefined) this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
@@ -239,7 +252,7 @@ export class Health extends Service {
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
         const fields = record.fields
-        const rule = RULES.find(each => each.id === fields['rule'])
+        const rule = RULES.find(each => each.id === fields['rule']) ?? (typeof fields['text'] === 'string' ? { id: String(fields['rule']), line: () => String(fields['text']), fix: () => '' } : undefined)
         if (rule === undefined || typeof fields['cause'] !== 'string' || typeof fields['at'] !== 'number') continue
         // Records from before they named their computer by id are matched by its name.
         const found = computers.find(each => each.nodeId === fields['node']) ?? computers.find(each => each.name === fields['computer'])
@@ -248,7 +261,7 @@ export class Health extends Service {
         // Over once its notice settled, or when it was not seen again for two windows.
         const over = fields['quiet'] === true || now - at >= 2 * window
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
-        // One line per cause on a computer: each app version tells it again, and the view shows the latest.
+        // One line per cause on a computer, including records saved by older versions.
         const key = `${found?.nodeId ?? computer}\0${rule.id}\0${fields['cause']}`
         const before = problems.get(key)
         if (before === undefined) {
@@ -397,55 +410,70 @@ export class Health extends Service {
     for (const rule of RULES) {
       const cause = rule.cause(entry)
       if (cause === undefined) continue
-      const key = `${rule.id}\0${cause}`
+      const key = `${rule.id}\0${cause}` + (rule.id === 'looping' ? `\0${entry.taskId}` : '')
       const recent = [...(this.seen.get(key) ?? []), { at: now, ...(entry.taskId ? { taskId: entry.taskId } : {}) }].filter(each => now - each.at < window).slice(-200)
       this.seen.set(key, recent)
-      const count = rule.perTask === true ? new Set(recent.map(each => each.taskId).filter(Boolean)).size : recent.length
-      if (tell && count >= rule.limit) this.raise(rule, cause, count, recent)
+      const counted = rule.id === 'looping' ? recent.filter(each => each.taskId === entry.taskId) : recent
+      const count = rule.perTask === true ? new Set(recent.map(each => each.taskId).filter(Boolean)).size : counted.length
+      if (tell && count >= rule.limit) this.raise(rule, cause, count, counted)
     }
   }
 
-  private raise(rule: Rule, cause: string, count: number, recent: ReadonlyArray<{ taskId?: string }>): void {
+  private raise(rule: Rule, cause: string, count: number, recent: ReadonlyArray<{ taskId?: string }>, action?: CoordinationAction): void {
     const self = this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
-    const signature = createHash('sha256').update(JSON.stringify([rule.id, cause, version, self.id])).digest('hex').slice(0, 16)
-    const text = rule.text(self.name, cause, count)
+    const stableSignature = createHash('sha256').update(JSON.stringify([rule.id, cause, self.id])).digest('hex').slice(0, 16)
+    const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '')
     const projects = this.ctx.projects.list().filter(project => this.worksOn(project, self.id))
     let told = false
     for (const project of projects) {
       const scope = projectScope(project.id)
-      // Once per cause and version, and again when it came back after its notice was settled as over.
+      // Once per cause, and again when it came back after its notice was settled as over.
+      // Reuse an older version's record too, so an update does not repeat a standing notice.
+      const legacy = this.ctx.oplog.list(scope, RECORD).find(each => each.fields['rule'] === rule.id && typeof each.fields['cause'] === 'string' && causeOf(each.fields['cause']) === cause && (each.fields['node'] === self.id || (each.fields['node'] === undefined && each.fields['computer'] === self.name)))
+      const signature = this.ctx.oplog.get(scope, RECORD, stableSignature) !== undefined ? stableSignature : legacy?.id ?? stableSignature
       const before = this.ctx.oplog.get(scope, RECORD, signature)
+      const previousVersions = Array.isArray(before?.['versions']) ? before['versions'] as string[] : []
+      const newVersion = !previousVersions.includes(version)
+      const versions = newVersion ? [...new Set([...previousVersions, ...(typeof before?.['version'] === 'string' ? [before['version']] : []), version])] : previousVersions
+      const covered = rule.appTask && this.isApp(project) ? this.ctx.projects.board(project.id).find(task => task.status !== 'Done' && (task.healthCause === cause || task.name.includes(cause) || task.prompt.includes(cause))) : undefined
+      if (covered !== undefined) {
+        const noteId = `health:${cause}:${self.id}:${new Date().toISOString().slice(0, 10)}`
+        if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
+      }
       if (before !== undefined && before['quiet'] !== true) {
         // Already told: only note, now and then, that it still happens, so the Health view does not call it over.
         const last = Math.max(typeof before['at'] === 'number' ? before['at'] : 0, typeof before['seenAt'] === 'number' ? before['seenAt'] : 0)
-        if (Date.now() - last >= STILL_MS) this.ctx.oplog.write(scope, RECORD, signature, { seenAt: Date.now() })
+        const now = Date.now()
+        const stillHappening = now - last >= STILL_MS
+        const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
+        if (metadataChanged || stillHappening) {
+          this.ctx.oplog.write(scope, RECORD, signature, {
+            ...(metadataChanged ? { versions, version, cause, node: self.id } : {}),
+            ...(stillHappening ? { seenAt: now } : {}),
+          })
+        }
         continue
       }
-      this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, at: Date.now(), quiet: false })
+      this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, versions, text, at: Date.now(), quiet: false })
       told = true
       if (rule.appTask && this.isApp(project)) {
         // One open task per cause: a new version must not file the same fix again.
         const name = `Fix a repeated failure: ${cause.slice(0, 70)}`.trim()
-        if (this.ctx.projects.board(project.id).some(task => task.status !== 'Done' && task.name === name)) continue
+        if (covered !== undefined) continue
         const tasks = [...new Set(recent.map(each => each.taskId).filter((id): id is string => id !== undefined))].map(id => this.ctx.projects.task(id)?.code ?? id).slice(0, 10)
         this.ctx.projects.createTask({
           projectId: project.id,
           ownerNode: self.id,
           priority: 'High',
+          healthCause: cause,
           name,
-          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${rule.id === 'repeated' ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
+          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })
       } else {
         const coordinator = this.ctx.get('coordinator')
-        // One open notice per cause: the one from an earlier version gives way to this one.
-        for (const earlier of this.ctx.oplog.list(scope, RECORD)) {
-          const fields = earlier.fields
-          if (earlier.id === signature || fields['rule'] !== rule.id || fields['cause'] !== cause || fields['node'] !== self.id || typeof fields['messageId'] !== 'string') continue
-          if (coordinator?.messages(project.id).some(message => message.id === fields['messageId'] && message.ok !== true) === true) coordinator.close(project.id, fields['messageId'], 'A newer notice replaced it.')
-        }
-        const messageId = coordinator?.notify(project.id, text)
+        const messageId = coordinator?.notify(project.id, text, action)
         if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
       }
     }
@@ -456,6 +484,22 @@ export class Health extends Service {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       appendFileSync(join(dir, 'reports.jsonl'), JSON.stringify({ at: new Date().toISOString(), rule: rule.id, cause, count, computer: self.name, version }) + '\n', { mode: 0o600 })
     } catch { /* The report is also in the project. */ }
+  }
+
+  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction): void {
+    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], action)
+  }
+
+  over(rule: string, cause: string): void {
+    const self = this.ctx.nodes.self().id
+    for (const project of this.ctx.projects.list()) {
+      const scope = projectScope(project.id)
+      for (const record of this.ctx.oplog.list(scope, RECORD)) {
+        if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== self) continue
+        if (typeof record.fields['messageId'] === 'string') this.ctx.get('coordinator')?.close(project.id, record.fields['messageId'], 'It has not happened again.')
+        this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
+      }
+    }
   }
 
   setWatchdog(enabled: boolean): void {

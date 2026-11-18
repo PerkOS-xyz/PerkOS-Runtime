@@ -73,6 +73,7 @@ export type WorkRecord = Partial<{
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
+  healthCause: string | null
   reviewRounds: number | null
   uncountedReviews: string[] | null
   reviewRetry: Task['reviewRetry'] | null
@@ -670,6 +671,7 @@ export class Projects extends Service {
       status: draft.status ?? 'Backlog',
       statusAt: now,
       priority: draft.priority ?? 'Medium',
+      ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan(draft),
       ...assignee,
       createdAt: now,
@@ -835,7 +837,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
