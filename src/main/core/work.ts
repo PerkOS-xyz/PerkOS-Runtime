@@ -1496,9 +1496,12 @@ export class Work extends Service {
   }
 
   private async startNext(agentId: string): Promise<void> {
-    if (this.braked()) return
+    if (this.disposed || this.braked()) return
+    const queued = [...this.runs.values()].filter(run => run.state.agentId === agentId)
+    if (queued.some(run => run.state.state === 'working') || !queued.some(run => run.state.state === 'queued')) return
     const held = await this.ctx.nodes.updater?.beforeWork()
-    if (this.braked()) return
+    // The update check can outlive this service or move queued runs to deferred starts.
+    if (this.disposed || this.braked()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')

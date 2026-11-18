@@ -196,7 +196,7 @@ export class AutoUpdate {
         this.lastSeen = now
         if (!this.pendingLogged.has(target)) {
           this.pendingLogged.add(target)
-          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, settleRestarted: this.pendingLogged.size === 1 })
+          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 })
         }
       }
       this.status.updatingTo = target.slice(0, 7)

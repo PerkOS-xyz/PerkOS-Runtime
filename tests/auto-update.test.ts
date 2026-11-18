@@ -531,5 +531,5 @@ it('uses the oldest unapplied commit age to bound settling after restart', async
     : original(cwd, command, args))
   await f.updater.check(true)
   expect(f.updater.updating).toBe(true)
-  expect(f.log).toHaveBeenCalledWith('update.pending', expect.objectContaining({ settleRestarted: true }))
+  expect(f.log).toHaveBeenCalledWith('update.pending', expect.objectContaining({ restarted: true }))
 })

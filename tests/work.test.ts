@@ -809,6 +809,28 @@ it('stops a run and restarts it with the queued note', async () => {
 })
 
 
+it('does not start a queued run when its update check finishes after disposal', async () => {
+  const ctx = await core()
+  let release!: () => void
+  let checking = false
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const called = vi.fn()
+  reply = async function* () { called(); yield 'Done' }
+  ctx.nodes.updater = {
+    updating: false,
+    applying: false,
+    beforeWork: async () => { checking = true; await waiting; return false },
+  } as never
+  try {
+    ctx.work.start(setup(ctx).task('Queued at shutdown').id)
+    await until(() => checking)
+    await ctx.fiber.dispose()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(called).not.toHaveBeenCalled()
+  } finally { release(); await ctx.fiber.dispose() }
+})
+
 it('defers an owned queued run while draining and resumes it when the hold ends', async () => {
   const ctx = await core()
   let finish!: () => void
@@ -834,5 +856,14 @@ it('defers an owned queued run while draining and resumes it when the hold ends'
     updater.beforeWork = async () => false
     ctx.nodes.publishVersion()
     await until(() => ctx.projects.task(second.id)?.status === 'Review')
-  } finally { finish(); await ctx.fiber.dispose() }
+    await until(() => !ctx.work.computerBusy())
+  } finally {
+    finish()
+    // Review is recorded before the run's finally handler releases its reservation.
+    // Keep the context alive until both resumed runs have finished their cleanup.
+    ctx.nodes.updater = undefined
+    for (const state of ctx.work.states()) ctx.work.stop(state.taskId)
+    await until(() => !ctx.work.computerBusy())
+    await ctx.fiber.dispose()
+  }
 })
