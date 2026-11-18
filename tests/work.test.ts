@@ -779,6 +779,8 @@ describe('agents working their tasks', () => {
     git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
+    const command = 'node -e "process.exit(0)"'
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -833,6 +835,9 @@ describe('agents working their tasks', () => {
         await until(() => reloaded.work.states().length === 0)
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved.proof).toContainEqual(expect.objectContaining({
+          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+        }))
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
