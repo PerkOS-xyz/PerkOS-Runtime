@@ -115,16 +115,16 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
   const tasks = await client.call<Task[]>('tasks.list', [input.project])
   const find = (id: string): Task => {
-    const task = tasks.find(t => t.id === id || t.code === id)
+    const task = tasks.find(t => t.id === id) ?? tasks.find(t => t.code === id)
     if (!task) throw new Error(`Task ${id} was not found. Read the board and use its ID or code.`)
     return task
   }
   const compact = (t: Task & { warning?: string }) => ({ id: t.id, code: t.code, name: t.name, status: t.status, agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode, waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [], notice: t.reviewNotice ?? t.error, ...(t.warning === undefined ? {} : { warning: t.warning }) })
   if (name === 'board') return tasks.map(compact)
-  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: (input.waits as string[] | undefined)?.map(id => find(id).id) }).filter(([, v]) => v !== undefined))
+  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: input.waits }).filter(([, v]) => v !== undefined))
   if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
+  if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
-  if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [task.id, patch]))
   if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')

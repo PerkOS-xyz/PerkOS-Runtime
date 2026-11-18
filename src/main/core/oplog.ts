@@ -258,8 +258,9 @@ export class OpLog {
 
   /** @returns the scope an entity lives in and its fields, or undefined when nothing was ever written. */
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
-    const row = this.database.prepare('SELECT scope FROM state WHERE entity = ? AND entity_id = ? LIMIT 1').get(entity, entityId) as { scope: string } | undefined
-    if (row === undefined) return undefined
+    const rows = this.database.prepare('SELECT DISTINCT scope FROM state WHERE entity = ? AND entity_id = ? LIMIT 2').all(entity, entityId) as Array<{ scope: string }>
+    if (rows.length !== 1) return undefined
+    const row = rows[0]!
     const fields = this.get(row.scope, entity, entityId)
     return fields === undefined ? undefined : { scope: row.scope, fields }
   }
@@ -360,6 +361,7 @@ export class OpLog {
     }
     report.refused += Math.max(0, incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
+    const baseScope = this.database.prepare('SELECT scope FROM ops WHERE id = ?')
     this.transaction(() => {
       for (const { op, json } of parsed) {
         if (this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.id) !== undefined) {
@@ -377,8 +379,13 @@ export class OpLog {
           report.refused += 1
           continue
         }
+        const base = op.base === null ? undefined : baseScope.get(op.base) as { scope: string } | undefined
+        if (base !== undefined && base.scope !== scope) {
+          report.refused += 1
+          continue
+        }
         // An earlier change from the same node, or the change this one replaced, has not arrived yet.
-        if (op.seq > seen + 1 || (op.base !== null && this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.base) === undefined)) {
+        if (op.seq > seen + 1 || (op.base !== null && base === undefined)) {
           report.waiting += 1
           continue
         }
