@@ -41,7 +41,7 @@ import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScri
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
-import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, type MergeAttempt, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
+import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
@@ -68,6 +68,8 @@ const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
+const BASE_PROBE_MS = 10 * 60_000
+const BASE_HOUR_MS = 60 * 60_000
 /** How many times the builder resolves main's conflicts with a reviewed task before the person is asked. */
 const CATCH_UP_LIMIT = 3
 const CATCH_UP_EXHAUSTED = `Main conflicted with it again after ${CATCH_UP_LIMIT} resolutions. The person needs to look.`
@@ -332,6 +334,9 @@ export class Work extends Service {
   private readonly pullRequests: PullRequests
   private readonly activity = new ActivityThrottle((taskId, value) => this.ctx.emit('work/activity', taskId, value?.text, value === undefined ? 0 : Date.now() - value.at))
   private readonly merging = new Set<string>()
+  private readonly baseChecking = new Set<string>()
+  private readonly baseProbes = new Map<string, number>()
+  private readonly baseCheckStop = new AbortController()
   private disposed = false
   /** Merges on this computer, one after another: two at once move the default branch under each other. */
   private mergeLine: Promise<unknown> = Promise.resolve()
@@ -364,6 +369,7 @@ export class Work extends Service {
     ctx.effect(() => () => {
       for (const merges of this.mergeCheckStops.values()) for (const merge of merges) merge.abort()
       this.mergeCheckStops.clear()
+      this.baseCheckStop.abort()
     })
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))) }
@@ -801,7 +807,7 @@ export class Work extends Service {
         const codes = this.ctx.projects.board(task.projectId).filter(each => each.checksWithout?.key === key)
           .map(each => each.code ?? each.name).sort().join(', ')
         this.ctx.get('coordinator')?.notify(task.projectId,
-          `Merge checks fail without the change on ${this.ctx.nodes.self().name}: ${checks.join(', ')}: ${firstError.replace(/[.!?]$/, '')}. Approved tasks wait for it: ${codes}. Fix main or the checks' setup on that computer, then press Review again on those tasks.`,
+          `Merge checks fail without the change on ${this.ctx.nodes.self().name}: ${checks.join(', ')}: ${firstError.replace(/[.!?]$/, '')}. Approved tasks wait for it: ${codes}. Fix main or the checks' setup on that computer so PerkOS can try again.`,
           undefined, key)
       },
       failed: checks => {
@@ -1390,6 +1396,113 @@ export class Work extends Service {
     if (wait === undefined || stood === undefined || !Number.isFinite(stood)) return undefined
     const since = Math.max(stood, task.mergeAgain?.at ?? 0)
     return Date.now() - since >= (notice !== undefined && MERGE_RUNNING.test(notice) ? MERGE_RUNNING_MS : wait) ? since : undefined
+  }
+
+  private blockedOnBase(task: Task): task is Task & { checksWithout: NonNullable<Task['checksWithout']> } {
+    const card = task.mergeRequest
+    return task.status === 'Review' && task.checksWithout !== undefined && this.ctx.projects.owns(task)
+      && (task.reviewNotice?.startsWith(CHECKS_WITHOUT_CHANGE) === true
+        || (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE)))
+  }
+
+  /** Give each shared base failure one idle check turn, independently of the repair budget. */
+  async recheckBase(projectId: string): Promise<void> {
+    const canCheck = () => !this.gone() && !this.braked() && !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
+    if (!canCheck() || this.baseChecking.has(projectId)) return
+    const project = this.ctx.projects.project(projectId)
+    const folder = project?.folder
+    if (!folder) return
+    const signal = this.baseCheckStop.signal
+    const groups = new Map<string, Array<Task & { checksWithout: NonNullable<Task['checksWithout']> }>>()
+    for (const task of this.ctx.projects.board(projectId).filter(task => this.blockedOnBase(task))) {
+      const key = task.checksWithout.key
+      const group = groups.get(key) ?? []
+      group.push(task)
+      groups.set(key, group)
+    }
+    const prefix = projectId + ':'
+    for (const probe of this.baseProbes.keys()) {
+      if (probe.startsWith(prefix) && !groups.has(probe.slice(prefix.length))) this.baseProbes.delete(probe)
+    }
+    this.baseChecking.add(projectId)
+    try {
+      for (const [key, group] of groups) {
+        if (!canCheck()) break
+        const since = Math.min(...group.map(task => task.checksWithout.since ?? task.checksWithout.at))
+        const latest = group.reduce((previous, task) => {
+          const checked = task.checksWithout.since !== undefined ? task.checksWithout.at : 0
+          const previousCheck = previous.checksWithout.since !== undefined ? previous.checksWithout.at : 0
+          return checked > previousCheck ? task : previous
+        })
+        const { base: oldBase, checks } = latest.checksWithout
+        const at = latest.checksWithout.since === undefined ? since : latest.checksWithout.at
+        const repo = latest.pushRepo
+        const now = Date.now()
+        if (!repo || now - at < BASE_PROBE_MS) continue
+        // 10, 30 and 60 minutes from the first failure, then on each hour.
+        const elapsed = at - since
+        const due = since + ([BASE_PROBE_MS, 3 * BASE_PROBE_MS].find(wait => elapsed < wait)
+          ?? (Math.floor(elapsed / BASE_HOUR_MS) + 1) * BASE_HOUR_MS)
+        const probe = prefix + key
+        const last = this.baseProbes.get(probe)
+        if (last !== undefined && now - last < BASE_PROBE_MS && !(last < due && now >= due)) continue
+        this.baseProbes.set(probe, now)
+        const base = await fetchMergeBase(folder, repo, this.github, signal).catch(this.caught('work.merge_check', 'work.ts fetchMergeBase', undefined, { taskId: latest.id }))
+        if (!base || (base === oldBase && now < due) || !canCheck()) continue
+        const currentTask = (task: typeof latest) => {
+          const current = this.ctx.projects.task(task.id)
+          return current && this.blockedOnBase(current) && current.checksWithout.key === key
+            && current.checksWithout.at === task.checksWithout.at && current.checksWithout.base === task.checksWithout.base
+            && !this.merging.has(task.id) && !this.mergeBusy.has(task.id) && !this.mergeCheckStops.has(task.id) ? current : undefined
+        }
+        const fields = mergeJournal(latest)
+        const passed = await recheckMergeBase(folder, base, checks, { code: latest.code ?? latest.id, signal, fields, log: this.ctx.get('log') },
+          () => canCheck() && group.some(currentTask) ? this.ctx.projects.project(projectId) : undefined)
+          .catch(this.caught('work.merge_check', 'work.ts recheckMergeBase', false, { taskId: latest.id }))
+        if (!canCheck() || this.ctx.projects.project(projectId)?.folder !== folder) continue
+        const checkedAt = Date.now()
+        const recovered: Task[] = []
+        for (const snapshot of group) {
+          if (!canCheck() || this.ctx.projects.project(projectId)?.folder !== folder) break
+          const task = currentTask(snapshot)
+          if (task === undefined) continue
+          if (!passed) {
+            this.ctx.projects.record(task.id, { checksWithout: { ...task.checksWithout, since, base, at: checkedAt } })
+            continue
+          }
+          const card = task.mergeRequest
+          if (task.approvalBy === 'person' || (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE))) {
+            if (!card || this.ctx.projects.project(projectId)?.merger?.nodeId !== this.ctx.nodes.self().id) continue
+            this.ctx.projects.recordMerge(task, { ...card, state: 'retry' })
+            this.ctx.projects.record(task.id, { checksWithout: null })
+          } else if (task.approvalBy === 'reviewer') {
+            // This path resumes a shipped approval. mergeAgain can also ship an approval that has no PR yet.
+            if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
+            this.ctx.projects.record(task.id, { checksWithout: null })
+            const tried = await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts recheckBase mergeAgain', false, { taskId: task.id }))
+            if (!tried) {
+              const current = this.gone() ? undefined : this.ctx.projects.task(task.id)
+              if (current && current.reviewNotice === task.reviewNotice && current.reviewedAt === task.reviewedAt
+                && current.checksWithout === undefined && this.ctx.projects.owns(current)) {
+                this.ctx.projects.record(task.id, { checksWithout: { ...task.checksWithout, since, base, at: checkedAt } })
+              }
+              continue
+            }
+          } else {
+            this.ctx.projects.record(task.id, { checksWithout: null })
+          }
+          recovered.push(task)
+        }
+        if (this.gone() || !recovered.length) continue
+        const coordinator = this.ctx.get('coordinator')
+        if (!this.ctx.projects.board(projectId).some(task => this.blockedOnBase(task) && task.checksWithout.key === key)) {
+          for (const message of coordinator?.messages(projectId) ?? []) {
+            if (message.kind === 'question' && message.ok !== true && message.key === key) coordinator?.close(projectId, message.id, 'The checks pass again.')
+          }
+        }
+        this.ctx.get('log')?.write('info', 'merge.checks_back', { ...mergeJournal(recovered[0]!), data: { key, waitedMs: checkedAt - since, tasks: recovered.map(task => task.id) } })
+      }
+    } finally { this.baseChecking.delete(projectId) }
   }
 
   /**

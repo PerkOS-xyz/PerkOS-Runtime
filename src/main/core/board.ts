@@ -132,7 +132,10 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (checksWithout && typeof checksWithout.key === 'string' && typeof checksWithout.base === 'string'
     && typeof checksWithout.firstError === 'string' && typeof checksWithout.at === 'number'
     && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
-    optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
+    optional.checksWithout = {
+      key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at,
+      ...(typeof checksWithout.since === 'number' && Number.isFinite(checksWithout.since) ? { since: checksWithout.since } : {}),
+    }
   }
   const again = fields['mergeAgain'] as Record<string, unknown> | null | undefined
   if (again && typeof again.tries === 'number' && typeof again.at === 'number') optional.mergeAgain = { tries: again.tries, at: again.at }
