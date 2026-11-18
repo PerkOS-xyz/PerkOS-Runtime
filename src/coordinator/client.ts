@@ -75,11 +75,15 @@ export class Coordinator {
         try { msg = JSON.parse(String(raw)) } catch { return }
         if (msg.hello) { this.seq = msg.hello.seq; this.boot = msg.hello.boot }
         if (msg.reset) {
-          this.seq = msg.seq; this.boot = msg.boot; this.events = []; this.reset++
-          for (const listener of this.listeners) listener()
+          this.seq = msg.seq; this.boot = msg.boot
         }
         if (typeof msg.seq === 'number') this.seq = msg.seq
         const event = msg.event?.type === 'node/event' ? msg.event.event : msg.event
+        if (msg.reset || event?.type === 'node/reset') {
+          this.events = []
+          this.reset++
+          for (const listener of this.listeners) listener()
+        }
         if (event?.type === 'task/milestone') {
           this.events.push(event)
           if (this.events.length > 4000) { this.events.shift(); this.reset++ }
@@ -119,8 +123,8 @@ export class Coordinator {
   }
   async wait(codes: string[] = [], milestones: string[] = [], timeout = 60000): Promise<unknown> {
     this.unauthorized = false
-    await this.connect()
     const reset = this.reset
+    await this.connect()
     return new Promise(resolve => {
       const finish = (value: unknown): void => {
         clearTimeout(timer)

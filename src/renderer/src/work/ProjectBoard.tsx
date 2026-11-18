@@ -15,6 +15,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -342,6 +343,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const agent = agentOf(crews, task)
                       const agentName = agent?.name ?? task.agentName
                       const run = work.find(item => item.taskId === task.id)
+                      const afterUpdate = task.dispatchState === 'after_update'
                       // Run on a linked computer: its state arrives with the board, its words stay there.
                       const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
                       const linkedPr = run === undefined ? task.pr : undefined
@@ -379,8 +381,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
                         const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
                         const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
+                          : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
                           : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
                           : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
+                          : task.reviewNotice === REVIEW_AGAIN ? <span className="board-card-review">{reviewText}</span>
                           : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
                           : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
                           : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
@@ -408,6 +412,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}
+                            {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
                             {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
                             {task.status !== 'In progress' && away !== undefined && (
                               <span className="board-card-live" role="status">

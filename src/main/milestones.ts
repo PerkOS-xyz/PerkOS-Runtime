@@ -84,10 +84,14 @@ export class Milestones {
 
 /** Install once in the core, before work begins and independently of clients. */
 export function watchMilestones(ctx: Context, dataDir: string): void {
-  const detector = new Milestones(join(dataDir, 'milestones.json'), ctx.nodes.self().id, event => ctx.emit('task/milestone', event))
+  const file = join(dataDir, 'milestones.json')
+  const seed = readJson(file, undefined) === undefined
+  if (seed) writeJson(file, {})
+  const detector = new Milestones(file, ctx.nodes.self().id, event => ctx.emit('task/milestone', event))
   for (const project of ctx.projects.list()) {
-    detector.board(project, ctx.projects.board(project.id), true)
-    detector.questions(project.id, ctx.coordinator.messages(project.id), ctx.projects.board(project.id), true)
+    const tasks = ctx.projects.board(project.id)
+    detector.board(project, tasks, seed)
+    detector.questions(project.id, ctx.coordinator.messages(project.id), tasks, seed)
   }
   ctx.on('tasks/changed', (id, tasks) => {
     const project = ctx.projects.list().find(p => p.id === id)
