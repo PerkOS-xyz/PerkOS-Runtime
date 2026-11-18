@@ -57,3 +57,11 @@ it('lists each crash with its time, version and commit, and saves a report only 
   expect(remote).not.toContain('Save a report')
 })
 
+it('shows the restart switch only in this computer’s window', () => {
+  const report = { computers: [laptop], problems: [], crashes: [], watchdogEnabled: true }
+  const local = renderToStaticMarkup(<HealthView report={report} onWatchdog={async () => {}} />)
+  expect(local).toMatch(/<input[^>]*role="switch"[^>]*checked/)
+  expect(local).toContain('Restart the app when it stops answering or ends by itself')
+  expect(renderToStaticMarkup(<HealthView report={report} />)).not.toContain('role="switch"')
+})
+

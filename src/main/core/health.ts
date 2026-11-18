@@ -18,6 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import type { HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
 import { projectScope } from './board'
@@ -51,7 +52,7 @@ const DAY_MS = 24 * 60 * 60_000
 const CRASHES = 'crashes.jsonl'
 const CRASHES_KEPT = 2000
 const CRASH_DAYS = 30
-const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error']
+const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error', 'hung', 'ended', 'gave_up']
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
@@ -269,6 +270,7 @@ export class Health extends Service {
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
       day: await this.day(now),
       crashes: this.crashes(now),
+      watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
   }
@@ -372,10 +374,11 @@ export class Health extends Service {
   /** Keep a crash the journal just told of. Only as it happens: a restart does not count it again. */
   private keepCrash(entry: LogEntry): void {
     const data = (entry.data ?? {}) as Record<string, unknown>
-    const kind = entry.event.slice('crash.'.length) as HealthCrash['kind']
+    const watchdog = entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up'
+    const kind = (watchdog ? data['kind'] : entry.event.slice('crash.'.length)) as HealthCrash['kind']
     if (!CRASH_KINDS.includes(kind)) return
     const said = (name: string): string | undefined => typeof data[name] === 'string' && data[name] !== '' ? data[name] : undefined
-    const text = kind === 'main_error'
+    const text = watchdog ? entry.msg ?? kind : kind === 'main_error'
       ? `The app hit an error it did not expect: ${said('message') ?? 'no message'}`
       : kind === 'window_gone'
         ? `The window stopped (${said('reason') ?? 'unknown'})${data['action'] === 'reload_page' ? ' and showed the Reload page' : ' and was reloaded'}.`
@@ -395,7 +398,7 @@ export class Health extends Service {
 
   private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
-    if (tell && entry.event.startsWith('crash.')) this.keepCrash(entry)
+    if (tell && (entry.event.startsWith('crash.') || entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up')) this.keepCrash(entry)
     const now = Date.parse(entry.ts)
     const window = this.config.windowMs ?? 60 * 60_000
     for (const rule of RULES) {
@@ -462,8 +465,12 @@ export class Health extends Service {
     } catch { /* The report is also in the project. */ }
   }
 
+  setWatchdog(enabled: boolean): void {
+    setWatchdogEnabled(this.config.dataDir, enabled)
+  }
+
   /** A project this computer does work for. */
-  private worksOn(project: Project, self: string): boolean {
+  worksOn(project: Project, self: string): boolean {
     return this.ctx.projects.board(project.id).some(task => task.ownerNode === self && task.status !== 'Done')
   }
 
