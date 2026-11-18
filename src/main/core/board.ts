@@ -94,6 +94,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note.author === 'string' && typeof note.at === 'number' &&
       ['queued', 'delivered'].includes(note.state))
   }
+  if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   const identity = fields['observedRuntime']
   if (identity && typeof identity === 'object' && typeof (identity as Record<string, unknown>).model === 'string') optional.observedRuntime = identity as Task['observedRuntime']
