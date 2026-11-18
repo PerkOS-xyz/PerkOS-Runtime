@@ -317,7 +317,7 @@ export class OpLog {
 
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
-    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff')" : "AND field IN ('prompt', 'diff')"
+    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims')" : "AND field IN ('prompt', 'diff', 'promptTrims')"
     const rows = this.database.prepare(`SELECT field, value FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))

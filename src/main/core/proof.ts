@@ -9,6 +9,7 @@
  */
 import { existsSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
+import type { CheckPhase } from './check-line'
 import type { Log, LogFields } from './log'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
@@ -24,7 +25,7 @@ export interface Check {
 
 interface FailedFiles { own: string[]; untouched: string[] }
 export type CheckRetried = (files: string[], passed: boolean) => void
-export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles) => void
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[]) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
 export function failingNames(output: string): string[] {
@@ -39,10 +40,11 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields, context: { kind?: 'merge'; tree?: string; reused?: true; proofAt?: number } = {}): CheckFinished {
-  return (check, durationMs, output = '', failedFiles) => log?.write('info', 'check.finished', {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string; reused?: true; proofAt?: number } = {}): CheckFinished {
+  const phaseStartLoad = log && loadavg()
+  return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { ...context, label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
@@ -278,9 +280,10 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
     const started = performance.now()
+    const startLoad = options.onFinished && loadavg()
     if (!full && !isSafeCheck(check.command)) {
       proof.push({ status: 'skipped', label: check.label, command: check.command, note: 'Not run: in Ask first only build and test commands run on their own. Give the project Full access to run it.', at: Date.now() })
-      options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started))
+      options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), undefined, undefined, startLoad)
       continue
     }
     onCheck?.(check)
@@ -298,7 +301,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
       })
     } catch (error) {
-      options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
+      options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started), undefined, undefined, startLoad)
       throw error
     }
     let failedFiles: FailedFiles | undefined
@@ -348,7 +351,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     }
     const note = prefix + suiteNote
     proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
-    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
+    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles, startLoad)
   }
   return proof
 }
@@ -395,6 +398,7 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
 export async function runShots(folder: string, dataDir: string, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
   const started = performance.now()
+  const startLoad = onFinished && loadavg()
   try {
     if (!await hasShotScript(folder)) return proof
     const manifestPath = join(folder, '.perkos/proof/shots.json')
@@ -417,6 +421,7 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
     const names: string[] = []
     for (const [index, raw] of manifest.entries()) {
       const started = performance.now()
+      const startLoad = onFinished && loadavg()
       const label = `Screenshot ${index + 1}`
       let command = 'npm run shot'
       try {
@@ -432,7 +437,7 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
         if (signal?.aborted) throw error
         proof.push({ status: 'failed', label, command, note: String(error), at: Date.now() })
       }
-      onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), proof.at(-1)?.note)
+      onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), proof.at(-1)?.note, undefined, startLoad)
     }
     const images = await readProofImages(folder, names, dataDir)
     let i = 0
@@ -440,7 +445,7 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
   } catch (error) {
     if (signal?.aborted) throw error
     const failed: TaskProof = { status: 'failed', label: 'Screenshots', command: 'npm run shot', note: String(error), at: Date.now() }
-    onFinished?.(failed, Math.round(performance.now() - started))
+    onFinished?.(failed, Math.round(performance.now() - started), undefined, undefined, startLoad)
     return [...proof, failed]
   }
 }

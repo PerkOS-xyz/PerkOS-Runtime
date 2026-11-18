@@ -1,3 +1,4 @@
+import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
 import { coverage } from '../../shared/review-coverage'
@@ -315,7 +316,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       return result.code === 0 ? result.stdout : undefined
     })
     if (checksToRun.length === 0) wait('checks: no project checks configured')
-    const { log, fields = { taskId: task.id, taskCode: task.code, projectId: task.projectId } } = options.checkTurn ?? {}
+    const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
     // When the base is an ancestor, a merge commit has exactly the head's tree.
     const proof = ancestor === base ? (task.proof ?? []).filter(check => check.tree === headTree) : []
@@ -341,15 +342,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       const tree = await command(['write-tree'], temporary)
       const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
       const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3] }>()
-      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge', whenIdle }, async ({ workers }) => {
+      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
         if (!stillApproved()) wait('task or project changed during checks')
-        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
         if (setup === 'skipped') wait('checks: dependency setup needs permission')
         const checks = await runChecks({
           folder: temporary!, base, checks: checksToRun, full, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
           ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
-          onFinished: (check, duration, output, files) => {
-            onFinished(check, duration, output, files)
+          onFinished: (check, duration, output, files, startLoad) => {
+            onFinished(check, duration, output, files, startLoad)
             if (check.status === 'failed') failures.set(check, { output, files })
           },
         })

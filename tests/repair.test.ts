@@ -319,7 +319,7 @@ it('journals each repair and each question with its reason and how long the work
   const other = ctx.projects.createTask({ projectId: project.id, name: 'Other', prompt: 'x', agentId: task.agentId! })
   stuck(ctx, other.id, 'Review cancelled because the task or project changed. The person needs to review.', STUCK_MS + 1_000)
   await ctx.repair.pass()
-  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number) } })
+  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number), durationMs: expect.any(Number) } })
   // Handed to the person: a new question, then a reminder about the same one.
   const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', prompt: 'x', agentId: task.agentId! })
   stuck(ctx, third.id, 'Something new', STUCK_MS + 1_000)
@@ -535,6 +535,7 @@ it('rechecks the base with Stuck work off without spending a repair try', async 
 
 it('merges the latest main itself before sending a task with conflicts back', async () => {
   const ctx = await machine(); const { task } = board(ctx)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
   ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
   const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'merged' })
   const review = vi.spyOn(ctx.work, 'repairReview').mockReturnValue(true)
@@ -543,6 +544,9 @@ it('merges the latest main itself before sending a task with conflicts back', as
   await expect.poll(() => review.mock.calls.length).toBe(1)
   expect(bring).toHaveBeenCalledWith(task.id, true)
   expect(review.mock.calls[0]![1].note).toBe('Sparky merged the latest main into it, so it is reviewed again.')
+  expect((await ctx.log.query({ eventPrefix: 'repair.merge_finished', taskId: task.id })).entries).toEqual([
+    expect.objectContaining({ data: { outcome: 'reviewed again', durationMs: expect.any(Number) } }),
+  ])
 })
 
 it('sends a task back with the files when the latest main conflicts with it', async () => {
