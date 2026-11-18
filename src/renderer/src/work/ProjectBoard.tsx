@@ -647,6 +647,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
           tasks={tasks}
           projectId={project.id}
           sparky={project.selfRepair !== false}
+          router={project.router}
           crews={crews}
           {...(typical?.Review === undefined ? {} : { reviewTypical: typical.Review })}
           {...(dialog.task === undefined ? {} : { run: suppliedRun(dialog.task.id) })}

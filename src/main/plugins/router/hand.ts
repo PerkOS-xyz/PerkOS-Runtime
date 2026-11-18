@@ -24,6 +24,7 @@ interface HandoverWhy {
   rule: string
   text: string
   expectedAgentId?: string | null
+  expectedPlacementAt?: number | undefined
   deadline?: number
 }
 
@@ -90,11 +91,22 @@ export class RouterHand extends Service {
     if (task.ownerNode !== self.id) return refuse('not the owner')
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
+    if (why.rule === 'placed') {
+      if (project?.router?.moves !== true) return refuse('router moves are off')
+      if (task.placement === undefined) return refuse('placement cleared')
+      if (why.expectedPlacementAt !== undefined && task.placement.at !== why.expectedPlacementAt) return refuse('placement changed')
+      if (task.agentId !== undefined || to.agentId !== undefined) return refuse('placement must have no agent')
+      if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+      if (!work.canRebalance(task)) return refuse('task cannot be placed')
+      projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName, placement: null })
+      return { moved: true }
+    }
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
     if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
     if ((waitingFor(projects.board(project.id)).get(taskId)?.length ?? 0) > 0) return refuse('waiting for a parent')
     if (task.pin !== undefined) return refuse('pinned')
+    if (task.placement !== undefined) return refuse('awaiting placement')
     if (!work.canRebalance(task)) return refuse('started before')
     const at = Date.now()
     const route = task.route

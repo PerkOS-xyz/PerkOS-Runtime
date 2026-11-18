@@ -94,7 +94,16 @@ export interface Project {
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
   merger?: { nodeId: string; agentId: string; name: string }
-  router?: { nodeId: string; name: string; moves?: boolean }
+  router?: {
+    nodeId: string
+    name: string
+    moves?: boolean
+    settings?: {
+      excluded?: readonly string[]
+      builders?: readonly string[]
+      mergerBuilds?: 'always' | 'last' | 'never'
+    }
+  }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -317,6 +326,7 @@ export interface Task {
   ownerName?: string
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
+  placement?: { at: number }
   route?: {
     moves: number
     at: number

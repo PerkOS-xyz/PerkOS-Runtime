@@ -1,4 +1,4 @@
-import type { Task } from './contract'
+import type { Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
 export const ROUTING_VERSION = 1
@@ -59,11 +59,7 @@ export interface RouteInput {
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
-  settings?: {
-    excluded?: readonly string[]
-    builders?: readonly string[]
-    mergerBuilds?: 'always' | 'last' | 'never'
-  }
+  settings?: NonNullable<Project['router']>['settings']
   promised: Readonly<Record<string, Promised | undefined>>
   refused: ReadonlySet<string>
   usedDestinations?: ReadonlySet<string>
@@ -99,7 +95,7 @@ interface RouteMove {
 const priority = { High: 0, Medium: 1, Low: 2 }
 const byId = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
 
-function projectBuilders(input: RouteInput, status: RouterStatus) {
+function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return status.builders.filter(builder => builders?.includes(builder.id)
@@ -114,34 +110,74 @@ function freeBuilders(builders: ReturnType<typeof projectBuilders>, promised?: P
   return builders.filter(builder => builder.free && !promised?.agents.includes(builder.id))
 }
 
-export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
-  const status = input.statuses[nodeId]
+function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: RouteInput): DestinationReason | undefined {
+  const status = statuses[nodeId]
   if (status === undefined) return 'not answering'
-  if (input.now - status.at > 45_000) return 'old status'
+  if (now - status.at > 45_000) return 'old status'
   if (status.version !== ROUTING_VERSION) return 'other version'
   if (status.stopped) return 'stopped'
   if (status.updating) return 'updating'
   if (!status.takes) return 'takes none'
-  if (input.settings?.excluded?.includes(nodeId)) return 'excluded'
-  if (nodeId === input.project.merger?.nodeId && input.settings?.mergerBuilds === 'never') return 'merger never builds'
-  const project = status.projects[input.project.id]
-  if (!project?.folder) return 'no folder'
-  if (project.held) return 'held there'
-  const builders = projectBuilders(input, status)
-  if (builders.length === 0) return 'no builder'
-  const owned = input.board.filter(task => task.ownerNode === nodeId)
+  if (settings?.excluded?.includes(nodeId)) return 'excluded'
+  if (nodeId === project.merger?.nodeId && settings?.mergerBuilds === 'never') return 'merger never builds'
+  const local = status.projects[project.id]
+  if (!local?.folder) return 'no folder'
+  if (local.held) return 'held there'
+  if (projectBuilders({ project, settings }, status).length === 0) return 'no builder'
+  const owned = board.filter(task => task.ownerNode === nodeId)
   if (!owned.some(task => task.status === 'Done') && owned.some(task => (task.route?.moves ?? 0) > 0)) return 'on trial'
+  return undefined
+}
+
+export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
+  const blocked = destinationBlock(nodeId, input)
+  if (blocked !== undefined) return blocked
+  const status = input.statuses[nodeId]!
+  const builders = projectBuilders(input, status)
   const promised = input.promised[nodeId]
   if (freeSlots(status, promised) <= 0) return 'no free slot'
   if (freeBuilders(builders, promised).length === 0) return 'no free builder'
   return undefined
 }
 
+export function neverStarted(task: Task): boolean {
+  return task.firstStartedAt === undefined && (task.statusAt ?? task.createdAt) <= task.createdAt
+    && task.startedBy === undefined && task.branch === undefined && task.worktree === undefined
+    && task.result === undefined && task.failures === undefined
+}
+
+export function placeNew(input: RouteInput): Array<{
+  taskId: string
+  from: string
+  to: Pick<Destination, 'nodeId' | 'name'>
+  reason: 'parent' | 'count'
+}> {
+  const eligible = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined)
+  if (eligible.length === 0) return []
+  const counts = new Map<string, number>()
+  const add = (id: string) => counts.set(id, (counts.get(id) ?? 0) + 1)
+  for (const task of input.board) {
+    if (task.ownerNode !== undefined && task.status === 'Backlog' && task.placement === undefined && neverStarted(task)) {
+      add(task.ownerNode)
+    }
+  }
+  const share = (id: string) => (counts.get(id) ?? 0) / Math.max(1, input.statuses[id]!.limit)
+  const owners = new Map(input.board.map(task => [task.id, task.ownerNode]))
+  return input.board.flatMap(task => {
+    if (task.ownerNode === undefined || task.placement === undefined || task.status !== 'Backlog'
+      || task.dispatchState !== undefined || task.pin !== undefined || task.agentId !== undefined || !neverStarted(task)) return []
+    const parentOwner = owners.get(task.parents?.[0] ?? '')
+    const parent = parentOwner !== undefined && eligible.includes(parentOwner)
+    const nodeId = parent ? parentOwner : eligible.sort((a, b) => share(a) - share(b) || byId(a, b))[0]!
+    add(nodeId)
+    return [{ taskId: task.id, from: task.ownerNode, to: { nodeId, name: input.statuses[nodeId]!.name },
+      reason: parent ? 'parent' as const : 'count' as const }]
+  })
+}
+
 function immovable(task: Task, input: RouteInput): KeptReason | undefined {
   if (task.pin !== undefined) return 'pinned'
-  if (task.firstStartedAt !== undefined || (task.statusAt ?? task.createdAt) > task.createdAt
-    || task.startedBy !== undefined || task.branch !== undefined || task.worktree !== undefined
-    || task.result !== undefined || task.failures !== undefined) return 'started before'
+  if (!neverStarted(task)) return 'started before'
   if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
   if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
   if (input.refused.has(task.id)) return 'refused lately'
@@ -177,7 +213,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
   const current = { ...input, promised }
   const used = new Set(input.usedDestinations)
   const waiting = waitingFor(input.board)
-  const ready = input.board.filter(task => task.status === 'Backlog' && task.dispatchState === undefined
+  const ready = input.board.filter(task => task.status === 'Backlog' && task.dispatchState === undefined && task.placement === undefined
     && waiting.get(task.id)?.length === 0)
     .sort((left, right) => priority[left.priority] - priority[right.priority]
       || left.createdAt - right.createdAt || byId(left.id, right.id))

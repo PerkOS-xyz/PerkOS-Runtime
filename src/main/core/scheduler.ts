@@ -40,6 +40,7 @@ export class Scheduler extends Service {
   static readonly inject = ['projects', 'work', 'nodes', 'bots', 'orgs']
 
   private timer: NodeJS.Timeout | undefined
+  private placementWake: { at: number; timer: NodeJS.Timeout } | undefined
   private looking: Promise<string[]> | undefined
   private again = false
   /** What agents are on, so streamed text does not start a look. */
@@ -63,6 +64,8 @@ export class Scheduler extends Service {
         clearInterval(timer)
         if (this.timer !== undefined) clearTimeout(this.timer)
         this.timer = undefined
+        clearTimeout(this.placementWake?.timer)
+        this.placementWake = undefined
       }
     })
   }
@@ -98,6 +101,17 @@ export class Scheduler extends Service {
 
   /** The projects whose new tasks wait for the review or merge queue to shrink, to log each hold once. */
   private readonly holding = new Set<string>()
+
+  private wakeForPlacement(at: number): void {
+    if (this.placementWake !== undefined && this.placementWake.at <= at) return
+    clearTimeout(this.placementWake?.timer)
+    const timer = setTimeout(() => {
+      this.placementWake = undefined
+      void this.look().catch((error: unknown) => this.ctx.get('log')?.error('scheduler.look', 'scheduler.ts look', error))
+    }, at - Date.now())
+    timer.unref()
+    this.placementWake = { at, timer }
+  }
 
   private async rebalance(task: Task, project: Project, reserved: Map<string, Set<string>>): Promise<boolean> {
     if (project.rebalanceWaiting === false || !this.ctx.work.canRebalance(task)) return false
@@ -169,8 +183,7 @@ export class Scheduler extends Service {
     const started: string[] = []
     const capacity = this.ctx.work.builderStatus()
     let free = capacity.limit - capacity.running - capacity.queued
-    const slotAvailable = (task: Task): boolean => {
-      const current = this.ctx.projects.task(task.id)
+    const slotAvailable = (task: Task, current = this.ctx.projects.task(task.id)): boolean => {
       if (current?.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self)) return false
       if (free > 0) return true
       if (current.waitNotice === undefined) {
@@ -218,7 +231,13 @@ export class Scheduler extends Service {
       for (const task of ready) {
         try {
           if (this.ctx.nodes.updater?.updating) return started
-          const hasSlot = slotAvailable(task)
+          const current = this.ctx.projects.task(task.id)
+          if (current?.ownerNode !== self) continue
+          if (current.placement !== undefined && Date.now() < current.placement.at + 45_000) {
+            this.wakeForPlacement(current.placement.at + 45_000)
+            continue
+          }
+          const hasSlot = slotAvailable(task, current)
           const assigned = this.ctx.work.assignedAgent(task)
           if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
           const agentId = assigned ?? (await this.ctx.work.pickAgent(task.id, true)).agentId

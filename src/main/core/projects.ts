@@ -18,6 +18,7 @@ import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -786,7 +787,9 @@ export class Projects extends Service {
     const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
     const id = sharedId ?? randomUUID()
     const now = Date.now()
-    const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
+    const unassigned = (draft.agentId ?? '') === '' && draft.ownerNode === undefined
+    const place = unassigned && this.router(project.id)?.moves === true
+    const assignee = unassigned && !place ? {} : this.assign(project, draft.agentId ?? '', place ? this.ctx.nodes.self().id : draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       cycleId: this.currentCycleId(project.id),
       allocation, code: allocation,
@@ -799,7 +802,7 @@ export class Projects extends Service {
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan({ ...draft, parents }),
       ...assignee,
-      ...pinFields(draft.pin, Object.keys(assignee).length > 0, assignee, by),
+      ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
       createdAt: now,
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
@@ -935,18 +938,24 @@ export class Projects extends Service {
     })
     // The same agent again, without a computer, is the assignment the task already has.
     const agentId = patch.agentId ?? current.agentId ?? ''
-    const ownerNode = patch.ownerNode ?? (patch.agentId === undefined || patch.agentId === current.agentId ? current.ownerNode : undefined)
+    const routed = this.router(project.id)?.moves === true
+    const canPlace = routed && (patch.status ?? current.status) === 'Backlog' && neverStarted(current)
+    const keepOwner = patch.agentId === undefined || patch.agentId === current.agentId
+    const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode : undefined)
+    const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
-    const assignment = reassigned ? this.assign(project, agentId, ownerNode) : current
+    const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode) : current
     this.ctx.oplog.write(scope, TASK, id, {
-      ...pinFields(patch.pin, reassigned, assignment, by),
+      ...(place ? { pin: null, placement: { at: Date.now() } } : pinFields(patch.pin, reassigned, assignment, by)),
+      ...(!place && current.placement !== undefined && (reassigned || patch.pin === true || (patch.status ?? current.status) !== 'Backlog')
+        ? { placement: null } : {}),
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
       ...(patch.status === undefined || patch.status === current.status ? {} : { status: patch.status, statusAt: Date.now() }),
       ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
-      ...(!reassigned ? {} : assignment),
+      ...(reassigned || place ? assignment : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -1013,6 +1022,7 @@ export class Projects extends Service {
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
+      if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
       fields.status = record.status
       fields.statusAt = Date.now()
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
@@ -1074,7 +1084,7 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
