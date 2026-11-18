@@ -18,7 +18,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffSize, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { changedLineCount, diffBudget, diffSize, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -522,6 +522,15 @@ export class Work extends Service {
         .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}`))
       return [...here, ...there].sort().join(',')
     } catch { return '' }
+  }
+
+  private availableReviewCandidates(task: Task, project: Project) {
+    return this.reviewCandidates(task, project).filter(({ node }) =>
+      task.repair?.localReviewNotice === undefined || node.nodeId === this.ctx.nodes.self().id)
+  }
+
+  hasReviewer(project: Project, task: Task): boolean {
+    return this.availableReviewCandidates(task, project).some(({ agent }) => supportsReview(agent.runtime ?? ''))
   }
 
   /**
@@ -1558,8 +1567,9 @@ export class Work extends Service {
 
   reviewCandidates(task: Task, project: Project) {
     const self = this.ctx.nodes.self()
-    const business = (project.sharedBusiness ?? this.ctx.orgs.list().find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
-    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || this.ctx.orgs.list().find(org => org.id === bot.orgId)?.name.trim().toLowerCase() === business) }
+    const orgs = this.ctx.orgs.list()
+    const business = reviewBusiness(project, orgs)
+    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
     const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
     return nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
@@ -1580,7 +1590,7 @@ export class Work extends Service {
       for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
       const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
       const localReviewNotice = task.repair?.localReviewNotice
-      const candidates = this.reviewCandidates(task, project).filter(({ node }) => localReviewNotice === undefined || node.nodeId === self.id)
+      const candidates = this.availableReviewCandidates(task, project)
       const records = this.ctx.projects.reviewSummaries(project.id)
       const now = Date.now()
       const historyOf = (c: { node: { nodeId: string }; agent: { id: string } }) => reviewerHistory(records, c.node.nodeId, c.agent.id, now)

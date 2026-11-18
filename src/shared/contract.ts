@@ -1,3 +1,4 @@
+import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
@@ -593,6 +594,7 @@ export interface TaskRepair {
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
+  | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
