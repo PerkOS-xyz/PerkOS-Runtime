@@ -109,6 +109,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
+  const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
+  if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
@@ -126,6 +128,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
     ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
     ...(mine.length === 0 ? {} : { conflicts: mine }),
+    ...(typeof fields.statusAt === 'number' ? { statusAt: fields.statusAt } : {}),
     createdAt,
     updatedAt: Number.isFinite(updatedAt) ? Math.max(updatedAt, createdAt) : createdAt,
   }

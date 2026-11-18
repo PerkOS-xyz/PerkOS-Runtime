@@ -5,7 +5,7 @@ import { RuntimeSection } from "../src/renderer/src/settings/RuntimeSection"
 import { RuntimeModelOptions } from "../src/renderer/src/RuntimeModelOptions"
 
 it("labels aliases from the selected computers catalog and keeps Default", () => {
-  const runtime = { models: ["sonnet", "opus", "haiku"], defaultModel: "sonnet", aliasModels: { opus: "claude-opus-5-5" } }
+  const runtime = { effortLevels: ['low', 'high'], models: ["sonnet", "opus", "haiku"], defaultModel: "sonnet", aliasModels: { opus: "claude-opus-5-5" } }
   const render = runtime => renderToStaticMarkup(<select><RuntimeModelOptions runtime={runtime} runtimeId="claude-code" value="opus" /></select>)
   expect(render(runtime)).toContain("opus (claude-opus-5-5)")
   expect(render(runtime)).toContain("Default (sonnet)")

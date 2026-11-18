@@ -1,4 +1,4 @@
-import { readTheme, withAlpha } from '../theme'
+import { readTheme, useThemeRevision, withAlpha } from '../theme'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject } from 'react-force-graph-2d'
 import type { Bot, GraphLink, GraphNode } from '../../../shared/contract'
@@ -165,6 +165,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
     if (fittedShape.current !== undefined && !moved.current) fit(300)
   }, [fit])
 
+  useThemeRevision()
   const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const x = node.x ?? 0

@@ -8,6 +8,8 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import { REVIEW_REASON_LABELS } from './review-reasons'
+
 /** The journal events a step can come from. */
 export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
@@ -41,6 +43,7 @@ export interface StatReview {
   agentId: string
   nodeId: string
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  reasons?: string[]
   /** A failed record whose note says the reviewer ran out of time; decided where the note is read. */
   timedOut: boolean
   createdAt: number
@@ -114,12 +117,15 @@ interface Line { step: StatStep; node: string }
 const when = (record: StatReview): number => record.finishedAt ?? record.createdAt
 const verdictOrder = (a: StatReview, b: StatReview): number => when(a) - when(b) || a.round - b.round
 
-/** @returns every record once by id, preferring a copy that has finishedAt. */
+/** @returns every record once by id, preferring a finished copy and its categories when available. */
 function mergedRecords(facts: readonly StatFacts[]): StatReview[] {
   const byId = new Map<string, StatReview>()
   for (const fact of facts) for (const record of fact.reviews) {
     const kept = byId.get(record.id)
-    if (kept === undefined || (kept.finishedAt === undefined && record.finishedAt !== undefined)) byId.set(record.id, record)
+    if (kept === undefined || (kept.finishedAt === undefined && record.finishedAt !== undefined)
+      || (kept.finishedAt === record.finishedAt && kept.state === record.state && !kept.reasons?.length && record.reasons?.length)) {
+      byId.set(record.id, record)
+    }
   }
   return [...byId.values()]
 }
@@ -170,6 +176,11 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   const states = (...wanted: StatReview['state'][]): Sample[] => recordsInRange.filter(record => wanted.includes(record.state)).map(record => ofRecord(record))
   countRow('reviews', 'Reviews done', states('approved', 'sent back', 'asked the person'))
   countRow('sentBack', 'Sent back', states('sent back'))
+  const sentBack = recordsInRange.filter(record => record.state === 'sent back')
+  for (const [reason, label] of Object.entries(REVIEW_REASON_LABELS)) {
+    countRow(`sentBack:${reason}`, `Sent back for: ${label}`, sentBack.filter(record => record.reasons?.includes(reason)).map(record => ofRecord(record)))
+  }
+  countRow('sentBack:unknown', 'Sent back for: unknown', sentBack.filter(record => !record.reasons?.length).map(record => ofRecord(record)))
   countRow('approved', 'Approved', states('approved'))
   countRow('askedPerson', 'Asked the person', states('asked the person'))
   countRow('failed', 'Failed', states('failed'))

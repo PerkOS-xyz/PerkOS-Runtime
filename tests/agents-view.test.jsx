@@ -132,3 +132,13 @@ it('waits for the reconnected computer’s answer before showing work again', as
   await act(async () => vi.advanceTimersByTimeAsync(5000))
   expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
 })
+
+it.each([
+  [undefined, undefined, false],
+  [{ ...runtime, state: 'busy' }, undefined, false],
+  [{ ...runtime, modelCatalog: [] }, undefined, true],
+  [{ ...runtime, modelCatalog: [] }, { model: 'reported', effort: 'high' }, false],
+])('only labels effort unavailable for a known ready catalog', async (status, observedRuntime, unavailable) => {
+  await act(async () => root.render(<AgentsView local={{ ...local, agents: [{ ...bot, effort: 'high', observedRuntime }], runtimes: status ? [status] : [] }} nodes={[]} teams={{}} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(container.textContent.includes('Effort unavailable on this computer')).toBe(unavailable)
+})

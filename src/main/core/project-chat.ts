@@ -16,6 +16,7 @@ import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { taskReport } from '../../shared/reports'
 import { manualMergeLine } from '../../shared/review'
+import { screenshotsOf } from '../../shared/proof'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type {} from './knowledge'
@@ -237,7 +238,10 @@ export class ProjectChat extends Service {
     const { taskId, code, name, summary, pr, at } = taskReport(task)
     const label = code || name
     const line = pr === undefined ? `${label} is done: ${summary}` : `${label} merged: ${summary} ${pr}`
-    this.note(task.projectId, line, reportId(taskId, pr), at)
+    const look = pr === undefined ? undefined : task.lookAfterMerge?.note.trim()
+    const shots = look ? screenshotsOf(task.proof).length : 0
+    const followUp = look ? ` Look at: ${look}${/[.!?…]$/.test(look) ? '' : '.'} Screenshots: ${shots}.` : ''
+    this.note(task.projectId, line + followUp, reportId(taskId, pr), at)
   }
 
   manualMerge(task: Task, line: string): void {

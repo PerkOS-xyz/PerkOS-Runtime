@@ -7,6 +7,8 @@ it.each([
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
+  { view: 'nodes', density: undefined, chat: 'open' },
+  { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
 ])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
   const loadFile = vi.fn()

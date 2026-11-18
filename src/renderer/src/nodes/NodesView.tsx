@@ -7,6 +7,8 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
 import { ago, type NodeTeam } from './useNodes'
+import { NodeLoadPanel } from './NodeLoadPanel'
+import type { NodeLoads } from './useNodeLoad'
 import { agentActivity, type AgentActivity } from '../agents/agentActivity'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -31,10 +33,11 @@ export function nodeLine(node: NodeView): string {
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, activity, onChat }: {
+export function NodesView({ nodes, teams, loads, activity, onChat }: {
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
+  loads?: NodeLoads
   onChat: (nodeId: string, botId: string) => void
 }) {
   const computer = useComputer()
@@ -79,6 +82,7 @@ export function NodesView({ nodes, teams, activity, onChat }: {
               <span>This computer</span>
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
             </div>
+            <NodeLoadPanel load={loads?.local} />
           </header>
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
@@ -93,6 +97,7 @@ export function NodesView({ nodes, teams, activity, onChat }: {
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
+              <NodeLoadPanel load={loads?.linked[node.id]} offline={node.state !== 'online'} />
             </header>
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>

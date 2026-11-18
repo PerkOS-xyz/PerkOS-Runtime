@@ -26,6 +26,7 @@ import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
 import { Projects } from './projects'
 import { Work } from './work'
+import { NodeLoadSampler, type AppLoad } from './node-load'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
 import { Terminals } from './terminals'
@@ -52,6 +53,7 @@ import { recoverUpdate } from './update-restore'
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
+  appLoad?: () => AppLoad
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -104,6 +106,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  await ctx.plugin(NodeLoadSampler, { appLoad: options.appLoad })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(ProjectChat)
