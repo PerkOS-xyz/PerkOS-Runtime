@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+import * as projectEnv from '../src/main/core/project-env'
 
 import { scratchPush } from './scratch-push'
 
@@ -54,7 +55,18 @@ describe('reading git', () => {
   it('says when a folder is not a repository', async () => {
     const plain = join(dir, 'plain')
     mkdirSync(plain)
-    expect(await gitStatus(plain)).toEqual({ repo: false, ahead: 0, behind: 0, files: [] })
+    // Apply the fixture's discovery boundary after Git's environment isolation.
+    const { projectEnvironment } = projectEnv
+    const ceiling = realpathSync(dir)
+    const environment = vi.spyOn(projectEnv, 'projectEnvironment').mockImplementation(source => ({
+      ...projectEnvironment(source),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }))
+    try {
+      expect(await gitStatus(plain)).toEqual({ repo: false, ahead: 0, behind: 0, files: [] })
+    } finally {
+      environment.mockRestore()
+    }
     await expect(gitStatus(join(dir, 'missing'))).rejects.toThrow(/folder is gone/)
   })
 })
