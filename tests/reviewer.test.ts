@@ -1,7 +1,7 @@
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
-import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
+import { diffBudget, promptBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1339,7 +1339,7 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: task or project changed during checks')
 })
 
-it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
+it.each([[8192, 12288], [32768, 49152], [131072, 196608], [200000, 300000], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
   expect(diffBudget(window)).toBe(expected)
 })
 it('preserves the task name even when mandatory evidence exceeds the prompt target', async () => {
@@ -1351,16 +1351,16 @@ it('preserves the task name even when mandatory evidence exceeds the prompt targ
 it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: window, maxTokens: 1000 })
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n+x\n-y\n' + 'x'.repeat(12000))
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n+x\n-y\n' + 'x'.repeat(20000))
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   if (window === 8192) {
     await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
-    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('largest window 8192 tokens')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('the largest reviewer reads 12288 characters, from a window of 8192 tokens')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   } else {
     await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
-    expect(ctx.projects.reviews(t.projectId)[0]!.prompt).toContain('x'.repeat(12000))
+    expect(ctx.projects.reviews(t.projectId)[0]!.prompt).toContain('x'.repeat(20000))
   }
   expect(ctx.projects.task(t.id)?.reviewDiffSize).toBe('1 file, +1/-1 lines')
   expect(diffSize('diff --git a/a b/a\n+++ b/a\n--- a/a\n+x\n-y')).toBe('1 file, +1/-1 lines')
@@ -1520,17 +1520,17 @@ it.each(['x'.repeat(11754), '\"\\\n'.repeat(3918)])('preserves an 11754-characte
   expect(prompt).toContain('The diff was not cut.')
 })
 
-it.each([8192, undefined])('fits an 11754-character diff to the final prompt budget for window %s', async window => {
+it.each([4096, undefined])('fits an 11754-character diff to the final prompt budget for window %s', async window => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const diff = 'x'.repeat(11754)
   const prompt = reviewPrompt({ ...t, result: 'r'.repeat(12000), proof: [
     { label: 'Tests', status: 'passed', at: 1, note: 'vitest output\n'.repeat(8000) },
   ] }, diff, window)
   const evidence = JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!)
-  expect(prompt.length).toBeLessThanOrEqual(diffBudget(window, 56000))
+  expect(prompt.length).toBeLessThanOrEqual(promptBudget(window))
   expect(evidence.name).toBe(t.name)
   expect(evidence.proof[0]).toMatchObject({ label: 'Tests', status: 'passed' })
-  if (window === 8192) {
+  if (window === 4096) {
     expect(prompt).toContain('The diff was cut to fit the review limit;')
     expect(evidence.diff.length).toBeLessThan(diffBudget(window))
     expect(evidence.diff.length).toBeGreaterThan(0)
@@ -1540,6 +1540,35 @@ it.each([8192, undefined])('fits an 11754-character diff to the final prompt bud
     expect(prompt).toContain('The diff was not cut.')
     expect(evidence.diff).toBe(diff)
   }
+})
+
+it('reads a 120,000-character diff whole with a 200,000-token reviewer', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const diff = 'x'.repeat(120_000)
+  const prompt = reviewPrompt(t, diff, 200_000)
+  expect(JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!).diff).toBe(diff)
+  expect(prompt).toContain('The diff was not cut.')
+})
+it('refuses a diff over the 200,000-token budget with sizes that compare', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 200_000, maxTokens: 1000 })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(320_000))
+  answer = () => new Promise(() => {})
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('(320000 characters; the largest reviewer reads 300000 characters, from a window of 200000 tokens)')
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+})
+it('gives a 32,768-token local model half its window at 3 characters per token', () => {
+  expect(diffBudget(32_768)).toBe(49_152)
+  expect(diffBudget(32_768)).toBeLessThan(promptBudget(32_768))
+})
+it.each([8192, 32_768, 200_000])('keeps the whole prompt inside a %s-token window', async window => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const big = '"\\\n'.repeat(400_000)
+  const prompt = reviewPrompt({ ...t, result: big, proof: [{ label: 'Tests', status: 'passed', at: 1, note: big }] }, big, window)
+  expect(prompt.length).toBeLessThanOrEqual(promptBudget(window))
+  expect(promptBudget(window) / 3).toBeLessThan(window)
 })
 
 it('retries a timed out reviewer with another reachable reviewer and saves the approval note', async () => {
