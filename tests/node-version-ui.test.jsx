@@ -10,7 +10,8 @@ import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcro
 let root
 let listeners
 const initial = { id: 'mini', name: 'Mac mini', url: 'http://mini:3170', state: 'online', linkedAt: 1, queued: [], version: '4f60a52', updatingTo: '66d3146', updateError: 'old failure' }
-function Chip() {
+function Chip({ onRender }) {
+  onRender?.()
   const { nodes, teams } = useNodes()
   const { projects } = useProjectsAcrossNodes(nodes)
   return <>
@@ -20,9 +21,10 @@ function Chip() {
 }
 afterEach(() => {
   act(() => root?.unmount())
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
-async function mount() {
+async function mount(onRender) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   localStorage.setItem('perkos.nodes.mode', 'list')
   listeners = new Set()
@@ -38,7 +40,7 @@ async function mount() {
   }
   const container = document.createElement('div')
   root = createRoot(container)
-  await act(async () => root.render(<Chip />))
+  await act(async () => root.render(<Chip onRender={onRender} />))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
   return container
 }
@@ -79,4 +81,72 @@ it('reloads the linked version when its event stream resets after restart', asyn
   window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '66d3146', updatingTo: undefined, updateError: undefined }])
   await act(async () => listener({ type: 'node/reset', nodeId: 'mini' }))
   expectVersion(container, '66d3146')
+})
+
+it('reads only when local and linked assignments change and skips equal overview updates', async () => {
+  const renders = vi.fn()
+  await mount(renders)
+  vi.useFakeTimers()
+  const local = window.perkos.projects.overview
+  const remote = window.perkos.nodes.call
+  const run = { projectId: 'project', taskId: 'task', agentId: 'agent', state: 'working', text: '' }
+  const sendWork = async (work, assignmentsChanged, legacy = false) => {
+    await act(async () => {
+      if (!legacy) listener({ type: 'work', work, assignmentsChanged })
+      listener({ type: 'node/event', nodeId: 'mini', event: legacy
+        ? { type: 'work', work }
+        : { type: 'work', work, assignmentsChanged } })
+      await vi.advanceTimersByTimeAsync(400)
+    })
+  }
+
+  local.mockClear()
+  remote.mockClear()
+  renders.mockClear()
+  await sendWork([run], false)
+  expect(local).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+
+  await act(async () => {
+    listener({ type: 'work', work: [run], assignmentsChanged: true })
+    await vi.advanceTimersByTimeAsync(400)
+  })
+  expect(local).toHaveBeenCalledTimes(1)
+  expect(remote).toHaveBeenCalledExactlyOnceWith('mini', 'projects.overview')
+  expect(renders).not.toHaveBeenCalled()
+
+  await sendWork([{ ...run, text: 'Working on it' }], false, true)
+  expect(local).toHaveBeenCalledTimes(1)
+  expect(remote).toHaveBeenCalledTimes(1)
+  expect(renders).not.toHaveBeenCalled()
+
+  await sendWork([{ ...run, taskId: 'next' }], undefined, true)
+  expect(local).toHaveBeenCalledTimes(2)
+  expect(remote).toHaveBeenCalledTimes(2)
+  expect(renders).not.toHaveBeenCalled()
+
+  await sendWork([], undefined, true)
+  expect(local).toHaveBeenCalledTimes(3)
+  expect(remote).toHaveBeenCalledTimes(3)
+  expect(renders).not.toHaveBeenCalled()
+})
+
+it('ignores an overview reply when a newer read has already completed', async () => {
+  const container = await mount()
+  vi.useFakeTimers()
+  const call = window.perkos.nodes.call
+  let finishOlder
+  call.mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+  const overview = name => [{ projectId: 'project', orgId: 'org', name, folder: '/tmp/runtime', working: 0, waiting: 0, threads: [], updatedAt: 0 }]
+  call.mockResolvedValueOnce(overview('Latest overview'))
+  const refresh = () => act(async () => {
+    listener({ type: 'node/event', nodeId: 'mini', event: { type: 'work', work: [], assignmentsChanged: true } })
+    await vi.advanceTimersByTimeAsync(400)
+  })
+  await refresh()
+  await refresh()
+  expect(container.textContent).toContain('Latest overview')
+  await act(async () => finishOlder(overview('Older overview')))
+  expect(container.textContent).toContain('Latest overview')
+  expect(container.textContent).not.toContain('Older overview')
 })

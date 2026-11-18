@@ -1,8 +1,9 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Activity, Users } from 'lucide-react'
 import { isActivity } from '../../../shared/chats'
-import type { Bot, ChatMessage, Project, Task, WorkState } from '../../../shared/contract'
+import type { Bot, ChatMessage, Project, Task } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 
@@ -21,7 +22,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   /** The business's agents, Sparky aside. */
   team: Bot[]
   tasks: Task[]
-  work: WorkState[]
+  work: RunAssignment[]
   /** The agent whose chat is open, or none for the project chat. */
   speaker: string | undefined
   answering: (botId: string) => boolean
@@ -144,7 +145,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               compact
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}
-              lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
+              lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? 3}</p>)}
               history={shown}
               live={live}
               notice={notice}

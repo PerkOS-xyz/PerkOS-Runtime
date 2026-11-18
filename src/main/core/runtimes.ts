@@ -33,10 +33,10 @@ export class Runtimes extends Service {
   add(runtime: BotRuntime): () => void {
     if (this.entries.has(runtime.id)) throw new Error(`runtime "${runtime.id}" is already registered`)
     this.entries.set(runtime.id, runtime)
-    void this.refresh()
+    void this.refresh(runtime.id)
     return () => {
       this.entries.delete(runtime.id)
-      void this.refresh()
+      this.publish(this.latest.filter(status => status.id !== runtime.id))
     }
   }
 
@@ -49,8 +49,13 @@ export class Runtimes extends Service {
   }
 
   /** @returns every runtime's current status, in registration order. */
-  async statuses(): Promise<RuntimeStatus[]> {
-    return Promise.all([...this.entries.values()].map(async runtime => ({ ...await runtime.status(), ...((runtime.route === undefined || runtime.chatOnly === true) && runtime.worksInFolders !== true ? {} : { tools: true }) })))
+  async statuses(force = false): Promise<RuntimeStatus[]> {
+    return Promise.all([...this.entries.values()].map(runtime => this.read(runtime, force)))
+  }
+
+  private async read(runtime: BotRuntime, force: boolean): Promise<RuntimeStatus> {
+    const status = await runtime.status(force)
+    return (runtime.route !== undefined && runtime.chatOnly !== true) || runtime.worksInFolders === true ? { ...status, tools: true } : status
   }
 
   /** @returns the statuses from the last refresh, without asking the runtimes again. */
@@ -58,9 +63,18 @@ export class Runtimes extends Service {
     return this.latest
   }
 
-  /** Re-read every status and announce it when anything changed. */
-  async refresh(): Promise<void> {
-    const statuses = await this.statuses()
+  /** Re-read all statuses, or just one runtime, and announce changes. Force bypasses sign-in caches. */
+  async refresh(id?: string, force = false): Promise<void> {
+    const entries = [...this.entries.values()].filter(runtime => id === undefined || runtime.id === id)
+    const updated = await Promise.all(entries.map(async runtime => ({ runtime, status: await this.read(runtime, force) })))
+    const latest = new Map(this.latest.map(status => [status.id, status]))
+    for (const { runtime, status } of updated) {
+      if (this.entries.get(runtime.id) === runtime) latest.set(runtime.id, status)
+    }
+    this.publish([...this.entries.keys()].flatMap(runtimeId => latest.get(runtimeId) ?? []))
+  }
+
+  private publish(statuses: RuntimeStatus[]): void {
     this.latest = statuses
     const snapshot = JSON.stringify(statuses)
     if (snapshot === this.last) return
@@ -77,6 +91,6 @@ export class Runtimes extends Service {
     const runtime = this.entries.get(runtimeId)
     if (runtime?.act === undefined) throw new Error(`runtime "${runtimeId}" has no actions`)
     await runtime.act(actionId)
-    await this.refresh()
+    await this.refresh(runtimeId)
   }
 }

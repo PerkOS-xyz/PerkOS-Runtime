@@ -27,12 +27,14 @@ beforeEach(() => {
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
     if (method === 'runtimes.list') return [runtime]
     if (method === 'bots.create') return { id: 'new-agent', ...args[0], createdAt: 1 }
     if (method === 'bots.update') return { ...existing, ...args[1] }
     throw new Error(`Unexpected method ${method}`)
   })
   window.perkos = {
+    runtimes: { refresh: vi.fn(async () => {}) },
     nodes: { self: vi.fn().mockResolvedValue({ name: 'Here' }), call },
     bots: { create: vi.fn().mockResolvedValue({ id: 'local' }), update: vi.fn() },
     onEvent: () => () => {},
@@ -94,6 +96,19 @@ it('subscribes only while Nodes is open and keeps the last offline sample on ret
   expect(panel.querySelector('time').dateTime).toBe(new Date(at).toISOString())
 })
 
+it('renders Nodes without a load panel or error when the load monitor is unavailable', async () => {
+  window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(false)
+  function Page() {
+    const loads = useNodeLoad(true)
+    return <NodesView nodes={nodes} teams={teams} loads={loads} onChat={() => {}} />
+  }
+  await act(async () => root.render(<Page />))
+  expect(window.perkos.nodes.watchLoad).toHaveBeenCalledWith(true)
+  expect(container.querySelector('h1').textContent).toBe('Nodes')
+  expect(container.textContent).toContain('Builder')
+  expect(container.querySelector('.node-load, [role="alert"]')).toBeNull()
+})
+
 const renderAgents = (computers = nodes, current = teams, onDevice = false) => act(async () => root.render(
   <OnDevice.Provider value={onDevice}><NodesView nodes={computers} teams={current} onChat={() => {}} /></OnDevice.Provider>,
 ))
@@ -133,10 +148,11 @@ it('offers editing on online linked agent cards and explains when editing is off
 
 it('edits with the target runtime and catalog, sends only changed fields and replaces the card', async () => {
   await renderAgents()
-  call.mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
   await click('Edit')
   expect(container.querySelector('[role="dialog"] h2').textContent).toBe('Edit Builder on Studio Mac')
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
   expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual([runtime.id])
   expect([...container.querySelector('#bot-model').options].map(item => item.value)).toEqual(['', 'studio-large', 'studio-newest'])
   expect(container.querySelector('#bot-model').value).toBe('studio-large')
@@ -209,7 +225,7 @@ it('edits with the linked computer’s Codex catalog and its default', async () 
   const remote = { ...local, models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
   let receive
   window.perkos.onEvent = listener => { receive = listener; return () => {} }
-  call.mockResolvedValueOnce([{
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{
     ...local,
     models: ['gpt-6.1-sol', 'gpt-6.2-sol'],
     defaultModel: 'gpt-6.1-sol',
@@ -261,6 +277,7 @@ it('continues to create locally with the supplied runtimes when no computer is s
   await click('Create agent')
   expect(window.perkos.bots.create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Local researcher', runtime: runtime.id }))
   expect(call).not.toHaveBeenCalled()
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(saved).toHaveBeenCalledWith({ id: 'local' })
 })
 
@@ -274,8 +291,13 @@ it('offers advertised effort levels from the linked computer and saves its own s
   const remote = { ...runtime, id: 'codex', defaultModel: 'thinking', models: ['thinking', 'plain'],
     modelCatalog: [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 1000, effortLevels: ['low', 'high'] },
       { slug: 'plain', displayName: 'Plain', contextWindow: 1000 }] }
-  call.mockImplementation(async (_id, method, args) => method === 'runtimes.list' ? [remote] : { id: 'new', ...args[0] })
+  call.mockImplementation(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
+    if (method === 'runtimes.list') return [remote]
+    return { id: 'new', ...args[0] }
+  })
   await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
   await change('#bot-name', 'Thinker')
   expect([...container.querySelector('#bot-effort').options].map(each => each.value)).toEqual(['', 'low', 'high'])
   await change('#bot-effort', 'high')
