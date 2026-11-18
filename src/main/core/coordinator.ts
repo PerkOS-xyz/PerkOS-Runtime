@@ -237,7 +237,7 @@ export class Coordinator extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
       ctx.emit('coordination/changed', projectId, this.lead(projectId), this.messages(projectId))
-      void this.decide().catch(() => undefined)
+      void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
       this.escalate(projectId, tasks)
@@ -609,8 +609,49 @@ export class Coordinator extends Service {
     return true
   }
 
+  /** Use the same split rules for a builder that cannot keep its change inside the limits. */
+  async splitOversized(project: Project, task: Task, note: string, proposal: Rethink | undefined, signal: AbortSignal): Promise<string | undefined> {
+    const isPart = (current: Task): boolean => current.splitFrom !== undefined
+      || this.ctx.oplog.get(projectScope(project.id), RETHINK, current.id)?.['part'] === true
+    if (isPart(task)) return undefined
+    const apply = (decision: Rethink | undefined): string | undefined => {
+      if (signal.aborted) return undefined
+      const current = this.ctx.projects.task(task.id)
+      if (current?.status !== 'In progress' || !this.ctx.projects.owns(current) || isPart(current)
+        || current.agentId !== task.agentId || current.name !== task.name || current.prompt !== task.prompt || current.acceptance !== task.acceptance
+        || decision?.action !== 'split') return undefined
+      return this.splitReview(project, current, decision, note, undefined, true)?.note
+    }
+    const proposed = apply(proposal)
+    if (proposed !== undefined) return proposed
+    const prompt = [
+      'Split this task into 2 or 3 smaller coding tasks that each fit the limits and can be reviewed independently.',
+      `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
+      note,
+      ...(proposal?.action === 'split' ? [`The builder proposed: ${JSON.stringify(proposal)}`] : []),
+      'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
+      '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"why the split works"}',
+    ].join('\n\n')
+    const stop = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
+    if (stop.aborted) return undefined
+    let onAbort: () => void = () => undefined
+    try {
+      const reply = await Promise.race([
+        this.ctx.work.consult(prompt, stop).catch(() => ''),
+        new Promise<string>(resolve => {
+          onAbort = () => resolve('')
+          stop.addEventListener('abort', onAbort, { once: true })
+          if (stop.aborted) onAbort()
+        }),
+      ])
+      return apply(readRethink(reply))
+    } finally {
+      stop.removeEventListener('abort', onAbort)
+    }
+  }
+
   private splitReview(project: Project, task: Task, decision: Extract<Rethink, { action: 'split' }>, note: string,
-    reportRefusal?: (answer: string) => void): { answer: string; note: string } | undefined {
+    reportRefusal?: (answer: string) => void, sizeRepair = false): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
     const removals: string[] = []
     const proposed = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
@@ -673,9 +714,9 @@ export class Coordinator extends Service {
     // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
     this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
     // A smaller task is a new start for the reviewer.
-    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
+    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
-    this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
+    this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
@@ -834,7 +875,7 @@ export class Coordinator extends Service {
       this.deciding = undefined
       if (this.again) {
         this.again = false
-        void this.decide().catch(() => undefined)
+        void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
       }
     })
     return this.deciding

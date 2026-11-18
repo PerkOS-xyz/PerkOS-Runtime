@@ -673,6 +673,7 @@ export class RemoteAccess {
       this.ticker.unref()
     } catch (error: unknown) {
       await this.stop()
+      this.ctx.get('log')?.error('remote.start', 'remote.ts start', error, { expected: (error as NodeJS.ErrnoException).code === 'EADDRINUSE' })
       this.problem = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
         ? `Port ${this.port} is already in use on this computer.`
         : `Could not start: ${error instanceof Error ? error.message : String(error)}`

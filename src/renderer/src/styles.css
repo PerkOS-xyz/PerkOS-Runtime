@@ -2450,6 +2450,89 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .computer-link-form .field input { font-family: var(--font-mono); font-size: 13px; }
 .computer-link-form .primary { align-self: flex-start; }
 
+/* Nodes as a map: every computer and its agents, with the selected computer in a panel beside it. */
+.nodes-mode { flex: none; }
+.nodes-mode button { min-width: 56px; }
+.netmap-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.netmap-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 20px; align-items: start; }
+@media (max-width: 900px) { .netmap-wrap { grid-template-columns: minmax(0, 1fr); } }
+.netmap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.netmap-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.netmap-head p { margin: 0; }
+.netmap-total { font-size: 15px; font-weight: 600; color: var(--text); }
+.netmap-live { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
+.netmap-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.netmap-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-muted); }
+.netmap-key li { display: inline-flex; align-items: center; gap: 6px; }
+.netmap-key .netmap-mark, .netmap-key .netmap-role { position: static; }
+.netmap-frame { position: relative; width: 100%; overflow: hidden; }
+.netmap-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.netmap-lines { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.netmap .netmap-link { stroke: var(--line-strong); stroke-width: 1.5; fill: none; }
+.netmap .netmap-link[data-offline='true'] { stroke-dasharray: 6 6; }
+.netmap .netmap-tether { stroke: var(--info); stroke-width: 2; stroke-dasharray: 6 6; fill: none; opacity: 0.85; animation: netmap-relay 1.4s linear infinite; }
+.netmap .netmap-halo { stroke: var(--ember); stroke-width: 1.5; stroke-dasharray: 6 8; fill: none; opacity: 0.6; animation: netmap-halo 14s linear infinite; }
+@keyframes netmap-relay { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+@keyframes netmap-halo { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -280; } }
+.netmap-computers { position: absolute; inset: 0; margin: 0; padding: 0; border: 0; min-width: 0; pointer-events: none; }
+.netmap-card { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; padding: 14px; border-radius: 18px; border: 1px solid var(--line-strong); background: var(--bg-raised); cursor: pointer; pointer-events: auto; transition: border-color 160ms ease, box-shadow 160ms ease; }
+.netmap-card:hover { border-color: var(--ember-35); }
+.netmap-card[data-selected='true'] { border-color: var(--ember); box-shadow: 0 0 0 1px var(--ember), 0 10px 28px var(--shadow-45); }
+.netmap-card:has(input:focus-visible) { outline: 2px solid var(--ember); outline-offset: 3px; }
+.netmap-card[data-merger='true'] { background: linear-gradient(150deg, var(--ember-glow), var(--bg-raised) 70%); }
+.netmap-card[data-online='false'] { opacity: 0.72; }
+.netmap-card[data-problem='true'] .netmap-sub { color: var(--danger); }
+.netmap-card-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.netmap-card-name { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.netmap-tile { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--ember-08); border: 1px solid var(--ember-35); color: var(--ember); }
+.netmap-pill { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 999px; background: var(--ember); color: var(--bg); font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em; vertical-align: middle; }
+.netmap-card .netmap-pill { margin-left: 0; flex: none; }
+.netmap-sub { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.netmap-statebar { display: flex; flex-direction: column; gap: 5px; margin-top: auto; }
+.netmap-bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.netmap-bar i { display: block; flex-basis: 0; }
+.netmap-bar i[data-state='working'] { background: var(--info); }
+.netmap-bar i[data-state='review'] { background: var(--warn); }
+.netmap-bar i[data-state='free'] { background: var(--ok); }
+.netmap-counts { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+.netmap-agent, .netmap-more { position: absolute; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: var(--transparent); cursor: pointer; }
+.netmap-agent:focus-visible, .netmap-more:focus-visible { outline: 2px solid var(--ember); outline-offset: 4px; }
+.netmap-agent[data-state='working']::before { content: ''; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--info); box-shadow: 0 0 12px color-mix(in srgb, var(--info) 55%, var(--transparent)); }
+.netmap-agent[data-state='offline'] .agent-face { filter: grayscale(1); opacity: 0.55; }
+.netmap-more { display: grid; place-items: center; border: 1px dashed var(--line-strong); background: var(--surface); color: var(--text-muted); font-family: var(--font-mono); font-size: 12px; }
+.netmap-role { position: absolute; left: -4px; top: -4px; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--bg); border: 1px solid currentColor; }
+.netmap-role[data-role='builder'] { color: var(--ember); }
+.netmap-role[data-role='reviewer'] { color: var(--lavender); }
+.netmap-role[data-role='coordinator'] { color: var(--sparky); }
+.netmap-mark { position: absolute; right: -2px; bottom: -2px; display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--bg); background: var(--off); }
+.netmap-mark[data-state='working'] { background: var(--info); box-shadow: 0 0 0 3px var(--info-30); }
+.netmap-mark[data-state='review'] { background: var(--warn); }
+.netmap-mark[data-state='free'] { background: var(--ok); }
+.netmap-label { position: absolute; display: flex; justify-content: center; align-items: center; font-size: 11.5px; color: var(--text-muted); overflow: hidden; white-space: nowrap; pointer-events: none; }
+.netmap-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 20px; border: 1px solid var(--line-strong); background: var(--bg-raised); min-width: 0; }
+.netmap-panel[data-merger='true'] { border-color: var(--ember-35); }
+.netmap-panel-head { display: flex; align-items: center; gap: 12px; }
+.netmap-panel-head > div { min-width: 0; }
+.netmap-panel-head h2 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+.netmap-panel-head p { margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted); }
+.netmap-panel-head p[data-problem='true'] { color: var(--danger); }
+.netmap-panel h3 { margin: 4px 0 0; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-faint); }
+.netmap-facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.netmap-facts li { padding: 3px 8px; border-radius: 8px; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.netmap-rows { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.netmap-rows li { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border-radius: 12px; }
+.netmap-rows li[data-picked='true'] { background: var(--surface-hover); }
+.netmap-row-face { position: relative; flex: none; }
+.netmap-row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.netmap-row-name { font-size: 14px; font-weight: 600; color: var(--text); }
+.netmap-row-role, .netmap-row-model { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.netmap-row-model { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
+.netmap-doing { align-self: flex-start; max-width: 100%; margin-top: 3px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.netmap-doing[data-state='working'] { color: var(--info); border-color: var(--info-45); background: color-mix(in srgb, var(--info) 8%, var(--transparent)); }
+.netmap-doing[data-state='review'] { color: var(--warn); border-color: var(--warn-45); background: var(--warn-08); }
+.netmap-row-actions { display: flex; flex-direction: column; gap: 4px; flex: none; }
+@media (prefers-reduced-motion: reduce) { .netmap .netmap-tether, .netmap .netmap-halo { animation: none; } }
+
 /* A chat with an agent on another computer. */
 .node-chat-where { display: inline-flex; align-items: center; gap: 4px; color: var(--ember-soft); }
 .node-chat-there { font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
