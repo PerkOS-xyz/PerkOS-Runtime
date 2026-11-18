@@ -1,7 +1,10 @@
+import type { Task } from './contract'
+import { waitingFor } from './tasks'
+
 export const ROUTING_VERSION = 1
 
 export interface RouterStatus {
-  version: typeof ROUTING_VERSION
+  version: number
   at: number
   nodeId: string
   name: string
@@ -44,4 +47,196 @@ export function pickBuilder<T extends Builder>(
   const builder = idle.reduce<T | undefined>((lowest, candidate) =>
     lowest === undefined || candidate.id < lowest.id ? candidate : lowest, undefined)
   return builder === undefined ? undefined : { builder, rule: 'id' }
+}
+
+interface Promised {
+  slots: number
+  agents: readonly string[]
+}
+
+export interface RouteInput {
+  project: { id: string; merger?: { nodeId: string } | undefined }
+  board: readonly Task[]
+  statuses: Readonly<Record<string, RouterStatus | undefined>>
+  agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
+  settings?: {
+    excluded?: readonly string[]
+    builders?: readonly string[]
+    mergerBuilds?: 'always' | 'last' | 'never'
+  }
+  promised: Readonly<Record<string, Promised | undefined>>
+  refused: ReadonlySet<string>
+  now: number
+}
+
+type DestinationReason = 'not answering' | 'old status' | 'other version' | 'stopped' | 'updating'
+  | 'takes none' | 'excluded' | 'merger never builds' | 'no folder' | 'held there' | 'no builder'
+  | 'on trial' | 'no free slot' | 'no free builder'
+
+type KeptReason = 'owner not answering' | 'owner can start it' | 'pinned' | 'started before'
+  | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached'
+
+interface Destination {
+  nodeId: string
+  name: string
+  agentId: string
+  agentName: string
+}
+
+type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'free slots' | 'cpu' | 'id'
+
+interface RouteMove {
+  taskId: string
+  from: string
+  to: Destination
+  rule: Rule
+  text: string
+  candidates: Destination[]
+}
+
+const priority = { High: 0, Medium: 1, Low: 2 }
+const byId = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
+
+function projectBuilders(input: RouteInput, status: RouterStatus) {
+  const builders = status.projects[input.project.id]?.builders
+  const allowed = input.settings?.builders
+  return status.builders.filter(builder => builders?.includes(builder.id)
+    && (allowed === undefined || allowed.includes(builder.id)))
+}
+
+function freeSlots(status: RouterStatus, promised?: Promised): number {
+  return status.limit - status.working - status.queued - (promised?.slots ?? 0)
+}
+
+function freeBuilders(builders: ReturnType<typeof projectBuilders>, promised?: Promised) {
+  return builders.filter(builder => builder.free && !promised?.agents.includes(builder.id))
+}
+
+export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
+  const status = input.statuses[nodeId]
+  if (status === undefined) return 'not answering'
+  if (input.now - status.at > 45_000) return 'old status'
+  if (status.version !== ROUTING_VERSION) return 'other version'
+  if (status.stopped) return 'stopped'
+  if (status.updating) return 'updating'
+  if (!status.takes) return 'takes none'
+  if (input.settings?.excluded?.includes(nodeId)) return 'excluded'
+  if (nodeId === input.project.merger?.nodeId && input.settings?.mergerBuilds === 'never') return 'merger never builds'
+  const project = status.projects[input.project.id]
+  if (!project?.folder) return 'no folder'
+  if (project.held) return 'held there'
+  const builders = projectBuilders(input, status)
+  if (builders.length === 0) return 'no builder'
+  const owned = input.board.filter(task => task.ownerNode === nodeId)
+  if (!owned.some(task => task.status === 'Done') && owned.some(task => (task.route?.moves ?? 0) > 0)) return 'on trial'
+  const promised = input.promised[nodeId]
+  if (freeSlots(status, promised) <= 0) return 'no free slot'
+  if (freeBuilders(builders, promised).length === 0) return 'no free builder'
+  return undefined
+}
+
+function immovable(task: Task, input: RouteInput): KeptReason | undefined {
+  if (task.pin !== undefined) return 'pinned'
+  if (task.firstStartedAt !== undefined || (task.statusAt ?? task.createdAt) > task.createdAt
+    || task.startedBy !== undefined || task.branch !== undefined || task.worktree !== undefined
+    || task.result !== undefined || task.failures !== undefined) return 'started before'
+  if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
+  if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
+  if (input.refused.has(task.id)) return 'refused lately'
+  return undefined
+}
+
+interface Candidate {
+  to: Destination
+  runtimeMatch: boolean
+  merger: boolean
+  updatePending: boolean
+  freeShare: number
+  cpuBusy: number | undefined
+}
+
+function compare(left: Candidate, right: Candidate, mergerLast: boolean): [number, Rule] {
+  const mergerOrder = Number(left.merger) - Number(right.merger)
+  if (mergerLast && mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
+  if (mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.updatePending !== right.updatePending) return [Number(left.updatePending) - Number(right.updatePending), 'update pending']
+  if (left.freeShare !== right.freeShare) return [right.freeShare - left.freeShare, 'free slots']
+  if (left.cpuBusy !== undefined && right.cpuBusy !== undefined && left.cpuBusy !== right.cpuBusy) {
+    return [left.cpuBusy - right.cpuBusy, 'cpu']
+  }
+  return [byId(left.to.nodeId, right.to.nodeId), 'id']
+}
+
+export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array<{ taskId: string; reason: KeptReason }> } {
+  const moves: RouteMove[] = []
+  const kept: Array<{ taskId: string; reason: KeptReason }> = []
+  const promised = { ...input.promised }
+  const current = { ...input, promised }
+  const used = new Set<string>()
+  const waiting = waitingFor(input.board)
+  const ready = input.board.filter(task => task.status === 'Backlog' && task.dispatchState === undefined
+    && waiting.get(task.id)?.length === 0)
+    .sort((left, right) => priority[left.priority] - priority[right.priority]
+      || left.createdAt - right.createdAt || byId(left.id, right.id))
+  // Start from a fixed order even when only some computers have fresh load samples.
+  const nodes = Object.keys(input.statuses).sort(byId)
+  const merger = input.project.merger?.nodeId
+  const mergerBuilds = input.settings?.mergerBuilds ?? 'last'
+
+  for (const task of ready) {
+    const keep = (reason: KeptReason) => kept.push({ taskId: task.id, reason })
+    const from = task.ownerNode
+    const owner = from === undefined ? undefined : input.statuses[from]
+    if (from === undefined || owner === undefined) {
+      keep('owner not answering')
+      continue
+    }
+
+    const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId) && whyNot(nodeId, current) === undefined)
+    const full = owner.working + owner.queued >= owner.limit
+    const freeMerger = from === merger && mergerBuilds !== 'always' && eligible.length > 0
+    if (!owner.updating && !owner.stopped && !full && !freeMerger) {
+      keep('owner can start it')
+      continue
+    }
+    const reason = immovable(task, input)
+    if (reason !== undefined) {
+      keep(reason)
+      continue
+    }
+    if (moves.length >= 3 || eligible.length === 0) {
+      keep(eligible.length === 0 ? 'no computer can take it' : 'move limit reached')
+      continue
+    }
+
+    const runtime = task.route?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const candidates: Candidate[] = eligible.map(nodeId => {
+      const status = input.statuses[nodeId]!
+      const builder = pickBuilder(freeBuilders(projectBuilders(input, status), promised[nodeId]),
+        runtime === undefined ? {} : { runtime })!.builder
+      return {
+        to: { nodeId, name: status.name, agentId: builder.id, agentName: builder.name },
+        runtimeMatch: runtime !== undefined && builder.runtime === runtime,
+        merger: nodeId === merger,
+        updatePending: status.updatePending,
+        freeShare: freeSlots(status, promised[nodeId]) / status.limit,
+        cpuBusy: status.load !== undefined && input.now - status.load.at < 60_000 ? status.load.cpuBusy : undefined,
+      }
+    })
+    const mergerLast = mergerBuilds === 'last'
+    candidates.sort((left, right) => compare(left, right, mergerLast)[0])
+    const winner = candidates[0]!
+    const runnerUp = candidates[1]
+    const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp, mergerLast)[1]
+    const text = owner.updating ? `${owner.name} was updating.`
+      : owner.stopped ? `${owner.name} was stopped.`
+      : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`
+      : `${owner.name} was reserved for merging while another computer could build.`
+    moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to) })
+    const prior = promised[winner.to.nodeId]
+    promised[winner.to.nodeId] = { slots: (prior?.slots ?? 0) + 1, agents: [...(prior?.agents ?? []), winner.to.agentId] }
+    used.add(winner.to.nodeId)
+  }
+  return { moves, kept }
 }
