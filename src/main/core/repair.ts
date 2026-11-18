@@ -19,9 +19,9 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { canRepairTask, commitSecretDetails, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { canRepairTask, commitSecretDetails, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
-import { waitingForReviewer } from '../../shared/review'
+import { editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
@@ -309,12 +309,21 @@ export class Repair extends Service {
   private askPerson(task: Task, repair: TaskRepair, signature: string, text: string, action: CoordinationAction | undefined, detail: string | undefined, stood: { reason: string; since: number }): void {
     const coordinator = this.ctx.get('coordinator')
     if (coordinator === undefined) return
-    // One open question per task: the person already has one about it.
-    const open = coordinator.messages(task.projectId).some(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
-    if (!open) coordinator.ask(task, text, action, detail)
+    const open = coordinator.messages(task.projectId).find(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
+    const asked = open === undefined || open.text !== text
+    if (open !== undefined && asked) coordinator.close(task.projectId, open.id, 'The cause changed.')
+    if (asked) {
+      if (stood.reason === 'it is larger than the merge limit') detail = `${detail ?? ''}\n${PERSON_ACTIONS[stood.reason]}`
+      if (['it is larger than the merge limit', 'diff too large for every reviewer'].includes(stood.reason)
+        && task.approvalBy === 'reviewer' && task.dispatchState === 'awaiting_merge' && !editedSinceReview(task)
+        && task.reviewedBy !== undefined && task.reviewedOn !== undefined) {
+        detail = `${detail ?? ''}\nReviewed whole by ${task.reviewedBy} on ${task.reviewedOn}: approved.`
+      }
+      coordinator.ask(task, text, action, detail)
+    }
     this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: ASKED } })
     // A question that already stood is only a reminder: it hands the person nothing new.
-    this.journal('repair.asked', task, stood.reason, stood.since, { msg: `${label(task)}: ${text}`, data: { asked: !open } })
+    this.journal('repair.asked', task, stood.reason, stood.since, { msg: `${label(task)}: ${text}`, data: { asked } })
   }
 
   /** One line from Sparky in the project chat. */

@@ -126,7 +126,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
-  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
+  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer', waitMs: 0 },
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
@@ -139,13 +139,13 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^The reviewer asks you to decide \((spending money|security|product direction|deleting data)\):/, kind: 'person', reason: 'the reviewer asks you to decide' },
   // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
+  { match: /\d+ changed lines, over the \d+-line limit/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
   { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
   { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
   { match: /over the \d+-character limit for automatic merge/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
-  { match: /^Waiting for you: size: /, kind: 'person', reason: 'it is larger than the merge limit' },
   { match: /no project checks configured|dependency setup needs permission/, kind: 'person', reason: 'the checks need the person' },
   { match: /no GitHub destination|person review required|only the owner computer may merge|does not target the default branch|pull request identity changed/, kind: 'person', reason: 'the merge needs the person' },
 ]

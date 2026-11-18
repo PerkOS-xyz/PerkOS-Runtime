@@ -2165,7 +2165,7 @@ export class Work extends Service {
       if (selected === undefined) {
         if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
         if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
-        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; largest window ${largest} tokens). Split the task or review it yourself.`)
+        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters, ${changedLineCount(diff)} changed lines; ${largest === 0 ? "no reviewer's reading size is known" : `the largest reviewer reads ${diffBudget(largest)} characters in all`}). Split the task or review it yourself.`)
       }
       const queue = ({ candidate, picked, window, prompt }: NonNullable<Awaited<ReturnType<typeof resolve>>>): void => {
         const version = self.version ?? 'unknown'
@@ -2207,7 +2207,7 @@ export class Work extends Service {
       if (this.disposed) return
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
-      this.ctx.get('log')?.write('warn', 'review.failed', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: attempt, msg: notice })
+      if (fresh?.reviewNotice !== notice) this.ctx.get('log')?.write('warn', 'review.failed', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: attempt, msg: notice })
       // An unchanged waiting reason must not trigger another tasks/changed retry.
       if (fresh !== undefined && fresh.reviewNotice !== notice && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice })
     }

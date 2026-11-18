@@ -15,7 +15,7 @@ const review = (patch: Partial<TaskReview>): TaskReview => ({ id: 'r', round: 1,
 it('lists person review, failed dispatch, conflicts, and manual merge decisions', () => {
   const board = [
     task('rounds', { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }),
-    task('large', { reviewNotice: 'Waiting for you: diff too large for every reviewer (70000 characters; largest window 4096 tokens). Split the task or review it yourself.' }),
+    task('large', { reviewNotice: 'Waiting for you: diff too large for every reviewer (70000 characters, 0 changed lines; the largest reviewer reads 4096 characters in all). Split the task or review it yourself.' }),
     task('conflict', { status: 'Backlog', conflicts: [{} as NonNullable<Task['conflicts']>[number]] }),
     task('failed', { status: 'Backlog', dispatchState: 'failed', error: 'Agent unavailable' }),
     task('ready', { dispatchState: 'awaiting_merge', mergeRequest: merge('ready') }),
