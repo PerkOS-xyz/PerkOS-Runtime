@@ -304,7 +304,10 @@ it('retains a saved Codex model that the CLI no longer lists', async () => {
 })
 
 it('shows a runtime-list failure in the dialog and prevents saving without target runtimes', async () => {
-  call.mockRejectedValueOnce(new Error('Studio Mac is no longer connected.'))
+  const invoke = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'runtimes.list'
+    ? Promise.reject(new Error('Studio Mac is no longer connected.'))
+    : invoke(id, method, args))
   await render()
   await addAgent('Studio Mac')
   await change('#bot-name', 'Waiting agent')

@@ -159,7 +159,7 @@ export interface ReviewRecord {
   prompt: string
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
   /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
   covers?: { chars: number; sha: string } | null
@@ -306,6 +306,7 @@ export interface Task {
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
+  changeSize?: { chars: number; lines: number; files: number }
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
@@ -642,6 +643,8 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Forced update drain; relayed so indirect peers do not assign new reviews. */
+  updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
@@ -1602,7 +1605,7 @@ export interface PerkosApi {
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
-    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+    get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
   /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
   diagnostics: {

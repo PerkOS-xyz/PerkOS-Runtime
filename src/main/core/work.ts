@@ -141,10 +141,11 @@ function buildLimits(project: Project, reviewBudget?: number) {
 }
 
 function limitSummary(limits: ReturnType<typeof buildLimits>): string {
-  return `Automatic merge character limit: ${limits.characters}. Automatic merge changed-line limit: ${limits.lines}. Largest reachable reviewer budget: ${limits.reviewBudget === undefined ? 'no reviewer available' : `${limits.reviewBudget} characters`}.`
+  const number = (value: number) => value.toLocaleString('en-US')
+  return `This project merges a change by itself only up to ${number(limits.lines)} changed lines (lines added plus removed, tests included) and ${number(limits.characters)} characters of diff.${limits.reviewBudget === undefined ? '' : ` The largest reviewer reads ${number(limits.reviewBudget)} characters.`}`
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number }): ContextPart[] {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number; canSplit?: boolean }): ContextPart[] {
   const { project, business, task, checkLabels = [] } = input
   const hasTests = checkLabels.includes('Tests')
   const workInstructions = hasTests
@@ -165,12 +166,19 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: `Keep the person's edits in these files when working on the task:\n${task.editedFiles.map(path => JSON.stringify(path)).join('\n')}`,
   })
-  return notes.concat([
+  return notes.concat(buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
       text: [limitSummary(buildLimits(project, input.reviewBudget)),
-        'Before you change any file, judge whether this task fits these limits. If it does not, change nothing and answer with the parts you would split it into. While you work, keep the change inside them.',
+        'Plan the change to stay inside these limits. Never leave out tests or required work to fit, and do not reformat or rename what the task does not ask for.',
+        ...((input.canSplit ?? (task.splitFrom === undefined && task.sizeRepair === undefined)) ? [
+          'Before you change any file, read the code you need and judge the size. If the task does not fit, change nothing and reply with the JSON below: 2 or 3 smaller tasks in order that together do the whole task.',
+          'If you find that out while working, stop at the smallest part that works on its own and passes its tests, and reply with the JSON below: the first task is what you finished, the others are what is left.',
+        ] : []),
+        'If the finished change still comes out larger, hand it in as it is: the app reviews it and asks the person to merge it.',
+        ...((input.canSplit ?? (task.splitFrom === undefined && task.sizeRepair === undefined)) ? [
         'To propose a split, reply with JSON in this form: {"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"]}],"note":"why it does not fit"}. Give 2 or 3 ordered parts that each deliver a smaller change.',
+        ] : []),
       ].join('\n'),
     },
   ], [
@@ -2013,7 +2021,7 @@ export class Work extends Service {
     const business = reviewBusiness(project, orgs)
     const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-    const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
+    const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && node.updateDraining !== true)]
     return nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
       && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
       && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
@@ -2764,7 +2772,8 @@ export class Work extends Service {
       const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
-      const context = workContext({ project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
+      const canSplit = task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
+      const context = workContext({ canSplit, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
@@ -2794,34 +2803,38 @@ export class Work extends Service {
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const measuredTree = worktree !== undefined && merge.length > 0 ? await reviewedTree(worktree) : tree
-      const oversized = worktree === undefined || measuredTree === undefined ? undefined
-        : await this.oversizedChange(worktree, measuredTree, limits, run.controller.signal)
+      const changeSize = worktree === undefined || measuredTree === undefined ? undefined
+        : await this.measureChange(worktree, measuredTree, run.controller.signal).catch(() => undefined)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const finished = this.ctx.projects.task(taskId)
       if (finished?.status !== 'In progress' || finished.agentId !== agent.id || !this.ctx.projects.owns(finished)) return
       let sizeNotice: string | undefined
-      if (early || oversized !== undefined) {
-        const note = oversized ?? `The builder judged the task too large before editing. ${limitSummary(limits)}`
-        if (!early && (finished.sizeRepair === undefined || finished.sizeRepair === 'split')) {
+      const empty = worktree === undefined || changeSize?.files === 0
+      if (proposal?.action === 'split' && (empty || changeSize !== undefined) && canSplit) {
+        const note = empty ? `The builder judged the task too large before editing. ${limitSummary(limits)}`
+          : `The builder handed in a first part: ${changeSize!.chars} characters, ${changeSize!.lines} changed lines, ${changeSize!.files} files.`
+        if (empty) this.ctx.get('log')?.write('info', 'size.declined', { taskId, taskCode: finished.code, projectId: project.id })
+        const split = await this.ctx.get('coordinator')?.splitOversized(project, finished, note, proposal, run.controller.signal)
+        if (this.gone()) return
+        run.controller.signal.throwIfAborted()
+        if (split !== undefined || empty) {
           this.ctx.projects.record(taskId, {
-            sizeRepair: 'retried', dispatchState: 'queued', feedbackBy: 'sparky', error: null, failures: null,
-            feedback: `${note} Make the change smaller or propose parts.`,
+            ...(split === undefined ? { sizeRepair: 'retried' as const } : {}),
+            dispatchState: 'queued', feedbackBy: 'sparky', error: null, failures: null,
+            feedback: split ?? 'Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.',
           })
           run.retrySize = true
           return
         }
-        const coordinator = this.ctx.get('coordinator')
-        const split = finished.sizeRepair === 'handed' ? undefined
-          : await coordinator?.splitOversized(project, finished, note, proposal, run.controller.signal)
-        if (this.gone()) return
-        run.controller.signal.throwIfAborted()
-        if (split !== undefined) {
-          this.ctx.projects.record(taskId, { dispatchState: 'queued', feedback: split, feedbackBy: 'sparky', error: null, failures: null })
-          run.retrySize = true
-          return
-        }
-        sizeNotice = `${BUILD_SIZE_NOTICE}. ${note}`
+      } else if (proposal?.action === 'split' && empty && !canSplit) {
+        sizeNotice = `${BUILD_SIZE_NOTICE}. ${answer.trim()}`
+      }
+      if (sizeNotice === undefined && changeSize !== undefined) {
+        this.ctx.get('log')?.write('info', 'size.measured', {
+          taskId, taskCode: finished.code, projectId: project.id,
+          data: { ...changeSize, maxLines: limits.lines, maxChars: limits.characters, over: changeSize.lines > limits.lines || changeSize.chars > limits.characters },
+        })
       }
       // The project's own checks run on the work before the person sees it.
       const checked = worktree === undefined ? undefined : await this.check(run, worktree, project)
@@ -2841,17 +2854,16 @@ export class Work extends Service {
       if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
       const reviewed = this.ctx.projects.record(taskId, {
         status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null,
-        sizeRepair: sizeNotice === undefined ? null : 'handed',
+        ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
+        ...(sizeNotice === undefined ? {} : { sizeRepair: 'handed' as const }),
         ...(sizeNotice === undefined ? {} : { reviewNotice: sizeNotice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
       }, { kind: 'agent', agentId: agent.id })
       if (sizeNotice !== undefined && ready.sizeRepair !== 'handed') {
-        recordSizeRepair(this.ctx, reviewed, false, sizeNotice)
+        recordSizeRepair(this.ctx, reviewed, sizeNotice)
         const coordinator = this.ctx.get('coordinator')
         if (coordinator) coordinator.ask(reviewed, 'Review the change size', undefined, sizeNotice)
         else postReviewEscalation(this.ctx, reviewed, sizeNotice, 'Review the change size')
-      } else if (sizeNotice === undefined && (ready.sizeRepair === 'retried' || ready.sizeRepair === 'split')) {
-        recordSizeRepair(this.ctx, reviewed, true)
       }
     } catch (error) {
       if (this.gone()) return
@@ -2871,7 +2883,7 @@ export class Work extends Service {
     }
   }
 
-  private async oversizedChange(folder: string, tree: string, limits: ReturnType<typeof buildLimits>, signal: AbortSignal): Promise<string | undefined> {
+  private async measureChange(folder: string, tree: string, signal: AbortSignal): Promise<NonNullable<Task['changeSize']>> {
     const base = await gitDefaultComparisonBase(folder, signal)
     const [diff, stats] = await Promise.all([
       git(folder, ['diff', base, tree], undefined, signal),
@@ -2881,8 +2893,7 @@ export class Work extends Service {
     if ((diff.code !== 0 && !truncated) || stats.code !== 0) throw new Error('Git could not measure the change against the default branch.')
     const characters = diffCharacters(diff.stdout)
     const { lines } = countNumstat(stats.stdout)
-    if (characters <= limits.characters && lines <= limits.lines && characters <= (limits.reviewBudget ?? Infinity)) return undefined
-    return `The diff has ${truncated ? 'at least ' : ''}${characters} characters and ${lines} changed ${lines === 1 ? 'line' : 'lines'}. ${limitSummary(limits)}`
+    return { chars: characters, lines, files: stats.stdout.split('\n').filter(Boolean).length }
   }
 
   /**

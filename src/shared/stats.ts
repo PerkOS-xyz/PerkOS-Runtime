@@ -8,6 +8,7 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import type { ActivityStats } from './activity-stats'
 import { REVIEW_REASON_LABELS } from './review-reasons'
 import type { RepairStep } from './self-repair'
 
@@ -15,7 +16,7 @@ import type { RepairStep } from './self-repair'
 export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
   | 'merge.ready' | 'merge.merging' | 'merge.blocked' | 'merge.merged'
-  | 'check.finished' | 'check.waiting' | 'check.started'
+  | 'review.started' | 'review.verdict' | 'review.failed' | 'review.resumed' | 'check.finished' | 'check.waiting' | 'check.started'
 
 /** One journal line, reduced to what the table needs. */
 export interface StatStep {
@@ -25,6 +26,7 @@ export interface StatStep {
   taskId: string
   projectId: string
   agentId?: string
+  reviewId?: string
   /** `data.durationMs` of a run, a check, or a wait for a check. */
   ms?: number
   /** Who set the step going, as the journal writes it. */
@@ -77,6 +79,7 @@ export interface StatFacts {
   tasks: StatTaskState[]
   /** The lines the self-repair score reads (`src/shared/self-repair.ts`), in the range. Missing from an older computer. */
   repairs?: RepairStep[]
+  activity?: ActivityStats
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
