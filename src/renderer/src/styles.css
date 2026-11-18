@@ -2477,9 +2477,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-computers { position: absolute; inset: 0; margin: 0; padding: 0; border: 0; min-width: 0; pointer-events: none; }
 .netmap-card { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; padding: 14px; border-radius: 18px; border: 1px solid var(--line-strong); background: var(--bg-raised); cursor: pointer; pointer-events: auto; transition: border-color 160ms ease, box-shadow 160ms ease; }
 .netmap-card:hover { border-color: var(--ember-35); }
-.netmap-card[data-selected='true'] { border-color: var(--ember); box-shadow: 0 0 0 1px var(--ember), 0 10px 28px var(--shadow-45, rgba(0, 0, 0, 0.3)); }
+.netmap-card[data-selected='true'] { border-color: var(--ember); box-shadow: 0 0 0 1px var(--ember), 0 10px 28px var(--shadow-45); }
 .netmap-card:has(input:focus-visible) { outline: 2px solid var(--ember); outline-offset: 3px; }
-.netmap-card[data-merger='true'] { background: linear-gradient(150deg, rgba(var(--ember-rgb), 0.22), var(--bg-raised) 70%); }
+.netmap-card[data-merger='true'] { background: linear-gradient(150deg, var(--ember-glow), var(--bg-raised) 70%); }
 .netmap-card[data-online='false'] { opacity: 0.72; }
 .netmap-card[data-problem='true'] .netmap-sub { color: var(--danger); }
 .netmap-card-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -2495,9 +2495,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-bar i[data-state='review'] { background: var(--warn); }
 .netmap-bar i[data-state='free'] { background: var(--ok); }
 .netmap-counts { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
-.netmap-agent, .netmap-more { position: absolute; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
+.netmap-agent, .netmap-more { position: absolute; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: var(--transparent); cursor: pointer; }
 .netmap-agent:focus-visible, .netmap-more:focus-visible { outline: 2px solid var(--ember); outline-offset: 4px; }
-.netmap-agent[data-state='working']::before { content: ''; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--info); box-shadow: 0 0 12px rgba(var(--info-rgb), 0.55); }
+.netmap-agent[data-state='working']::before { content: ''; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--info); box-shadow: 0 0 12px color-mix(in srgb, var(--info) 55%, var(--transparent)); }
 .netmap-agent[data-state='offline'] .agent-face { filter: grayscale(1); opacity: 0.55; }
 .netmap-more { display: grid; place-items: center; border: 1px dashed var(--line-strong); background: var(--surface); color: var(--text-muted); font-family: var(--font-mono); font-size: 12px; }
 .netmap-role { position: absolute; left: -4px; top: -4px; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--bg); border: 1px solid currentColor; }
@@ -2505,7 +2505,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-role[data-role='reviewer'] { color: var(--lavender); }
 .netmap-role[data-role='coordinator'] { color: var(--sparky); }
 .netmap-mark { position: absolute; right: -2px; bottom: -2px; display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--bg); background: var(--off); }
-.netmap-mark[data-state='working'] { background: var(--info); box-shadow: 0 0 0 3px rgba(var(--info-rgb), 0.3); }
+.netmap-mark[data-state='working'] { background: var(--info); box-shadow: 0 0 0 3px var(--info-30); }
 .netmap-mark[data-state='review'] { background: var(--warn); }
 .netmap-mark[data-state='free'] { background: var(--ok); }
 .netmap-label { position: absolute; display: flex; justify-content: center; align-items: center; font-size: 11.5px; color: var(--text-muted); overflow: hidden; white-space: nowrap; pointer-events: none; }
@@ -2528,8 +2528,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-row-role, .netmap-row-model { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .netmap-row-model { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
 .netmap-doing { align-self: flex-start; max-width: 100%; margin-top: 3px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.netmap-doing[data-state='working'] { color: var(--info); border-color: rgba(var(--info-rgb), 0.45); background: rgba(var(--info-rgb), 0.08); }
-.netmap-doing[data-state='review'] { color: var(--warn); border-color: rgba(var(--warn-rgb), 0.45); background: rgba(var(--warn-rgb), 0.08); }
+.netmap-doing[data-state='working'] { color: var(--info); border-color: var(--info-45); background: color-mix(in srgb, var(--info) 8%, var(--transparent)); }
+.netmap-doing[data-state='review'] { color: var(--warn); border-color: var(--warn-45); background: var(--warn-08); }
 .netmap-row-actions { display: flex; flex-direction: column; gap: 4px; flex: none; }
 @media (prefers-reduced-motion: reduce) { .netmap .netmap-tether, .netmap .netmap-halo { animation: none; } }
 
