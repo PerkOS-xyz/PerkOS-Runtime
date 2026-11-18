@@ -47,6 +47,7 @@ import { looksSecret } from './knowledge/note'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
 import { MAX_REVIEW_VALUE, MAX_VALUE } from './oplog'
+import type { ErrorCode } from '../../shared/error-codes'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -348,8 +349,8 @@ export class Work extends Service {
       for (const merges of this.mergeCheckStops.values()) for (const merge of merges) merge.abort()
       this.mergeCheckStops.clear()
     })
-    ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
-    const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
+    ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))) })
+    const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))) }
     // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
     // for much else (a version announced, a message queued), which must not end the pause.
     const reviewersChanged = (): void => {
@@ -381,7 +382,7 @@ export class Work extends Service {
       checkLine.holdForUpdate(false)
       for (const run of this.runs.values()) run.controller.abort()
     })
-    ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
+    ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))) })
     this.dataDir = config.dataDir
     this.journal = join(config.dataDir, 'work.json')
     this.builderSettings = join(config.dataDir, 'builder-settings.json')
@@ -399,7 +400,7 @@ export class Work extends Service {
     const waits = field(noted, 'slotWaits')
     this.slotWaits = new Set(Array.isArray(waits) ? waits.filter((id): id is string => typeof id === 'string') : [])
     ctx.effect(() => {
-      const check = (): void => { void this.checkMerges().catch(() => undefined) }
+      const check = (): void => { void this.checkMerges().catch(this.caught('work.merge_check', 'work.ts checkMerges')) }
       const first = setTimeout(check, MERGE_FIRST_MS)
       const timer = setInterval(check, config.mergeCheckMs ?? MERGE_MS)
       first.unref()
@@ -413,7 +414,7 @@ export class Work extends Service {
     const tidyEvery = config.tidyMs ?? TIDY_MS
     if (tidyEvery > 0) {
       ctx.effect(() => {
-        const tidy = (): void => { void this.tidy().catch(() => undefined) }
+        const tidy = (): void => { void this.tidy().catch(this.caught('work.tidy', 'work.ts tidy')) }
         // A first look soon after starting: a computer that restarts for every update would otherwise never get to it.
         const first = setTimeout(tidy, Math.min(tidyEvery, TIDY_FIRST_MS))
         const timer = setInterval(tidy, tidyEvery)
@@ -701,7 +702,7 @@ export class Work extends Service {
     this.ctx.get('log')?.write('warn', 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: task.projectId, msg: `Looks again in ${Math.round(pauseMs / 1000)} s`, data: { pauseMs } })
     const timer = setTimeout(() => {
       this.reviewerTimers.delete(timer)
-      void this.reviewTasks().catch(() => undefined)
+      void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))
     }, pauseMs + 20)
     timer.unref?.()
     this.reviewerTimers.add(timer)
@@ -723,6 +724,7 @@ export class Work extends Service {
         return run()
       }
       const attempt = this.mergeLine.then(start, start)
+      // Silent: only the line's order is kept here; the caller of `attempt` gets the error and says it.
       this.mergeLine = attempt.catch(() => undefined)
       return attempt
     }
@@ -785,6 +787,18 @@ export class Work extends Service {
   }
 
   private gone(): boolean { return this.disposed }
+
+  /**
+   * A handler for `.catch` that journals the error with its code and place, then answers what the silent one
+   * answered. After this service is disposed it stays quiet, as the work itself does.
+   * @param fallback - what the failed step stands for, `undefined` when nothing.
+   */
+  private caught<T = undefined>(code: ErrorCode, where: string, fallback?: T, fields: { taskId?: string } = {}): (error: unknown) => T {
+    return error => {
+      if (!this.gone()) this.ctx.get('log')?.error(code, where, error, fields)
+      return fallback as T
+    }
+  }
 
   /**
    * Show a merge's progress on its own task. A merge parked in the check line can start after this computer has
@@ -1230,7 +1244,7 @@ export class Work extends Service {
       this.mergeRetries.delete(retry)
       const current = this.ctx.projects.task(task.id)
       if (current && current.status !== 'Done' && current.pr === task.pr) {
-        void this.reconcilePullRequest(current).catch(() => undefined)
+        void this.reconcilePullRequest(current).catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest', undefined, { taskId: current.id }))
       }
     }, MERGE_RETRY_MS)
     this.mergeRetries.add(retry)
@@ -1255,7 +1269,7 @@ export class Work extends Service {
     if (project === undefined) return undefined
     const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
     if (folder === undefined) return undefined
-    const pr = await this.pullRequests.view(folder, url).catch(() => undefined)
+    const pr = await this.pullRequests.view(folder, url).catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest view'))
     if (this.gone()) return undefined
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
@@ -1334,7 +1348,7 @@ export class Work extends Service {
         if (state === 'MERGED') { merged += 1; continue }
         // A state this computer could not read still gets its merge prepared: the task may be another computer's and the merger this one.
         if (state === 'CLOSED') continue
-        await this.prepareMerge(project, task).catch(() => undefined)
+        await this.prepareMerge(project, task).catch(this.caught('merge.prepare', 'work.ts prepareMerge', undefined, { taskId: task.id }))
         if (this.gone()) return merged
         const ready = this.ctx.projects.task(task.id)?.mergeRequest
         if (ready?.state === 'ready' && project.merger?.nodeId === this.ctx.nodes.self().id && this.ctx.projects.project(project.id)?.mergeAfterApproval) {
@@ -1515,6 +1529,7 @@ export class Work extends Service {
     if (this.reviewQueued !== undefined) return this.reviewQueued
     if (this.reviewRunning !== undefined) {
       const gap = this.reviewTook
+      // Silent: the running pass says its own error; this only waits for it to end.
       this.reviewQueued = this.reviewRunning.catch(() => undefined)
         .then(() => !this.gone() && gap > 50 ? new Promise<void>(resolve => setTimeout(resolve, gap).unref?.()) : undefined)
         .then(() => { this.reviewQueued = undefined; return this.reviewTasks() })
@@ -1633,7 +1648,7 @@ export class Work extends Service {
               if (current === undefined || current.status === 'Done' || (merged && current.pr !== shipped.pr)) return
               const recorded = this.ctx.projects.record(task.id, { reviewNotice: notice, ...(merged ? { mergeCheckOutput: null, checksWithout: null } : {}) })
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
-              if (merged) await this.reconcileReviewerMerge(recorded).catch(() => undefined)
+              if (merged) await this.reconcileReviewerMerge(recorded).catch(this.caught('work.merge_check', 'work.ts reconcileReviewerMerge', undefined, { taskId: task.id }))
             }
           } catch (error) {
             if (this.gone()) return
@@ -1751,7 +1766,7 @@ export class Work extends Service {
     if (edit?.source === source) return
     if (edit !== undefined) clearTimeout(edit.timer)
     const delay = 30_000
-    const timer = setTimeout(() => void this.reviewTasks().catch(() => undefined), delay)
+    const timer = setTimeout(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks')), delay)
     timer.unref()
     this.reviewEdits.set(taskId, { source, until: Date.now() + delay, timer })
   }
@@ -2141,7 +2156,7 @@ export class Work extends Service {
       }
     }
     this.resumeDeferred()
-    queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
+    queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks')))
     return count
   }
 
@@ -2171,7 +2186,7 @@ export class Work extends Service {
       ...(raisedLimit === undefined ? {} : { reviewRoundLimit: raisedLimit, reviewRoundLimitNote: repair.note }),
       ...(task.dispatchState === 'awaiting_merge' ? { dispatchState: null } : {}),
     })
-    queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
+    queueMicrotask(() => void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks')))
     return true
   }
 
@@ -2261,7 +2276,7 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'task.merge_finished', { taskId, taskCode: task?.code, projectId: task?.projectId, data: done })
       if (done.kind === 'markers') return finish({ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }, done.files)
       // The pull request stops reporting conflicts once the merge is on GitHub.
-      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(() => undefined)
+      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(this.caught('work.push', 'work.ts gitPush', undefined, { taskId: task.id }))
       if (this.gone()) return []
       return finish({ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() })
     } catch (error) {
@@ -2486,7 +2501,7 @@ export class Work extends Service {
       this.activity.forget(run.state.taskId)
       this.note()
       this.push(true)
-      void this.reviewTasks().catch(() => undefined)
+      void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))
     }).catch(error => {
       if (!this.gone()) this.ctx.get('log')?.write('error', 'work.run_failed', { ...logFields, msg: String(error) })
     })
@@ -2632,7 +2647,7 @@ export class Work extends Service {
       const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
       if (worktree && current && !current.pr && current.pushRepo && current.branch && this.ctx.projects.owns(current)) {
-        const pr = await this.pullRequests.find(worktree, { github: current.pushRepo, branch: current.branch }).catch(() => undefined)
+        const pr = await this.pullRequests.find(worktree, { github: current.pushRepo, branch: current.branch }).catch(this.caught('work.pull_request', 'work.ts find', undefined, { taskId: current.id }))
         if (this.gone()) return
         const latest = this.ctx.projects.task(taskId)
         if (pr?.state === 'OPEN' && latest && !latest.pr && this.ctx.projects.owns(latest)) {
