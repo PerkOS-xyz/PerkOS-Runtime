@@ -1,11 +1,11 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createApi } from '../src/main/api'
-import { CrashKeeper, guardProcess, guardWindow, reloadLimit, startCrashReporter } from '../src/main/crashes'
+import { CrashKeeper, guardProcess, guardWindow, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -21,6 +21,30 @@ function fakeWindow() {
 }
 
 const build = { version: '0.0.1-abc1234', commit: 'abc1234def' }
+
+it('journals and tells the person about each unread watchdog event once across starts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-watchdog-')); dirs.push(dir)
+  mkdirSync(join(dir, 'watchdog'))
+  writeFileSync(join(dir, 'watchdog', 'events.jsonl'), [
+    { at: 200_000, kind: 'hung', silentMs: 190_000 },
+    { at: 250_000, kind: 'ended' },
+    { at: 300_000, kind: 'gave_up' },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n')
+  const log = journal()
+  const notify = vi.fn()
+  for (let start = 0; start < 2; start++) {
+    const keeper = new CrashKeeper(build)
+    keeper.attach(log)
+    reportWatchdogEvents(dir, keeper, 'Studio', notify)
+  }
+  expect(log.lines.map(line => line.event)).toEqual(['watchdog.restarted', 'watchdog.restarted', 'watchdog.gave_up'])
+  expect(log.lines[0]!.fields.data).toMatchObject({ kind: 'hung', silentMs: 190_000 })
+  expect(notify.mock.calls.flat()).toEqual([
+    'The app on Studio stopped answering for 3 minutes and was restarted. Tasks that were running start again from their folders.',
+    'The app on Studio ended by itself and was started again.',
+    'The app on Studio stopped trying to restart after two restarts in an hour.',
+  ])
+})
 
 it('starts the crash reporter with its dumps in the data folder and uploads off', () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-crashes-')); dirs.push(dir)

@@ -96,3 +96,27 @@ it('tells a stopped task once when the lead asks the person about it and the esc
   expect(show).toHaveBeenCalledTimes(1)
   stop()
 })
+
+it('shows a local daily summary while the window is focused', async () => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const ctx = new Context()
+  ctx.provide('projects')
+  ctx.provide('profile')
+  ctx.set('projects', { list: () => [] })
+  ctx.set('profile', { noticePrefs: () => DEFAULT_NOTICE_PREFS })
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(ctx, window as unknown as BrowserWindow)
+  const digest = {
+    projectId: 'p', projectName: 'Runtime', since: 1, until: 2,
+    merged: [], mergedCount: 0, running: [], runningCount: 0, needsYou: [], text: 'Runtime has an update.',
+  }
+  try {
+    ctx.emit('task/milestone', { type: 'task/milestone', milestone: 'digest', projectId: 'p', at: 2, digest })
+    expect(show).toHaveBeenCalledOnce()
+    expect(log).toHaveBeenCalledWith('[notice] Shown', { title: 'Today in Runtime', body: digest.text })
+  } finally {
+    stop()
+    await ctx.fiber.dispose()
+  }
+})

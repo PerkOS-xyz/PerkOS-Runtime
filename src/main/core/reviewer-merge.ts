@@ -10,7 +10,7 @@ import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract
 import { agentEnvironment } from './agent-env'
 import { git, hostGithub } from './git'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished } from './proof'
+import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished, type CheckRetried } from './proof'
 import { isSafeSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
@@ -50,7 +50,9 @@ export interface MergeOptions {
   /** The most tries of one merge, the first included. */
   attempts?: number
   /** The checks that failed on the merged tree, with what they printed. */
-  failed?: (checks: TaskProof[]) => void
+  failed?: (checks: { check: TaskProof; output?: string | undefined; files?: Parameters<CheckFinished>[3] }[]) => void
+  /** Failed test files ran without the rest of the suite. */
+  filesRetried?: CheckRetried
   /** A try gave way to another: why, and which try it was. */
   retried?: (reason: string, attempt: number) => void
 }
@@ -212,24 +214,26 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (merged.code !== 0) manual('conflicts with the default branch')
       const tree = await command(['write-tree'], temporary)
       const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-      const failures = new Map<TaskProof, Parameters<CheckFinished>[3]>()
+      const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3] }>()
       const checks = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge', whenIdle }, async ({ workers }) => {
         if (!stillApproved()) wait('task or project changed during checks')
         const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
         if (setup === 'skipped') wait('checks: dependency setup needs permission')
         return runChecks({
           folder: temporary!, base, checks: checksToRun, full, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
+          ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
           onFinished: (check, duration, output, files) => {
             onFinished(check, duration, output, files)
-            if (check.status === 'failed') failures.set(check, files)
+            if (check.status === 'failed') failures.set(check, { output, files })
           },
         })
       })
       options.checkTurn?.signal?.throwIfAborted()
       const failed = checks.filter(check => check.status !== 'passed')
       if (failed.length > 0) {
-        options.failed?.(failed)
-        const details = failed.map(check => failures.get(check))
+        const failedChecks = failed.map(check => ({ check, ...failures.get(check) }))
+        options.failed?.(failedChecks)
+        const details = failedChecks.map(({ files }) => files)
         if (details.every(files => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
           const names = new Set(details.flatMap(files => files?.untouched ?? []))
           throw new UntouchedMergeFailures(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)

@@ -972,15 +972,21 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     const { task } = setup(ctx)
     const menu = task('Write the menu')
-    const seen: WorkState[][] = []
-    ctx.on('work/changed', work => { seen.push(work) })
+    const seen: { work: WorkState[]; assignmentsChanged: boolean }[] = []
+    ctx.on('work/changed', (work, assignmentsChanged) => { seen.push({ work, assignmentsChanged }) })
+    const answer = reply
+    reply = async function* (request) {
+      await new Promise(resolve => setTimeout(resolve, 410))
+      yield* answer(request)
+    }
 
     ctx.work.start(menu.id)
     expect(ctx.projects.task(menu.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(menu.id)?.status === 'Review')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
-    expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
-    expect(seen.at(-1)).toEqual([])
+    expect(seen.find(({ work }) => work[0]?.state === 'working')?.assignmentsChanged).toBe(true)
+    expect(seen.find(({ work }) => work[0]?.text.startsWith('Done:'))?.assignmentsChanged).toBe(false)
+    expect(seen.at(-1)).toEqual({ work: [], assignmentsChanged: true })
     expect(ctx.work.states()).toEqual([])
 
     const approved = await ctx.work.approve(menu.id)
@@ -1141,4 +1147,75 @@ it('stops a run and restarts it with the queued note', async () => {
   } finally {
     await ctx.fiber.dispose()
   }
+})
+
+
+it('does not start a queued run when its update check finishes after disposal', async () => {
+  const ctx = await core()
+  let release!: () => void
+  let checking = false
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const called = vi.fn()
+  reply = async function* () { called(); yield 'Done' }
+  ctx.nodes.updater = {
+    updating: false,
+    applying: false,
+    beforeWork: async () => { checking = true; await waiting; return false },
+  } as never
+  try {
+    ctx.work.start(setup(ctx).task('Queued at shutdown').id)
+    await until(() => checking)
+    await ctx.fiber.dispose()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(called).not.toHaveBeenCalled()
+  } finally { release(); await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('resumes a queued run after draining (owned: %s)', async owned => {
+  const ctx = await core()
+  let finish!: () => void
+  const waiting = new Promise<void>(resolve => { finish = resolve })
+  reply = async function* () { await waiting; yield 'Done' }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Working')
+    const second = task('Queued')
+    ctx.work.start(first.id)
+    await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
+    ctx.work.start(second.id)
+    await until(() => ctx.projects.task(second.id)?.dispatchState === 'queued')
+    const owns = ctx.projects.owns.bind(ctx.projects)
+    const ownership = vi.spyOn(ctx.projects, 'owns').mockImplementation(item => item.id === second.id ? owned : owns(item))
+    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    ctx.nodes.updater = updater as never
+    ctx.nodes.publishVersion()
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
+    finish()
+    await until(() => ctx.projects.task(first.id)?.status === 'Review')
+    await until(() => !ctx.work.states().some(state => state.taskId === first.id))
+    expect(ctx.work.computerBusy()).toBe(!owned)
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
+    ownership.mockRestore()
+    updater.updating = false
+    updater.beforeWork = async () => false
+    ctx.nodes.publishVersion()
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+    await until(() => !ctx.work.computerBusy())
+  } finally {
+    finish()
+    // Review is recorded before the run's finally handler releases its reservation.
+    // Keep the context alive until both resumed runs have finished their cleanup.
+    ctx.nodes.updater = undefined
+    for (const state of ctx.work.states()) ctx.work.stop(state.taskId)
+    await until(() => !ctx.work.computerBusy())
+    await ctx.fiber.dispose()
+    vi.restoreAllMocks()
+  }
+})
+
+it('offers no builder place under memory pressure for automatic or fixed limits', () => {
+  expect(builderCapacity('auto', 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, false).limit).toBe(8)
 })

@@ -5,6 +5,7 @@ export function keepRunning(window: BrowserWindow, options: {
   icon: string
   count: () => number
   subscribe: (update: () => void) => () => void
+  stopping?: () => void
   stopServer: () => Promise<void>
   dispose: () => Promise<void>
   /** More entries for the icon's menu, between Open and Quit. */
@@ -51,6 +52,7 @@ export function keepRunning(window: BrowserWindow, options: {
   })
   const finish = (): void => {
     if (quitting) return
+    options.stopping?.()
     quitting = true
     unsubscribe()
     tray.destroy()

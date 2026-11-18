@@ -1,4 +1,5 @@
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
+import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
 import type { LogPage, LogQuery } from '../shared/logs'
 
@@ -26,7 +27,8 @@ export const tools = [
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
-  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you and question.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+  tool('digest', 'Summarize merged tasks, running tasks and work that needs the person. Omit project for all projects. Defaults to 24 hours and caps the range at 168 hours.', { project: string, hours: { type: 'integer', minimum: 1, maximum: 168 } }),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you, question and digest.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
@@ -36,7 +38,8 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   for (const [key, value] of Object.entries(input)) {
     const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[]; minimum?: number; maximum?: number } | undefined
     if (!schema) throw new Error(`Remove unknown field ${key}.`)
-    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > (schema.maximum ?? 600000))) throw new Error(`Provide a valid ${key}.`)
+    const maximum = name === 'digest' && key === 'hours' ? Infinity : schema.maximum ?? 600000
+    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > maximum)) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
@@ -53,6 +56,10 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
   }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
+  if (name === 'digest') {
+    const range = Math.min(DIGEST_MAX_RANGE_MS, ((input.hours as number | undefined) ?? 24) * 3_600_000)
+    return client.call('reports.digest', [input.project, Date.now() - range])
+  }
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
   if (name === 'list_agents') {

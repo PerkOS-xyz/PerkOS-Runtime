@@ -21,11 +21,11 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Check, LoaderCircle, BookOpen, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -41,6 +41,13 @@ import { useOnDevice } from '../remote/device'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
+import { ProjectEditor, ProjectFiles } from './ProjectFiles'
+import { clampWidth, SPARKY_WIDTH, useDeskLayout } from './useDeskLayout'
+
+/** A request to open the team's chat or Sparky beside a project's board. Each one is a new object. */
+export interface DeskAsk { projectId: string; open: 'chat' | 'sparky' }
+/** The asks already answered, so a board opened again does not answer one twice. */
+const ANSWERED = new WeakSet<DeskAsk>()
 
 /** Whether the project chat is hidden, remembered on this computer. */
 const CHAT_HIDDEN = 'perkos.projectChat.hidden'
@@ -63,6 +70,43 @@ export function saveChatHidden(hidden: boolean): void {
   }
 }
 
+function BatchedCards({ rows, batchSize, showAll, renderCard }: {
+  rows: Task[]
+  batchSize: number
+  showAll: boolean
+  renderCard: (task: Task, index: number) => ReactNode
+}) {
+  const [limit, setLimit] = useState(batchSize)
+  const list = useRef<HTMLUListElement>(null)
+  const end = useRef<HTMLLIElement>(null)
+  const hasMore = typeof IntersectionObserver !== 'undefined' && rows.length > limit
+
+  useEffect(() => {
+    const target = end.current
+    if (!hasMore || !target) return
+    let active = true
+    const observer = new IntersectionObserver(entries => {
+      if (!active || !entries.some(entry => entry.isIntersecting)) return
+      active = false
+      observer.disconnect()
+      setLimit(current => current + batchSize)
+    }, { root: list.current, rootMargin: '0px 0px 120px 0px' })
+    observer.observe(target)
+    return () => {
+      active = false
+      observer.disconnect()
+    }
+  }, [batchSize, hasMore, limit])
+
+  return <>
+    <ul className="board-cards" ref={list}>
+      {(hasMore ? rows.slice(0, limit) : rows).map(renderCard)}
+      {hasMore && <li ref={end} aria-hidden="true" data-static="true" style={{ flex: '0 0 1px' }} />}
+    </ul>
+    {showAll && hasMore && <button type="button" className="board-add" onClick={() => setLimit(Infinity)}>Show all {rows.length}</button>}
+  </>
+}
+
 /**
  * A project's board: one column per status, as in PerkOS Cloud. Drag a card to
  * move it, or open it to change anything, its column included. Agents work
@@ -71,7 +115,7 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -93,6 +137,19 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   knowledge?: boolean
   onToggleKnowledge?: () => void
   onEdit: () => void
+  /**
+   * The project's desk around the board: its files on the left (with the team's chat as a second tab), the board,
+   * the code editor or the project's knowledge in the middle, and Sparky on the right. Each side folds away and the
+   * desk remembers how it was left, per project. Without it the board shows as it always did.
+   */
+  desk?: {
+    /** Sparky's panel, given the way to fold it away. */
+    sparky: (collapse: () => void) => ReactNode
+    /** Sparky's messages the person did not read yet, shown on the folded panel. */
+    unread?: number
+    /** Something asked for the team's chat or for Sparky beside this project: each ask opens its panel once. */
+    ask?: DeskAsk
+  }
 }) {
   const [viewChoice, setViewChoice] = useState<{ project: string; compact: boolean }>()
   let savedCompact = false
@@ -113,7 +170,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
       setApprovalBusy(previous => ({ ...previous, [task.id]: false }))
     }
   }, [])
-  const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const openTask = useCallback((task: Task) => setDialog({ task }), [])
   const runs = new Map(work.map(run => [run.taskId, run]))
@@ -121,7 +177,17 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     const run = runs.get(taskId)
     return !liveWork && run !== undefined && 'text' in run ? run : undefined
   }
-  const showChat = chat !== undefined && !chatHidden && !maximized
+  const [layout, setLayout] = useDeskLayout(project.id)
+  // Asked from elsewhere (a thread in the sidebar, Sparky on top): that panel opens, once per ask, also when the
+  // ask is what opened this project.
+  const ask = desk?.ask
+  useEffect(() => {
+    if (ask === undefined || ask.projectId !== project.id || ANSWERED.has(ask)) return
+    ANSWERED.add(ask)
+    setLayout(ask.open === 'chat' ? { files: true, left: 'chat' } : { sparky: true })
+  }, [ask, project.id, setLayout])
+  const showChat = chat !== undefined && !maximized && (desk === undefined ? !chatHidden : layout.files && layout.left === 'chat')
+  const legacyChat = desk === undefined && showChat
   const maximizeRef = useRef<HTMLButtonElement>(null)
   const toggleMaximized = useCallback((): void => {
     onMaximized?.(!maximized)
@@ -148,7 +214,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const toggleChatRef = useRef(onToggleChat)
   toggleChatRef.current = onToggleChat
   useEffect(() => {
-    if (!showChat) return
+    if (!legacyChat) return
     const narrow = window.matchMedia('(min-width: 721px) and (max-width: 1279px)')
     const focusDrawer = (): void => {
       if (narrow.matches) chatRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
@@ -166,7 +232,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
       narrow.removeEventListener('change', focusDrawer)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [showChat])
+  }, [legacyChat])
   const [closingCycle, setClosingCycle] = useState(false)
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
@@ -199,9 +265,11 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
-  const [terminal, setTerminal] = useState(false)
-  // A terminal is the computer's own: a paired phone or browser is not offered one.
+  // A terminal and the project's files are the computer's own: a paired phone or browser is not offered them.
   const onDevice = useOnDevice()
+  // A maximized board is the board: the editor waits until it is restored. A device has no editor.
+  const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && !maximized && !onDevice
+  const [terminal, setTerminal] = useState(false)
   // Another project's board starts without a terminal.
   useEffect(() => setTerminal(false), [project.id])
   // This computer's checkout branch, shown as context in Project settings.
@@ -226,6 +294,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   // A clicked notice, once, when its tasks are on the board.
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
   const opened = useRef(0)
+  const hasDesk = desk !== undefined
   useEffect(() => {
     if (open === undefined || opened.current === open.version) return
     const own = tasks.filter(task => task.projectId === project.id)
@@ -235,8 +304,13 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     onOpened?.(open.version)
     setSelected(undefined)
     if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
-    else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
-  }, [open, tasks, project.id, onOpened])
+    else {
+      setDialog(undefined)
+      setMarked(new Set(open.taskIds))
+      // The marked cards show: the desk's middle goes back to the board, from the editor or the changes.
+      if (hasDesk) { setLayout({ center: 'board' }); setGitOpen(false) }
+    }
+  }, [open, tasks, project.id, onOpened, hasDesk, setLayout])
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
@@ -292,8 +366,9 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     window.perkos.tasks.update(taskId, { status }).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
 
-  const layout = projectHeaderLayout({ chat: chat !== undefined, maximize: onMaximized !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun, terminal: !onDevice })
-  const panelControls = layout.row2.filter(control => control === 'knowledge' || control === 'terminal' || control === 'changes')
+  // On the desk, the middle has its own switch between the board, the editor and the knowledge.
+  const header = projectHeaderLayout({ chat: chat !== undefined, maximize: onMaximized !== undefined, knowledge: onToggleKnowledge !== undefined && desk === undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun, terminal: !onDevice })
+  const panelControls = header.row2.filter(control => control === 'knowledge' || control === 'terminal' || control === 'changes')
   const maximizeLabel = maximized ? 'Restore' : 'Maximize'
   const shortcut = mac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M'
   const controls: Record<ProjectHeaderControl, ReactNode> = {
@@ -307,7 +382,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-label="Runs on its own" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" /><span className="auto-run-label">Runs on its own</span><span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
-    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={desk === undefined ? onToggleChat : () => setLayout(showChat ? { left: 'files' } : { files: true, left: 'chat' })}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
@@ -324,8 +399,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   return (
     <main className="stage board" data-maximized={maximized || undefined}>
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
-        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : layout.row1)}</div>
-        <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : layout.row2)}
+        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
+        <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : header.row2)}
           {(!maximized || panelControls.length > 0) && <div className="project-control project-control-more"><button type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>}
         </div>
         <section ref={moreRef} id={moreId} popover="auto" className="project-settings project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">
@@ -337,18 +412,42 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
         <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
-          <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(layout.settings)}</section>
+          <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
         </section>
       </header>
-      <div className="workspace" data-chat={showChat}>
-        {showChat && <div className="project-chat-panel" ref={chatRef}>
+      <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': !maximized && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
+        {legacyChat && <div className="project-chat-panel" ref={chatRef}>
           <button type="button" className="ghost project-chat-close" aria-label="Close project chat" onClick={() => { onToggleChat?.(); chatToggleRef.current?.focus() }}><X size={16} aria-hidden="true" /></button>
           {chat}
         </div>}
+        {desk !== undefined && !maximized && (
+          <aside className="desk-side desk-left" data-open={layout.files} aria-label="Project files">
+            {layout.files
+              ? <>
+                <div className="desk-side-tabs" role="tablist" aria-label="Left panel">
+                  <button type="button" role="tab" aria-selected={!showChat} onClick={() => setLayout({ left: 'files' })}>Files</button>
+                  {chat !== undefined && <button type="button" role="tab" aria-selected={showChat} onClick={() => setLayout({ left: 'chat' })}>Team chat</button>}
+                  <button type="button" className="ghost desk-side-close" aria-label="Hide the left panel" title="Hide the left panel" onClick={() => setLayout({ files: false })}><PanelLeftClose aria-hidden="true" /></button>
+                </div>
+                {showChat
+                  ? <div className="desk-side-body desk-team-chat">{chat}</div>
+                  : <div className="desk-side-body"><ProjectFiles projectId={project.id} folder={project.folder} picked={layout.picked} onPick={path => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ picked: path, center: 'editor' }) }} /></div>}
+              </>
+              : <button type="button" className="desk-rail" aria-label="Show the project's files" title="Files" onClick={() => setLayout({ files: true })}><PanelLeftOpen aria-hidden="true" /><span>Files</span></button>}
+          </aside>
+        )}
         <div className="board-area">
+          {desk !== undefined && (
+            <div className="desk-center-tabs" role="tablist" aria-label="What the middle shows">
+              <button type="button" role="tab" aria-selected={!knowledge && !editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'board' }) }}><SquareKanban aria-hidden="true" />Board</button>
+              {!maximized && !onDevice && <button type="button" role="tab" aria-selected={editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'editor' }) }}><FileCode aria-hidden="true" />Editor</button>}
+              {onToggleKnowledge !== undefined && <button type="button" role="tab" aria-selected={knowledge} onClick={() => { if (!knowledge) onToggleKnowledge(); setGitOpen(false) }}><BookOpen aria-hidden="true" />Knowledge</button>}
+            </div>
+          )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-          {!gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
-          {gitOpen && project.folder !== undefined
+          {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
+          {!editing && !gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
+          {editing ? null : gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : (!knowledge || maximized) && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
@@ -365,8 +464,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                 const count = counts.get(kind)
                 return count ? [`${count} ${kind === 'attention' ? 'needs you' : kind}`] : []
               }).join(' · ')
-              const doneKey = `${project.id}:${shown}`
-              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, allDone === doneKey ? undefined : 10) : column
+              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt) : column
               return (
                 <section
                   key={status}
@@ -385,8 +483,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
-                  <ul className="board-cards">
-                    {rows.map((task, index) => (
+                  <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
+                    renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork}
                         run={suppliedRun(task.id)}
@@ -394,9 +492,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
                         approve={approve} openTask={openTask}
                       />
-                    ))}
-                  </ul>
-                  {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
+                    )} />
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
               )
@@ -410,6 +506,40 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
           </section>}
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
+        {desk !== undefined && !maximized && (
+          <aside className="desk-side desk-right" data-open={layout.sparky} aria-label="Sparky">
+            {layout.sparky
+              ? <>
+                <div className="desk-resize" role="separator" aria-orientation="vertical" aria-label="Width of Sparky's panel" aria-valuemin={SPARKY_WIDTH.least} aria-valuemax={SPARKY_WIDTH.most} aria-valuenow={layout.width} tabIndex={0}
+                  onKeyDown={event => {
+                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                    event.preventDefault()
+                    setLayout({ width: layout.width + (event.key === 'ArrowLeft' ? 16 : -16) })
+                  }}
+                  onPointerDown={event => {
+                    const handle = event.currentTarget
+                    const startX = event.clientX
+                    const startWidth = layout.width
+                    const side = handle.parentElement
+                    handle.setPointerCapture?.(event.pointerId)
+                    const move = (moved: PointerEvent): void => { side?.style.setProperty('--sparky-width', `${clampWidth(startWidth + startX - moved.clientX)}px`) }
+                    const up = (ended: PointerEvent): void => {
+                      handle.removeEventListener('pointermove', move)
+                      handle.removeEventListener('pointerup', up)
+                      side?.style.removeProperty('--sparky-width')
+                      setLayout({ width: startWidth + startX - ended.clientX })
+                    }
+                    handle.addEventListener('pointermove', move)
+                    handle.addEventListener('pointerup', up)
+                  }} />
+                {desk.sparky(() => setLayout({ sparky: false }))}
+              </>
+              : <button type="button" className="desk-rail desk-rail-sparky" aria-label={`Show Sparky${(desk.unread ?? 0) > 0 ? `, ${desk.unread} new` : ''}`} title="Sparky" onClick={() => setLayout({ sparky: true })}>
+                <span className="desk-rail-orb" aria-hidden="true" />
+                {(desk.unread ?? 0) > 0 && <b className="desk-rail-count">{desk.unread}</b>}
+              </button>}
+          </aside>
+        )}
       </div>
       {question !== undefined && <dialog open className="modal" aria-label="Coordinator question" onKeyDown={event => {
         if (event.key === 'Escape') setOpenQuestion(undefined)
@@ -456,9 +586,9 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 
 const CARD_TASK_FIELDS = [
   'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
-  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt',
+  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
-  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge',
+  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
 ] as const satisfies readonly (keyof Task)[]
 
 const TaskCard = memo(function TaskCard({
@@ -519,6 +649,7 @@ const TaskCard = memo(function TaskCard({
         )}
     </span>
   )
+  const mergeOutput = mergeFailureOutput(task)
   if (compact) {
     const state = compactTaskState(project, task, crews, run, waiting, attention)
     const quiet = run === undefined && away === undefined
@@ -538,14 +669,14 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
       : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
-      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
-      : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
-      : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+      : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
+      : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
-      : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -560,6 +691,7 @@ const TaskCard = memo(function TaskCard({
         onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
       >
         <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+        {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
         {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
@@ -577,7 +709,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
@@ -590,6 +722,7 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
         )}
+        {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}

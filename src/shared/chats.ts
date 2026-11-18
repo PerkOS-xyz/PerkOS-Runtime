@@ -13,6 +13,21 @@ export function projectChatId(projectId: string, botId?: string): string {
   return botId === undefined ? `project-${projectId}` : `project-${projectId}-${botId}`
 }
 
+/**
+ * The person's own chat with Sparky about one project, apart from the team's: it never starts with `project-`, so
+ * it is never listed among the project's threads and never mixes with the team's conversation.
+ * @param projectId - project id.
+ * @returns the conversation id.
+ */
+export function sparkyChatId(projectId: string): string {
+  return `sparky-${projectId}`
+}
+
+/** @returns the project of a Sparky chat id, or undefined for any other conversation. */
+export function sparkyChatProject(chatId: string): string | undefined {
+  return chatId.startsWith('sparky-') ? chatId.slice('sparky-'.length) : undefined
+}
+
 /** A chat line the app or Sparky wrote, as opposed to one somebody said: only these are put together when they repeat. */
 interface Line { role: 'user' | 'assistant'; content: string; at: number; source?: string }
 const fromTheApp = (line: Line): boolean => line.role === 'assistant' && (line.source === 'Sparky' || line.source === 'PerkOS Runtime')
