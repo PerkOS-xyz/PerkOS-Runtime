@@ -15,7 +15,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { Bot, BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
@@ -49,6 +49,8 @@ export interface ApiHost {
   peer?: string
   /** What a paired phone or browser may do; one paired before there was a choice may act. */
   scope?: DeviceScope
+  /** With `scope` coordinate: the person let this device create and edit agents (Settings, Devices). */
+  manageAgents?: boolean
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -91,6 +93,18 @@ export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'chats.answer', 'projects.setReview', 'projects.setMergePolicy',
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
+
+/**
+ * The two calls of `COMPUTER_ONLY` a coordinator makes when the person let that device manage agents, in Settings,
+ * Devices. Removing an agent, its reach, folders and Git stay on the computer.
+ */
+export const COORDINATOR_AGENT_CALLS: ReadonlySet<string> = new Set(['bots.create', 'bots.update'])
+
+/** The fields of an agent a coordinator may set, by the name the call uses. */
+export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'dailyTokens', 'instructions'] as const
+
+/** What a coordinator not let manage agents is told when it asks to create or edit one. */
+export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -217,6 +231,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
+  // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
+  const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
   const agent = behind?.for.kind === 'agent' || behind?.for.kind === 'reviewer'
   const accountHere = (): void => {
@@ -238,7 +254,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (host.peer !== undefined) throw new Error(NO_CHAINS)
     if (host.local) return AT_THE_WINDOW
     const name = sayable(host.device ?? '') || 'a paired device'
-    return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate' }
+    return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate', ...(managesAgents ? { agents: true as const } : {}) }
       : { for: { kind: 'person', device: name }, scope: host.scope ?? 'act' }
   }
   const linkedOnly = (): void => {
@@ -279,6 +295,75 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (project === undefined) throw new Error('That project no longer exists.')
     if (project.folder === undefined) throw new Error('This project has no folder yet. Choose one with Work in a folder.')
     return project.folder
+  }
+  /**
+   * What a coordinator asks to set on an agent, checked: only the fields it may set, and a runtime and model from
+   * this computer's lists.
+   * @param value - the fields it sent.
+   * @param current - the agent it edits; undefined when it creates one.
+   * @returns the fields to set.
+   */
+  const coordinatorAgentFields = async (value: unknown, current?: Bot): Promise<Partial<BotDraft>> => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('An agent needs its fields.')
+    const fields = value as Record<string, unknown>
+    const allowed: readonly string[] = COORDINATOR_AGENT_FIELDS
+    const other = Object.keys(fields).filter(key => !allowed.includes(key))
+    if (other.length > 0) {
+      throw new Error(`A coordinator cannot set ${other.join(', ')}. It sets only an agent's name, role, runtime, model, daily limit and instructions; the rest is set in PerkOS Runtime on the computer.`)
+    }
+    const patch: Partial<BotDraft> = {}
+    for (const key of ['name', 'role', 'runtime', 'model', 'instructions'] as const) {
+      if (fields[key] !== undefined) patch[key] = text(fields[key], key)
+    }
+    if (patch.name !== undefined && patch.name.trim() === '') throw new Error('An agent needs a name.')
+    const daily = fields['dailyTokens']
+    if (daily !== undefined) {
+      if (typeof daily !== 'number' || !Number.isInteger(daily) || daily < 1) throw new Error('The daily limit must be a whole number of tokens, above 0.')
+      patch.dailyTokens = daily
+    }
+    if (current === undefined && (patch.name === undefined || patch.runtime === undefined)) throw new Error('A new agent needs a name and a runtime.')
+    if (patch.runtime === undefined && patch.model === undefined) return patch
+    const statuses = await ctx.runtimes.statuses()
+    const runtimeId = patch.runtime ?? current?.runtime ?? ''
+    const runtime = statuses.find(status => status.id === runtimeId)
+    if (runtime === undefined) throw new Error(`This computer has no runtime ${runtimeId}. Choose one of: ${statuses.map(status => status.id).join(', ')}.`)
+    // An agent moved to another runtime without a model starts on that runtime's default.
+    if (current !== undefined && patch.runtime !== undefined && patch.runtime !== current.runtime && patch.model === undefined) patch.model = ''
+    const model = patch.model ?? current?.model ?? ''
+    const models = [...new Set([...runtime.models, ...(runtime.modelCatalog ?? []).map(each => each.slug), ...(runtime.defaultModel === '' ? [] : [runtime.defaultModel])])]
+    if (model !== '' && !models.includes(model)) {
+      throw new Error(`${runtime.label} on this computer has no model ${model}. Choose one of: ${models.join(', ') || 'none listed'}; or leave the model out for its default.`)
+    }
+    return patch
+  }
+  /** The journal of a coordinator creating or editing an agent: who, on which computer, and which fields. */
+  const journalAgent = (event: 'agent.created' | 'agent.updated', agent: { id: string; name: string }, fields: readonly string[], computer: { id: string; name: string }): void => {
+    ctx.get('log')?.write('info', event, {
+      agentId: agent.id,
+      data: { computer: computer.name, computerId: computer.id, agent: agent.name, fields: fields.map(each => (each === 'dailyTokens' ? 'daily_limit' : each)) },
+      by,
+    })
+  }
+  const thisComputer = (): { id: string; name: string } => {
+    const self = ctx.get('nodes')?.self()
+    return { id: self?.id ?? '', name: self?.name ?? 'this computer' }
+  }
+  /** Create an agent here for a coordinator the person let manage agents. */
+  const coordinatorCreate = async (value: unknown): Promise<Bot> => {
+    const patch = await coordinatorAgentFields(value)
+    const bot = ctx.bots.create({ name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '', ...(patch.dailyTokens === undefined ? {} : { dailyTokens: patch.dailyTokens }) })
+    journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
+    return bot
+  }
+  /** Edit an agent here for a coordinator the person let manage agents. */
+  const coordinatorUpdate = async (id: unknown, value: unknown): Promise<Bot> => {
+    const current = ctx.bots.get(text(id, 'agent'))
+    if (current === undefined) throw new Error('That agent no longer exists.')
+    const patch = await coordinatorAgentFields(value, current)
+    const changed = (Object.keys(patch) as Array<keyof typeof patch>).filter(key => patch[key] !== current[key])
+    const bot = ctx.bots.update(current.id, patch)
+    journalAgent('agent.updated', bot, changed, thisComputer())
+    return bot
   }
   /** Start a terminal tied to this client, so it ends with the client's session. */
   const openTerminal = (cwd: string | undefined, cols: unknown, rows: unknown): string => {
@@ -693,6 +778,27 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.call': (nodeId, method, args) => {
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
+      // A coordinator creates and edits agents on another computer only when the person let it here; that computer
+      // checks the fields and its lists, and both journals keep it.
+      if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
+        if (!managesAgents) throw new Error(COORDINATOR_NO_AGENTS)
+        const computer = text(nodeId, 'computer')
+        const sent = Array.isArray(args) ? args : []
+        return (async () => {
+          const creating = method === 'bots.create'
+          // An edit is journalled here as there: only the fields whose values it changed.
+          const before = creating
+            ? undefined
+            : (await ctx.nodes.call(computer, 'bots.list', [], through()) as Bot[]).find(each => each.id === sent[0])
+          const bot = await ctx.nodes.call(computer, text(method, 'call'), sent, through()) as Bot
+          const fields = creating ? sent[0] : sent[1]
+          const keys = (typeof fields === 'object' && fields !== null ? Object.keys(fields) : []) as Array<keyof Bot>
+          const changed = before === undefined ? keys : keys.filter(key => bot[key] !== before[key])
+          const name = ctx.nodes.list().find(node => node.id === computer)?.name ?? computer
+          journalAgent(creating ? 'agent.created' : 'agent.updated', bot, changed, { id: computer, name })
+          return bot
+        })()
+      }
       // A paired device cannot do through another computer what it cannot do on this one.
       if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
@@ -722,6 +828,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')
       return remoteOf(host).setScope(text(deviceId, 'device'), scope)
     },
+    'remote.setManageAgents': (deviceId, on) => {
+      // Only the person at this computer's window lets a device manage agents: never a device, not even for itself.
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
+    },
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
@@ -734,6 +845,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
+  // A coordinator creates and edits agents, under its own rules, only when the person let that device.
+  if (coordinate) {
+    handlers['bots.create'] = managesAgents ? value => coordinatorCreate(value) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
+    handlers['bots.update'] = managesAgents ? (id, patch) => coordinatorUpdate(id, patch) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
+  }
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {

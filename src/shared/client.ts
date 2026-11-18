@@ -172,6 +172,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
+      setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
       me: () => call('remote.me'),
     },
     knowledge: {

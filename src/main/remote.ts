@@ -100,6 +100,8 @@ interface Device {
   nodeId?: string
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create and edit agents. Off unless they turned it on. */
+  manageAgents?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   /**
@@ -385,7 +387,11 @@ export class RemoteAccess {
       const nodeId = paired?.nodeId
       const host: ApiHost = {
         local: false,
-        ...(nodeId === undefined ? { scope: paired?.scope ?? 'act', ...(paired === undefined ? {} : { device: paired.name }) } : { peer: nodeId }),
+        ...(nodeId === undefined ? {
+          scope: paired?.scope ?? 'act',
+          ...(paired === undefined ? {} : { device: paired.name }),
+          ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
+        } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },
@@ -407,7 +413,7 @@ export class RemoteAccess {
         },
         connections: 0,
         said: asking => {
-          const key = JSON.stringify([asking.for, asking.scope])
+          const key = JSON.stringify([asking.for, asking.scope, asking.agents === true])
           let api = said.get(key)
           if (api === undefined) {
             // Names are the other computer's to choose: only so many are kept, the oldest goes first.
@@ -494,6 +500,7 @@ export class RemoteAccess {
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -577,7 +584,37 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
-    writeJson(this.devicesFile, this.devices().map(each => (each.id === deviceId ? { ...each, scope } : each)))
+    // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
+    // the person turns it on again.
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { manageAgents: _manageAgents, ...rest } = each
+      return scope === 'coordinate' && each.manageAgents === true ? { ...rest, scope, manageAgents: true } : { ...rest, scope }
+    }))
+    return this.restart(deviceId)
+  }
+
+  /**
+   * Let a device that coordinates create agents and edit them, or stop it. Its connection is closed so that it
+   * comes back with the new limits.
+   * @param deviceId - the device.
+   * @param on - true to let it.
+   */
+  setManageAgents(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let create and edit agents.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { manageAgents: _manageAgents, ...rest } = each
+      return on ? { ...rest, manageAgents: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /** End a device's session and connections, so that it comes back with what it may do now. */
+  private restart(deviceId: string): RemoteStatus {
     const session = this.sessions.get(deviceId)
     if (session !== undefined) {
       if (session.idle !== undefined) clearTimeout(session.idle)
