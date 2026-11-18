@@ -8,6 +8,7 @@ import type { Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -189,6 +190,33 @@ describe('a board that runs on its own', () => {
       expect(await ctx.scheduler.look()).toEqual(starts ? [next.id] : [])
       if (starts) await expect.poll(() => took).toEqual(['Next task'])
       else expect(ctx.projects.task(next.id)?.status).toBe('Backlog')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('journals the person count and limit when automatic starts are held and released', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Waiting for the person' })
+      ctx.projects.setReviewLimit(project.id, 1)
+      const reviewNotice = 'Stopped after 3 reviewer rounds. The person needs to review this task.'
+      const tasks = ['First', 'Second'].map(name => {
+        const task = ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
+        ctx.projects.record(task.id, { status: 'Review', reviewNotice })
+        return task
+      })
+      ctx.projects.setAutoRun(project.id, true)
+      await ctx.scheduler.look()
+
+      ctx.projects.record(tasks[0]!.id, { status: 'Done' })
+      await ctx.scheduler.look()
+
+      const { entries } = await ctx.log.query({ projectId: project.id, eventPrefix: 'scheduler.' })
+      expect(entries.find(entry => entry.event === 'scheduler.held')?.data).toMatchObject({ held: true, inReview: 0, waitingForPerson: 2, personLimit: 2 })
+      expect(entries.find(entry => entry.event === 'scheduler.released')?.data).toMatchObject({ held: false, inReview: 0, waitingForPerson: 1, personLimit: 2 })
     } finally {
       await ctx.fiber.dispose()
     }
