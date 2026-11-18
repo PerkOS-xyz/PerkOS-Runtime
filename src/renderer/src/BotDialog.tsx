@@ -70,7 +70,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const editing = bot !== undefined
   useEffect(() => {
     if (computerId === undefined) {
-      void window.perkos.runtimes.refresh()
+      void window.perkos.runtimes.refresh().catch(console.error)
       return
     }
     let active = true
