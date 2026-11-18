@@ -232,3 +232,18 @@ it('syncs large review prompts while retaining the limit for other fields', () =
   expect(() => a.write('project:p', 'review', 'r', { note: prompt })).toThrow('64 KB')
   expect(() => a.write('project:p', 'review', 'r', { prompt: 'x'.repeat(2 * 1024 * 1024) })).toThrow('2048 KB')
 })
+
+it('writes and applies a 300 KB review diff', () => {
+  const owner = log('owner')
+  const reviewer = log('reviewer')
+  const diff = 'x'.repeat(300 * 1024)
+  owner.write('global', 'review', 'r1', { diff })
+  swap(owner, reviewer)
+  expect(reviewer.get('global', 'review', 'r1')?.diff).toBe(diff)
+})
+
+it('refuses a task field over 64 KB and a review diff over 2 MB', () => {
+  const owner = log('owner')
+  expect(() => owner.write('global', 'task', 't1', { diff: 'x'.repeat(70 * 1024) })).toThrow('diff is larger than 64 KB.')
+  expect(() => owner.write('global', 'review', 'r1', { diff: 'x'.repeat(2 * 1024 * 1024 + 1) })).toThrow('diff is larger than 2048 KB.')
+})
