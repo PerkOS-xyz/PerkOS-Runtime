@@ -19,6 +19,7 @@ import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
+import { validDigest } from '../../shared/review-coverage'
 import { isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
@@ -824,7 +825,18 @@ export class Projects extends Service {
     const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
       ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
       : []
-    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const { covers, read: _read, ...requestFields } = request
+    const summary = {
+      ...requestFields,
+      ...(covers === undefined ? {} : { covers: validDigest(covers) ? covers : null }),
+      ...(validDigest(progress.read) ? { read: progress.read } : {}),
+      ...(reasons.length > 0 ? { reasons } : {}),
+      observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs,
+      state: progress.state ?? 'queued', note: progress.note ?? '',
+      ...(typeof progress.look === 'string' ? { look: progress.look } : {}),
+      ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}),
+      startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId,
+    } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 
@@ -832,7 +844,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
-    const { state: _state, note: _note, reasons: _reasons, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
+    const { state: _state, note: _note, reasons: _reasons, read: _read, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
@@ -841,7 +853,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [

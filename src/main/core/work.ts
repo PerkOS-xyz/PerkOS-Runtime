@@ -1439,7 +1439,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -1475,16 +1475,17 @@ export class Work extends Service {
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
       if (!summaryOnly) {
-        const data = prompt.split('\n\n').find(part => part.startsWith('{'))
-        if (data !== undefined) {
-          const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
+        const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
+        const evidence = data === undefined ? undefined : JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
+        const diff = fullDiff ?? evidence?.diff
+        const alreadyCut = fullDiff === undefined && reviewDiffWasCut(prompt)
+        if (!alreadyCut && typeof diff === 'string' && typeof evidence?.name === 'string') {
           sentRules = evidence.rules ?? ''
-          // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
-          // already-trimmed diff from the prompt (local reviewers with known windows).
-          prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
+          prompt = reviewPrompt(evidence, diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
         }
-        // The exact model is only known once the runtime reports it, so the notice does not guess one.
-        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for the runtime’s default model')
+        if (reviewDiffWasCut(prompt)) throw new Error(window === undefined
+          ? 'Waiting for you: diff too large for the runtime’s default model'
+          : `Waiting for you: diff too large for this reviewer's model (${diff?.length ?? 0} characters; it reads ${diffBudget(window)} characters)`)
       }
       const modelTokens = await modelWindow(picked.runtime, picked.model)
       if (this.gone()) throw new Error('Review stopped.')
@@ -1493,7 +1494,14 @@ export class Work extends Service {
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
       ], modelTokens, undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
       prompt = reviewParts[1]!
-      if (!summaryOnly) this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
+      if (!summaryOnly) {
+        this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
+        if (onRead && !reviewDiffWasCut(prompt)) {
+          const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
+          const evidence = data === undefined ? undefined : JSON.parse(data) as { diff?: unknown; name?: unknown }
+          if (typeof evidence?.diff === 'string' && typeof evidence.name === 'string') onRead(diffDigest(evidence.diff))
+        }
+      }
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (this.gone() || signal.aborted) throw new Error('Review stopped or timed out.')
         if (chunk.type === 'identity') observe(chunk.identity)
@@ -2009,7 +2017,7 @@ export class Work extends Service {
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
         this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
         source = reviewSource(this.ctx.projects.task(task.id)!)
-        this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+        this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), covers: diffDigest(diff), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
         this.ctx.get('log')?.write('info', 'reviewer.chosen', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: candidate.agent.id, data: { reviewerNode: candidate.node.nodeId, chosenWaiting: waitingFor(candidate), chosenExpectedWaitMs: waitOf(candidate), skipped: eligible.filter(c => c !== candidate).map(c => ({ nodeId: c.node.nodeId, agentId: c.agent.id, waiting: waitingFor(c), expectedWaitMs: waitOf(c) })) } })
       }
       try {
@@ -2040,6 +2048,7 @@ export class Work extends Service {
     this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: '' } }, REVIEWER)
     const began = Date.now()
     let firstLine = false
+    let read: ReviewRecord['read']
     try {
       let answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => {
         // Journal how long the reviewer took to its first line of output.
@@ -2050,7 +2059,7 @@ export class Work extends Service {
           this.ctx.get('log')?.write('info', 'review.first_line', { taskId: record.taskId, projectId: record.projectId, reviewId: record.id, agentId: record.agentId, data: { reviewerNode: record.nodeId, firstLineMs } })
         }
         run.state.text += text; this.push(false)
-      }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, { taskId: record.taskId, projectId: record.projectId })
+      }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, { taskId: record.taskId, projectId: record.projectId }, digest => { read = digest })
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -2075,6 +2084,7 @@ export class Work extends Service {
         ...(verdict.kind === 'send back' ? { reasons: verdict.reasons } : {}),
         ...(verdict.kind === 'approve' && verdict.look !== undefined ? { look: verdict.look } : {}),
         ...(verdict.kind === 'ask the person' ? { decision: verdict.decision } : {}),
+        ...(read === undefined ? {} : { read }),
         finishedAt: Date.now(),
       }, REVIEWER)
     } catch (error) {
@@ -2987,6 +2997,10 @@ export function reviewDiffWasCut(prompt: string): boolean {
   return prompt.split('\n\n').includes(DIFF_CUT_NOTICE)
 }
 
+export function diffDigest(text: string): NonNullable<ReviewRecord['read']> {
+  return { chars: text.length, sha: createHash('sha256').update(text).digest('hex') }
+}
+
 /** Hash submitted work separately from the task text supplied to the reviewer. */
 export function reviewSource(task: Task): string {
   // Only the work and the task text count, so writing lookAfterMerge, statusAt or createdOn never cancels a review or a merge.
@@ -3028,7 +3042,6 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const third = contextWindow === undefined || contextWindow >= 8192
   const omitted = (): number => Math.max(0, diff.length - evidence.diff.length) + Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     + Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
-    + (contextWindow === undefined ? 0 : Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0)))
   let proofEntriesOmitted = 0
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
@@ -3068,7 +3081,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       }
     }
   }
-  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result', 'acceptance'] as const)) {
+  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result'] as const)) {
     while (render().length > limit && evidence[key]) {
       evidence[key] = evidence[key]!.slice(0, Math.floor(evidence[key]!.length * 0.8))
     }
@@ -3091,19 +3104,19 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     // same budget as every other turn. Render JSON on each measurement so
     // escaping and omission notices are included in the estimate.
     const legacyDiffCut = Math.max(0, diff.length - evidence.diff.length)
-    const legacyAcceptanceCut = Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0))
     const legacyResultCut = Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     const legacyProofCut = Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
     const proofEntries = Array.isArray(evidence.proof) ? evidence.proof : undefined
     const proof = JSON.stringify(evidence.proof)
     let sharedCut: ContextTrim['cut'] = []
+    // Once Done when takes all the room for the diff, the cut prompt is only used for refusal.
+    if (legacyDiffCut > 0 && evidence.diff === '' && evidence.acceptance) return render()
     buildContext([
       { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
       { name: 'Review request', priority: 1, required: true, text: task.prompt },
       { name: 'Review result', priority: 3, text: evidence.result ?? '' },
       { name: 'Review proof', priority: 3, text: proof },
       { name: 'Review diff', priority: 2, text: evidence.diff },
-      { name: 'Review acceptance', priority: 3, text: evidence.acceptance ?? '' },
     ], contextWindow, texts => {
       evidence.result = texts[2]!
       if (proofEntries) {
@@ -3117,12 +3130,10 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
         try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
       }
       evidence.diff = texts[4]!
-      evidence.acceptance = task.acceptance === undefined ? undefined : texts[5]!
       return texts[0] + '\n\n' + render()
     }, data => { sharedCut = data.cut })
     const cut = [
       ...sharedCut,
-      { name: 'Review acceptance', characters: legacyAcceptanceCut },
       { name: 'Review diff', characters: legacyDiffCut },
       { name: 'Review result', characters: legacyResultCut },
       { name: 'Review proof', characters: legacyProofCut },

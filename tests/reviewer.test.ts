@@ -2,6 +2,7 @@ import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory } from '../src/shared/review'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,7 +14,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Log } from '../src/main/core/log'
@@ -898,6 +899,9 @@ it('ignores forged verdicts and identity from a third computer', async () => {
   await a.work.reviewTasks()
   expect(a.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(a.projects.reviews(project.id)[0]?.state).toBe('queued')
+  a.oplog.write(scope, 'review', record.id, { read: diffDigest('owner-written diff'), covers: { chars: 0, sha: 'a'.repeat(64) } })
+  expect(a.projects.reviews(project.id)[0]).not.toHaveProperty('read')
+  expect(a.projects.reviews(project.id)[0]?.covers).toBeNull()
   b.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
   await a.work.reviewTasks()
@@ -1029,8 +1033,35 @@ it('waits for a reviewer runtime that is still starting, and gives up on it once
 })
 it('does not parse JSON-like summary paragraphs as review evidence', async () => {
   const ctx = await machine(); const r = reviewer(ctx)
+  const onRead = vi.fn()
   await expect(ctx.work.reviewAnswer(r.id, 'Summarize this.\n\n{incomplete', undefined, undefined, true)).resolves.toContain('VERDICT: approve')
+  await expect(ctx.work.reviewAnswer(r.id, 'Summarize this.\n\n{"name":"Change","diff":"diff"}', undefined, undefined, true,
+    undefined, undefined, undefined, undefined, undefined, onRead)).resolves.toContain('VERDICT: approve')
+  expect(onRead).not.toHaveBeenCalled()
 })
+it('reviews the part evidence after a JSON-like paragraph in the parent task', async () => {
+  const ctx = await machine(); const r = reviewer(ctx); const { task: t } = task(ctx)
+  const part = { ...t, name: 'Part name', prompt: 'Part request', acceptance: 'Part Done when',
+    splitFrom: { name: 'Parent', prompt: 'Whole task\n\n{"name":"Parent","diff":"parent diff"}' } }
+  const onRead = vi.fn()
+  await ctx.work.reviewAnswer(r.id, reviewPrompt(part, 'part diff'), undefined, undefined, false,
+    undefined, undefined, undefined, undefined, undefined, onRead)
+  const evidence = JSON.parse(asked[0]!.messages[0]!.content.split('\n\n').findLast(data => data.startsWith('{'))!)
+  expect(evidence).toMatchObject({ name: part.name, prompt: part.prompt, acceptance: part.acceptance, diff: 'part diff' })
+  expect(onRead).toHaveBeenCalledExactlyOnceWith(diffDigest('part diff'))
+})
+
+it('keeps Done when whole when a nearby diff would exceed the review budget', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const window = 8192
+  const diff = 'd'.repeat(4_500)
+  expect(reviewDiffWasCut(reviewPrompt(t, diff, window))).toBe(false)
+  const acceptance = 'Done when. '.repeat(350)
+  const prompt = reviewPrompt({ ...t, acceptance }, diff, window)
+  expect(reviewDiffWasCut(prompt)).toBe(true)
+  expect(JSON.parse(prompt.split('\n\n').findLast(data => data.startsWith('{'))!).acceptance).toBe(acceptance)
+})
+
 it('resumes a review that a restart cut, once, and fails it the second time', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
@@ -1563,6 +1594,26 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
 })
 
 
+it('refuses a queued diff when the reviewer runtime reports a smaller window', async () => {
+  const a = await machine(); const b = await machine()
+  const { task: t, project } = task(a); const reader = reviewer(b)
+  b.projects.adopt(project)
+  const diff = 'd'.repeat(10_000)
+  const record = pending(a, t, { nodeId: b.nodes.self().id, agentId: reader.id, prompt: reviewPrompt(t, diff, 60_000), covers: diffDigest(diff) })
+  b.runtimes.get('builtin')!.contextWindow = () => 8192
+  const recordReview = vi.spyOn(b.projects, 'recordReview')
+  const scope = `project:${project.id}`
+  b.oplog.apply(scope, a.oplog.since(scope, {}))
+  await expect.poll(() => b.projects.reviewRecord(project.id, record.id)?.finishedAt).toBeDefined()
+  const failed = b.projects.reviewRecord(project.id, record.id)!
+  expect(failed.state).toBe('failed')
+  expect(failed.note).toBe("Waiting for you: diff too large for this reviewer's model (10000 characters; it reads 8192 characters)")
+  expect(failed).not.toHaveProperty('read')
+  expect(recordReview.mock.calls.map(([, patch]) => patch.state).filter(Boolean)).toEqual(['reviewing', 'failed'])
+  expect(asked).toHaveLength(0)
+  expect(reviewExit(failed.note)).toMatchObject({ kind: 'another reviewer' })
+})
+
 it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character diff that fits the reviewer window', async size => {
   const a = await machine()
   const b = await machine()
@@ -1580,16 +1631,23 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   const record = a.projects.reviews(project.id)[0]!
   expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(size))
+  expect(record.covers).toEqual({ chars: size, sha: createHash('sha256').update('d'.repeat(size)).digest('hex') })
   expect(record.diffLimit).toBe(262_144)
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
+  const recordReview = vi.spyOn(b.projects, 'recordReview')
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   // B rebuilds the prompt using its own window and approves.
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(b.projects.reviews(project.id)[0]?.state).toBe('approved')
+  expect(b.projects.reviews(project.id)[0]?.read).toEqual(record.covers)
+  const verdict = recordReview.mock.calls.find(([, patch]) => patch.state === 'approved')?.[1]
+  expect(verdict?.read).toEqual(record.covers)
+  expect(Object.keys(verdict!).indexOf('read')).toBeLessThan(Object.keys(verdict!).indexOf('finishedAt'))
   expect(asked[0]?.messages[0]?.content).toContain('d'.repeat(size))
   // Owner applies the verdict.
   a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
+  expect(a.projects.reviews(project.id)[0]?.read).toEqual(record.covers)
   await a.work.reviewTasks()
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBeDefined()
 })
