@@ -81,6 +81,7 @@ export type WorkRecord = Partial<{
   reviewedAt: number | null
   status: TaskStatus
   result: string | null
+  changeSummary: string | null
   error: string | null
   feedback: string | null
   feedbackBy: FeedbackBy | null
@@ -750,6 +751,7 @@ export class Projects extends Service {
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined) fields['status'] = record.status
+    if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)

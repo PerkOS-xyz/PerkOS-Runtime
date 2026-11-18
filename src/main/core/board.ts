@@ -87,6 +87,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const changeSummary = text(fields['changeSummary'])
+  if (changeSummary !== undefined) optional.changeSummary = changeSummary.slice(0, 600)
   if (Array.isArray(fields['notes'])) {
     optional.notes = fields['notes'].filter((note): note is import('../../shared/contract').TaskNote =>
       typeof note === 'object' && note !== null &&

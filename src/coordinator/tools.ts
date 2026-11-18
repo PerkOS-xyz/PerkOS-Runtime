@@ -20,7 +20,7 @@ export const tools = [
   tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
   tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
-  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you and question.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {

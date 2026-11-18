@@ -611,6 +611,7 @@ export class Work extends Service {
     if (shipped.kind === 'pr') {
       return this.ctx.projects.record(taskId, {
         ...await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree),
+        ...(shipped.summary !== undefined || shipped.pr.url !== task.pr ? { changeSummary: shipped.summary ?? null } : {}),
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       }, by)
@@ -764,8 +765,10 @@ export class Work extends Service {
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
       if (current === undefined) return 'MERGED'
-      this.ctx.projects.recordPullRequestMerged(current, pr)
-      if (current.status === 'Done') return 'MERGED'
+      if (current.status === 'Done') {
+        this.ctx.projects.recordPullRequestMerged(current, pr)
+        return 'MERGED'
+      }
       this.stop(task.id, LOOKING)
       let kept: TaskProof | undefined
       if (current.worktree !== undefined && statSync(current.worktree, { throwIfNoEntry: false })?.isDirectory()) {
@@ -788,6 +791,8 @@ export class Work extends Service {
         }
       }
       if (project.folder) this.ctx.projects.record(task.id, await gitTaskComparisonPoints(current, project.folder))
+      // Publish the journal decision and the board's merge proof in the same turn.
+      this.ctx.projects.recordPullRequestMerged(current, pr)
       this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)

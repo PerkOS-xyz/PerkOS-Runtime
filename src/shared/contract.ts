@@ -270,6 +270,8 @@ export interface Task {
   dispatchState?: DispatchState
   /** The pull request the work went to. */
   pr?: string
+  /** Plain summary written for the pull request, at most 600 characters. */
+  changeSummary?: string
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
@@ -1089,7 +1091,7 @@ export interface AccountStatus {
 }
 
 export type CoreEvent =
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
