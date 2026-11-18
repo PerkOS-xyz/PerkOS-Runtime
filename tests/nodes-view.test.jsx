@@ -261,3 +261,9 @@ it('continues to create locally with the supplied runtimes when no computer is s
   expect(call).not.toHaveBeenCalled()
   expect(saved).toHaveBeenCalledWith({ id: 'local' })
 })
+
+it('an idle Mac with normal memory reads Room for work', async () => {
+  const latest = { at: Date.now(), cpuBusy: 7, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 42, memoryFreePercent: 58, work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: { studio: { latest, series: [latest] } } }} onChat={() => {}} />))
+  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('Room for work')
+})

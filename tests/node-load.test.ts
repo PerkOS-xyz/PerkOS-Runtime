@@ -1,12 +1,18 @@
 import { Context } from '@deepseek-ai/cordis'
+import { execFile } from 'node:child_process'
+import { freemem, totalmem } from 'node:os'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cpuBusy, NodeLoadSampler } from '../src/main/core/node-load'
 import { nodeLoadEvents } from '../src/main/node-load-events'
 
+vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+
 const ticks = vi.hoisted(() => ({ at: 0 }))
 vi.mock('node:os', async importOriginal => ({
   ...await importOriginal<typeof import('node:os')>(),
+  freemem: () => 200,
+  totalmem: () => 1000,
   cpus: () => [{ times: { user: ticks.at += 40, nice: 0, sys: 0, idle: ticks.at * 1.5, irq: 0 } }],
 }))
 
@@ -14,7 +20,7 @@ const cpu = (user: number, idle: number, sys = 0): CpuInfo => ({
   model: 'Test', speed: 1, times: { user, idle, sys, nice: 0, irq: 0 },
 })
 
-afterEach(() => vi.useRealTimers())
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
 it('calculates busy CPU from the aggregate deltas across cores', () => {
   const before = [cpu(10_000, 10_000), cpu(100, 900)]
@@ -75,4 +81,44 @@ it('sends load batches only while Nodes is open and keeps slow links independent
   await vi.advanceTimersByTimeAsync(6000)
   expect(send).toHaveBeenCalledTimes(2)
   expect(call).toHaveBeenCalledTimes(2)
+})
+
+async function macSampler(output: string, fails = false) {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+  vi.mocked(execFile).mockImplementation(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
+    queueMicrotask(() => callback(fails ? new Error('unavailable') : null, output))
+  }) as typeof execFile)
+  const ctx = new Context()
+  await ctx.plugin(NodeLoadSampler, { appLoad: undefined })
+  return ctx
+}
+
+it('takes macOS memory from the memory-free level, not free pages', async () => {
+  const ctx = await macSampler('58')
+  try {
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ctx.nodeLoad.read().latest).toMatchObject({ memoryFreePercent: 58, memoryUsedBytes: totalmem() * 42 / 100 })
+    expect(execFile).toHaveBeenCalledWith('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_level'], { timeout: 5000 }, expect.any(Function))
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('reads the macOS memory level at most once every 10 seconds', async () => {
+  vi.mocked(execFile).mockClear()
+  const ctx = await macSampler('58')
+  try {
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(execFile).toHaveBeenCalledTimes(4)
+    expect(ctx.nodeLoad.read().series).toHaveLength(15)
+    expect(ctx.nodeLoad.read().series.every(sample => sample.memoryFreePercent === 58)).toBe(true)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([['', true], ['invalid', false], ['101', false], ['-1', false], ['', false]])('falls back to free memory when the level cannot be read (%s, %s)', async (output, fails) => {
+  const ctx = await macSampler(output, fails)
+  try {
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ctx.nodeLoad.read().latest?.memoryFreePercent).toBe(100 * freemem() / totalmem())
+  } finally { await ctx.fiber.dispose() }
 })
