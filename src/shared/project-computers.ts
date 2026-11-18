@@ -1,4 +1,5 @@
-import type { Bot, Project, Task, WorkState } from './contract'
+import type { RunAssignment } from './work-assignments'
+import type { Bot, Project, Task } from './contract'
 
 export interface ProjectComputer {
   nodeId: string
@@ -13,7 +14,7 @@ type Activity = { state: 'working' | 'waiting' | 'reviewing'; task: string }
 
 /** Counts distinct agents per activity. An agent working with queued tasks appears
  * in both counts. Free means no unfinished assignment in this project. */
-export function projectComputers(project: Pick<Project, 'id' | 'orgId'>, tasks: readonly Task[], work: readonly WorkState[], crews: readonly ProjectComputer[]) {
+export function projectComputers(project: Pick<Project, 'id' | 'orgId'>, tasks: readonly Task[], work: readonly RunAssignment[], crews: readonly ProjectComputer[]) {
   const here = crews.find(crew => crew.local)?.nodeId
   const projectTasks = tasks.filter(task => task.projectId === project.id && task.status !== 'Done')
   return [...crews].sort((a, b) => Number(b.local) - Number(a.local)).map(crew => {

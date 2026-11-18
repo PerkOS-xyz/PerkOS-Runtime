@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { fit } from '../src/main/core/board'
+import { fit, readTask } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
@@ -16,6 +16,12 @@ import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
 
 let dataDir: string
+
+it('reads proof tree identity and failed file lists together', () => {
+  const proof = { label: 'Tests', status: 'failed', at: 1, tree: 'a'.repeat(40), ownFailedFiles: [], untouchedFailedFiles: ['tests/existing.test.ts'] }
+  expect(readTask('p', 't', { name: 'Task', proof: [proof] })?.proof).toEqual([proof])
+  expect(readTask('p', 't', { name: 'Task', proof: [{ ...proof, tree: 'invalid', ownFailedFiles: [1], untouchedFailedFiles: null }] })?.proof).toEqual([{ label: 'Tests', status: 'failed', at: 1 }])
+})
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-board-'))

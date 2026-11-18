@@ -1,4 +1,3 @@
-import { Log } from '../src/main/core/log'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -10,6 +9,7 @@ import type { Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -75,14 +75,14 @@ async function core(): Promise<Context> {
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
 describe('a board that runs on its own', () => {
-  it.each(['pending', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
+  it.each(['pending', 'draining', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
     const ctx = await core()
     const bot = ctx.bots.create({ ...agent, name: 'Codex' })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update first' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
-      port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', enabled: mode !== 'off', busy: () => true,
+      port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: mode === 'draining' ? 0 : undefined, enabled: mode !== 'off', busy: () => true,
       changed: () => {}, relaunch: () => {},
       run: async (_cwd, _command, args) => {
         if (mode === 'off') throw new Error('Disabled updater must not run')
@@ -93,7 +93,7 @@ describe('a board that runs on its own', () => {
         return ''
       },
     })
-    if (mode === 'pending') {
+    if (mode === 'draining') {
       expect(await ctx.scheduler.look()).toEqual([])
       expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
       expect(ctx.nodes.updater.status.updatingTo).toBe('abcdef1')
@@ -101,6 +101,7 @@ describe('a board that runs on its own', () => {
       ctx.nodes.updater = undefined
     }
     expect(await ctx.scheduler.look()).toEqual([task.id])
+    if (mode === 'pending') expect(ctx.nodes.updater?.status.updatePending).toBe(true)
     if (mode === 'failed') expect(ctx.nodes.updater?.status.updateError).toContain('Network unavailable')
     await expect.poll(() => took).toContain('Next task')
     await ctx.fiber.dispose()
@@ -191,6 +192,33 @@ describe('a board that runs on its own', () => {
       expect(await ctx.scheduler.look()).toEqual(starts ? [next.id] : [])
       if (starts) await expect.poll(() => took).toEqual(['Next task'])
       else expect(ctx.projects.task(next.id)?.status).toBe('Backlog')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('journals the person count and limit when automatic starts are held and released', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Waiting for the person' })
+      ctx.projects.setReviewLimit(project.id, 1)
+      const reviewNotice = 'Stopped after 3 reviewer rounds. The person needs to review this task.'
+      const tasks = ['First', 'Second'].map(name => {
+        const task = ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
+        ctx.projects.record(task.id, { status: 'Review', reviewNotice })
+        return task
+      })
+      ctx.projects.setAutoRun(project.id, true)
+      await ctx.scheduler.look()
+
+      ctx.projects.record(tasks[0]!.id, { status: 'Done' })
+      await ctx.scheduler.look()
+
+      const { entries } = await ctx.log.query({ projectId: project.id, eventPrefix: 'scheduler.' })
+      expect(entries.find(entry => entry.event === 'scheduler.held')?.data).toMatchObject({ held: true, inReview: 0, waitingForPerson: 2, personLimit: 2 })
+      expect(entries.find(entry => entry.event === 'scheduler.released')?.data).toMatchObject({ held: false, inReview: 0, waitingForPerson: 1, personLimit: 2 })
     } finally {
       await ctx.fiber.dispose()
     }
@@ -392,7 +420,7 @@ describe('waiting task rebalancing', () => {
         const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': Busy was busy'
         expect(moved.rebalanceNotice).toBe(line)
         expect(moves).toHaveLength(1)
-        expect(ctx.log.query({ eventPrefix: 'task.rebalanced' })).toHaveLength(1)
+        expect((await ctx.log.query({ eventPrefix: 'task.rebalanced' })).entries).toHaveLength(1)
         expect(moves[0]![2]?.data).toMatchObject({ from: { agentId: busy.id }, to: { ownerNode: expected }, why: 'Busy was busy' })
         expect(notes).toHaveLength(1)
         expect(notes[0]!.fields.text).toContain('to ' + expected + ' builder on ' + expected + ': Busy was busy.')

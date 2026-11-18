@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process'
 import { freemem, totalmem } from 'node:os'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
-import { cpuBusy, NodeLoadSampler } from '../src/main/core/node-load'
-import { nodeLoadEvents } from '../src/main/node-load-events'
+import { cpuBusy, NodeLoadSampler } from './sampler'
+import { nodeLoadEvents } from './events'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 
@@ -54,11 +54,12 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
 it('sends load batches only while Nodes is open and keeps slow links independent', async () => {
   vi.useFakeTimers()
   const read = vi.fn(() => ({ latest: null, series: [] }))
-  const ctx = { get: () => ({ read }), nodes: { onlineIds: () => ['studio'] } } as unknown as Context
+  const ctx = new Context()
+  ctx.provide('nodes', { onlineIds: () => ['studio'] })
   let reply: (value: unknown) => void = () => {}
   const call = vi.fn(() => new Promise(resolve => { reply = resolve }))
   const send = vi.fn()
-  const stream = nodeLoadEvents(ctx, call, send)
+  const stream = nodeLoadEvents(ctx, { read }, call, send)
   await vi.advanceTimersByTimeAsync(5000)
   expect(send).not.toHaveBeenCalled()
   expect(call).not.toHaveBeenCalled()
@@ -81,6 +82,10 @@ it('sends load batches only while Nodes is open and keeps slow links independent
   await vi.advanceTimersByTimeAsync(6000)
   expect(send).toHaveBeenCalledTimes(2)
   expect(call).toHaveBeenCalledTimes(2)
+  stream.watch(true)
+  await ctx.fiber.dispose()
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(send).toHaveBeenCalledTimes(2)
 })
 
 async function macSampler(output: string, fails = false) {

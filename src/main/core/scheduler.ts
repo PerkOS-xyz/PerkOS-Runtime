@@ -15,7 +15,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, NodeLoad, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sparkyOf } from '../../shared/setup'
-import type {} from './node-load'
+import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
 import { waitingFor } from '../../shared/tasks'
 
@@ -167,7 +167,7 @@ export class Scheduler extends Service {
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
-      // Hold automatic starts when either the review or merge queue reaches its limit.
+      // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
       if (hold.held !== this.holding.has(project.id)) {
         if (hold.held) this.holding.add(project.id)
