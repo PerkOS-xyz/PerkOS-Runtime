@@ -9,7 +9,7 @@
 import { median, p90 } from './stats'
 
 /** What the app moved alone. A later repair adds its own event here. task.merged_main and merge.retried are routine. */
-export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_fitted']
+export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_split']
 
 /**
  * What the app handed to the person: a question about a task (not a reminder, `asked: false`), the reviewer asking

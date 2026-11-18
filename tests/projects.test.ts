@@ -181,10 +181,12 @@ it('seeds merge limits and keeps edited policy in shared project settings', asyn
     ctx.projects.setMergeAfterApproval(plain.id, false)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(false)
     expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
-    for (const invalid of [999, 1_000_001, 1_000.5]) {
+    for (const invalid of [999, 200_001, 1_000.5]) {
       expect(() => ctx.projects.setMergePolicy(plain.id, [], 120, invalid)).toThrow('Diff size must be a whole number')
     }
-    for (const invalid of [null, '80000', 999, 1_000_001, 1_000.5]) {
+    ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: 500_000 })
+    expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(200_000)
+    for (const invalid of [null, '80000', 999, 500_000.5, 1_000.5]) {
       ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: invalid })
       expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(60_000)
     }

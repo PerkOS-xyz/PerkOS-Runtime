@@ -63,9 +63,9 @@ const MESSAGE = 'coordination'
 
 export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
 
-/** Score the result of size recovery once the task fits or needs a person. */
-export function recordSizeRepair(ctx: Context, task: Task, repaired: boolean, detail?: string): void {
-  ctx.get('log')?.write('info', repaired ? 'repair.size_fitted' : 'repair.asked', {
+/** Journal the size question when a builder cannot split again. */
+export function recordSizeRepair(ctx: Context, task: Task, detail?: string): void {
+  ctx.get('log')?.write('info', 'repair.asked', {
     projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: detail,
     data: { reason: 'change size before review' },
   })
