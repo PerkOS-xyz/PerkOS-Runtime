@@ -4,6 +4,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Log } from '../src/main/core/log'
+import * as fs from 'node:fs'
+
+vi.mock('node:fs', async importOriginal => {
+  const original = await importOriginal<typeof import('node:fs')>()
+  return { ...original, readdirSync: vi.fn(original.readdirSync) }
+})
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -28,7 +34,7 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   expect((await ctx.log.query({ from: '2026-11-12' })).entries).toEqual([])
   ctx.log.write('debug', 'node.online')
   await ctx.fiber.dispose()
-  const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event !== 'log.sizes')
   expect(entries).toHaveLength(3)
   expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
@@ -52,12 +58,14 @@ it('flushes within a second', async () => {
   expect(readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8')).toContain('task.created')
 })
 it('removes expired files and enforces total bytes oldest first', async () => {
+  vi.useFakeTimers()
   const { ctx, dir } = await setup({ days: 30, bytes: 400 })
+  rmSync(join(dir, '2026-11-11.jsonl'), { force: true })
   writeFileSync(join(dir, '2026-09-01.jsonl'), 'expired')
   writeFileSync(join(dir, '2026-11-09.jsonl'), 'a'.repeat(250))
   writeFileSync(join(dir, '2026-11-10.jsonl'), 'b'.repeat(250))
-  ctx.log.flush()
-  expect(readdirSync(dir)).toEqual(['2026-11-10.jsonl'])
+  vi.advanceTimersByTime(60_000)
+  expect(readdirSync(dir).filter(name => name.endsWith('.jsonl'))).toEqual(['2026-11-10.jsonl'])
   expect(readdirSync(dir).reduce((size, name) => size + statSync(join(dir, name)).size, 0)).toBeLessThanOrEqual(400)
 })
 it('contains write failures and retries pending entries', async () => {
@@ -158,4 +166,84 @@ it('redacts legacy lines on read and searches the redacted message', async () =>
   writeFileSync(join(dir, '2026-11-11.jsonl'), JSON.stringify(entry) + '\n')
   expect((await ctx.log.query({ eventPrefix: 'sample' })).entries).toMatchObject([{ msg: '[redacted]', data: {} }])
   expect((await ctx.log.query({ text: 'unfiltered' })).entries).toEqual([])
+})
+
+it('returns positions and start that replay the expected lines and rejects damaged manifests', async () => {
+  const { ctx, dir } = await setup()
+  for (let i = 0; i < 5; i++) ctx.log.write('info', 'position', { msg: String(i) })
+  const page = await ctx.log.query({ eventPrefix: 'position', limit: 3 }, true)
+  expect(page.positions).toHaveLength(3)
+  expect((await ctx.log.query({ eventPrefix: 'position', cursor: page.positions![0] })).entries.map(line => line.msg)).toEqual(['3', '2', '1', '0'])
+  expect((await ctx.log.query({ eventPrefix: 'position', cursor: page.start, limit: 3 })).entries).toEqual(page.entries)
+  expect(await ctx.log.auditFiles()).toMatchObject([{ file: '2026-11-11.jsonl', firstTime: '2026-11-11T12:00:00.000Z' }])
+  fs.appendFileSync(join(dir, '2026-11-11.jsonl'), '{damaged\n')
+  await expect(ctx.log.auditFiles()).rejects.toThrow('Cannot read journal 2026-11-11.jsonl')
+})
+
+it('prunes once a minute while idle flushes do no directory reads', async () => {
+  vi.useFakeTimers()
+  const { ctx, dir } = await setup()
+  const reads = vi.mocked(fs.readdirSync).mockClear()
+  writeFileSync(join(dir, '2026-09-01.jsonl'), 'expired')
+  for (let i = 0; i < 10; i++) ctx.log.flush()
+  vi.advanceTimersByTime(59_999)
+  expect(reads).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(reads).toHaveBeenCalledTimes(1)
+  expect(readdirSync(dir)).not.toContain('2026-09-01.jsonl')
+  reads.mockClear()
+})
+
+it('caps low-level lines, retains warnings and remembers drops across restart', async () => {
+  const { ctx, dir } = await setup()
+  const file = join(dir, '2026-11-11.jsonl')
+  fs.truncateSync(file, 25 * 1024 * 1024)
+  // Restart refreshes the retained file size.
+  await ctx.fiber.dispose()
+  const next = new Context()
+  contexts.push(next)
+  await next.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
+  next.log.write('info', 'dropped.one')
+  next.log.write('warn', 'kept.warning')
+  next.log.write('error', 'kept.error')
+  next.log.flush()
+  await next.fiber.dispose()
+  const last = new Context()
+  contexts.push(last)
+  await last.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
+  last.log.write('debug', 'dropped.two')
+  last.log.flush()
+  const raw = readFileSync(file, 'utf8')
+  expect(raw.match(/"event":"log.capped"/g)).toHaveLength(1)
+  expect(raw).toContain('kept.warning')
+  expect(raw).toContain('kept.error')
+  expect(raw).not.toContain('dropped.one')
+  expect(raw).not.toContain('dropped.two')
+  expect(readFileSync(join(dir, '2026-11-11.cap'), 'utf8')).toBe('2')
+})
+
+it('writes previous UTC day sizes once across restarts', async () => {
+  vi.useFakeTimers()
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-size-'))
+  roots.push(dataDir)
+  const dir = join(dataDir, 'logs')
+  fs.mkdirSync(dir)
+  const line = JSON.stringify({ ts: '2026-11-10T23:59:00Z', event: 'large', level: 'info' }) + '\n'
+  writeFileSync(join(dir, '2026-11-10.jsonl'), line)
+  let now = new Date('2026-11-11T00:00:01Z')
+  for (let i = 0; i < 2; i++) {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(Log, { dataDir, now: () => now })
+    await ctx.fiber.dispose()
+  }
+  const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(entries).toHaveLength(1)
+  expect(entries[0]).toMatchObject({ event: 'log.sizes', data: { day: '2026-11-10', bytes: Buffer.byteLength(line), lines: 1, dropped: 0, topEvents: [{ event: 'large', bytes: Buffer.byteLength(line) }] } })
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(Log, { dataDir, now: () => now })
+  now = new Date('2026-11-12T00:00:00Z')
+  vi.advanceTimersByTime(60_000)
+  expect((await ctx.log.query({ eventPrefix: 'log.sizes' })).entries).toHaveLength(2)
 })
