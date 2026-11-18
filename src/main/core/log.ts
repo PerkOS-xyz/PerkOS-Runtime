@@ -1,21 +1,21 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { looksSecret } from './knowledge/note'
-import { type Initiator, initiatorText } from '../../shared/initiator'
+import { initiatorText } from '../../shared/initiator'
+
+import { logIds, type LogEntry, type LogFields, type LogLevel, type LogPage, type LogQuery } from '../../shared/logs'
+import { readJournal } from './journal-read'
+export type { LogEntry, LogFields, LogLevel, LogQuery } from '../../shared/logs'
 
 export const LOG_RETENTION = { days: 30, bytes: 200 * 1024 * 1024 }
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
-const ids = ['projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId'] as const
-export type LogFields = Partial<Record<typeof ids[number], string | null>> & { msg?: string; data?: unknown; /** Who set the step going, when the caller knows. */ by?: Initiator | undefined }
-export interface LogEntry extends Omit<LogFields, 'by'> { ts: string; level: LogLevel; event: string; nodeId: string; computer: string; /** Who set the step going (see `initiatorText`), or null when nobody is known. */ by: string | null }
-export interface LogQuery { from?: string; to?: string; level?: LogLevel; eventPrefix?: string; taskCode?: string }
 
 /** Sanitize recursively, including metadata. Never retain prompt or diff bodies. */
 export function redact(value: unknown, key = '', seen = new Set<object>(), depth = 0): unknown {
   if (typeof value === 'string') {
     if (looksSecret(value) || /(?:bearer\s+\S+|(?:password|token|secret|api[_-]?key)\s*[:=]\s*\S+)/i.test(value)) return '[redacted]'
+    if (/^\[omitted: \d+ characters\]$/.test(value)) return value
     if (/prompt|diff|patch/i.test(key) || value.length > 1000 || /^(@@|diff --git|\+\+\+)/m.test(value)) return `[omitted: ${value.length} characters]`
     return value
   }
@@ -41,7 +41,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** Local JSON Lines journal. All public operations tolerate storage failures. */
+/** Local JSON Lines journal. Writes tolerate storage failures. */
 export class Log extends Service {
   private pending: Array<{ day: string; line: string }> = []
   private readonly dir: string
@@ -58,7 +58,8 @@ export class Log extends Service {
       const ts = (this.config.now?.() ?? new Date()).toISOString()
       const self = this.ctx.get('nodes')?.self()
       const entry: Record<string, unknown> = { ts, level, event, nodeId: self?.id ?? '', computer: self?.name ?? hostname(), msg: '', data: null }
-      for (const id of ids) entry[id] = fields[id] ?? null
+      for (const id of logIds) entry[id] = fields[id] ?? null
+      if (fields.attemptId !== undefined) entry.attemptId = fields.attemptId
       entry.by = fields.by === undefined ? null : initiatorText(fields.by)
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
@@ -94,23 +95,10 @@ export class Log extends Service {
       bytes -= file.size
     }
   }
-  query(filter: LogQuery = {}): LogEntry[] {
+  async query(filter: LogQuery = {}): Promise<LogPage> {
     this.flush()
-    const entries: LogEntry[] = []
-    try {
-      for (const name of this.files()) {
-        const day = name.slice(0, 10)
-        if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue
-        for (const line of readFileSync(join(this.dir, name), 'utf8').split('\n')) {
-          try {
-            const entry = JSON.parse(line) as LogEntry
-            if (typeof entry.event !== 'string' || (filter.level && entry.level !== filter.level) || (filter.eventPrefix && !entry.event.startsWith(filter.eventPrefix)) || (filter.taskCode && entry.taskCode !== filter.taskCode)) continue
-            entries.push(entry)
-          } catch { /* Ignore incomplete or damaged lines. */ }
-        }
-      }
-    } catch { /* Reads also tolerate unavailable storage. */ }
-    return entries
+    if (this.pending.length) throw new Error('Journal writes could not be read from disk.')
+    return readJournal(this.dir, filter, entry => redact(entry) as LogEntry)
   }
 
   /** Audit reads must identify every retained file and surface storage failures. */

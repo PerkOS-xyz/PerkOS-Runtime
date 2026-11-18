@@ -29,7 +29,7 @@ import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
-import type {} from './core/node-load'
+import type {} from './plugins/node-load'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
@@ -403,7 +403,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
-    'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
@@ -735,7 +735,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const health = ctx.get('health')
       if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
       const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
-      const file = health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      const file = await health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
       return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
     },
     'stats.get': range => {

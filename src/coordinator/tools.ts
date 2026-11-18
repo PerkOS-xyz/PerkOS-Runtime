@@ -24,7 +24,7 @@ export const tools = [
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
-  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you and question.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {

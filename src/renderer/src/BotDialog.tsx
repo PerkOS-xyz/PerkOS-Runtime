@@ -69,7 +69,10 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const computerId = computer?.id
   const editing = bot !== undefined
   useEffect(() => {
-    if (computerId === undefined) return
+    if (computerId === undefined) {
+      void window.perkos.runtimes.refresh().catch(console.error)
+      return
+    }
     let active = true
     let loaded = false
     const update = (items: RuntimeStatus[]): void => {
@@ -80,7 +83,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     const unsubscribe = window.perkos.onEvent(event => {
       if (event.type === 'node/event' && event.nodeId === computerId && event.event.type === 'runtimes') update(event.event.runtimes)
     })
-    void window.perkos.nodes.call<RuntimeStatus[]>(computerId, 'runtimes.list').then(items => {
+    void window.perkos.nodes.call(computerId, 'runtimes.refresh').then(() => window.perkos.nodes.call<RuntimeStatus[]>(computerId, 'runtimes.list')).then(items => {
       if (active && !loaded) update(items)
     }, (failure: unknown) => {
       if (active && !loaded) setError(failure instanceof Error ? failure.message : String(failure))

@@ -1,5 +1,8 @@
 import { boardPace, queueSummary, slowCardLine } from '../../../shared/board-pace'
 import type { StatFacts } from '../../../shared/stats'
+import { sameSnapshot, useEntry } from '../snapshots'
+import { workStore } from './work-store'
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
@@ -23,7 +26,7 @@ import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
@@ -70,7 +73,7 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -81,7 +84,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   agents: Bot[]
   /** The agents on this computer and on each linked one that works on the project, this one first. */
   crews: Crew[]
-  work: WorkState[]
+  work: Array<RunAssignment | WorkState>
+  liveWork?: boolean
   chat?: ReactNode
   chatHidden?: boolean
   maximized?: boolean
@@ -99,7 +103,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const approving = useRef(new Set<string>())
   const [approvalBusy, setApprovalBusy] = useState<Record<string, boolean>>({})
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string | undefined>>({})
-  const approve = async (task: Task): Promise<void> => {
+  const approve = useCallback(async (task: Task): Promise<void> => {
     if (approving.current.has(task.id)) return
     approving.current.add(task.id)
     setApprovalBusy(previous => ({ ...previous, [task.id]: true }))
@@ -110,9 +114,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
       approving.current.delete(task.id)
       setApprovalBusy(previous => ({ ...previous, [task.id]: false }))
     }
-  }
+  }, [])
   const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
+  const openTask = useCallback((task: Task) => setDialog({ task }), [])
+  const runs = new Map(work.map(run => [run.taskId, run]))
+  const suppliedRun = (taskId: string): WorkState | undefined => {
+    const run = runs.get(taskId)
+    return !liveWork && run !== undefined && 'text' in run ? run : undefined
+  }
   const showChat = chat !== undefined && !chatHidden && !maximized
   const maximizeRef = useRef<HTMLButtonElement>(null)
   const toggleMaximized = useCallback((): void => {
@@ -183,6 +193,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   }, [project.id])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
+  const askedTasks = new Set(questions.map(question => question.taskId))
+  const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
   // What the lead decided lately, said once on the board for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
@@ -265,7 +277,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
-  // Ready: assigned, not running anywhere, and on a computer that is reachable now.
   const waiting = waitingFor(tasks)
   // Ready: given to an agent or a computer, not running anywhere, waiting for nothing, and on a computer that is reachable now.
   const ready = tasks.filter(task => task.status === 'Backlog' && (task.agentId !== undefined || task.ownerNode !== undefined)
@@ -378,9 +389,14 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
             {STATUSES.map(status => {
               const typicalMs = typical?.[status]
               const column = visible.filter(task => task.status === status)
-              const states = new Map(column.map(task => [task.id, compactTaskState(project, task, crews, work.find(item => item.taskId === task.id), waiting.get(task.id), attentionTasks.has(task.id))]))
+              const counts = new Map<string, number>()
+              if (compact) for (const task of column) {
+                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))
+                const counted = marked.has(task.id) ? 'attention' : kind
+                counts.set(counted, (counts.get(counted) ?? 0) + 1)
+              }
               const breakdown = ['working', 'queued', 'waiting', 'reviewing', 'merging', 'attention'].flatMap(kind => {
-                const count = [...states.values()].filter(state => state.kind === kind).length
+                const count = counts.get(kind)
                 return count ? [`${count} ${kind === 'attention' ? 'needs you' : kind}`] : []
               }).join(' · ')
               const doneKey = `${project.id}:${shown}`
@@ -408,142 +424,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                   )}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <ul className="board-cards">
-                    {rows.map((task, index) => {
-                      const slow = slowCardLine(task, typicalMs, now)
-                      const slowLine = slow === undefined ? undefined : <span className="board-slow">{slow}</span>
-                      const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
-                      const repairNote = repairLine(task, questions)
-                      const ownerMerge = ownerMergeLine(project, task)
-                      const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
-                      // A finished card says one thing: that it was merged, where and by whom.
-                      const finished = task.status === 'Done' ? doneLine(task) : undefined
-                      const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
-                      const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
-                      const agent = agentOf(crews, task)
-                      const agentName = agent?.name ?? task.agentName
-                      const run = work.find(item => item.taskId === task.id)
-                      const afterUpdate = task.dispatchState === 'after_update'
-                      // Run on a linked computer: its state arrives with the board, its words stay there.
-                      const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
-                      const linkedPr = run === undefined ? task.pr : undefined
-                      const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
-                      const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
-                      const failed = checks.filter(line => line.status === 'failed').length
-                      const steps = taskSteps(project.review, task, pendingReview)
-                      const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
-                      const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
-                      const foot = (
-                        <span className="board-card-foot">
-                          <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                          {/* With other computers on the project, or a task one of them does, the card says which computer. */}
-                          {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
-                          {agentName === undefined
-                            ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
-                            : (
-                              <span className="board-card-agent">
-                                <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
-                                {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-                                {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
-                              </span>
-                            )}
-                        </span>
-                      )
-                      if (compact) {
-                        const state = states.get(task.id)!
-                        const quiet = run === undefined && away === undefined
-                        // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
-                        const request = task.mergeRequest
-                        const mergePr = request === undefined ? '' : `PR #${request.pr.split('/').pop()}`
-                        const mergeWaiting = request === undefined || manualMergeLine(task) || mergeCardState(project, task) === undefined ? undefined
-                          : request.state === 'ready' ? `Ready to merge ${mergePr}`
-                          : request.state === 'blocked' ? `Merge blocked${request.reason ? ':' : ''}`
-                          : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
-                        const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
-                        const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
-                          : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
-                          : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-                          : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
-                          : task.reviewNotice === REVIEW_AGAIN ? <span className="board-card-review">{reviewText}</span>
-                          : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
-                          : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
-                          : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
-                          : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
-                          : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
-                          : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
-                          : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
-                          : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
-                          : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
-                          : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}{slowLine}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
-                      }
-                      return (
-                        <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
-                          <div
-                            className="board-card"
-                            data-reviewing={pendingReview !== undefined}
-                            data-working={run?.state === 'working' || away === 'working'}
-                            data-conflict={task.conflicts !== undefined}
-                            data-needs-you={marked.has(task.id)}
-                            draggable={!readOnly}
-                            onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
-                            onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) setDialog({ task }) }}
-                          >
-                            <button type="button" className="board-card-name board-card-open" onClick={() => setDialog({ task })}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
-                            {slowLine}
-                            {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
-                            {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
-                            {steps !== undefined && <TaskSteps steps={steps} />}
-                            {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
-                            {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
-                            {task.status !== 'In progress' && away !== undefined && (
-                              <span className="board-card-live" role="status">
-                                {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
-                              </span>
-                            )}
-                            {task.status !== 'In progress' && run !== undefined && (
-                              <span className="board-card-live" role="status">
-                                {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
-                                {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
-                              </span>
-                            )}
-                            {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-                            {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
-                            {noteStatus}
-                            {task.proof?.filter(line => line.label === 'Work kept').map(line => {
-                              const files = line.note?.match(/\((\d+) files?\)/)?.[1]
-                              return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
-                            })}
-                            {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
-                            {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
-                            {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} />}
-                            {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
-                            {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
-                              <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
-                            )}
-                            {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
-                            {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
-                            {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
-                            {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
-                            {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
-                            {approvalErrors[task.id] && <span className="board-card-error" role="alert">{approvalErrors[task.id]}</span>}
-                            <div className="board-card-footer">
-                              {foot}
-                              {!readOnly && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && run === undefined && away === undefined && !wasMerged(task) && (
-                                <button type="button"
-                                  className="ghost board-card-approve"
-                                  title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
-                                  aria-label={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
-                                  aria-busy={approvalBusy[task.id] === true}
-                                  disabled={approvalBusy[task.id] === true}
-                                  onClick={() => void approve(task)}>
-                                  {approvalBusy[task.id] ? <LoaderCircle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </BoardCardMotion>
-                      )
-                    })}
+                    {rows.map((task, index) => (
+                      <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
+                        compact={compact} readOnly={readOnly} liveWork={liveWork}
+                        run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)}
+                        blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
+                        approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
+                        approve={approve} openTask={openTask}
+                      />
+                    ))}
                   </ul>
                   {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
@@ -574,7 +463,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
         <button type="button" className="ghost" onClick={() => setDialog(undefined)}>Close</button>
       </dialog>}
       {dialog !== undefined && archivedTask === undefined && (
-        <TaskDialog key={dialog.task?.id ?? 'new'}
+        <LiveTaskDialog liveWork={liveWork} key={dialog.task?.id ?? 'new'}
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           tasks={tasks}
@@ -582,7 +471,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
           sparky={project.selfRepair !== false}
           crews={crews}
           {...(typical?.Review === undefined ? {} : { reviewTypical: typical.Review })}
-          {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
+          {...(dialog.task === undefined ? {} : { run: suppliedRun(dialog.task.id) })}
           onOpen={task => setDialog({ task })}
           onClose={() => setDialog(undefined)}
         />
@@ -598,3 +487,174 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     </main>
   )
 }
+
+function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskDialog> & { liveWork: boolean }) {
+  const current = useEntry(workStore, liveWork ? props.task?.id : undefined)
+  return <TaskDialog {...props} run={liveWork ? current : run} />
+}
+
+const CARD_TASK_FIELDS = [
+  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
+  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt',
+  'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
+  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge',
+] as const satisfies readonly (keyof Task)[]
+
+const TaskCard = memo(function TaskCard({
+  task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked,
+  approvalBusy, approvalError, approve, openTask, slowLine,
+}: {
+  task: Task
+  index: number
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>
+  crews: Crew[]
+  compact: boolean
+  readOnly: boolean
+  liveWork: boolean
+  run?: WorkState
+  blockers?: Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>
+  asked: boolean
+  attention: boolean
+  marked: boolean
+  approvalBusy: boolean
+  approvalError?: string
+  slowLine?: string
+  approve: (task: Task) => Promise<void>
+  openTask: (task: Task) => void
+}) {
+  const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
+  const ownerMerge = ownerMergeLine(project, task)
+  const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
+  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
+  // A finished card says one thing: that it was merged, where and by whom.
+  const finished = task.status === 'Done' ? doneLine(task) : undefined
+  const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
+  const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
+  const agent = agentOf(crews, task)
+  const agentName = agent?.name ?? task.agentName
+  const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
+  const afterUpdate = task.dispatchState === 'after_update'
+  // Run on a linked computer: its state arrives with the board, its words stay there.
+  const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
+  const linkedPr = run === undefined ? task.pr : undefined
+  const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
+  const blockers = task.status === 'Backlog' ? waiting ?? [] : []
+  const failed = checks.filter(line => line.status === 'failed').length
+  const steps = taskSteps(project.review, task, pendingReview)
+  const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
+  const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
+  const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
+  const foot = (
+    <span className="board-card-foot">
+      <span className="priority" data-priority={task.priority}>{task.priority}</span>
+      {/* With other computers on the project, or a task one of them does, the card says which computer. */}
+      {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
+      {agentName === undefined
+        ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
+        : (
+          <span className="board-card-agent">
+            <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
+            {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
+            {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
+          </span>
+        )}
+    </span>
+  )
+  if (compact) {
+    const state = compactTaskState(project, task, crews, run, waiting, attention)
+    const quiet = run === undefined && away === undefined
+    // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
+    const request = task.mergeRequest
+    const mergePr = request === undefined ? '' : `PR #${request.pr.split('/').pop()}`
+    const mergeWaiting = request === undefined || manualMergeLine(task) || mergeCardState(project, task) === undefined ? undefined
+      : request.state === 'ready' ? `Ready to merge ${mergePr}`
+      : request.state === 'blocked' ? `Merge blocked${request.reason ? ':' : ''}`
+      : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
+    const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
+    const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
+      : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
+      : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
+      : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
+      : task.reviewNotice === REVIEW_AGAIN ? <span className="board-card-review">{reviewText}</span>
+      : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
+      : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
+      : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
+      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+      : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
+      : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
+      : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+      : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : undefined
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+  }
+  return (
+    <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
+      <div
+        className="board-card"
+        data-needs-you={marked}
+        data-reviewing={pendingReview !== undefined}
+        data-working={run?.state === 'working' || away === 'working'}
+        data-conflict={task.conflicts !== undefined}
+        draggable={!readOnly}
+        onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
+        onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
+      >
+        <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+        {slowStatus}
+        {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
+        {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+        {steps !== undefined && <TaskSteps steps={steps} />}
+        {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
+        {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
+        {task.status !== 'In progress' && away !== undefined && (
+          <span className="board-card-live" role="status">
+            {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
+          </span>
+        )}
+        {task.status !== 'In progress' && run !== undefined && (
+          <span className="board-card-live" role="status">
+            {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
+            {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
+          </span>
+        )}
+        {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {noteStatus}
+        {task.proof?.filter(line => line.label === 'Work kept').map(line => {
+          const files = line.note?.match(/\((\d+) files?\)/)?.[1]
+          return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
+        })}
+        {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
+        {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
+        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} />}
+        {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
+        {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
+          <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+        )}
+        {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
+        {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
+        {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
+        {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
+        {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
+        {approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}
+        <div className="board-card-footer">
+          {foot}
+          {!readOnly && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && run === undefined && away === undefined && !wasMerged(task) && (
+            <button type="button"
+              className="ghost board-card-approve"
+              title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+              aria-label={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+              aria-busy={approvalBusy}
+              disabled={approvalBusy}
+              onClick={() => void approve(task)}>
+              {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+            </button>
+          )}
+        </div>
+      </div>
+    </BoardCardMotion>
+  )
+}, ({ task: previous, ...before }, { task: next, ...after }) =>
+  (previous === next || CARD_TASK_FIELDS.every(field => sameSnapshot(previous[field], next[field])))
+  && sameSnapshot(before, after))

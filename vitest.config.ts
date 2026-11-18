@@ -1,8 +1,9 @@
 import { defineConfig } from 'vitest/config'
 
-// App-launched checks can inherit production mode. Vite and React both need test mode.
+// The desktop app may launch checks with NODE_ENV=production. React's test
+// helpers require its development build, including in isolated test workers.
 process.env.NODE_ENV = 'test'
 
 export default defineConfig({
-  test: { setupFiles: ['./tests/browser-storage.setup.js'] },
+  test: { env: { NODE_ENV: 'test' }, setupFiles: ['./tests/browser-storage.setup.js'] },
 })

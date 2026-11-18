@@ -535,7 +535,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     const headline = reviewRoundLine(review)
                     const date = new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
                     const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
-                    const heading = <>{headline}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
+                    const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
