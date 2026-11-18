@@ -248,6 +248,6 @@ describe('project rules', () => {
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
     const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
     await ctx.work.reviewAnswer(reviewer.id, prompt)
-    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' }).map(entry => entry.data)).toEqual([{ titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }, { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }])
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse().map(entry => entry.data)).toEqual([{ titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }, { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }])
   })
 })

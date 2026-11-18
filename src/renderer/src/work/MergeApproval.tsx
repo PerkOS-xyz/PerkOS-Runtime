@@ -4,7 +4,7 @@ import type { Project, Task } from '../../../shared/contract'
 import { mergeCardState, mergeFailureOutput } from '../../../shared/merges'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
-export function MergeApproval({ project, task, named = false }: { project: Project; task: Task; named?: boolean }) {
+export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest

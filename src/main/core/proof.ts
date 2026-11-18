@@ -338,7 +338,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       prefix = ownLine + '\n' + prefix
     }
     const note = prefix + suiteNote
-    proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
+    proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
     options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
   }
   return proof

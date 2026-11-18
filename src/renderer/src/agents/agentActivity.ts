@@ -2,7 +2,7 @@ import type { AgentLoad, NodeView, RuntimeStatus, WorkState } from '../../../sha
 
 export interface AgentActivity {
   loads: AgentLoad[]
-  work: WorkState[]
+  work: Array<Omit<WorkState, 'text'> & Partial<Pick<WorkState, 'text'>>>
   live: Set<string>
 }
 

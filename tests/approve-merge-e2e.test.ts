@@ -160,14 +160,14 @@ console.log(JSON.stringify(value));
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
-      await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
+      await expect.poll(async () => (await ctx!.log.query({ eventPrefix: 'check.waiting' })).entries.reverse().filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
     } finally { release(); await busy; checkLine.setting = 'auto' }
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
     expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe(failedChecks ? 'blocked' : 'merged')
-    expect(ctx.log.query({ eventPrefix: 'check.started' }).some(line => line.taskId === task.id)).toBe(true)
-    if (!failedChecks) expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
+    expect((await ctx.log.query({ eventPrefix: 'check.started' })).entries.some(line => line.taskId === task.id)).toBe(true)
+    if (!failedChecks) expect((await ctx.log.query({ eventPrefix: 'merge.blocked' })).entries).toEqual([])
     if (!failedChecks) {
       // The owner observes the merge and completes the task on its next poll.
       const self = ctx.nodes.self()
@@ -182,7 +182,7 @@ console.log(JSON.stringify(value));
     expect(card.mergeCheckOutput).toBe((tail + '\n').slice(-4_000))
     if (remoteOwner) expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
     else if (typeof check !== 'string') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBe(`Tests (${check.command})\n${tail.slice(-2_000)}`)
-    const failures = ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    const { entries: failures } = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
     expect(failures.length).toBeGreaterThan(0)
     for (const failure of failures) expect(failure.data).toEqual({
       ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
@@ -207,9 +207,9 @@ console.log(JSON.stringify(value));
       expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
     ])
   } else if (automatic) {
-    if (isolatedRetry) expect(ctx.log.query({ eventPrefix: 'merge.retried' })).toEqual([
-      expect.objectContaining({ data: { files: [ownFile], passed: true } }),
+    if (isolatedRetry) expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
       expect.objectContaining({ data: { attempt: 1 } }),
+      expect.objectContaining({ data: { files: [ownFile], passed: true } }),
     ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')

@@ -47,7 +47,7 @@ it('names both lists for a mixed failure without retrying', async () => {
   setup('FAIL tests/own.test.ts\nFAIL tests/quiet.test.ts', 'tests/own.test.ts\0')
   const write = vi.fn()
   const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: checkJournal({ write } as unknown as Log, { taskId: 'task' }) })
-  expect(proof[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: tests/quiet.test.ts') })
+  expect(proof[0]).toMatchObject({ status: 'failed', ownFailedFiles: ['tests/own.test.ts'], untouchedFailedFiles: ['tests/quiet.test.ts'], note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: tests/quiet.test.ts') })
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({ data: expect.objectContaining({ ownFailedFiles: ['tests/own.test.ts'], untouchedFailedFiles: ['tests/quiet.test.ts'] }) }))
   expect(runShell).toHaveBeenCalledTimes(1)
 })

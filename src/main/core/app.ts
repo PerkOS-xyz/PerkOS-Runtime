@@ -12,6 +12,7 @@ import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Desks } from '../plugins/desks'
+import * as nodeLoad from '../plugins/node-load'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
@@ -26,7 +27,6 @@ import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
 import { Projects } from './projects'
 import { Work } from './work'
-import { NodeLoadSampler, type AppLoad } from './node-load'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
 import { Terminals } from './terminals'
@@ -53,7 +53,9 @@ import { recoverUpdate } from './update-restore'
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
-  appLoad?: () => AppLoad
+  appLoad?: () => nodeLoad.AppLoad
+  /** Enable the built-in computer load monitor. Defaults to true. */
+  nodeLoad?: boolean
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -106,13 +108,13 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
-  await ctx.plugin(NodeLoadSampler, { appLoad: options.appLoad })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(ProjectChat)
   watchMilestones(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
+  await ctx.health.ready
   await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
@@ -125,6 +127,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

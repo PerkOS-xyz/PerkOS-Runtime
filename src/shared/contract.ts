@@ -170,6 +170,8 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  ownFailedFiles?: string[]
+  untouchedFailedFiles?: string[]
   image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
@@ -308,6 +310,7 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  uncountedReviews?: string[]
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
@@ -1519,8 +1522,8 @@ export interface PerkosApi {
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
-    /** Start or stop sending load events to this window. */
-    watchLoad(open: boolean): Promise<void>
+    /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
+    watchLoad(open: boolean): Promise<void | false>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>
