@@ -574,6 +574,26 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('holds the merger back from a conflict its own computer is resolving as owner', async () => {
+    const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const own = task('Owned here')
+      ctx.projects.setReview(own.projectId, 'reviewer')
+      ctx.projects.setMerger(own.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.record(own.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', reviewNotice: 'Bringing the latest main into it: it conflicts with main.' })
+      const prepare = (): Promise<void> => (ctx.work as unknown as { prepareMerge(project: unknown, task: unknown): Promise<void> }).prepareMerge(ctx.projects.project(own.projectId), ctx.projects.task(own.id))
+      await prepare()
+      expect(github).not.toHaveBeenCalled()
+      expect(ctx.projects.task(own.id)?.mergeRequest).toBeUndefined()
+      // Once the owner waits for the person, the merger looks at it again.
+      ctx.projects.record(own.id, { reviewNotice: 'Waiting for you: the latest main could not be brought in: offline.' })
+      await prepare()
+      expect(github).toHaveBeenCalledTimes(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('keeps awaiting-merge checks unthrottled during an update wait and skips Done and other computers', async () => {
     const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
     const ctx = await core({ view } as unknown as PullRequests)
