@@ -2,18 +2,18 @@ import { computerLabel, useComputer } from '../nodes/useComputer'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
 import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
+import { runAssignments, sameAssignments, type RunAssignment } from '../../../shared/work-assignments'
+import { sameSnapshot } from '../snapshots'
 
-/** Inner events that change what `projects.overview()` would return. */
+/** Events that refresh the overview outside the chat. */
 const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
   'turn/start',
   'turn/done',
   'turn/error',
-  'turn/approval',
   'projects',
   'tasks',
   'tasks/delta',
   'coordination',
-  'work',
 ])
 
 /** How long to hold refreshes, so a burst of events reads once, not every tick. */
@@ -52,7 +52,7 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     if (localTimer.current !== undefined) return
     localTimer.current = setTimeout(() => {
       localTimer.current = undefined
-      window.perkos.projects.overview().then(setLocal, () => undefined)
+      window.perkos.projects.overview().then(list => setLocal(current => sameSnapshot(current, list) ? current : list), () => undefined)
     }, SETTLE_MS)
   }
   const readRemote = (nodeId: string): void => {
@@ -60,7 +60,7 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     const timer = setTimeout(() => {
       remoteTimers.current.delete(nodeId)
       window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview').then(
-        list => setRemote(current => ({ ...current, [nodeId]: list })),
+        list => setRemote(current => sameSnapshot(current[nodeId], list) ? current : { ...current, [nodeId]: list }),
         () => undefined,
       )
     }, SETTLE_MS)
@@ -84,10 +84,19 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
   }, [nodes.map(node => node.id).join(',')])
 
   useEffect(() => {
+    const assignments = new Map<string | undefined, RunAssignment[]>()
+    const affectsOverview = (event: CoreEvent, nodeId?: string): boolean => {
+      if (event.type !== 'work') return AFFECTS_OVERVIEW.has(event.type)
+      const next = runAssignments(event.work)
+      const previous = assignments.get(nodeId)
+      if (previous !== undefined && sameAssignments(previous, next)) return false
+      assignments.set(nodeId, next)
+      return true
+    }
     const off = window.perkos.onEvent((event: CoreEvent) => {
-      if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
+      if (affectsOverview(event)) readLocal()
       else if (event.type === 'node/reset') readRemote(event.nodeId)
-      else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
+      else if (event.type === 'node/event' && affectsOverview(event.event, event.nodeId)) readRemote(event.nodeId)
       // A linked computer that was off when its projects were read has them now: read them again. A computer that
       // only links into this one says it is online too, and it cannot be asked.
       else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online && linked.current.has(event.nodeId)) readRemote(event.nodeId)
