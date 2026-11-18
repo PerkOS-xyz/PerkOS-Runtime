@@ -92,7 +92,7 @@ export class AutoUpdate {
 
   async updateNow(): Promise<void> {
     if (!this.status.keepLatest) return
-    this.manual = true
+    await this.checking
     await this.check(true, true, true)
   }
 
@@ -130,14 +130,14 @@ export class AutoUpdate {
   async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
     if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
-    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch)).finally(() => { this.checking = undefined })
+    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => { this.checking = undefined })
     return this.checking
   }
 
-  private async performCheck(dispatch: boolean, forceFetch: boolean): Promise<void> {
+  private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (this.drainingAt !== undefined && !this.manual && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
+    if (this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
       this.deferUpdate()
       return
     }
@@ -173,6 +173,7 @@ export class AutoUpdate {
       target = this.fetchedTarget
       const before = await git('rev-parse', 'HEAD')
       this.logCheck(target === before ? {} : { target })
+      if (this.target !== target) this.manual = false
       if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       if (target === before) {
         this.target = ''
@@ -198,11 +199,12 @@ export class AutoUpdate {
         this.lastSeen = now
         if (!this.pendingLogged.has(target)) {
           this.pendingLogged.add(target)
-          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 })
+          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
         }
       }
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
+      if (requested) this.manual = true
       const due = this.manual || this.retryAt > 0 || now - this.lastSeen >= (this.options.settleMs ?? settleMs) || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
       waiting = true
       if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
@@ -277,6 +279,7 @@ export class AutoUpdate {
       if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
       this.failed = { target, at: Date.now() }
+      this.manual = false
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
@@ -300,6 +303,7 @@ export class AutoUpdate {
         if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
+        this.manual = false
         this.installing = this.running = false
         delete this.status.updatingTo
         delete this.status.updatePending

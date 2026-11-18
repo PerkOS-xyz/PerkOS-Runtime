@@ -420,14 +420,23 @@ it('does not count looking for an update as updating', async () => {
   expect(f.updater.status.updatingTo).toBeUndefined()
 })
 
-it('restores the old build if the relaunch callback fails', async () => {
+it('restores the old build after a failed manual relaunch and limits the retry drain', async () => {
   const f = await setup(true)
+  fakeClock()
   f.relaunch.mockImplementation(() => { throw new Error('launcher failed') })
-  await f.updater.check()
+  await f.updater.updateNow()
   expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
   expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
   expect(f.updater.updating).toBe(false)
   expect(f.updater.status.updateError).toContain('launcher failed')
+  f.busy()
+  await vi.advanceTimersByTimeAsync(29 * 60_000)
+  expect(await f.updater.beforeWork()).toBe(false)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(await f.updater.beforeWork()).toBe(true)
+  await vi.advanceTimersByTimeAsync(900_000)
+  expect(await f.updater.beforeWork()).toBe(false)
+  expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 900_000 })
 })
 
 it('rejects npm stderr warnings even when install exits successfully', async () => {
@@ -493,6 +502,45 @@ describe('settling and bounded draining', () => {
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
 
+  it('settles and bounds the drain for a newer target after a failed Update now', async () => {
+    let busy = false
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => busy)
+    fakeClock()
+    const original = f.run.getMockImplementation()!
+    const commitTime = String(Math.floor(Date.now() / 1000))
+    f.run.mockImplementation((cwd, command, args) => command === 'git' && args[0] === 'log'
+      ? Promise.resolve(commitTime)
+      : original(cwd, command, args))
+    await f.updater.updateNow()
+    expect(f.updater.status.updateError).toContain('compiler failed')
+    expect(f.log).toHaveBeenCalledWith('update.pending', expect.objectContaining({ target: 'target-commit', restarted: false }))
+
+    busy = true
+    const latest = f.newer()
+    await f.updater.check(true, true)
+    expect(f.updater.status.updatePending).toBe(true)
+    await vi.advanceTimersByTimeAsync(599_999)
+    expect(await f.updater.beforeWork()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await f.updater.beforeWork()).toBe(true)
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
+  })
+
+  it('restores the drain limit when a newer tip supersedes a manual target', async () => {
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true)
+    fakeClock()
+    await f.updater.updateNow()
+    await vi.advanceTimersByTimeAsync(60_000)
+    const latest = f.newer()
+    await f.updater.check(true, true)
+    expect(f.updater.updating).toBe(true)
+    await vi.advanceTimersByTimeAsync(840_000)
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
+  })
+
   it.each([false, true])('clears pending and draining when disabled (%s)', async draining => {
     const f = await setup(false, undefined, { settleMs: draining ? 0 : 1000 })
     fakeClock()
@@ -554,7 +602,11 @@ it('uses the oldest unapplied commit age to bound settling after restart', async
     : original(cwd, command, args))
   await f.updater.check(true)
   expect(f.updater.updating).toBe(true)
-  expect(f.log).toHaveBeenCalledWith('update.pending', expect.objectContaining({ restarted: true }))
+  expect(f.log).toHaveBeenCalledWith('update.pending', {
+    target: 'target-commit',
+    waitedMs: Date.now() - Math.floor((Date.now() - 2_800_000) / 1000) * 1000,
+    restarted: true,
+  })
 })
 
 it('retries draining on schedule when a newer tip is still settling', async () => {
