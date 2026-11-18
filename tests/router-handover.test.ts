@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createApi, type ApiHost } from '../src/main/api'
+import { createApi, NOT_FOR_AN_AGENT, VIEW_ONLY, type ApiHost } from '../src/main/api'
 import { projectScope } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
@@ -142,13 +142,20 @@ it.each([
   ['a peer without attribution', { ...peer, asking: undefined }],
   ['a local window', { ...device, local: true }],
   ['a remote window', { ...peer, asking: AT_THE_WINDOW }],
-  ['a paired device', { ...device, scope: 'view' }],
-  ['a paired coordinator', { ...device, scope: 'coordinate' }],
   ['a forwarded coordinator', { ...peer, asking: { for: { kind: 'coordinator', name: 'Program' }, scope: 'coordinate' } }],
-  ['an agent run', { ...peer, asking: { for: { kind: 'agent', agentId: 'builder' } } }],
 ] satisfies Array<[string, ApiHost]>)('refuses a call from %s', (_caller, host) => {
   const write = vi.spyOn(ctx.oplog, 'write')
   expect(request(host)).toEqual({ moved: false, reason: 'only the project router may ask by itself' })
+  expect(write).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['a paired device', { ...device, scope: 'view' }, VIEW_ONLY],
+  ['a paired coordinator', { ...device, scope: 'coordinate' }, 'only the project router may ask by itself'],
+  ['an agent run', { ...peer, asking: { for: { kind: 'agent', agentId: 'builder' } } }, NOT_FOR_AN_AGENT],
+] satisfies Array<[string, ApiHost, string]>)('rejects a call from %s', (_caller, host, reason) => {
+  const write = vi.spyOn(ctx.oplog, 'write')
+  expect(() => request(host)).toThrow(reason)
   expect(write).not.toHaveBeenCalled()
 })
 

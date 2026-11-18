@@ -992,7 +992,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       if (host.local || host.peer === undefined || behind?.for.kind !== 'sparky'
         || (task !== undefined && ctx.projects.router(task.projectId)?.nodeId !== host.peer)) {
-        return refuse('only the project router may ask by itself')
+        const refusal = refuse('only the project router may ask by itself')
+        if (paired && coordinate) throw new Error(refusal.reason)
+        return refusal
       }
       if (task === undefined) return refuse('task missing')
       if (typeof to?.ownerNode !== 'string' || to.ownerNode === '' || typeof to.ownerName !== 'string'
@@ -1093,13 +1095,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {
-      if (name !== 'router.handover' && (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name) || READS_CLOSED_TO_AGENTS.has(name))) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
+      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name) || READS_CLOSED_TO_AGENTS.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
     }
   }
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
   if (viewOnly) {
     for (const name of Object.keys(handlers)) {
-      if (name !== 'router.handover' && !VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(VIEW_ONLY) }
+      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(VIEW_ONLY) }
     }
   }
   return {
