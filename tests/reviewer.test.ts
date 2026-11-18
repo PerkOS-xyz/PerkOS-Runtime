@@ -2220,3 +2220,28 @@ it.each(['commit-pr', 'untouched-tests'])('records uncounted %s send-backs, retr
   expect(asked.filter(request => request.reviewOnly)[1]?.messages[0]?.content).toContain('The last review sent the work back only')
   expect(write).toHaveBeenCalledWith('info', 'review.round_not_counted', expect.objectContaining({ data: expect.objectContaining({ reasons: [reason], untouchedFiles: reason === 'untouched-tests' ? ['tests/old.test.ts'] : [] }) }))
 })
+
+it('restores reviewer order and drops retry guidance after a counted send-back and rebuild', async () => {
+  const ctx = await machine()
+  const { task: t, author } = task(ctx)
+  const first = reviewer(ctx)
+  const second = reviewer(ctx, 'Second reviewer')
+  const verdicts = [
+    'Open a PR.\nREASON: commit-pr\nVERDICT: send back',
+    'Add the missing test. Also open a PR.\nREASON: defect, commit-pr\nVERDICT: send back',
+    'Checked the added test.\nVERDICT: approve',
+  ]
+  answer = async () => verdicts.shift()!
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(first.name)
+  const reviews = asked.filter(request => request.reviewOnly)
+  expect(reviews.map(request => request.bot.id)).toEqual([first.id, second.id, first.id])
+  expect(reviews[1]?.messages[0]?.content).toContain('The last review sent the work back only')
+  expect(reviews[2]?.messages[0]?.content).not.toContain('The last review sent the work back only')
+  const builders = asked.filter(request => request.bot.id === author.id)
+  expect(builders).toHaveLength(1)
+  expect(builders[0]?.messages[0]?.content).toContain('Add the missing test.')
+  expect(builders[0]?.messages[0]?.content).not.toContain('Also open a PR.')
+  expect(ctx.projects.task(t.id)).toMatchObject({ reviewRounds: 1, feedback: 'Add the missing test.' })
+  expect(ctx.projects.task(t.id)?.uncountedReviews).toHaveLength(1)
+})

@@ -1438,7 +1438,7 @@ export class Work extends Service {
           if (load !== 0) return load
           return Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime)
         })
-      const uncounted = task.reviews?.findLast(review => task.uncountedReviews?.includes(review.id))
+      const uncounted = lastUncountedReview(task)
       const previous = task.reviewNotice === REVIEW_AGAIN ? undefined : task.reviewRetry
       // Sparky asked for another reviewer: the one that could not judge it goes last.
       const avoid = task.repair?.avoid
@@ -2286,7 +2286,7 @@ const publicationReasons = [
   '(?:you (?:have not|haven[’\\x27]t|did not|didn[’\\x27]t)\\s+(?:yet\\s+)?)' + gitOutcome + '\\s+' + gitArtifact,
   gitArtifact + '\\s+(?:(?:is|was)\\s+(?:still\\s+)?missing|(?:(?:does|do|is|was|has)\\s+not|(?:does|do|is|was|has)n[’\\x27]t)\\s+(?:yet\\s+)?(?:been\\s+)?' + gitOutcome + ')',
 ].join('|')
-const publicationRequest = new RegExp('^(?:(?:please|must|need to|you need to)\\s+)?(?:' + publicationReasons +
+const publicationRequest = new RegExp('^(?:also\\s+)?(?:(?:please|must|need to|you need to)\\s+)?(?:' + publicationReasons +
   ')(?:\\s+(?:yet|first|before (?:approval|review|merging)|on (?:the remote|GitHub)))?$', 'i')
 const incomplete = /^(?:(?:so|therefore|as a result)[, ]+)?(?:(?:the (?:task|work|change)|this|it) (?:is (?:not (?:done|complete|finished|ready(?: for review)?)|(?:still )?incomplete)|(?:isn['’]t|cannot be|can['’]t be) (?:done|complete|finished|approved|reviewed))|I (?:cannot|can['’]t) (?:approve|review)(?: (?:it|this|the task))?(?: yet)?)$/i
 
@@ -2409,13 +2409,18 @@ export const DECISIONS_ARE_THE_PERSONS = 'Ask the person only for a decision tha
 const SEND_BACK_REASON_RULE = `For send back, put one line just above the verdict: REASON: ${Object.keys(REVIEW_REASON_LABELS).join(' | ')}. Use comma-separated categories if several apply, main one first.`
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
+function lastUncountedReview(task: Pick<Task, 'reviews' | 'uncountedReviews'>) {
+  const lastFinished = task.reviews?.findLast(review => review.finishedAt !== undefined)
+  return lastFinished && task.uncountedReviews?.includes(lastFinished.id) ? lastFinished : undefined
+}
+
 export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
-  const uncounted = task.reviews?.findLast(review => task.uncountedReviews?.includes(review.id))
+  const uncounted = lastUncountedReview(task)
   const untouched = typeof task.proof === 'string' ? [] : task.proof?.find(check => check.label === 'Tests')?.untouchedFailedFiles ?? []
   const previousReasons = [uncounted?.reasons?.includes('commit-pr') ? 'a commit or pull request' : '', uncounted?.reasons?.includes('untouched-tests') ? `untouched test files (${untouched.join(', ')})` : ''].filter(Boolean).join(' and ')
   const budget = diffBudget(contextWindow)
   const evidence = {
-    ...(uncounted ? { uncountedReviews: [uncounted.id], reviews: [{ id: uncounted.id, reasons: uncounted.reasons }] } : {}),
+    ...(uncounted ? { uncountedReviews: [uncounted.id], reviews: [{ id: uncounted.id, finishedAt: uncounted.finishedAt, reasons: uncounted.reasons }] } : {}),
     name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     result: task.result?.slice(0, 12_000),
