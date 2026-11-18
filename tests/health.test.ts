@@ -243,6 +243,8 @@ it('saves one report with the redacted journal, the crash list and the versions,
 it('saves the newest 20,000 lines from the last seven days in time order', async () => {
   const { ctx, dir } = await machine()
   const now = Date.now()
+  // Start the report fixture after the startup daily summary.
+  writeFileSync(join(dir, 'logs', new Date(now).toISOString().slice(0, 10) + '.jsonl'), '')
   const line = (at: number, msg: string) => JSON.stringify({ ts: new Date(at).toISOString(), event: 'sample', level: 'info', msg })
   const old = now - 8 * 86_400_000
   writeFileSync(join(dir, 'logs', new Date(old).toISOString().slice(0, 10) + '.jsonl'), line(old, 'outside the window') + '\n')
