@@ -57,13 +57,9 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
     }
   }
   const ready = runtimes.filter(runtime => runtime.state === 'ready').length
-  // While the models show, a sign-in finished in a terminal or the browser reaches its card by itself.
-  const waiting = runtimes.some(runtime => runtime.subscription === true && runtime.state !== 'ready' && runtime.state !== 'unavailable')
   useEffect(() => {
-    if (tab !== 'models' || !waiting) return
-    const timer = window.setInterval(() => void window.perkos.runtimes.refresh(), 6000)
-    return () => window.clearInterval(timer)
-  }, [tab, waiting])
+    if (tab === 'models') void window.perkos.runtimes.refresh().catch(console.error)
+  }, [tab])
   return (
     <main className="stage settings">
       <header className="stage-head">
