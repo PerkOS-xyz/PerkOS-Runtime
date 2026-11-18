@@ -589,7 +589,7 @@ export class Work extends Service {
   private withTaskEdit<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.editOperations.get(taskId)
     // Silent: the earlier edit's caller gets its error; this one only waits for it to end.
-    const next =(previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
+    const next = (previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
       if (this.editOperations.get(taskId) === next) this.editOperations.delete(taskId)
     })
     this.editOperations.set(taskId, next)
@@ -1510,7 +1510,7 @@ export class Work extends Service {
         // its owner brings the latest main into it.
         if (task.approvalBy === 'reviewer' && this.ctx.projects.owns(task) && task.reviewNotice !== undefined
           && (task.reviewNotice === CATCH_UP_NOTICE || reviewExit(task.reviewNotice).reason === 'the pull request has conflicts')) {
-          await this.catchUp(task.id).catch(() => undefined)
+          await this.catchUp(task.id).catch(this.caught('work.merge_check', 'work.ts checkMerges catchUp', undefined, { taskId: task.id }))
           if (this.gone()) return merged
           if (this.ctx.projects.task(task.id)?.reviewNotice === CATCH_UP_NOTICE) continue
         }
@@ -1794,7 +1794,7 @@ export class Work extends Service {
           // A queued approval may finish after the third resolution. Check the limit before consuming it
           // and starting the asynchronous shipping step, leaving no fourth merge open for a builder.
           if ((task.catchUps ?? 0) >= CATCH_UP_LIMIT && task.worktree && task.pr && task.branch && task.pushRepo) {
-            const current = await this.bringUpToDate(task.id, false).catch(() => ({ kind: 'unavailable' as const }))
+            const current = await this.bringUpToDate(task.id, false).catch(this.caught('work.review', 'work.ts reviewTask exhausted catch-up', { kind: 'unavailable' as const }, { taskId: task.id }))
             if (this.gone()) return
             if (current.kind === 'conflicts') {
               this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: CATCH_UP_EXHAUSTED })
