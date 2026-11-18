@@ -11,15 +11,25 @@ import { ShotAgents } from './ShotAgents'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
+import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
 const root = document.getElementById('root')
 if (root !== null) {
   const shot = new URLSearchParams(location.search).get('shot')
+  const start = windowStart()
   createRoot(root).render(
     <StrictMode>
       <QuitConfirm />
-      {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {shot === 'board' ? <ShotBoard /> : shot === 'agents' ? <ShotAgents /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+      {start === 'crashed'
+        // The window went more than three times in a minute: it waits for the person instead of going round again.
+        ? <ReloadPage text="The window stopped several times in a minute, so it was not reloaded again by itself." />
+        : (
+          <CrashBoundary>
+            {start === 'reloaded' && <ReloadedNotice />}
+            {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
+            {shot === 'board' ? <ShotBoard /> : shot === 'agents' ? <ShotAgents /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+          </CrashBoundary>
+        )}
     </StrictMode>,
   )
 }

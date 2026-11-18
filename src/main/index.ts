@@ -7,7 +7,8 @@ import { AutoUpdate, runUpdateCommand } from './core/auto-update'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, Menu, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, crashReporter, Menu, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { CrashKeeper, guardProcess, guardWindow, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -38,6 +39,10 @@ async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
   mkdirSync(join(dataDir, 'electron'), { recursive: true })
   app.setPath('userData', join(dataDir, 'electron'))
+  // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
+  const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
+  try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
+  guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
@@ -60,6 +65,7 @@ async function main(): Promise<void> {
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
   })
+  crashes.attach(ctx.log)
   void remote.start()
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
@@ -95,6 +101,8 @@ async function main(): Promise<void> {
 
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
   const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
+  // A window whose process went comes back by itself, three times a minute at most.
+  guardWindow(crashes, window, appUrl)
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
   })

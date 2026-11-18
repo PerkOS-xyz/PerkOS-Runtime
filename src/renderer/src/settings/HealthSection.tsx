@@ -30,8 +30,11 @@ export function dayLines(day: HealthDay): string[] {
  * Settings, Health, as it reads: each computer of the person, then what kept failing on them, what still happens
  * first with what to do about it.
  */
-export function HealthView({ report }: { report: HealthReport }) {
+export function HealthView({ report, onSave }: { report: HealthReport; onSave?: () => Promise<boolean> }) {
   const open = report.problems.filter(problem => !problem.over)
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState<string | undefined>()
+  const crashes = report.crashes ?? []
   return (
     <>
       <section className="settings-section health" aria-labelledby="health-computers">
@@ -95,6 +98,37 @@ export function HealthView({ report }: { report: HealthReport }) {
             </ul>
           )}
       </section>
+
+      {(report.crashes !== undefined || onSave !== undefined) && (
+        <section className="settings-section health" aria-labelledby="health-crashes">
+          <div className="conn-section-head">
+            <h3 id="health-crashes">Crashes on this computer</h3>
+            <p>Kept on this computer only; nothing is sent anywhere. The same crash in a newer version counts as one.</p>
+          </div>
+          {crashes.length === 0
+            ? <p className="usage-empty">Nothing crashed in the last 30 days.</p>
+            : (
+              <ul className="health-crashes">
+                {crashes.map(crash => (
+                  <li key={crash.id} data-kind={crash.kind}>
+                    <b>{crash.text}</b>
+                    <small>{when(crash.at)} · version {crash.version} · commit {crash.commit.slice(0, 7)}{crash.times > 1 ? ` · ${crash.times} times` : ''}{crash.versions > 1 ? ` in ${crash.versions} versions` : ''}</small>
+                  </li>
+                ))}
+              </ul>
+            )}
+          {onSave !== undefined && (
+            <div className="health-save">
+              <button type="button" className="ghost" disabled={saving} onClick={async () => {
+                setSaving(true)
+                setSaved(undefined)
+                try { if (await onSave()) setSaved('Report saved. Share the file by hand with whoever helps you.') } catch (failure) { setSaved(failure instanceof Error ? failure.message : String(failure)) } finally { setSaving(false) }
+              }}>Save a report</button>
+              <span>{saved ?? 'One file with the journal, the crash list and the versions. Crash dumps stay out: they can hold what was in memory.'}</span>
+            </div>
+          )}
+        </section>
+      )}
     </>
   )
 }
@@ -112,5 +146,7 @@ export function HealthSection() {
     return () => clearInterval(timer)
   }, [])
   if (report === undefined) return <section className="settings-section"><div className="conn-section-head"><h3>Health</h3><p>{error ?? 'Loading…'}</p></div></section>
-  return <HealthView report={report} />
+  // Only this computer's own window saves a report: a phone or browser has no such window.
+  const local = 'runtimeLifecycle' in window
+  return local ? <HealthView report={report} onSave={() => window.perkos.health.saveReport()} /> : <HealthView report={report} />
 }
