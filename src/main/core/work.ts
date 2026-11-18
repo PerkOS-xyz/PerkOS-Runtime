@@ -474,7 +474,7 @@ export class Work extends Service {
         const comparison = await gitTaskComparisonPoints(task, repoPath)
         if (this.gone()) return gone
         this.ctx.projects.record(task.id, comparison)
-        // A branch already gone is the same as one deleted now.
+        // Silent: a branch already gone is the same as one deleted now.
         await git(repoPath, ['branch', '-D', task.branch]).catch(() => undefined)
         if (this.gone()) return gone
         this.ctx.projects.record(task.id, { branch: null })
@@ -583,7 +583,8 @@ export class Work extends Service {
 
   private withTaskEdit<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.editOperations.get(taskId)
-    const next = (previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
+    // Silent: the earlier edit's caller gets its error; this one only waits for it to end.
+    const next =(previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
       if (this.editOperations.get(taskId) === next) this.editOperations.delete(taskId)
     })
     this.editOperations.set(taskId, next)
@@ -1055,7 +1056,7 @@ export class Work extends Service {
       if (picked && !('error' in picked)) window = (await picked.runtime.route?.(picked.model))?.contextWindow
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
-    const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(() => '')
+    const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
     const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window))
     if (this.gone()) throw new Error('Work stopped.')
     const checks = checksOf(task.proof)
@@ -1420,7 +1421,7 @@ export class Work extends Service {
         `Teammates, one per line as "name: role":\n${candidates.map(bot => `- ${bot.name}: ${bot.role || 'generalist'}`).join('\n')}`,
         'Reply with the name only.',
       ].filter(line => line !== '').join('\n\n')
-      const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000)).catch(() => '')
+      const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000)).catch(this.caught('work.step', 'work.ts pick builder', '', { taskId: task.id }))
       chosen = pickByName(reply, candidates) ?? first
     }
     return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
@@ -1546,7 +1547,7 @@ export class Work extends Service {
 
   private scheduleCopyCheck(): void {
     if (this.copyCheck !== undefined) return
-    this.copyCheck = setTimeout(() => { this.copyCheck = undefined; void this.reviewTasks().catch(() => undefined) }, 2_000)
+    this.copyCheck = setTimeout(() => { this.copyCheck = undefined; void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks')) }, 2_000)
     this.copyCheck.unref?.()
   }
 
@@ -1657,6 +1658,7 @@ export class Work extends Service {
               this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
               this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
             } catch { /* the projects service has stopped, or the task was removed */ }
+          // Silent: the merge's own failure is journalled as merge.blocked above; nothing else can throw here.
           } finally { this.merging.delete(task.id) } })().catch(() => undefined)
 
         } else if (record.finishedAt !== undefined && (
@@ -1678,7 +1680,10 @@ export class Work extends Service {
           if (rounds >= (task.reviewRoundLimit ?? 3)) {
             if (coordinator !== undefined && project.selfRepair !== false && task.reviewRoundLimitNote === undefined) {
               const thinking = this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null, reviewNotice: roundLimitRethinking(rounds) })
-              void coordinator.roundLimit(task.id).catch(() => this.fallBackFromRethink(thinking))
+              void coordinator.roundLimit(task.id).catch((error: unknown) => {
+                this.caught('coordinator.decide', 'work.ts roundLimit', undefined, { taskId: task.id })(error)
+                this.fallBackFromRethink(thinking)
+              })
             } else {
               this.stopAtReviewLimit({ ...task, reviewRounds: rounds }, note)
             }
@@ -1686,7 +1691,10 @@ export class Work extends Service {
             // Before a third round, Sparky may fix the task itself instead.
             const thinking = this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null, reviewNotice: roundTwoRethinking })
             const sendBack = (): void => { this.fallBackFromRethink(thinking) }
-            void coordinator.rethink(task.id, note, sendBack).catch(sendBack)
+            void coordinator.rethink(task.id, note, sendBack).catch((error: unknown) => {
+              this.caught('coordinator.decide', 'work.ts rethink', undefined, { taskId: task.id })(error)
+              sendBack()
+            })
           } else {
             this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
             this.sendBack(task.id, note, 'reviewer')
@@ -1859,6 +1867,7 @@ export class Work extends Service {
     const self = this.ctx.nodes.self().id
     const draining = new Set(this.ctx.nodes.list().filter(node => node.updateDraining).map(node => node.id))
     if (this.ctx.nodes.updater?.draining) draining.add(self)
+    // Silent: a reviewer whose route cannot be read only drops out of the budget; picking one says its own error.
     const routes = await Promise.all(this.availableReviewCandidates(task, project)
       .filter(({ node, agent }) => !draining.has(node.nodeId) && supportsReview(agent.runtime ?? ''))
       .map(candidate => this.reviewerRoute(candidate).catch(() => undefined)))
@@ -1934,7 +1943,7 @@ export class Work extends Service {
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
       if (task.worktree !== undefined && task.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
-        const current = await this.bringUpToDate(task.id, true).catch(() => ({ kind: 'unavailable' as const }))
+        const current = await this.bringUpToDate(task.id, true).catch(this.caught('work.review', 'work.ts bringUpToDate', { kind: 'unavailable' as const }, { taskId: task.id }))
         if (this.gone()) return
         if (current.kind === 'conflicts') {
           this.ctx.get('log')?.write('info', 'review.merge_conflicts', { taskId: task.id, taskCode: task.code, projectId: project.id, data: { files: current.files } })
@@ -1973,6 +1982,7 @@ export class Work extends Service {
         const alternatives = []
         for (const candidate of eligible) {
           if (candidate === chosen) continue
+          // Silent: an alternative that cannot be prepared is skipped; the chosen reviewer's own failure is said.
           const option = await resolve(candidate).catch(() => undefined)
           if (option) alternatives.push(option)
         }
@@ -2018,6 +2028,7 @@ export class Work extends Service {
         if (selected.picked !== undefined || !(error instanceof Error) || !REVIEW_STORAGE_LIMIT.test(error.message)) throw error
         for (const candidate of eligible) {
           if (candidate.node.nodeId !== self.id) continue
+          // Silent: a local reviewer that cannot be prepared is skipped; the storage error above is thrown if none is.
           const localReview = await resolve(candidate).catch(() => undefined)
           if (localReview === undefined || reviewDiffWasCut(localReview.prompt) || JSON.stringify(localReview.prompt).length > MAX_REVIEW_VALUE) continue
           // The failed log transaction left no request. Reuse the same attempt for the local reviewer.
@@ -2410,7 +2421,7 @@ export class Work extends Service {
           task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== review.source || this.ctx.projects.project(review.projectId)?.review !== 'reviewer') {
         this.runs.delete(review.id)
         this.push(true)
-        void this.reviewTasks().catch(() => undefined)
+        void this.reviewTasks().catch(this.caught('work.reconcile', 'work.ts reviewTasks'))
         continue
       }
       busy.add(agentId)
@@ -2570,6 +2581,7 @@ export class Work extends Service {
       }
       if (this.gone()) return
       // Read the project's check commands so the agent can run them in Ask first without prompts.
+      // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = folder !== undefined ? await readChecks(folder, project.folder).catch(() => []) : []
       const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
       const extraAllow = [...(project.allow ?? []), ...checkCmds]
@@ -2579,6 +2591,7 @@ export class Work extends Service {
       const promptTask = this.ctx.projects.task(taskId) ?? task
       const reviewBudget = await this.largestReviewBudget(promptTask, project)
       const limits = buildLimits(project, reviewBudget)
+      // Silent: a tree that cannot be read only means the run is not compared with one; nothing is lost.
       const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
@@ -2718,6 +2731,7 @@ export class Work extends Service {
         ready: () => { this.checkingForUpdate.add(run.state.taskId); this.movement(run, 'Checking work'); this.push(true) },
       }, async ({ workers }) => {
         let proof: TaskProof[]
+        // Silent: without a tree the proof is kept unpinned, so it is checked again later; nothing is lost.
         const tree = await reviewedTree(worktree).catch(() => undefined)
         let suiteFailed = false
         try {
@@ -2741,6 +2755,7 @@ export class Work extends Service {
           if (run.controller.signal.aborted) throw error
           proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
         }
+        // Silent: a tree that cannot be read again counts as changed, so the proof stays unpinned.
         const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
           && await reviewedTree(worktree).catch(() => undefined) === tree
         return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]

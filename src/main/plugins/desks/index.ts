@@ -72,7 +72,7 @@ export class Desks extends Service {
   async look(typed: string): Promise<DeskLook> {
     const folder = checkFolderPath(typed)
     const status = await gitStatus(folder)
-    // A file the repository got wrong is said when a task runs; here it only means nothing was found.
+    // Silent: a file the repository got wrong is said when a task runs; here it only means nothing was found.
     const [setup, checks] = await Promise.all([readSetup(folder).catch(() => undefined), readChecks(folder).catch(() => [])])
     return {
       folder,

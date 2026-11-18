@@ -555,7 +555,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const task = ctx.projects.task(taskId)
         return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
       }))
-      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
+      // The chat still says what was done when the owner cannot be read; its words may then be a step behind.
+      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch((error: unknown) => { ctx.get('log')?.error('sync.oplog', 'api.ts projects.sparky.did', error, { expected: true }) })
       ctx.sparkyDesk.did(
         projectId,
         text(action, 'action') as DeskAction,
@@ -607,7 +608,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
-      await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch(() => undefined)
+      await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
       ctx.projects.removeTask(text(id, 'task'))
     },
     'tasks.work': () => ctx.work.states(),
@@ -923,7 +924,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // It has this computer sync with every computer linked to it: not for one of them to set going.
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
       const online = ctx.nodes.list().filter(node => node.state === 'online')
-      return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch(() => []) })))
+      return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch((error: unknown) => {
+        ctx.get('log')?.error('sync.knowledge', 'api.ts knowledge.sync.now', error, { expected: true })
+        return []
+      }) })))
     },
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.

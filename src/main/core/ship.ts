@@ -99,7 +99,8 @@ export async function pullRequestText(
     try {
       const reply = await Promise.race([
         (async () => {
-          const diff = typeof options.diff === 'function' ? await options.diff(() => expired).catch(() => '') : options.diff ?? ''
+          // Silent: an unreadable diff only leaves it out of the description; the push itself reads it again and says its errors.
+          const diff =typeof options.diff === 'function' ? await options.diff(() => expired).catch(() => '') : options.diff ?? ''
           if (expired) throw new Error('PR body timeout')
           return options.consult!(prBodyPrompt(task.name, task.prompt, diff))
         })(),

@@ -33,6 +33,7 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
             reading.pending = load
             reading.at = load.latest.at
           }
+        // Silent: a computer that does not answer keeps its last load and is asked again on the next tick.
         }).catch(() => undefined).finally(() => { reading.reading = false })
       }
     }
