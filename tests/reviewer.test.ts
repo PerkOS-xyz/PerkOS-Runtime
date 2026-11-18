@@ -11,7 +11,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
-import { noticeLine, reviewExit } from '../src/shared/review-exits'
+import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -1686,6 +1686,52 @@ it('gives a new version of the work two fresh timeout attempts', async () => {
   expect(asked).toHaveLength(4)
 })
 
+it('keeps a running review on priority edits and replaces it once after text edits settle', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  answer = request => asked.length === 1
+    ? new Promise((_resolve, reject) => request.signal?.addEventListener('abort', () => reject(new Error('Review stopped.')), { once: true }))
+    : Promise.resolve('Checked the revised text.\nVERDICT: approve')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => asked.length).toBe(1)
+  const initial = ctx.projects.task(t.id)!
+  const notices: string[] = []
+  ctx.on('tasks/changed', () => {
+    const notice = ctx.projects.task(t.id)?.reviewNotice
+    if (notice !== undefined) notices.push(notice)
+  })
+  ctx.projects.updateTask(t.id, { priority: initial.priority === 'High' ? 'Low' : 'High' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
+  expect(asked[0]?.signal?.aborted).toBe(false)
+
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    ctx.projects.updateTask(t.id, { prompt: 'First edit' })
+    await ctx.work.reviewTasks()
+    expect(asked[0]?.signal?.aborted).toBe(true)
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
+    expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
+    await vi.advanceTimersByTimeAsync(20_000)
+    ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
+    await ctx.work.reviewTasks()
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(ctx.projects.reviews(project.id)).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await ctx.work.reviewTasks()
+  } finally {
+    vi.useRealTimers()
+  }
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(2)
+  expect(asked[1]?.messages[0]?.content).toContain('Final edited prompt')
+  expect(ctx.projects.reviews(project.id).map(record => [record.state, record.round])).toEqual([['failed', 1], ['approved', 1]])
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
+  expect(notices.join('\n')).not.toContain('The person needs to review')
+})
+
 it('names a lone reviewer accurately and stops after its second timeout', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); const only = reviewer(ctx)
   answer = async () => { throw new Error('Reviewer timed out.') }
@@ -1698,7 +1744,7 @@ it('names a lone reviewer accurately and stops after its second timeout', async 
   expect(records).toHaveLength(2)
   expect(records[0]?.tree).toBe('review-tree')
   expect(records[1]?.tree).toBe(records[0]?.tree)
-  expect(records[1]?.source).not.toBe(records[0]?.source)
+  expect(records[1]?.source).toBe(records[0]?.source)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(reviewExit(ctx.projects.task(t.id)?.reviewNotice).kind).toBe('person')
 })

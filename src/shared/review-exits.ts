@@ -52,7 +52,10 @@ export function resolveConflictsNote(files: readonly string[]): string {
   return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests. Do not run git and do not copy files from main: the app records the merge when you finish.`
 }
 
+export const REVIEW_AGAIN = 'Edited. A new review follows.'
+
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
