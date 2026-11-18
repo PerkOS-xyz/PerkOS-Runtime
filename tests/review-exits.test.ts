@@ -9,6 +9,8 @@ it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Needs a manual merge on GitHub: changes package.json').kind).toBe('person')
 })
 it.each([
+  ['1315 changed lines, over the 1000-line limit', 'person', 'it is larger than the merge limit', 0],
+  ['diff too large for sonnet', 'another reviewer', 'the diff was too large for the reviewer', 0],
   ['the reviewer did not confirm reading the whole diff (0 of 89000 characters)', 'another reviewer', 'the reviewer did not confirm it read the whole diff', 0],
   ['the change is larger than what the reviewer read (89000 of 86999 characters)', 'retry', 'the change grew after the review', 0],
   ['reviewer approval missing', 'retry', 'the review must run again before merging', REVIEW_EXIT_WAIT_MS],
@@ -18,6 +20,14 @@ it.each([
   const exit = reviewExit(`Waiting for you: ${notice}`)
   expect(exit).toMatchObject({ kind, reason })
   expect(exit.waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(waitMs)
+})
+
+it('routes the line limit before manual merge and drops the unused size rule', () => {
+  expect(reviewExit('Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'))
+    .toMatchObject({ kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 })
+  expect(reviewExit('Waiting for you: size: 900 changed lines exceeds 600').reason).toBe('unknown')
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
+  expect(reviewExit('Waiting for you: sensitive path: package.json')).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
 })
 
 it('shows the action for a diff over the automatic merge limit', () => {
