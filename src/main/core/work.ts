@@ -34,7 +34,7 @@ import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { CommitSecretError, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { CommitSecretError, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
@@ -1176,7 +1176,11 @@ export class Work extends Service {
     } finally { this.mergeBusy.delete(taskId) }
   }
 
-  private async prepareMerge(project: Project, task: Task): Promise<void> {
+  private prepareMerge(project: Project, task: Task): Promise<void> {
+    return withGitTiming({ projectId: task.projectId, taskCode: task.code }, () => this.prepareTaskMerge(project, task))
+  }
+
+  private async prepareTaskMerge(project: Project, task: Task): Promise<void> {
     if (this.ctx.nodes.updater?.draining) return
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
     this.mergeBusy.add(task.id)
