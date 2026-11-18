@@ -9,7 +9,7 @@ import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
-import { CrashKeeper, guardProcess, guardWindow, reportWatchdogEvents, startCrashReporter } from './crashes'
+import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -260,7 +260,7 @@ async function main(): Promise<void> {
 void main().catch(async error => {
   console.error('PerkOS Runtime could not start:', error)
   // Journalled and flushed (when the journal is up) before the exit, which skips the core's own dispose.
-  try { startKeeper?.record('error', 'app.stopping', 'The app could not start', { reason: 'start-failed', message: String(error) }) } catch { /* The exit goes on. */ }
+  recordStartFailure(startKeeper, error)
   try {
     await shutdownBuiltinEngines()
   } finally {
