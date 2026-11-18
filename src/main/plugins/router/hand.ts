@@ -1,10 +1,12 @@
 import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
-import { buildersFor } from '../../core/work'
+import { readJson, writeJson } from '../../core/store'
+import { buildersFor } from '../../../shared/setup'
 import type { RouterLook } from './look'
 
 declare module '@deepseek-ai/cordis' {
@@ -51,8 +53,14 @@ export class RouterHand extends Service {
 
   private readonly look: RouterLook
 
-  constructor(ctx: Context, startLook: (status: () => RouterStatus) => RouterLook) {
+  private readonly settingsFile: string
+  private acceptingTasks: boolean
+
+  constructor(ctx: Context, dataDir: string, startLook: (status: () => RouterStatus) => RouterLook) {
     super(ctx, 'router')
+    this.settingsFile = join(dataDir, 'router-settings.json')
+    const saved = readJson(this.settingsFile, {}) as { takes?: boolean } | null
+    this.acceptingTasks = saved?.takes !== false
     this.look = startLook(() => this.status())
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
@@ -135,6 +143,16 @@ export class RouterHand extends Service {
     return this.look.overview()
   }
 
+  get takes(): boolean {
+    return this.acceptingTasks
+  }
+
+  setTakes(takes: boolean): boolean {
+    writeJson(this.settingsFile, { takes })
+    this.acceptingTasks = takes
+    return takes
+  }
+
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
@@ -152,7 +170,7 @@ export class RouterHand extends Service {
       stopped: brakes.stopped,
       updating: nodes.updater?.updating === true || nodes.updater?.applying === true,
       updatePending: self.updatePending === true,
-      takes: true,
+      takes: this.takes,
       limit,
       working: running,
       queued: work.load().queued,

@@ -75,6 +75,16 @@ it('sets the router only at the computer’s own window and uses its identity', 
   ctx.projects.setRouter(project.id, { ...claimed, moves: false })
   await expect(call(handlers, 'projects.setRouter', project.id, { moves: true }))
     .resolves.toMatchObject({ router: { ...claimed, moves: true } })
+  const settings = { excluded: ['other'], builders: ['other:builder'], mergerBuilds: 'any' }
+  await expect(call(handlers, 'projects.setRouter', project.id, { settings })).resolves.toMatchObject({
+    router: { ...claimed, moves: true, settings },
+  })
+  for (const invalid of [{ excluded: [1] }, { builders: ['builder'] }, { mergerBuilds: 'always' }]) {
+    await expect(call(handlers, 'projects.setRouter', project.id, { settings: invalid })).rejects.toThrow('Choose')
+  }
+  await call(handlers, 'projects.setRouter', project.id, { settings: { mergerBuilds: 'never' } })
+  await call(handlers, 'projects.setRouter', project.id, { moves: false })
+  expect(ctx.projects.router(project.id)).toMatchObject({ moves: false, settings: { ...settings, mergerBuilds: 'never' } })
   await call(handlers, 'projects.setRouter', project.id, null)
   expect(ctx.projects.router(project.id)).toBeUndefined()
 })

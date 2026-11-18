@@ -407,7 +407,26 @@ export class Projects extends Service {
 
   setRouter(id: string, router: NonNullable<Project['router']> | null): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { router: router === null ? null : { ...router, moves: router.moves === true } })
+    const { excluded, builders, mergerBuilds } = router?.settings ?? {}
+    if (excluded !== undefined && (!Array.isArray(excluded) || !excluded.every(id => typeof id === 'string' && /^[^:\s]+$/.test(id)))) {
+      throw new Error('Choose computers by their IDs.')
+    }
+    if (builders !== undefined && (!Array.isArray(builders) || !builders.every(id => typeof id === 'string' && /^[^:\s]+:[^:\s]+$/.test(id)))) {
+      throw new Error('Choose builders by their computer and agent IDs.')
+    }
+    if (mergerBuilds !== undefined && mergerBuilds !== 'last' && mergerBuilds !== 'never' && mergerBuilds !== 'any') {
+      throw new Error('Choose when the merging computer builds.')
+    }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+      router: router === null ? null : {
+        nodeId: router.nodeId, name: router.name, moves: router.moves === true,
+        ...(router.settings === undefined ? {} : { settings: {
+          ...(excluded === undefined ? {} : { excluded: [...new Set(excluded)] }),
+          ...(builders === undefined ? {} : { builders: [...new Set(builders)] }),
+          ...(mergerBuilds === undefined ? {} : { mergerBuilds }),
+        } }),
+      },
+    })
     return this.project(id)!
   }
 

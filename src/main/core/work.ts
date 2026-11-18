@@ -29,7 +29,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { SPARKY_AVATAR } from '../../shared/avatars'
+import { buildersFor, sparkyOf } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { resolveRuntimeIdentity } from './runtime'
@@ -116,14 +116,7 @@ interface Run {
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
 
-const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 const NO_BUILDER = 'No agent on this computer can build it: add a builder here or choose another computer.'
-
-export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
-  const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
-  const sparky = sparkyOf(eligible)
-  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }
-}
 
 /**
  * The prompt an agent works a task from: the project's goal, the task, and the person's last note.

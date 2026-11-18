@@ -97,7 +97,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -532,13 +532,23 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const projectId = text(id, 'project')
       const current = ctx.projects.router(projectId)
       const moves = field(value, 'moves')
-      if (typeof moves === 'boolean') {
+      const settings = field(value, 'settings')
+      if (moves !== undefined || settings !== undefined) {
         if (current === undefined) throw new Error('Choose a routing computer first.')
-        return ctx.projects.setRouter(projectId, { ...current, moves })
+        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
+        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
+          throw new Error('Choose valid routing settings.')
+        }
+        return ctx.projects.setRouter(projectId, {
+          ...current,
+          ...(typeof moves === 'boolean' ? { moves } : {}),
+          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
+        })
       }
       const self = ctx.nodes.self()
       return ctx.projects.setRouter(projectId, value == null ? null : {
         nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+        ...(current?.settings === undefined ? {} : { settings: current.settings }),
       })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
@@ -984,6 +994,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.takes': () => {
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.takes
+    },
+    'router.setTakes': takes => {
+      if (typeof takes !== 'boolean') throw new Error('Choose whether to take tasks from other computers.')
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.setTakes(takes)
+    },
     'router.status': () => {
       const status = ctx.get('router')?.status()
       if (status === undefined) throw new Error('The router is off on this computer.')

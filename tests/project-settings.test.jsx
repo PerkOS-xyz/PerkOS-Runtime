@@ -8,7 +8,7 @@ import { CloseCycleConfirm } from '../src/renderer/src/work/CloseCycleConfirm'
 
 let root, container, api, close
 const project = { id: 'p', key: 'TASK', folder: '/work', review: 'person', mergeSensitivePaths: ['a/**', 'b/**', 'c/**', 'd/**', 'e/**'], mergeMaxLines: 600 }
-const crews = [{ nodeId: 'mac', short: 'Mac Studio · fba0101', agents: [{ id: 'codex', name: 'Codex' }] }]
+const crews = [{ nodeId: 'mac', short: 'Mac Studio · fba0101', agents: [{ id: 'codex', name: 'Codex', role: 'developer' }] }]
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   container = document.createElement('div')
@@ -187,4 +187,39 @@ it('warns once per unlinked task owner when this computer routes', async () => {
 
   await render({ ...props, project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
   expect([...container.querySelectorAll('p')].filter(line => line.textContent.includes('its tasks are not routed.')).map(line => line.textContent)).toEqual([warning])
+})
+
+it('shows and saves the three routing choices only when a router is set', async () => {
+  const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
+    { id: 'codex', name: 'Codex', role: 'developer' },
+    { id: 'review', name: 'Reviewer', role: 'reviewer' },
+  ] }
+  const props = { crews: [...crews, linkedCrew] }
+  const labels = ['Computers that take moved tasks', 'Builders the router may use', 'The merging computer builds']
+  await render(props)
+  for (const label of labels) expect(container.textContent).not.toContain(label)
+
+  const router = { nodeId: 'mac', name: 'Mac Studio', moves: true }
+  await render({ ...props, project: { ...project, router } })
+  const computers = field(labels[0]).querySelectorAll('input')
+  const builders = field(labels[1]).querySelectorAll('input')
+  const merger = field(labels[2])
+  expect([...computers, ...builders].map(input => input.checked)).toEqual([true, true, true, true])
+  expect([...field(labels[1]).querySelectorAll('[role="group"]')].map(group => group.getAttribute('aria-label')))
+    .toEqual([crews[0].short, 'Studio'])
+  expect(merger.value).toBe('last')
+  expect([...merger.options].map(option => option.text)).toEqual(['Only when no other computer can', 'Never', 'Like any other'])
+  await act(async () => computers[1].click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { excluded: ['studio'] } })
+  await act(async () => builders[0].click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { builders: ['studio:codex'] } })
+  await change(merger, 'never')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { mergerBuilds: 'never' } })
+  await render({ ...props, project: { ...project, router: { ...router, settings: {
+    excluded: ['studio'], builders: ['studio:codex'], mergerBuilds: 'never',
+  } } } })
+  expect([...computers, ...builders].map(input => input.checked)).toEqual([true, false, false, true])
+  expect(merger.value).toBe('never')
+  await change(merger, 'any')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { mergerBuilds: 'any' } })
 })

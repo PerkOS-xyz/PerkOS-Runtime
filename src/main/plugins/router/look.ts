@@ -220,7 +220,9 @@ export class RouterLook {
       for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused, settings: project.router?.settings })) {
         if (this.disposed || this.ctx.brakes.stopped) return
         const router = this.ctx.projects.router(project.id)
-        if (router?.nodeId !== self || router.moves !== true) break
+        if (router?.nodeId !== self || router.moves !== true
+          || JSON.stringify(router.settings) !== JSON.stringify(project.router?.settings)) break
+        if (placement.to.nodeId === self && placement.from !== self && !this.ctx.router.takes) continue
         const task = this.ctx.projects.task(placement.taskId)
         const asked = task?.placement?.at
         if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
@@ -240,7 +242,9 @@ export class RouterLook {
         if (this.disposed || this.ctx.brakes.stopped) return
         const currentProject = this.ctx.projects.project(project.id)
         if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
-          || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false) break
+          || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false
+          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)) break
+        if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
         const task = this.ctx.projects.task(move.taskId)
         if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId
