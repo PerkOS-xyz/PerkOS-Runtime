@@ -11,7 +11,7 @@ import { cycleTasks, pastCycleLine } from '../../shared/cycles'
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { createHash, randomUUID } from 'node:crypto'
-import { groupRepeats, projectChatId } from '../../shared/chats'
+import { groupRepeats, projectChatId, sparkyChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { taskReport } from '../../shared/reports'
@@ -34,8 +34,14 @@ const NOTE = 'chat-note'
 /** The most of those lines a chat shows. */
 const NOTES_SHOWN = 200
 
+const REPORT = 'report-'
 const reportId = (taskId: string, pr?: string): string =>
-  `report-${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
+  `${REPORT}${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
+
+/** Whether a line of Sparky's is a finished task's report, by its id: one per task and pull request. */
+export function isReportNote(id: string): boolean {
+  return id.startsWith(REPORT)
+}
 
 /** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40
@@ -45,6 +51,11 @@ const WORK_EXCERPT = 280
 const FOLLOWERS = 3
 
 const PLAIN = 'Keep it short, in plain text: the chat shows no Markdown, so no asterisks or headings.'
+
+/** The id of Sparky's line that a task's pull request needs a manual merge: one per task and pull request. */
+export function manualMergeNoteId(taskId: string, pr: string): string {
+  return `manual-merge-${createHash('sha256').update(`${taskId}:${pr}`).digest('hex').slice(0, 24)}`
+}
 
 const excerpt = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -247,7 +258,7 @@ export class ProjectChat extends Service {
   manualMerge(task: Task, line: string): void {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
     // Once per task and pull request, whichever computer says it first.
-    const id = `manual-merge-${createHash('sha256').update(`${task.id}:${task.pr}`).digest('hex').slice(0, 24)}`
+    const id = manualMergeNoteId(task.id, task.pr)
     const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId)) ?? line
     this.note(task.projectId, `${taskLabel(task)}: ${text}${text.endsWith('.') ? '' : '.'} ${task.pr}`, id)
   }
@@ -298,6 +309,8 @@ export class ProjectChat extends Service {
   /** @param projectId - project whose chats all go, as the project does. */
   remove(projectId: string): void {
     this.clear(projectId)
+    // The person's own chat with Sparky about the project goes with it.
+    this.ctx.chats.clear(sparkyChatId(projectId))
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 

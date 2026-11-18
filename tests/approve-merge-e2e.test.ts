@@ -140,14 +140,14 @@ console.log(JSON.stringify(value));
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
-      await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
+      await expect.poll(async () => (await ctx!.log.query({ eventPrefix: 'check.waiting' })).entries.reverse().filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
     } finally { release(); await busy; checkLine.setting = 'auto' }
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
     expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
-    expect(ctx.log.query({ eventPrefix: 'check.started' }).some(line => line.taskId === task.id)).toBe(true)
-    expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
+    expect((await ctx.log.query({ eventPrefix: 'check.started' })).entries.reverse().some(line => line.taskId === task.id)).toBe(true)
+    expect((await ctx.log.query({ eventPrefix: 'merge.blocked' })).entries.reverse()).toEqual([])
     // The owner observes the merge and completes the task on its next poll.
     const self = ctx.nodes.self()
     const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })

@@ -10,6 +10,7 @@
  */
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { withheldFrom } from '../core/agent-env'
+import { saysBuildMode } from '../core/project-env'
 
 type Spawn = Parameters<LocalSubprocessRuntime['spawn']>[0]
 type Terminal = Parameters<LocalSubprocessRuntime['spawnTerminal']>[0]
@@ -20,8 +21,8 @@ const GITHUB_NAMES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB
 
 /**
  * The environment entries a spawn is given on top of what its caller gave it: a mark that takes out each variable
- * of the app's environment that holds a secret, and GitHub's placeholders. An entry left undefined takes the
- * inherited variable out.
+ * of the app's environment that holds a secret or says the app's own build mode, and GitHub's placeholders. An
+ * entry left undefined takes the inherited variable out.
  *
  * What it covers is the environment handed to the program. A program the agent runs with access to the computer
  * can still ask the system for the environment the app itself was started with: that is the access the person
@@ -33,6 +34,8 @@ const GITHUB_NAMES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB
 export function heldEnvironment(given: NodeJS.ProcessEnv | undefined, githubFolder: string, source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {}
   for (const name of withheldFrom(source)) out[name] = undefined
+  // The app's own build mode is not the project's: an agent's install keeps the development dependencies.
+  for (const name of Object.keys(source)) if (saysBuildMode(name)) out[name] = undefined
   Object.assign(out, given)
   // GitHub's go last and in one spelling, so that nothing the caller gave puts a token back: on Windows a name
   // in another case is the same variable, and the one that comes later wins.

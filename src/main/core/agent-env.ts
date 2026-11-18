@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { looksSecret } from './knowledge/note'
+import { projectEnvironment } from './project-env'
 
 /**
  * A name that says the variable holds a secret.
@@ -109,13 +110,16 @@ export function withheldNote(source: NodeJS.ProcessEnv = process.env): { msg: st
  * meant to use reaches it by reference: a local address with a key of its own for that turn, never the value.
  * GitHub is one of those: the person's token is removed and gh is pointed at an empty folder.
  *
+ * It goes without the app's own build mode too (see `projectEnvironment`): an app that runs from its built files
+ * must not make a project install or test itself as a production build.
+ *
  * @param source - the environment to start from.
  * @param keep - secret-looking names that go through all the same: a vendor program's own sign-in, which that
  * program needs and which is its to use.
  * @returns the environment, the names that were kept from it, and a disposer for the temporary folder.
  */
 export function agentEnvironment(source: NodeJS.ProcessEnv = process.env, keep: readonly string[] = []): { env: NodeJS.ProcessEnv; withheld: string[]; dispose(): void } {
-  const env = { ...source }
+  const env = projectEnvironment(source)
   const withheld = withheldFrom(source, keep)
   for (const name of withheld) delete env[name]
   // GitHub's are removed whatever was asked to be kept: an agent reaches GitHub through the host, never with a token.

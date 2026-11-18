@@ -5,6 +5,8 @@ import type { Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
+import { useEntry } from '../snapshots'
+import { workStore } from '../work/work-store'
 import type { NodeTeam } from '../nodes/useNodes'
 import { agentActivity, type AgentActivity } from './agentActivity'
 import { AgentTaskCounts } from './AgentTaskCounts'
@@ -37,7 +39,8 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
   const groups = sections.map(({ node, agents, runtimes, activity }) => {
     const cards = agents.map(agent => {
       const runtime = runtimes.find(item => item.id === agent.runtime)
-      return { agent, runtime, ...agentActivity(agent.id, activity, runtime, node) }
+      const taskId = node === undefined ? activity?.work.find(run => run.agentId === agent.id && run.state === 'working')?.taskId : undefined
+      return { agent, runtime, taskId, ...agentActivity(agent.id, activity, runtime, node) }
     })
     return { key: node === undefined ? 'local' : `node:${node.id}`, node, cards, working: cards.filter(card => card.busy).length }
   })
@@ -71,7 +74,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
               <h2>{name}{node !== undefined && <small>{offline ? 'Offline' : 'Online'}</small>}</h2>
               {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
               <ul className="overview-grid">
-                {cards.map(({ agent, runtime, load, busy, doing }, index) => {
+                {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
                   const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
                     <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
@@ -84,7 +87,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                             <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={offline ? 'unavailable' : runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
                           </span>
                         </button>
-                        <p className="agent-card-doing" data-busy={busy}>{doing}</p>
+                        <AgentDoing taskId={taskId} busy={busy} fallback={doing} />
                         {!offline && (node === undefined || activity[node.id] !== undefined) && <AgentTaskCounts load={load} />}
                         <footer className="agent-card-foot">
                           <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id, node)}><MessageSquare aria-hidden="true" />Chat</button>
@@ -108,4 +111,9 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
       </div>
     </main>
   )
+}
+
+function AgentDoing({ taskId, busy, fallback }: { taskId?: string; busy: boolean; fallback: string }) {
+  const activity = useEntry(workStore, taskId)?.activity
+  return <p className="agent-card-doing" data-busy={busy}>{activity?.startsWith('Reviewing ') ? activity : fallback}</p>
 }

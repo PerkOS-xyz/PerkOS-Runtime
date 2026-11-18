@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -37,6 +37,7 @@ async function machine(): Promise<{ ctx: Context; dir: string }> {
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   return { ctx, dir }
 }
 /** The health service of the last machine made, to stop and start it as a restart of the app does. */
@@ -158,6 +159,7 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   await health.dispose()
   vi.setSystemTime(start + 40 * 60_000)
   await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   // What it saw before the restart still counts: the cause was there 31 minutes ago.
   vi.setSystemTime(start + 61 * 60_000)
   expect(ctx.health.settle()).toBe(0)
@@ -176,9 +178,9 @@ it('reports each computer and what kept failing on it, what still happens first'
   await ctx.roster.announce()
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
-  expect(ctx.health.report().problems).toEqual([])
+  expect((await ctx.health.report()).problems).toEqual([])
   for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  const report = ctx.health.report()
+  const report = (await ctx.health.report())
   const self = ctx.nodes.self()
   expect(report.computers).toEqual([expect.objectContaining({ nodeId: self.id, name: self.name, local: true, online: true, reviewers: ['Reader'] })])
   expect(report.problems).toEqual([expect.objectContaining({
@@ -189,33 +191,33 @@ it('reports each computer and what kept failing on it, what still happens first'
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)
   ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  expect(ctx.health.report().problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
+  expect((await ctx.health.report()).problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
   // Once it stops for an hour, it stays in the list as over.
   vi.setSystemTime(start + 76 * 60_000)
   expect(ctx.health.settle()).toBe(1)
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
 })
 
 it('reads the reports of older versions, which did not name their computer by id', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
   const self = ctx.nodes.self()
   ctx.oplog.write(`project:${made.id}`, 'health', 'old', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, version: '754442b', at: Date.now() - 5 * 60 * 60_000 })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
   // The same cause told again by a later version is one line, with the latest version.
   ctx.oplog.write(`project:${made.id}`, 'health', 'newer', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, node: self.id, version: '34ec4e7', at: Date.now() - 4 * 60 * 60_000, quiet: true })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
 })
 
 it('lists this computer\'s crashes, the same crash after an update as one cause', async () => {
   const { ctx, dir } = await machine()
-  expect(ctx.health.report().crashes).toEqual([])
+  expect((await ctx.health.report()).crashes).toEqual([])
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reloaded', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   ctx.log.write('error', 'crash.main_error', { msg: 'The app hit an error it did not expect', data: { kind: 'main_error', message: 'Cannot read properties of undefined (reading \'id\')', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   // After an update, the same window crash again, this time once too often.
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reload_page', version: '0.0.1-bbb2222', commit: 'bbb2222' } })
   // Not a crash: a window that stopped answering for a while.
   ctx.log.write('warn', 'window.unresponsive', { msg: 'The window stopped answering' })
-  const crashes = ctx.health.report().crashes!
+  const crashes = (await ctx.health.report()).crashes!
   expect(crashes).toHaveLength(2)
   expect(crashes.find(crash => crash.kind === 'window_gone')).toMatchObject({ times: 2, versions: 2, version: '0.0.1-bbb2222', commit: 'bbb2222', text: 'The window stopped (killed) and showed the Reload page.' })
   expect(crashes.find(crash => crash.kind === 'main_error')).toMatchObject({ times: 1, versions: 1, commit: 'aaa1111', text: 'The app hit an error it did not expect: Cannot read properties of undefined (reading \'id\')' })
@@ -223,19 +225,50 @@ it('lists this computer\'s crashes, the same crash after an update as one cause'
   // A restart reads the journal again, and does not count its crashes twice.
   await health.dispose()
   health = await ctx.plugin(Health, { dataDir: dir })
-  expect(ctx.health.report().crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+  expect((await ctx.health.report()).crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+})
+
+it('lists watchdog recovery with crashes and keeps the switch on this computer', async () => {
+  const { ctx, dir } = await machine()
+  expect((await ctx.health.report()).watchdogEnabled).toBe(true)
+  ctx.health.setWatchdog(false)
+  expect(JSON.parse(readFileSync(join(dir, 'watchdog.json'), 'utf8'))).toEqual({ enabled: false })
+  ctx.log.write('warn', 'watchdog.restarted', { msg: 'The app ended by itself and was started again.', data: { kind: 'ended' } })
+  ctx.log.write('warn', 'watchdog.gave_up', { msg: 'The app stopped trying to restart.', data: { kind: 'gave_up' } })
+  const report = await ctx.health.report()
+  expect(report.watchdogEnabled).toBe(false)
+  expect(report.crashes).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'ended', text: 'The app ended by itself and was started again.' }),
+    expect.objectContaining({ kind: 'gave_up', text: 'The app stopped trying to restart.' }),
+  ]))
 })
 
 it('saves one report with the redacted journal, the crash list and the versions, and no dumps', async () => {
   const { ctx } = await machine()
   ctx.log.write('error', 'crash.child_gone', { msg: 'A helper process (GPU) stopped: crashed', data: { kind: 'child_gone', process: 'GPU', reason: 'crashed', exitCode: 5, version: '0.0.1-ccc3333', commit: 'ccc3333' } })
   ctx.log.write('info', 'task.started', { data: { note: 'token=abcdef1234567890' } })
-  const file = JSON.parse(ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
+  const file = JSON.parse(await ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
   expect(file.versions).toEqual(expect.objectContaining({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64', app: expect.any(String), commit: expect.any(String) }))
   expect(file.crashes).toEqual([expect.objectContaining({ kind: 'child_gone', text: 'A helper process (GPU) stopped (crashed).', commit: 'ccc3333' })])
   expect(file.journal.map(entry => entry.event)).toEqual(expect.arrayContaining(['crash.child_gone', 'task.started']))
   expect(JSON.stringify(file)).not.toContain('abcdef1234567890')
   expect(JSON.stringify(file)).not.toMatch(/\.dmp|crashDumps/)
+})
+
+it('saves the newest 20,000 lines from the last seven days in time order', async () => {
+  const { ctx, dir } = await machine()
+  const now = Date.now()
+  // Start the report fixture after the startup daily summary.
+  writeFileSync(join(dir, 'logs', new Date(now).toISOString().slice(0, 10) + '.jsonl'), '')
+  const line = (at: number, msg: string) => JSON.stringify({ ts: new Date(at).toISOString(), event: 'sample', level: 'info', msg })
+  const old = now - 8 * 86_400_000
+  writeFileSync(join(dir, 'logs', new Date(old).toISOString().slice(0, 10) + '.jsonl'), line(old, 'outside the window') + '\n')
+  const at = Date.parse(new Date(now).toISOString().slice(0, 10)) - 60_000
+  const lines = Array.from({ length: 20_002 }, (_, i) => line(at + i, String(i)))
+  writeFileSync(join(dir, 'logs', new Date(at).toISOString().slice(0, 10) + '.jsonl'), lines.join('\n') + '\n')
+
+  const report = JSON.parse(await ctx.health.crashFile({}, now)) as { journal: Array<{ msg: string }> }
+  expect(report.journal.map(entry => entry.msg)).toEqual(Array.from({ length: 20_000 }, (_, i) => String(i + 2)))
 })
 
 it('counts the last day of this computer from its event log', async () => {
@@ -256,7 +289,7 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[2]!.id, data: { message: 'default branch changed during checks' } })
   ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
-  expect(ctx.health.report().day).toEqual({
+  expect((await ctx.health.report()).day).toEqual({
     finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
     causes: [{ text: 'diff too large for grok (# characters)', count: 2, tasks: 2 }, { text: 'default branch changed during checks', count: 1, tasks: 1 }],
   })

@@ -18,6 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import type { HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { projectScope } from './board'
 import type { LogEntry } from './log'
@@ -50,7 +51,7 @@ const DAY_MS = 24 * 60 * 60_000
 const CRASHES = 'crashes.jsonl'
 const CRASHES_KEPT = 2000
 const CRASH_DAYS = 30
-const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error']
+const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error', 'hung', 'ended', 'gave_up']
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
@@ -133,13 +134,25 @@ export class Health extends Service {
   private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
-  private readonly restored?: LogEntry
+  private restored?: LogEntry
+  readonly ready: Promise<void>
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
-    try { this.remember() } catch { /* Watching must never interrupt work. */ }
-    this.restored = ctx.get('log')?.query({ eventPrefix: UPDATE_RESTORED, level: 'warn' }).at(-1)
-    ctx.on('log/entry', entry => { try { this.note(entry) } catch { /* Watching must never interrupt work. */ } })
+    const pending: LogEntry[] = []
+    let replaying = true
+    this.ready = this.remember().catch(() => {}).then(() => {
+      replaying = false
+      for (const entry of pending) {
+        try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
+      }
+    })
+    ctx.on('log/entry', entry => {
+      if (replaying) pending.push(entry)
+      else {
+        try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
+      }
+    })
     const every = config.everyMs ?? 5 * 60_000
     if (every > 0) {
       const timer = setInterval(() => { try { this.settle() } catch { /* Watching must never interrupt work. */ } }, every)
@@ -184,18 +197,20 @@ export class Health extends Service {
    * watched. Without it every restart, such as an update, started the hour
    * again, and a notice about a cause long gone never settled.
    */
-  private remember(now = Date.now()): void {
+  private async remember(now = Date.now()): Promise<void> {
     const log = this.ctx.get('log')
     if (log === undefined) return
     const window = this.config.windowMs ?? 60 * 60_000
     let oldest = now
-    for (const entry of log.query({ from: new Date(now - window).toISOString().slice(0, 10) })) {
+    const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
+    for (const entry of (await this.readWindow(now, window)).reverse()) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= window) continue
       oldest = Math.min(oldest, at)
       this.note(entry, false)
     }
     this.since = oldest
+    this.restored = (await restored)?.entries[0]
   }
 
   /**
@@ -203,7 +218,8 @@ export class Health extends Service {
    * it is reachable and who reviews on it, and what kept failing on them in
    * the projects this computer has, the latest first.
    */
-  report(now = Date.now()): HealthReport {
+  async report(now = Date.now()): Promise<HealthReport> {
+    await this.ready
     const window = this.config.windowMs ?? 60 * 60_000
     const self = this.ctx.nodes.self()
     const roster = this.ctx.get('roster')?.list() ?? []
@@ -251,8 +267,9 @@ export class Health extends Service {
     return {
       computers,
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
-      day: this.day(now),
+      day: await this.day(now),
       crashes: this.crashes(now),
+      watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
   }
@@ -261,7 +278,7 @@ export class Health extends Service {
    * This computer's last day, counted from its event log: the register of what
    * worked and what stopped, which otherwise somebody has to put together by hand.
    */
-  private day(now: number): HealthDay {
+  private async day(now: number): Promise<HealthDay> {
     const day: HealthDay = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0, causes: [] }
     const causes = new Map<string, { count: number; tasks: Set<string> }>()
     const stopped = (entry: LogEntry): void => {
@@ -273,7 +290,7 @@ export class Health extends Service {
       if (entry.taskId) cause.tasks.add(entry.taskId)
       causes.set(text, cause)
     }
-    for (const entry of this.ctx.get('log')?.query({ from: new Date(now - DAY_MS).toISOString().slice(0, 10) }) ?? []) {
+    for (const entry of await this.readWindow(now, DAY_MS)) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= DAY_MS) continue
       if (entry.event === 'task.finished') day.finished += 1
@@ -286,6 +303,21 @@ export class Health extends Service {
     }
     day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
     return day
+  }
+
+  private async readWindow(now: number, window: number, cap = Infinity): Promise<LogEntry[]> {
+    const log = this.ctx.get('log')
+    if (!log) return []
+    const entries: LogEntry[] = []
+    let cursor: string | null = null
+    do {
+      try {
+        const page = await log.query({ from: new Date(now - window).toISOString(), to: new Date(now).toISOString(), limit: Math.min(2000, cap - entries.length), cursor })
+        entries.push(...page.entries)
+        cursor = page.cursor
+      } catch { break }
+    } while (cursor && entries.length < cap)
+    return entries
   }
 
   /**
@@ -319,9 +351,10 @@ export class Health extends Service {
    * crash list and its versions. Crash dumps are left out, since they can hold memory contents.
    * @param versions - what the app runs on, such as Electron's and Node's versions.
    */
-  crashFile(versions: Record<string, string>, now = Date.now()): string {
+  async crashFile(versions: Record<string, string>, now = Date.now()): Promise<string> {
     const self = this.ctx.nodes.self()
-    const journal = (this.ctx.get('log')?.query({ from: new Date(now - REPORT_DAYS * DAY_MS).toISOString().slice(0, 10) }) ?? []).slice(-REPORT_LINES)
+    const journal = (await this.readWindow(now, REPORT_DAYS * DAY_MS, REPORT_LINES))
+      .reverse().sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
     return JSON.stringify({
       savedAt: new Date(now).toISOString(),
       computer: self.name,
@@ -334,10 +367,11 @@ export class Health extends Service {
   /** Keep a crash the journal just told of. Only as it happens: a restart does not count it again. */
   private keepCrash(entry: LogEntry): void {
     const data = (entry.data ?? {}) as Record<string, unknown>
-    const kind = entry.event.slice('crash.'.length) as HealthCrash['kind']
+    const watchdog = entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up'
+    const kind = (watchdog ? data['kind'] : entry.event.slice('crash.'.length)) as HealthCrash['kind']
     if (!CRASH_KINDS.includes(kind)) return
     const said = (name: string): string | undefined => typeof data[name] === 'string' && data[name] !== '' ? data[name] : undefined
-    const text = kind === 'main_error'
+    const text = watchdog ? entry.msg ?? kind : kind === 'main_error'
       ? `The app hit an error it did not expect: ${said('message') ?? 'no message'}`
       : kind === 'window_gone'
         ? `The window stopped (${said('reason') ?? 'unknown'})${data['action'] === 'reload_page' ? ' and showed the Reload page' : ' and was reloaded'}.`
@@ -357,7 +391,7 @@ export class Health extends Service {
 
   private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
-    if (tell && entry.event.startsWith('crash.')) this.keepCrash(entry)
+    if (tell && (entry.event.startsWith('crash.') || entry.event === 'watchdog.restarted' || entry.event === 'watchdog.gave_up')) this.keepCrash(entry)
     const now = Date.parse(entry.ts)
     const window = this.config.windowMs ?? 60 * 60_000
     for (const rule of RULES) {
@@ -424,8 +458,12 @@ export class Health extends Service {
     } catch { /* The report is also in the project. */ }
   }
 
+  setWatchdog(enabled: boolean): void {
+    setWatchdogEnabled(this.config.dataDir, enabled)
+  }
+
   /** A project this computer does work for. */
-  private worksOn(project: Project, self: string): boolean {
+  worksOn(project: Project, self: string): boolean {
     return this.ctx.projects.board(project.id).some(task => task.ownerNode === self && task.status !== 'Done')
   }
 
