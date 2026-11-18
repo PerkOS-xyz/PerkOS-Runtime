@@ -48,6 +48,7 @@ export function redact(value: unknown, key = '', seen = new Set<object>(), depth
 
 /** How long a line is counted instead of written again, and how often a run that lasts is summed up. */
 export const FOLD_MS = 10 * 60_000
+const FOLD_EVENTS = new Set(['review.failed', 'merge.ready', 'merging', 'merge.blocked', 'error.caught'])
 const FOLD_RUNS = 500
 const MESSAGE_CHARS = 300
 
@@ -130,7 +131,7 @@ export class Log extends Service {
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
-      const folded = !event.endsWith('.repeated') && this.fold(now, level, event, fields)
+      const folded = FOLD_EVENTS.has(event) && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }

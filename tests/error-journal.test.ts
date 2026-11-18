@@ -92,9 +92,9 @@ it('writes 50 identical lines in 9 minutes as one, then one repeated line when a
     ctx.log.write('warn', 'review.failed', { taskId: 'task-71', reviewId: 'r-1', msg: 'diff too large for every reviewer' })
     clock.at += 10_000
   }
-  expect((await ask(ctx)).filter(entry => entry.event === 'review.failed')).toHaveLength(1)
-  // A reader sees the count of the run so far, and the run goes on counting.
-  expect((await ask(ctx)).filter(entry => entry.event === 'review.failed.repeated')).toHaveLength(1)
+  ctx.log.flush()
+  expect(lines(file).filter(entry => entry.event === 'review.failed')).toHaveLength(1)
+  expect(lines(file).filter(entry => entry.event === 'review.failed.repeated')).toHaveLength(0)
   // A different line of the same kind ends the run.
   ctx.log.write('warn', 'review.failed', { taskId: 'task-71', reviewId: 'r-1', msg: 'No reviewer reachable' })
   ctx.log.flush()
@@ -106,7 +106,7 @@ it('writes 50 identical lines in 9 minutes as one, then one repeated line when a
   expect((repeated[0]!.data as { firstAt: string; lastAt: string }).firstAt < (repeated[0]!.data as { lastAt: string }).lastAt).toBe(true)
 })
 
-it('sums up a run that lasts every 10 minutes, and does not fold a line that carries other data', async () => {
+it('sums up a run every 10 minutes and always writes knowledge events', async () => {
   const { ctx, clock, file } = await journal()
   for (let n = 0; n < 130; n++) {
     ctx.log.write('warn', 'review.failed', { taskId: 'task-71', msg: 'diff too large for every reviewer' })
@@ -119,12 +119,12 @@ it('sums up a run that lasts every 10 minutes, and does not fold a line that car
   // About 29 minutes: the first line, and a sum-up each 10 minutes, not 130 lines.
   expect(written.length).toBeLessThanOrEqual(8)
   expect(written.filter(entry => entry.event === 'review.failed.repeated').reduce((sum, entry) => sum + (entry.data as { count: number }).count, 0)).toBeGreaterThanOrEqual(120)
-  // The rule: data is not part of the key, so lines with other data fold; another msg does not.
+  // Knowledge events are always written, including identical messages with different data.
   const send = (msg: string, data: unknown): void => ctx.log.write('info', 'knowledge.sent', { taskId: 'task-1', msg, data })
   send('Sent', { titles: ['A'], chars: 10 })
   send('Sent', { titles: ['B'], chars: 99 })
   send('Sent again', { titles: ['A'], chars: 10 })
-  expect((await ask(ctx, { eventPrefix: 'knowledge.sent' })).filter(entry => entry.event === 'knowledge.sent')).toHaveLength(2)
+  expect((await ask(ctx, { eventPrefix: 'knowledge.sent' })).filter(entry => entry.event === 'knowledge.sent')).toHaveLength(3)
 })
 
 it('folds 208 identical lines of TASK-71 into 1 line, even when their data changes', async () => {
@@ -137,6 +137,9 @@ it('folds 208 identical lines of TASK-71 into 1 line, even when their data chang
   const written = lines(file)
   expect(written.filter(entry => entry.event === 'review.failed')).toHaveLength(1)
   expect(written.filter(entry => entry.event.startsWith('review.failed'))).toHaveLength(1)
+  clock.at += 10 * 60_000
+  ctx.log.flush()
+  expect(lines(file).filter(entry => entry.event === 'review.failed.repeated')).toEqual([expect.objectContaining({ data: expect.objectContaining({ count: 207 }) })])
   // The key is event, level, task, review and message: another level or message is another line.
   ctx.log.write('error', 'review.failed', { taskId: 'TASK-71', reviewId: 'r-1', msg: 'diff too large for every reviewer' })
   ctx.log.write('warn', 'review.failed', { taskId: 'TASK-72', reviewId: 'r-1', msg: 'diff too large for every reviewer' })

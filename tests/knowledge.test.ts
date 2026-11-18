@@ -98,8 +98,7 @@ describe('knowledge scopes', () => {
     ctx.knowledge.journal(knowledge, { taskId: task.id })
     expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[0]!.data).toEqual({ titles: ['Company procedure', 'Local procedure'] })
     ctx.knowledge.journal('Knowledge left out: 1.', { taskId: task.id })
-    // The second line has the same event, task and message, so it is folded into the first (counted, not written).
-    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries).toHaveLength(1)
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[1]!.data).toEqual({ titles: [] })
   })
 
   it('never sends secret notes or skipped folders, and follows edits, removal and startup', async () => {
