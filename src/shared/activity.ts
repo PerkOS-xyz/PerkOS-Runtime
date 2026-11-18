@@ -22,7 +22,10 @@ export function incomingActivity(previous: Activity | undefined, text: string | 
 }
 export function cardActivity(input: { run?: WorkState; away?: 'working' | 'queued'; remote?: Activity; online: boolean; now: number; agent: string; computer: string }): { text: string; moving: boolean; quiet: boolean } {
   const { run, away, remote, online, now, agent, computer } = input
-  if (run?.state === 'queued' || away === 'queued') return { text: `Waiting for ${agent}${away === 'queued' ? ` on ${computer}` : ' to finish another task'}`, moving: false, quiet: false }
+  if (run?.state === 'queued' || away === 'queued') {
+    const queuedActivity = run?.activity ?? (online ? remote?.text : undefined)
+    return { text: queuedActivity ?? `Waiting for ${agent}${away === 'queued' ? ` on ${computer}` : ' to finish another task'}`, moving: false, quiet: false }
+  }
   const activity = run === undefined ? online ? remote : undefined : { text: run.activity ?? THINKING, at: run.activityAt ?? now }
   if (activity === undefined) return { text: `${agent} is working on ${computer}…`, moving: false, quiet: false }
   const minutes = Math.max(1, Math.floor((now - activity.at) / 60_000))

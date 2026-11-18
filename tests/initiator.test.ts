@@ -69,7 +69,7 @@ beforeEach(async () => {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   ctx.effect(() => ctx.runtimes.add(fake))
 })
 
