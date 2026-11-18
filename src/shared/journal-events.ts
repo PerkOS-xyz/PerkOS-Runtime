@@ -44,6 +44,7 @@ export const journalEvents = {
   'merge.blocked': ['reason'],
   'merge.blocked.repeated': repeatFields,
   'merge.caught_up': ['from', 'to', 'main'],
+  'merge.checks_back': ['key', 'waitedMs', 'tasks'],
   'merge.checks_failed': ['ownFailedFiles', 'untouchedFailedFiles', 'output'],
   'merge.checks_without': ['key', 'base', 'checks'],
   'merge.conflicts_to_builder': ['files', 'round'],

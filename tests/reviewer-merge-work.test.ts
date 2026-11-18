@@ -15,7 +15,7 @@ import { checkLine } from '../src/main/core/check-line'
 import { Coordinator } from '../src/main/core/coordinator'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import { Log } from '../src/main/core/log'
-import { CATCH_UP_NOTICE } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
 import { resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
@@ -466,3 +466,91 @@ it('records each task and keeps one project question for a shared base failure',
   expect(journal.entries.map(entry => entry.taskId).sort()).toEqual(tasks.map(task => task.id).sort())
   for (const entry of journal.entries) expect(entry.data).toEqual({ key: failure.key, base: failure.base, checks: failure.checks })
 })
+
+it.each(['passes', 'fails', 'person'] as const)('rechecks a shared base failure when the check line is idle (%s)', async outcome => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-base-recheck-'))
+  vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), runs = join(dir, 'runs')
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
+  git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({
+    setup: 'touch prepared',
+    checks: [
+      { label: 'Typecheck', command: `test -f prepared && git rev-parse HEAD >> "${runs}"${outcome === 'fails' ? ' && exit 1' : ''}` },
+      { label: 'Other', command: `echo unexpected >> "${runs}"` },
+    ],
+  }))
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
+  const base = git(repo, 'rev-parse', 'HEAD')
+  ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  const journal = vi.spyOn(ctx.log, 'write')
+  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
+  const github = vi.fn(async () => JSON.stringify({ default_branch: 'main' }))
+  await ctx.plugin(Work, { dataDir: dir, github })
+  await ctx.plugin(Roster); await ctx.plugin(Coordinator)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
+  if (outcome === 'person') ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: 'merger', name: 'Merger' })
+  const work = ctx.work
+  const merge = vi.spyOn(work as unknown as { mergeAgain(id: string, since: number): Promise<boolean> }, 'mergeAgain').mockResolvedValue(true)
+  const at = Date.now(), minute = 60_000
+  vi.useFakeTimers({ toFake: ['Date'], now: at })
+  const failure = { checks: ['Typecheck'], firstError: 'missing types', base, key: 'types', at }
+  const notice = CHECKS_WITHOUT_CHANGE + ' Typecheck: missing types'
+  const tasks = (outcome === 'person' ? ['First'] : ['First', 'Second']).map(name => {
+    const task = ctx!.projects.createTask({ projectId: project.id, name })
+    ctx!.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: outcome === 'person' ? 'person' : 'reviewer', pushRepo: 'a/b', pr: 'pr',
+      checksWithout: failure, ...(outcome === 'person' ? {} : { reviewNotice: notice }) })
+    if (outcome === 'person') ctx!.projects.recordMerge(task, { id: 'card', head: 'approved', pr: 'pr', summary: '', state: 'blocked', reason: notice })
+    return task.id
+  })
+  const questionId = ctx.coordinator.notify(project.id, notice, undefined, failure.key)
+  const question = () => ctx!.coordinator.messages(project.id).find(message => message.id === questionId)
+  const look = async (after: number) => { vi.setSystemTime(at + after * minute); await work.recheckBase(project.id) }
+  await look(9)
+  expect(github).not.toHaveBeenCalled()
+  expect(existsSync(runs)).toBe(false)
+  const setting = checkLine.setting
+  checkLine.choose(2)
+  let release!: () => void
+  const busy = checkLine.run({ code: 'BUSY' }, () => new Promise<void>(resolve => { release = resolve }))
+  const checking = look(10)
+  try {
+    await expect.poll(() => caught(journal, 'check.waiting').length).toBe(1)
+    expect(existsSync(runs)).toBe(false)
+    await work.recheckBase(project.id)
+  } finally {
+    vi.setSystemTime(at + 10 * minute)
+    release(); await busy; checkLine.choose(setting)
+    await checking
+  }
+  expect(readFileSync(runs, 'utf8').trim()).toBe(base)
+  if (outcome === 'fails') {
+    expect(question()?.ok).not.toBe(true)
+    expect(merge).not.toHaveBeenCalled()
+    expect(caught(journal, 'merge.checks_back')).toHaveLength(0)
+    for (const id of tasks) expect(ctx.projects.task(id)).toMatchObject({ reviewNotice: notice, checksWithout: { base, at: at + 10 * minute } })
+    git(repo, 'commit', '--allow-empty', '-qm', 'New head'); git(repo, 'push', '-q', 'origin', 'main')
+    const moved = git(repo, 'rev-parse', 'HEAD')
+    await look(19)
+    expect(readFileSync(runs, 'utf8').trim()).toBe(base)
+    await look(20)
+    for (const [after, count] of [[29, 2], [30, 3], [59, 3], [60, 4], [119, 4], [120, 5]] as const) {
+      await look(after)
+      expect(readFileSync(runs, 'utf8').trim().split('\n'), `checks at ${after} minutes`).toHaveLength(count)
+    }
+    expect(readFileSync(runs, 'utf8').trim().split('\n')).toEqual([base, moved, moved, moved, moved])
+    for (const id of tasks) expect(ctx.projects.task(id)).toMatchObject({ reviewNotice: notice, checksWithout: { base: moved, at: at + 120 * minute } })
+    expect(question()?.ok).not.toBe(true)
+    expect(merge).not.toHaveBeenCalled()
+  } else {
+    for (const id of tasks) expect(ctx.projects.task(id)?.checksWithout).toBeUndefined()
+    expect(question()).toMatchObject({ ok: true, answer: 'The checks pass again.' })
+    expect(caught(journal, 'merge.checks_back')).toEqual([['info', 'merge.checks_back', expect.objectContaining({ data: { key: failure.key, waitedMs: 10 * minute, tasks: expect.arrayContaining(tasks) } })]])
+    expect(merge).toHaveBeenCalledTimes(outcome === 'person' ? 0 : tasks.length)
+    if (outcome !== 'person') for (const id of tasks) expect(merge).toHaveBeenCalledWith(id, at)
+    if (outcome === 'person') expect(ctx.projects.task(tasks[0]!)?.mergeRequest).toMatchObject({ state: 'retry', head: 'approved' })
+  }
+}, 30_000)

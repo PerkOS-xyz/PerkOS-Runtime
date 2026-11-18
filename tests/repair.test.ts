@@ -518,13 +518,18 @@ it('reviews a task again when the person asks, with three fresh rounds', async (
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
 })
 
-it('does nothing when the person turned it off', async () => {
+it('rechecks the base with Stuck work off without spending a repair try', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
+  const check = vi.spyOn(ctx.work, 'recheckBase')
   ctx.projects.setSelfRepair(project.id, false)
   expect(ctx.projects.project(project.id)?.selfRepair).toBe(false)
-  stuck(ctx, task.id, 'Reviewer timed out.', STUCK_MS + 1)
+  const notice = 'Checks fail without this change: Typecheck'
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  const repair = { version: '1', count: 2, times: [Date.now()], done: [], note: 'Earlier repair' }
+  ctx.projects.record(task.id, { repair, checksWithout: { key: 'types', base: 'base', checks: ['Typecheck'], firstError: 'missing types', at: Date.now() } })
   await ctx.repair.pass()
-  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  expect(check).toHaveBeenCalledWith(project.id)
+  expect(ctx.projects.task(task.id)?.repair).toEqual(repair)
   expect(asked).toHaveLength(0)
 })
 

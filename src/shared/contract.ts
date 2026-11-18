@@ -345,7 +345,7 @@ export interface Task {
   mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
-  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
   /** Times the owner merged this reviewer-approved task again by itself, and when last. Clears with the approval. */
   mergeAgain?: { tries: number; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
