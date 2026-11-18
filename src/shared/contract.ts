@@ -358,6 +358,8 @@ export interface Task {
   reviewedOn?: string
   /** Approval time in Unix milliseconds. */
   reviewedAt?: number
+  editedAt?: number
+  editedFiles?: string[]
   /** What the approving reviewer said to look at after the merge: a report for the person, never a question. */
   lookAfterMerge?: { note: string; reviewer: string; at: number }
   /** Fields changed on two computers at once, waiting for the person. */
@@ -1486,6 +1488,7 @@ export interface PerkosApi {
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
+    finishEditing(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>

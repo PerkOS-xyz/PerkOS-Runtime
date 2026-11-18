@@ -192,7 +192,13 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   }
 }
 
-type ReviewAgainTask = Pick<Task, 'status' | 'statusAt' | 'dispatchState' | 'reviewNotice' | 'reviewAttempt' | 'reviews' | 'mergeRequest'> & Partial<Pick<Task, 'updatedAt'>>
+type ReviewAgainTask = Pick<Task, 'status' | 'statusAt' | 'dispatchState' | 'reviewNotice' | 'reviewAttempt' | 'reviews' | 'mergeRequest'> & Partial<Pick<Task, 'updatedAt' | 'editedAt' | 'reviewedAt'>>
+
+export function editedSinceReview(task: Pick<ReviewAgainTask, 'status' | 'statusAt' | 'editedAt' | 'reviewedAt' | 'reviews'>): boolean {
+  if (task.status !== 'Review' || task.editedAt === undefined || task.editedAt < (task.statusAt ?? 0)) return false
+  const lastReview = (task.reviews ?? []).reduce((latest, review) => Math.max(latest, review.finishedAt ?? 0), task.reviewedAt ?? 0)
+  return task.editedAt > lastReview
+}
 
 /** When a review can be requested again. Zero means it can be requested immediately. */
 export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
@@ -204,7 +210,7 @@ export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
     const attempt = task.reviews?.find(review => review.id === task.reviewAttempt)
     return attempt?.state === 'failed' || attempt?.finishedAt !== undefined ? 0 : undefined
   }
-  if (task.reviewNotice !== undefined) return 0
+  if (task.reviewNotice !== undefined || editedSinceReview(task)) return 0
 
   const idleSince = (task.reviews ?? []).reduce((since, review) =>
     Math.max(since, review.finishedAt ?? review.createdAt), task.statusAt ?? task.updatedAt ?? -Infinity)
