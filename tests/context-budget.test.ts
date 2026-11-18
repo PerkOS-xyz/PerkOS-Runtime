@@ -194,18 +194,15 @@ it.each([undefined, 131072, 8192])('budgets auxiliary ask calls using window %s'
   } else expect(sent.messages[0]!.content).toBe(prompt)
 })
 
-it('sends a review after the shared budget cuts its diff and acceptance', async () => {
+it('refuses a review when the runtime window cannot fit its diff and acceptance', async () => {
   const { ctx, bot, project, requests } = await machine()
   ctx.bots.update(bot.id, { role: 'reviewer' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Review', prompt: 'Check the change.', agentId: bot.id })
   // Build the queued prompt without knowing the eventual runtime window.
   const prompt = reviewPrompt({ ...task, acceptance: 'a'.repeat(20000) }, 'd'.repeat(30000))
-  await ctx.work.reviewAnswer(bot.id, prompt, undefined, undefined, false, 'd'.repeat(30000))
-  expect(requests).toHaveLength(1)
-  const sent = requests[0]!
-  expect(sent.messages[0]!.content).toContain(task.prompt)
-  expect(contextSize(sent.bot.instructions + '\n\n' + sent.messages[0]!.content)).toBeLessThanOrEqual(4096)
-  expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse()).toHaveLength(1)
+  await expect(ctx.work.reviewAnswer(bot.id, prompt, undefined, undefined, false, 'd'.repeat(30000)))
+    .rejects.toThrow("Waiting for you: diff too large for this reviewer's model (30000 characters; it reads 8192 characters)")
+  expect(requests).toHaveLength(0)
 })
 
 it('uses route metadata when a runtime has no direct window', async () => {

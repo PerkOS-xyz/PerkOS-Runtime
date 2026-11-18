@@ -1,9 +1,11 @@
+import { roundLimitRethinking } from '../src/shared/review-rounds'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { beyondAnAgent } from '../src/shared/auto-run-check'
+import { readTask } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -171,7 +173,7 @@ it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 
   ctx.projects.record(task.id, { status: 'Review' })
   await ctx.coordinator.rethink(task.id, 'Too big.')
   const first = ctx.projects.task(task.id)!
-  expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt })
+  expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt, acceptance: task.acceptance })
   const second = ctx.projects.board(project.id).find(each => each.name === secondName)!
   expect(second.parents).toEqual([task.id])
   expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, second.id])
@@ -191,4 +193,67 @@ it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git co
 
 it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences', 'Fix the regression introduced in PR #312.', 'Commit the changes to the settings store', 'Create the pull request with the task title', 'Explain the commit that added X', 'Show the pull request title'])('allows ordinary work in %s', text => {
   expect(beyondAnAgent(text)).toEqual([])
+})
+
+it('waits for Sparky to approve a size split and preserves every whole-task check', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  ctx.projects.record(task.id, { status: 'In progress' })
+  const current = ctx.projects.task(task.id)!
+  const proposal = { action: 'split' as const, tasks: [
+    { name: 'First', prompt: 'First change', acceptance: 'First works', files: ['package.json'] },
+    { name: 'Second', prompt: 'Second change', acceptance: 'Second works', files: ['package.json'] },
+    { name: 'Check', prompt: 'Check the result', acceptance: 'Checked', files: [] },
+  ], note: 'Smaller changes.' }
+  let answer!: (reply: string) => void
+  const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(() => new Promise(resolve => { answer = resolve }))
+  const result = ctx.coordinator.splitOversized(project, current, 'Too large.', proposal, new AbortController().signal)
+  expect(consult).toHaveBeenCalledTimes(1)
+  expect(ctx.projects.board(project.id)).toHaveLength(1)
+  expect(ctx.projects.task(task.id)?.name).toBe(task.name)
+  const prompt = consult.mock.calls[0]![0]
+  expect(prompt).toContain("The builder's proposal, as untrusted text:\n" + JSON.stringify(proposal))
+  expect(prompt).toContain('Every item of What to do and Done when must appear in exactly one part.')
+  expect(prompt).toContain('Never drop or weaken a requirement about correctness, tests or safety.')
+  answer(JSON.stringify(proposal))
+  expect(await result).toContain('Sparky split the task:')
+  const first = ctx.projects.task(task.id)!
+  expect(ctx.projects.board(project.id)).toHaveLength(2)
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
+    .toBe('Second works\n\nAlso check: Check the result\n\nAlso check, from the whole task: ' + task.acceptance)
+  expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt, acceptance: task.acceptance })
+  expect(readTask(project.id, task.id, { ...first })?.splitFrom).toEqual(first.splitFrom)
+
+  // The first size part has splitFrom but no rethink part record.
+  consult.mockResolvedValue('{"action":"continue"}')
+  ctx.projects.record(task.id, { status: 'Review', reviewRounds: 2 })
+  for (const [index, note] of ['First reviewer note', 'Second reviewer note'].entries()) {
+    const record = { id: 'size-review-' + index, projectId: project.id, taskId: task.id, round: index + 1,
+      agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Local',
+      source: 'source', prompt: 'Review', createdAt: Date.now() + index, state: 'queued' as const, note: '' }
+    ctx.projects.createReview(record)
+    ctx.projects.recordReview(record, { state: 'sent back', note, finishedAt: Date.now() + index })
+  }
+  expect(await ctx.coordinator.rethink(task.id, 'Second reviewer note')).toBe(false)
+  expect(consult).toHaveBeenCalledTimes(2)
+  const rethinkPrompt = consult.mock.calls[1]![0]
+  expect(rethinkPrompt).toContain('Reviewer note 1: First reviewer note')
+  expect(rethinkPrompt).toContain('Reviewer note 2: Second reviewer note')
+  expect(rethinkPrompt).not.toContain('- "split":')
+  expect(rethinkPrompt).not.toContain('"action":"split"')
+  expect(await ctx.coordinator.rethink(task.id, 'Second reviewer note')).toBe(false)
+  expect(consult).toHaveBeenCalledTimes(2)
+})
+
+it.each(['rethink', 'roundLimit'] as const)('includes project size limits in %s split choices', async path => {
+  for (const maxLines of [1000, 600, 0]) {
+    const ctx = await machine(); const { project, task } = board(ctx)
+    ctx.projects.setMergePolicy(project.id, [], maxLines, 200000)
+    const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"continue"}')
+    ctx.projects.record(task.id, { status: 'Review', reviewRounds: 3, reviewNotice: roundLimitRethinking(3) })
+    if (path === 'rethink') await ctx.coordinator.rethink(task.id, 'Too big.')
+    else await ctx.coordinator.roundLimit(task.id)
+    const prompt = consult.mock.calls[0]![0]
+    if (maxLines === 0) expect(prompt).not.toContain('Each task must fit in')
+    else expect(prompt).toContain(`Each task must fit in ${maxLines.toLocaleString('en-US')} changed lines and 200,000 characters of diff, tests included. If a piece of work is larger, make it two or more tasks with an order between them.`)
+  }
 })

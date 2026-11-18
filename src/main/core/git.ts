@@ -464,7 +464,7 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
 }
 
 /** The branch work starts from: what origin calls its default, or main, or master. */
-async function baseBranch(folder: string): Promise<string | undefined> {
+export async function baseBranch(folder: string): Promise<string | undefined> {
   const remote = await git(folder, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
   if (remote.code === 0 && remote.stdout.trim() !== '') return remote.stdout.trim().replace(/^origin\//, '')
   for (const name of ['main', 'master']) {

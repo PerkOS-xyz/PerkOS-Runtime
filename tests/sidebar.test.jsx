@@ -24,6 +24,9 @@ function declarations(selector) {
 it('keeps the narrow rail at 60px and expands over the content', () => {
   const narrow = css.slice(css.indexOf('@media (720px < width < 1100px)'))
   expect(narrow).toMatch(/\.app\s*\{[^}]*grid-template-columns:\s*60px minmax\(0, 1fr\)/)
+  expect(declarations(".app[data-rail-expanded='false'] .user-version-short").display).toBe('block')
+  expect(declarations(".app[data-rail-expanded='false'] .user-version-full").display).toBe('none')
+  expect(declarations('.user-version-updating').display).toBe('block')
   expect(declarations(".app[data-rail-expanded='true'] > .rail")).toMatchObject({ position: 'absolute', width: '240px' })
   expect(declarations('.app > .frame')['grid-column']).toBe('2')
   expect(declarations('.app').position).toBe('relative')
