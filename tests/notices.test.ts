@@ -71,7 +71,7 @@ describe('what the person is told', () => {
     const stop = task({ code: 'TASK-7', reviewNotice: 'The reviewer asks you to look: check the header at 800 px.' })
     expect(look([stop])).toEqual([{ key: `merge:t1:${stop.reviewNotice}`, projectId: 'p', title: 'TASK-7 Price the menu needs you', body: 'The reviewer asks you to look: check the header at 800 px. Look at it in the running app, then approve it or send it back with your note.' }])
     expect(look([stop])).toEqual([])
-    expect(look([task({ code: 'TASK-7', reviewNotice: 'Needs a manual merge on GitHub: it changes a sensitive path' })])[0]).toMatchObject({ title: 'TASK-7 Price the menu needs you', body: 'It needs a manual merge on GitHub. Open the pull request and merge it yourself.' })
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Needs a manual merge on GitHub: it changes a sensitive path' })])[0]).toMatchObject({ title: 'TASK-7 Price the menu needs you', body: 'It changes a sensitive path. Look at that change and merge it yourself.' })
     // With Sparky off in the project, every stop is the person's.
     expect(look([task({ id: 't2', code: 'TASK-8', reviewNotice: 'Waiting for you: checks: Tests' })], { sparky: false })[0]).toMatchObject({ title: 'TASK-8 Price the menu needs you', body: 'Checks failed before the merge: Tests. Needs you: review it yourself or send it back.' })
     // News of a merge, and work ready for the person in a project they review, carry the code too.
