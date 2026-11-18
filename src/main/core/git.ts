@@ -427,10 +427,11 @@ export function parseStatus(output: string): { branch?: string; upstream?: strin
     const y = entry[1] ?? ' '
     const path = entry.slice(3)
     // A rename or copy carries the old path in the next entry.
-    if (x === 'R' || x === 'C') index += 1
+    const original = x === 'R' || x === 'C' || y === 'R' || y === 'C' ? entries[++index] : undefined
+    const oldPath = x === 'R' || y === 'R' ? original : undefined
     const conflict = x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
     const code = conflict ? 'U' : x === '?' ? '?' : x !== ' ' ? x : y
-    files.push({ path, status: KIND[code] ?? 'modified', staged: x !== ' ' && x !== '?' })
+    files.push({ path, ...(oldPath === undefined ? {} : { oldPath }), status: KIND[code] ?? 'modified', staged: x !== ' ' && x !== '?' })
   }
   return {
     ...(branchMatch?.[1] === undefined || branchMatch[1] === 'HEAD' ? {} : { branch: branchMatch[1] }),
@@ -505,13 +506,21 @@ export async function gitBranch(folder: string, name: string): Promise<GitStatus
   return gitStatus(folder)
 }
 
+/** A refused commit can report locations without retaining the matching text. */
+export class CommitSecretError extends Error {
+  constructor(readonly matches: readonly { path: string; lines: number[] }[], readonly complete: boolean) {
+    super(`These changes in ${matches[0]!.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+  }
+}
+
 /**
- * Commit every change in the folder with the person's message. The author is
- * whoever git is set up for on this computer; nothing is added to the message.
+ * Commit selected changes, or every change by default, with the person's message.
+ * The author comes from Git's configuration on this computer.
  * @param folder - a project's folder.
  * @param message - the commit message.
+ * @param paths - changed paths to commit, when provided.
  */
-export async function gitCommit(folder: string, message: string): Promise<GitStatus> {
+export async function gitCommit(folder: string, message: string, paths?: readonly string[]): Promise<GitStatus> {
   ensureFolder(folder)
   const text = message.trim()
   if (text === '') throw new Error('Write what the change does, as the commit message.')
@@ -519,29 +528,81 @@ export async function gitCommit(folder: string, message: string): Promise<GitSta
   if (!before.repo) throw new Error('This folder is not a git repository.')
   if (before.files.length === 0) throw new Error('There is nothing to commit: no file changed.')
   if (before.files.some(file => file.status === 'conflict')) throw new Error('Some files still have merge conflicts. Resolve them first.')
-  const added = await git(folder, ['add', '-A'])
-  if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
-  for (const file of before.files) {
-    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--cached', '--', `:(literal)${file.path}`])
-    if (staged.code !== 0) throw failure(staged, 'Git could not read the staged changes.')
-    try { checkCommitSecrets(file.path, staged.stdout) }
-    catch (error) {
-      await git(folder, ['reset', '-q'])
-      throw error
-    }
+  const requested = paths === undefined ? undefined : new Set(paths)
+  const files = before.files.filter(file => requested === undefined || requested.has(file.path))
+  if (files.length === 0) throw new Error('There is nothing to commit: select a changed file.')
+  if (requested !== undefined && files.length !== requested.size) throw new Error('Some selected files have changed status. Refresh and select them again.')
+  const committedPaths = new Set(files.flatMap(file => file.oldPath === undefined ? [file.path] : [file.path, file.oldPath]))
+  if (paths !== undefined && before.files.some(file => [file.path, file.oldPath].some(path =>
+    path !== undefined && !committedPaths.has(path) &&
+    [...committedPaths].some(selected => path.startsWith(`${selected}/`) || selected.startsWith(`${path}/`)),
+  ))) {
+    throw new Error('Select both sides of a file and folder replacement to commit them together.')
   }
-  const result = await git(folder, ['commit', '-q', '-m', text])
+  const literal = (path: string): string => `:(top,literal)${path}`
+  const pathspecs = [...committedPaths].map(literal)
+  const scope = paths === undefined ? [] : ['--', ...pathspecs]
+  let toStage = scope
+  if (paths !== undefined) {
+    // A staged deletion (including the source of a rename) may already be absent from both the index and worktree.
+    const candidates = await git(folder, ['ls-files', '--full-name', '-z', '--cached', '--others', '--exclude-standard', ...scope])
+    if (candidates.code !== 0) throw failure(candidates, 'Git could not read the selected files.')
+    toStage = ['--', ...[...new Set(candidates.stdout.split('\0'))].filter(path => committedPaths.has(path)).map(literal)]
+  }
+  if (paths === undefined || toStage.length > 1) {
+    const added = await git(folder, ['add', '-A', ...toStage])
+    if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
+  }
+  const stagedFiles = await git(folder, ['diff', '--cached', '--name-only', '--no-renames', '-z', ...scope])
+  if (stagedFiles.code !== 0) throw failure(stagedFiles, 'Git could not read the staged changes.')
+  const stagedPaths = stagedFiles.stdout.split('\0').filter(path => path !== '' && (paths === undefined || committedPaths.has(path)))
+  if (stagedPaths.length === 0) throw new Error('There is nothing to commit: no selected file changed.')
+  const stagedSpecs = stagedPaths.map(literal)
+  const matches: Array<{ path: string; lines: number[] }> = []
+  let complete = true
+  for (const path of stagedPaths) {
+    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--cached', '--', literal(path)])
+    if (staged.code !== 0) {
+      if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
+      complete = false
+      break
+    }
+    const diffLines = staged.stdout.split('\n')
+    if (!looksSecret(addedText(staged.stdout))) continue
+
+    let lineNumber = 0
+    const lines: number[] = []
+    for (const line of diffLines) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+      if (hunk !== null) lineNumber = Number(hunk[1])
+      else if (line.startsWith('+') && !line.startsWith('+++')) {
+        if (looksSecret(line.slice(1))) lines.push(lineNumber)
+        if (lineNumber > 0) lineNumber += 1
+      } else if (lineNumber > 0 && (line.startsWith(' ') || line.startsWith('+++'))) lineNumber += 1
+    }
+    matches.push({ path, lines: lines.length > 0 ? lines : [0] })
+  }
+  if (matches.length > 0) {
+    await git(folder, ['reset', '-q', '--', ...stagedSpecs])
+    throw new CommitSecretError(matches, complete)
+  }
+  // A path-limited commit preserves the index entries for other files.
+  const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
   return gitStatus(folder)
 }
 
-function checkCommitSecrets(path: string, diff: string): void {
-  const additions = diff.split(/^diff --git /m).flatMap(file => {
+/** The added text of a diff, read from its hunks, so an added line that itself starts with ++ still counts. */
+function addedText(diff: string): string {
+  return diff.split(/^diff --git /m).flatMap(file => {
     const lines = file.split('\n')
     const hunk = lines.findIndex(line => line.startsWith('@@ '))
     return hunk < 0 ? [] : lines.slice(hunk).filter(line => line.startsWith('+')).map(line => line.slice(1))
   }).join('\n')
-  if (looksSecret(additions)) throw new Error(`These changes in ${path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+}
+
+function checkCommitSecrets(path: string, diff: string): void {
+  if (looksSecret(addedText(diff))) throw new Error(`These changes in ${path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
 }
 
 /** Record only the saved files, leaving all other index and worktree changes alone. */

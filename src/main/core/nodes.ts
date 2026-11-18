@@ -184,9 +184,21 @@ export class Nodes extends Service {
   }
   updateOrigin = ''
 
+  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }): void {
+    const file = join(this.config.dataDir, 'auto-update.json')
+    writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
+  }
+
+  updateEvenWhenBusy(enabled: boolean): void {
+    if (!this.updater) throw new Error('Updates require a source checkout.')
+    this.saveUpdateSettings({ updateEvenWhenBusy: enabled })
+    this.updater.status.updateEvenWhenBusy = enabled
+    this.publishVersion()
+  }
+
   keepLatest(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
-    writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
+    this.saveUpdateSettings({ enabled })
     this.updater.setEnabled(enabled)
     this.publishVersion()
     if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)

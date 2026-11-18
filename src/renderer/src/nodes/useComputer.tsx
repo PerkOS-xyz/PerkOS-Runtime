@@ -34,6 +34,11 @@ export function ComputerUpdateSetting() {
           void window.perkos.nodes.keepLatest(event.target.checked).catch(failure => setError(String(failure)))
         }} /> Keep this computer on the latest main
       </label>
+      <label>
+        <input type="checkbox" checked={computer.updateEvenWhenBusy !== false} onChange={event => {
+          void window.perkos.nodes.updateEvenWhenBusy(event.target.checked).catch(failure => setError(String(failure)))
+        }} /> Update even when busy
+      </label>
       {error && <p role="alert">{error}</p>}
     </section>
   )

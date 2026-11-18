@@ -9,6 +9,7 @@ import { waitingFor } from '../src/shared/tasks'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator, readRethink, RETHINK_NOTICE } from '../src/main/core/coordinator'
+import * as git from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
@@ -25,13 +26,16 @@ const machines: Array<{ ctx: Context; dir: string }> = []
 const reviewWait = { timeout: 10_000 }
 let verdict = 'Add the missing test.\nVERDICT: send back'
 afterEach(async () => {
-  vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  vi.restoreAllMocks()
   verdict = 'Add the missing test.\nVERDICT: send back'
 })
 
 async function machine(withCoordinator = true): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
+  // The worktree path is task metadata in these tests. Keep review input independent of the checkout.
+  vi.spyOn(git, 'gitTaskComparisonPoints').mockResolvedValue({})
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/src/own.ts b/src/own.ts\n-old\n+new\n')
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
   machines.push({ ctx, dir })
@@ -59,12 +63,12 @@ function board(ctx: Context) {
   const { dir } = machines.find(machine => machine.ctx === ctx)!
   const worktree = join(dir, 'task')
   // Review the fixture's changes even when the checkout running Vitest has a large diff.
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' })
-  git('init', '-q', '-b', 'task-1', worktree)
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' })
+  runGit('init', '-q', '-b', 'task-1', worktree)
   const manifest = join(worktree, 'package.json')
   writeFileSync(manifest, '{}\n')
-  git('-C', worktree, 'add', '--', 'package.json')
-  git('-C', worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+  runGit('-C', worktree, 'add', '--', 'package.json')
+  runGit('-C', worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
     '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Initial task fixture')
   writeFileSync(manifest, '{"name":"rethink-fixture"}\n')
   ctx.bots.create({ name: 'Sparky', role: 'coordinator', runtime: 'builtin', model: '', instructions: '' })
@@ -395,9 +399,8 @@ it('keeps counted senders behind other reviewers when the named reviewer is unav
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: `${ctx.nodes.self().id}:${named.id}` }))
   atLimit(ctx, task)
   await ctx.coordinator.roundLimit(task.id)
-  await expect.poll(() => ctx.projects.task(task.id)?.reviews?.at(-1)?.round, reviewWait).toBe(4)
-  expect(ctx.projects.task(task.id)?.reviews?.at(-1)?.agentId).toBe(other.id)
   await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice, reviewWait).toMatch(/^Stopped after 4 reviewer rounds/)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)).toMatchObject({ agentId: other.id, round: 4, state: 'sent back' })
 }, 25_000)
 
 it('sends only the focused note back as Sparky and grants one more round', async () => {

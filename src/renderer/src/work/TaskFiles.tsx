@@ -13,7 +13,11 @@ const unavailable: Record<string, string> = {
   unsupported: 'This type of file cannot be shown.',
 }
 
-export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked?: string }) {
+/** A line of a file to open at, from a click in a task's diff. A new object is a new jump. */
+export interface FileJump { path: string; line: number }
+
+export function TaskFiles({ taskId, editBlocked, jump }: { taskId: string; editBlocked?: string; jump?: FileJump }) {
+  const [focusLine, setFocusLine] = useState<number>()
   const onDevice = useOnDevice()
   const [folders, setFolders] = useState<Record<string, TaskFolderEntry[]>>({})
   const [opened, setOpened] = useState<string[]>([''])
@@ -47,7 +51,28 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
       setFolders(previous => ({ ...previous, [path]: entries }))
     } catch (failure) { setError(readError(failure)) }
   }
+  const openFile = async (path: string, line?: number): Promise<void> => {
+    setError('')
+    const version = ++readVersion.current
+    setFile(undefined)
+    setFocusLine(line)
+    try {
+      const next = await window.perkos.tasks.file(taskId, path)
+      if (version === readVersion.current) setFile(next)
+    } catch (failure) {
+      if (version === readVersion.current) setError(readError(failure))
+    }
+  }
   useEffect(() => { void load('') }, [taskId])
+  // A jump from a line of a diff: open the folders above the file, then the file at that line.
+  useEffect(() => {
+    if (!jump) return
+    const parts = jump.path.split('/')
+    const parents = parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join('/'))
+    setOpened(previous => [...new Set([...previous, '', ...parents])])
+    parents.forEach(parent => { void load(parent) })
+    void openFile(jump.path, jump.line)
+  }, [jump])
   const tree = (path: string) => <ul>{folders[path]?.map(entry => <li key={entry.path}>
     <button type="button" disabled={!!entry.reason || editing || saving} aria-expanded={entry.kind === 'folder' ? opened.includes(entry.path) : undefined}
       onClick={async () => {
@@ -55,16 +80,7 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
         if (entry.kind === 'folder') {
           setOpened(previous => previous.includes(entry.path) ? previous.filter(each => each !== entry.path) : [...previous, entry.path])
           if (!folders[entry.path]) await load(entry.path)
-        } else {
-          const version = ++readVersion.current
-          setFile(undefined)
-          try {
-            const next = await window.perkos.tasks.file(taskId, entry.path)
-            if (version === readVersion.current) setFile(next)
-          } catch (failure) {
-            if (version === readVersion.current) setError(readError(failure))
-          }
-        }
+        } else await openFile(entry.path)
       }}>{entry.kind === 'folder' ? (opened.includes(entry.path) ? '▾ ' : '▸ ') : ''}{entry.name} <small>{entry.kind === 'file' ? entry.size + ' bytes ' : ''}{entry.state} {entry.reason}</small></button>
     {entry.kind === 'folder' && opened.includes(entry.path) && tree(entry.path)}
   </li>)}</ul>
@@ -89,7 +105,7 @@ export function TaskFiles({ taskId, editBlocked }: { taskId: string; editBlocked
         </div>
         {!onDevice && file.hash && editBlocked && <p className="field-hint">{editBlocked}</p>}
         {file.reason ? <p role="status">{unavailable[file.reason] ?? 'This file cannot be shown.'}</p> : <div inert={saving}><CodeView
-          text={file.text ?? ''} path={file.path} changedLines={file.changedLines} label={'Contents of ' + file.path}
+          text={file.text ?? ''} path={file.path} changedLines={file.changedLines} focusLine={focusLine} label={'Contents of ' + file.path}
           onChange={editing ? setDraft : undefined} /></div>}
       </div>}
     </div>

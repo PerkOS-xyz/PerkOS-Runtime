@@ -115,7 +115,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -126,6 +126,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   agents: Bot[]
   /** The agents on this computer and on each linked one that works on the project, this one first. */
   crews: Crew[]
+  localId?: string
+  linkedNodes?: readonly { id: string }[]
   work: Array<RunAssignment | WorkState>
   liveWork?: boolean
   chat?: ReactNode
@@ -411,7 +413,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
         </section>
         <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
-          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
+          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
         </section>
       </header>

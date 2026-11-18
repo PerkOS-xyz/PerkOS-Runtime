@@ -61,6 +61,21 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
+it('sets the router only at the computer’s own window and uses its identity', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const claimed = { nodeId: 'another-node', name: 'Another computer' }
+  for (const host of [device, linkedComputer]) {
+    await expect(call(createApi(ctx, host).handlers, 'projects.setRouter', project.id, claimed)).rejects.toThrow('on the computer itself')
+  }
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+
+  const { handlers } = createApi(ctx, windowHost(site))
+  const self = ctx.nodes.self()
+  await expect(call(handlers, 'projects.setRouter', project.id, claimed)).resolves.toMatchObject({ router: { nodeId: self.id, name: self.name } })
+  await call(handlers, 'projects.setRouter', project.id, null)
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+})
+
 describe('folders by their path', () => {
   it('tells the window whether it has the folder picker, with the home folder for the example', async () => {
     const here = createApi(ctx, windowHost(site))

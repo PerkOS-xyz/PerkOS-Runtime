@@ -18,6 +18,11 @@ import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
 import type { TaskFolderEntry } from '../src/shared/contract'
 
+// These integration tests create real repositories and read several saved
+// versions through dozens of Git subprocesses. The default five-second test
+// budget (and ten-second hook budget) can expire when other checks are running.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
+
 const cli = vi.hoisted(() => ({ gh: '' }))
 vi.mock('../src/main/core/cli', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/core/cli')>()
