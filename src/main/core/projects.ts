@@ -201,6 +201,11 @@ export class Projects extends Service {
       }
     })
     for (const project of this.items) {
+      const org = ctx.orgs.list().find(org => org.id === project.orgId)
+      // Older adoptions fell into the default business. An original business supplies the shared name.
+      if (org !== undefined && (!org.isDefault || org.name !== 'My business') && this.sharedBusiness(project.id) === undefined) {
+        ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: org.name })
+      }
       this.ensureCodes(project.id)
       this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
     }
@@ -275,7 +280,13 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
+    const business = this.sharedBusiness(project.id)
+    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
     return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+  }
+
+  private sharedBusiness(id: string): string | undefined {
+    return text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['business'])
   }
 
   /** The desk a project came from and who sits in its seats, as the shared log holds them. */
@@ -451,13 +462,14 @@ export class Projects extends Service {
     this.items.push(project)
     this.saveProjects()
     this.seedMergePolicy(project.id)
+    this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name })
     return this.setReview(project.id, 'reviewer')
   }
 
   /**
    * Take on a project another computer works on, under the same id, so both
    * computers' work on it shows as one project. It goes into the business of
-   * the same name here, or the default one; its folder here is chosen here.
+   * the same name here, creating it when needed; its folder here is chosen here.
    * A project this computer already has stays as it is.
    * @param shared - the project's id, name and goal, and its business's name.
    * @returns the project here.
@@ -465,9 +477,13 @@ export class Projects extends Service {
   adopt(shared: { id: string; name: string; goal?: string; business?: string }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
     const known = this.items.find(project => project.id === shared.id)
-    if (known !== undefined) return { ...known }
-    const business = shared.business?.trim().toLowerCase()
-    const org = this.ctx.orgs.list().find(item => business !== undefined && item.name.trim().toLowerCase() === business) ?? this.ctx.orgs.defaultOrg()
+    const business = shared.business?.trim() || this.sharedBusiness(shared.id)
+    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) {
+      this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, { business })
+    }
+    if (known !== undefined) return this.withBoard(known)
+    const org = business === undefined ? this.ctx.orgs.defaultOrg()
+      : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
     const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
@@ -851,14 +867,18 @@ export class Projects extends Service {
   /**
    * The person's decision on a task, from any computer: a column, or clearing their note once the work is approved.
    * @param id - the task.
-   * @param decision - the new column and note.
+   * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    const reviewAgain = !decision.approval && current.status === 'Review'
+      && (decision.status === undefined || decision.status === current.status)
+      && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
-      reviewAttempt: null, reviewNotice: 'Person decided.',
+      reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
+      ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })

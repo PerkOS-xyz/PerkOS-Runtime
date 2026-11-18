@@ -3,6 +3,7 @@ import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
+import type { Digest } from './reports'
 import type { StatFacts } from './stats'
 
 export type BuilderLimit = 'auto' | number
@@ -61,6 +62,8 @@ export interface Org {
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
 export interface Project {
+  /** Business name retained in the shared project log. */
+  sharedBusiness?: string
   cycles?: Cycle[]
   currentCycleId?: string
   key?: string
@@ -1209,7 +1212,7 @@ export interface NodeLoad {
 
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1227,7 +1230,7 @@ export type CoreEvent =
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
-  | { type: 'work'; work: WorkState[] }
+  | { type: 'work'; work: WorkState[]; assignmentsChanged?: boolean }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
@@ -1272,6 +1275,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
+  reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>

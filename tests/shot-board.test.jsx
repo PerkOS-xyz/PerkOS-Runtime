@@ -8,6 +8,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  // Keep the screenshot fixture at its initial card batches.
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
   Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
   const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   vi.stubGlobal('matchMedia', vi.fn(query => ({
