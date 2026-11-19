@@ -10,8 +10,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "node scripts/name-dev-app.mjs && electron-vite dev",
-    "build": "electron-vite build",
+    "dev": "npm run build:coordinator && node scripts/name-dev-app.mjs && electron-vite dev",
+    "build": "npm run build:coordinator && electron-vite build",
+    "build:coordinator": "vite build --config coordinator.vite.config.ts",
     "start": "node scripts/name-dev-app.mjs && electron-vite preview",
     "serve": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
@@ -119,7 +120,8 @@
   },
   "build": {
     "asarUnpack": [
-      "node_modules/sherpa-onnx-*/**/*"
+      "node_modules/sherpa-onnx-*/**/*",
+      "out/coordinator/index.cjs"
     ],
     "mac": {
       "extendInfo": {

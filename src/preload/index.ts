@@ -5,6 +5,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import { buildApi } from '../shared/client'
 import type { CoreEvent } from '../shared/contract'
+import type { AgentConnection } from '../shared/agent-setup'
 
 /** Electron prefixes an error that crosses IPC with the channel name; the window only needs the core's sentence. */
 const IPC_PREFIX = /^Error invoking remote method '[^']+': (Error: )?/
@@ -24,6 +25,12 @@ const api = buildApi(call, listener => {
 })
 
 contextBridge.exposeInMainWorld('perkos', api)
+
+contextBridge.exposeInMainWorld('runtimeAgentConnection', {
+  launch: () => call('mcp.launch'),
+  pair: () => call('mcp.pair'),
+  test: id => call('mcp.test', id),
+} satisfies AgentConnection)
 
 // Desktop lifecycle stays separate from the API exposed to linked computers.
 contextBridge.exposeInMainWorld('runtimeLifecycle', {

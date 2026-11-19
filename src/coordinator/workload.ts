@@ -135,6 +135,11 @@ export async function workload(client: Coordinator, project?: string) {
   })
 
   const totals = taskCounts(tasks, nodes, nodes[0]!.id, Date.now())
+  const openTasks = totals.map(({ name, byColumn }) => ({
+    label: name,
+    value: byColumn.Backlog + byColumn['In progress'] + byColumn.Review,
+  }))
+  const openTotal = openTasks.reduce((sum, { value }) => sum + value, 0)
   const labels = computers.map(computer => computer.name)
   const charts = [
     {
@@ -158,6 +163,12 @@ export async function workload(client: Coordinator, project?: string) {
         label: agent.name,
         values: [computer.name, agent.name, agent.activity, agent.task?.code ?? null, agent.task?.name ?? null, agent.task?.column ?? null],
       }))),
+    },
+    {
+      title: 'Open tasks by computer', kind: 'pie',
+      slices: openTasks.map(slice => ({
+        ...slice, percent: openTotal === 0 ? 0 : Math.round(100 * slice.value / openTotal),
+      })),
     },
   ]
   return { project: project ?? null, computers, tasks: totals, charts, ...(activityBoardErrors.length > 0 && { activityBoardErrors }) }

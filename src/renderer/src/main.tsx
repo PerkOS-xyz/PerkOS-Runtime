@@ -11,6 +11,7 @@ import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
 import { ShotLogs } from './ShotLogs'
+import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
@@ -45,7 +46,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
+            ) : shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>
