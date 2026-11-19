@@ -237,10 +237,11 @@ it('shows only the groups of the project\'s desk, and its greeting', async () =>
 
 it('ends Answering when the proposal arrives and only runs it after Do it', async () => {
   const proposal = {
-    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2.',
+    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2. Change auto run.',
     card: { kind: 'proposal', available: true, intro: 'Here is the plan.', rows: [
       { label: 'Create 7 tasks on the Mac Studio', details: ['Create Menu\nWhat to do: Show prices'] },
       { label: 'Close Cycle 2', details: [] },
+      { label: 'Change auto run', details: ['Current: Off', 'Proposed: On'], setting: true },
     ] },
   }
   const listeners = new Set()
@@ -267,6 +268,10 @@ it('ends Answering when the proposal arrives and only runs it after Do it', asyn
   expect(proposed.textContent).toContain('Create 7 tasks on the Mac Studio')
   expect(proposed.textContent).toContain('Close Cycle 2')
   expect(proposed.textContent).toContain('Show prices')
+  const setting = [...proposed.querySelectorAll('li')].find(row => row.textContent.includes('Change auto run'))
+  expect(setting.querySelector('details').open).toBe(true)
+  expect(setting.textContent).toContain('Current: Off')
+  expect(setting.textContent).toContain('Proposed: On')
   expect(container.querySelector('.sparky-panel').dataset.phase).toBe('listening')
   expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
   expect(button('Cancel', proposed).disabled).toBe(false)

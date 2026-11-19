@@ -14,7 +14,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit', 'setReviewRoundLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -85,6 +85,8 @@ it('sends edited settings once through their existing APIs and confirms before c
   await change(checkMinutes, '25', true)
   expect(field('Review limit').value).toBe('5')
   await change(field('Review limit'), '3', true)
+  expect(field('Review round limit').value).toBe('3')
+  await change(field('Review round limit'), '4', true)
   await change(field('Task code prefix'), 'work', true)
   expectNoWrites()
   expect(field('Review').closest('.project-setting').textContent).toContain('Changed')
@@ -99,6 +101,7 @@ it('sends edited settings once through their existing APIs and confirms before c
     setMergeAfterApproval: ['p', true],
     setMergePolicy: ['p', ['private/**', '.env'], 900, 80_000, 25],
     setReviewLimit: ['p', 3],
+    setReviewRoundLimit: ['p', 4],
     update: ['p', { key: 'WORK' }],
   }
   for (const [name, mock] of Object.entries(api)) {

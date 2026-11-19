@@ -20,6 +20,7 @@ import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
@@ -93,6 +94,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     status.failures ?? '',
     computerStatusText(status),
     `Where the project stands now:\n${statusText(status)}`,
+    personOnlySettings,
     input.tasks ?? '',
     input.actions ?? '',
     input.actions === undefined ? '' : proposalBrief,
@@ -261,8 +263,12 @@ export class SparkyDesk extends Service {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
     const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
       node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
+    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting } = project
+    const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
+      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
     return ['Current cycle: ' + (cycle?.number ?? 1),
-      'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
+      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
+      'Current project settings: ' + JSON.stringify(settings),
       'Computers and agents:\n' + computers.slice(0, 4_000)].join('\n')
   }
 
@@ -279,7 +285,7 @@ export class SparkyDesk extends Service {
       const checked = this.check(project, actions)
       const rows = proposalRows(checked)
       this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
-      const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
+      const summary = rows.flatMap(row => row.setting ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
       return { ...message, id, content: [text, ...checked.map(action => action.assignmentReason), summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
     } catch (error) {
       return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
@@ -297,7 +303,7 @@ export class SparkyDesk extends Service {
     this.executing.add(projectId)
     try {
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
-        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
+        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The project changed. Ask Sparky for a new proposal.')
       }
       const content = accept ? await runProposal(this.ctx, projectId, id, by, via, proposal.checked, () => {
         const project = this.projectOf(projectId)
@@ -306,7 +312,9 @@ export class SparkyDesk extends Service {
         }
         same(this.check(project, proposal.actions), proposal.checked)
       }, (index, created) => {
-        same(this.check(this.projectOf(projectId), [proposal.actions[index]!], created), [proposal.checked[index]!])
+        const checked = this.check(this.projectOf(projectId), [proposal.actions[index]!], created)
+        same(checked, [proposal.checked[index]!])
+        return checked[0]!.call
       }, invoke) : 'Proposal canceled.'
       this.ctx.chats.postOnce(sparkyChatId(projectId), { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
     } finally {

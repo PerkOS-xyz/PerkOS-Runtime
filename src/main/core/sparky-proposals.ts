@@ -2,6 +2,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task, TaskDraft } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
 import type { ProposedAction } from '../../shared/sparky-proposal'
+import { REVIEW_LIMIT } from '../../shared/review-limit'
+import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
+import type { SparkyCard } from '../../shared/sparky-status'
+import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
 import { taskLabel, waitersOf } from '../../shared/tasks'
@@ -17,9 +21,15 @@ type WindowCall =
   | ['tasks.note' | 'tasks.sendBack', string, string]
   | ['projects.closeCycle', string, string]
   | ['projects.update', string, { goal: string }]
+  | ['projects.setReview', string, NonNullable<Project['review']>]
+  | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
+  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
+  | ['projects.setRouter', string, true | null | { moves: boolean }]
+  | ['projects.setMerger', string, Project['merger']]
+  | ['projects.setMergePolicy', string, string[], number, number?, number?]
 
-export type ProposalRow = { label: string; details: string[] }
-export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; creates?: string; assignmentReason?: string }
+type ProposalRow = Extract<SparkyCard, { kind: 'proposal' }>['rows'][number]
+export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; before?: unknown; creates?: string; assignmentReason?: string }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -44,6 +54,80 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
   ]
 }
 
+const switchLabel = (value: boolean): string => value ? 'On' : 'Off'
+const reviewLabel = (value: Project['review']): string => value === 'reviewer' ? 'Reviewer agent' : 'Person'
+const routerLabel = (router: Project['router']): string => router === undefined ? 'Nobody' : router.name + ' (task moves ' + switchLabel(router.moves === true).toLowerCase() + ')'
+const mergerLabel = (merger: Project['merger']): string => merger?.name ?? 'You, on GitHub'
+const numberLabel = (value: number, unit: string): string => value.toLocaleString('en-US') + unit
+
+function checkSetting(project: Project, computers: readonly Assignment[], action: SettingAction): CheckedAction {
+  const { id } = project
+  const { field, value } = action
+  const queueLimit = (limit: number) => limit === 0 ? '0 (no limit)' : String(limit)
+  const row = (label: string, current: string, proposed: string, call: WindowCall, before?: unknown): CheckedAction =>
+    ({ label: 'Change ' + label, details: ['Current: ' + current, 'Proposed: ' + proposed], setting: true, call, before })
+  switch (field) {
+    case 'review':
+      return row('who reviews', reviewLabel(project.review), reviewLabel(value), ['projects.setReview', id, value])
+    case 'reviewLimit':
+      return row('the Review queue limit', queueLimit(project.reviewLimit ?? REVIEW_LIMIT), queueLimit(value), ['projects.setReviewLimit', id, value])
+    case 'reviewRoundLimit':
+      return row('the review round limit', String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP), String(value), ['projects.setReviewRoundLimit', id, value])
+    case 'router': {
+      const current = project.router
+      const local = computers[0]
+      if (value === 'here' && local === undefined) throw new Error('This computer is unavailable.')
+      const next = value === 'nobody' ? undefined : {
+        nodeId: local!.id, name: local!.name, moves: current?.nodeId === local!.id && current.moves === true,
+        ...(current?.settings === undefined ? {} : { settings: current.settings }),
+      }
+      if (next === undefined) delete project.router
+      else project.router = next
+      return row('who routes', routerLabel(current), routerLabel(next), ['projects.setRouter', id, value === 'here' ? true : null], current)
+    }
+    case 'routerMoves': {
+      const current = project.router
+      if (current === undefined) throw new Error('Choose a routing computer first.')
+      project.router = { ...current, moves: value }
+      return row('whether the router moves tasks', routerLabel(current), routerLabel(project.router), ['projects.setRouter', id, { moves: value }], current)
+    }
+    case 'merger': {
+      let next: Project['merger']
+      if (value !== null) {
+        const node = computers.find(each => each.id === value.nodeId)
+        const agent = node?.agents.find(each => each.id === value.agentId)
+        if (node === undefined || agent === undefined) throw new Error('Choose an available merging agent on a known computer.')
+        next = { nodeId: node.id, agentId: agent.id, name: agent.name + ' on ' + node.name.split(' · ')[0] }
+      }
+      return row('who merges', mergerLabel(project.merger), mergerLabel(next), ['projects.setMerger', id, next], project.merger)
+    }
+    case 'mergeMaxLines':
+    case 'mergeMaxDiff':
+    case 'checkMinutes': {
+      const paths = project.mergeSensitivePaths ?? []
+      const lines = project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES
+      if (field === 'mergeMaxLines') {
+        project.mergeMaxLines = value
+        return row('maximum changed lines', numberLabel(lines, ' lines'), numberLabel(value, ' lines'), ['projects.setMergePolicy', id, paths, value])
+      }
+      if (field === 'mergeMaxDiff') {
+        return row('maximum diff size', numberLabel(project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF, ' characters'), numberLabel(value, ' characters'), ['projects.setMergePolicy', id, paths, lines, value])
+      }
+      return row('the time limit for one check', numberLabel(project.checkMinutes ?? DEFAULT_CHECK_MINUTES, ' minutes'), numberLabel(value, ' minutes'), ['projects.setMergePolicy', id, paths, lines, undefined, value])
+    }
+    case 'mergeAfterApproval': {
+      const label = (on: boolean) => on ? 'Merge on its own' : 'Ask me to merge'
+      return row('what happens after approval', label(project.mergeAfterApproval === true), label(value), ['projects.setMergeAfterApproval', id, value])
+    }
+    case 'autoRun':
+      return row('auto run', switchLabel(project.autoRun === true), switchLabel(value), ['projects.setAutoRun', id, value])
+    case 'selfRepair':
+      return row('self-repair', switchLabel(project.selfRepair !== false), switchLabel(value), ['projects.setSelfRepair', id, value])
+    case 'rebalanceWaiting':
+      return row('moving waiting tasks', switchLabel(project.rebalanceWaiting !== false), switchLabel(value), ['projects.setRebalanceWaiting', id, value])
+  }
+}
+
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
 
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
@@ -51,6 +135,8 @@ export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
   created: ReadonlyMap<string, string> = new Map(),
 ): CheckedAction[] {
+  project = { ...project }
+  const settings = new Set<SettingAction['field']>()
   // Recheck the live board in the same reference space used for the preview.
   const aliases = new Map([...created].map(([ref, id]) => [id, ref]))
   const board: Board = tasks.map(task => {
@@ -145,6 +231,10 @@ export function checkActions(
           closed = true
           return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
         }
+        case 'setting':
+          if (settings.has(action.field)) throw new Error('Propose only one change per setting.')
+          settings.add(action.field)
+          return checkSetting(project, computers, action)
         case 'goal':
           return { label: 'Change the project goal', details: [action.goal || 'Clear the goal'], call: ['projects.update', project.id, { goal: action.goal }] }
         case 'drop-wait': {
@@ -185,7 +275,7 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
       while (actions[end]?.call[0] === 'tasks.create' && actions[end]?.group === first.group) end++
     }
     const batch = actions.slice(index, end)
-    rows.push(batch.length === 1 ? { label: first.label, details: first.details } : {
+    rows.push(batch.length === 1 ? { label: first.label, details: first.details, ...(first.setting ? { setting: true } : {}) } : {
       label: 'Create ' + batch.length + ' tasks' + (first.group === undefined ? '' : ' ' + first.group),
       details: batch.map(each => [each.label, ...each.details].join('\n')),
     })
@@ -218,7 +308,7 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
 
 export async function runProposal(
   ctx: Context, projectId: string, proposalId: string, by: Initiator, via: 'button' | 'voice',
-  actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => void,
+  actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
   const results: string[] = []
@@ -236,8 +326,8 @@ export async function runProposal(
     let outcome = 'skipped'
     if (!stopped) {
       try {
-        check(index, created)
-        const result = await invoke(...resolveCall(action.call, created))
+        const call = check(index, created)
+        const result = await invoke(...resolveCall(call, created))
         if (action.call[0] === 'tasks.create') {
           taskId = (result as Task | undefined)?.id
           if (taskId === undefined) throw new Error('The window did not return the created task.')

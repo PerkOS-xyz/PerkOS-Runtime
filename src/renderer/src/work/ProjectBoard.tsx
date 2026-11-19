@@ -702,6 +702,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           sparky={project.selfRepair !== false}
           router={project.router}
           crews={crews}
+          reviewRoundLimit={project.reviewRoundLimit}
           {...(typical?.Review === undefined ? {} : { reviewTypical: typical.Review })}
           {...(dialog.task === undefined ? {} : { run: suppliedRun(dialog.task.id) })}
           onOpen={task => setDialog({ task })}
@@ -751,7 +752,7 @@ const TaskCard = memo(function TaskCard({
 }: {
   task: Task
   index: number
-  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit'>
   crews: Crew[]
   compact: boolean
   readOnly: boolean
@@ -772,7 +773,7 @@ const TaskCard = memo(function TaskCard({
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
-  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false, today) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
+  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false, today, project.reviewRoundLimit) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
   // A finished card says one thing: that it was merged, where and by whom.
   const finished = task.status === 'Done' ? doneLine(task) : undefined
   const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
