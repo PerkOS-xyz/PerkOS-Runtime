@@ -280,6 +280,52 @@ it('retains the first diagnostic when it scrolls out of the base check output', 
     .toBe(`Checks fail without this change: Typecheck: ${error.slice(0, 160)}`)
 })
 
+it.each([true, false])('uses the failing Vitest line with streamed output %s', async stream => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused')
+  const failure = '× tests/session.test.ts > marks the session closed 2ms'
+  // Vitest 4 verbose reporter output, with the fixture path shortened.
+  const output = [
+    ' ✓ tests/session.test.ts > ends the session when the question cannot be shown 1ms',
+    ' \x1b[32m✓\x1b[39m tests/session.test.ts > handles an error 0ms',
+    ` ${failure}`,
+    '   → expected false to be true // Object.is equality',
+    '',
+    '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯',
+    ' FAIL  tests/session.test.ts > marks the session closed',
+    'AssertionError: expected false to be true // Object.is equality',
+  ].join('\n')
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'No test files found' })
+  if (stream) vi.mocked(runShell).mockImplementation(streamed(output))
+  else vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved))
+    .toBe(`Checks fail without this change: Tests: ${failure}`)
+})
+
+it('excludes passing test lines even when the check exits without a diagnostic', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused')
+  vi.mocked(runShell).mockImplementation(streamed([
+    ' ✓ tests/session.test.ts > ends the session when the question cannot be shown 1ms',
+    'handles an error passed',
+    '      Tests  2 passed (2)',
+  ].join('\n')))
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved))
+    .toBe('Checks fail without this change: Tests: No check output')
+})
+
+it('uses an assertion ahead of Vitest summaries when the failure heading is missing', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused')
+  const assertion = 'AssertionError: expected false to be true // Object.is equality'
+  vi.mocked(runShell).mockImplementation(streamed([
+    ' ✓ tests/error.test.ts (1 test) 1ms',
+    '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯',
+    assertion,
+    '      Tests  1 failed | 2 passed (3)',
+  ].join('\n')))
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved))
+    .toBe(`Checks fail without this change: Tests: ${assertion}`)
+})
+
 it('shares a cause key across tasks, line numbers and commit IDs', async () => {
   const { project, task, review, stillApproved, github } = failingMerge('unused', '', 'Typecheck')
   const failedWithout = vi.fn()

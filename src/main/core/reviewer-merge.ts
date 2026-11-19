@@ -134,9 +134,12 @@ export interface MergeOptions {
 
 /** What a reviewer-approved task says while its owner brings the latest main into it. */
 export const CATCH_UP_NOTICE = 'Bringing the latest main into it: it conflicts with main.'
-function errorLine(output: string): string | undefined {
-  return output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map(line => line.trim())
-    .find(line => !line.startsWith('>') && /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line))
+function errorLine(output: string): { line: string; priority: number } | undefined {
+  const line = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim()
+  if (!line || /^[>✓✔]/.test(line)) return
+  if (/^(?:FAIL\b|×|✗|\w*Error:|assertion\b|→\s*expected\b)/i.test(line)) return { line, priority: 2 }
+  if (/\bpassed(?:\s+(?:\(\d+\)|\d+(?:\.\d+)?m?s))?$/i.test(line) && !/\b\d+ failed\b/.test(line)) return
+  return { line, priority: /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line) ? 1 : 0 }
 }
 
 class MergeChecksNeedIdleRetry extends Error {}
@@ -378,17 +381,22 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           await command(['worktree', 'add', '--detach', baseWorktree, base])
           const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
           if (setup !== 'skipped') {
-            let currentError: string | undefined
+            let currentError: ReturnType<typeof errorLine>
             let firstError: string | undefined
             let firstOutput: string | undefined
+            const considerLine = (line: string) => {
+              const candidate = errorLine(line)
+              if (candidate && (!currentError || candidate.priority > currentError.priority)) currentError = candidate
+            }
             const baseline = await runChecks({
               folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
               retryUntouchedInPlace: false, workers, signal,
-              onLine: line => { currentError ??= errorLine(line) },
+              onLine: considerLine,
               onFinished: (check, _duration, raw) => {
                 if (check.status === 'failed') {
-                  firstError ??= currentError ?? errorLine(raw ?? '')
-                  firstOutput ??= raw?.split('\n').map(line => line.trim()).find(Boolean)
+                  for (const line of (raw ?? '').split('\n')) considerLine(line)
+                  if (currentError?.priority) firstError ??= currentError.line
+                  firstOutput ??= currentError?.line
                 }
                 currentError = undefined
               },

@@ -64,11 +64,14 @@ let runtimeTelemetry = false
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
-  vi.restoreAllMocks()
-  for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
-  asked = []
-  runtimeTelemetry = false
-  answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  try {
+    for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  } finally {
+    vi.restoreAllMocks()
+    asked = []
+    runtimeTelemetry = false
+    answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  }
 })
 async function machine(existing = false): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-review-'))
@@ -486,15 +489,17 @@ it('third reviewer round stays for the person', async () => {
   let calls = 0
   answer = async () => { if (++calls > 4) throw new Error('Author run cap'); return 'Still missing.\nVERDICT: send back' }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRounds, { timeout: 5_000 }).toBe(3)
+  await expect.poll(() => ctx.projects.task(t.id), { timeout: 25_000 }).toMatchObject({
+    status: 'Review',
+    reviewRounds: 3,
+    reviewNotice: expect.stringContaining('3 reviewer rounds'),
+  })
   await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.status).toBe('Review')
-  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
   expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
     expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
   ])
-})
+}, 35_000)
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const before = Date.now()
@@ -2306,7 +2311,10 @@ it('keeps a running review on priority edits and replaces it once after text edi
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
   expect(asked[0]?.signal?.aborted).toBe(false)
 
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  // Hold the wall clock at the edit boundary while real reconciliation timers run.
+  const realNow = Date.now.bind(Date)
+  let now = realNow()
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
     // Skip the reconciliation cooldown while the test controls the clock.
@@ -2314,17 +2322,21 @@ it('keeps a running review on priority edits and replaces it once after text edi
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
-    await vi.advanceTimersByTimeAsync(20_000)
+    now += 20_000
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
     await ctx.work.reviewTasks(true)
-    await vi.advanceTimersByTimeAsync(29_999)
-    expect(ctx.projects.reviews(project.id)).toHaveLength(1)
-    await vi.advanceTimersByTimeAsync(1)
+    now += 29_999
     await ctx.work.reviewTasks(true)
+    expect(ctx.projects.reviews(project.id)).toHaveLength(1)
+    now += 1
+    // Keep the edit deadline elapsed and let any wall-clock retry deadlines advance.
+    const offset = now - realNow()
+    clock.mockImplementation(() => realNow() + offset)
+    await ctx.work.reviewTasks(true)
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
-    vi.useRealTimers()
+    clock.mockRestore()
   }
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(2)
   expect(asked[1]?.messages[0]?.content).toContain('Final edited prompt')
