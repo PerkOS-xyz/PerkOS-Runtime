@@ -161,7 +161,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
   }
   const sizeRepair = fields['sizeRepair']
-  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
+  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed' || sizeRepair === 'sized') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') {
     const original = splitFrom as Record<string, unknown>

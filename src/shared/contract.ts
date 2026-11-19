@@ -354,7 +354,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
-  sizeRepair?: 'retried' | 'split' | 'handed'
+  sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */

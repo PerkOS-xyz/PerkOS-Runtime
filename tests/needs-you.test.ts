@@ -62,6 +62,8 @@ it('leaves out checks, reviewer and agent work, dependencies, automatic merges a
     task('checks', { reviewNotice: 'Waiting for checks on TASK-88' }),
     task('reviewer', { reviewAttempt: 'r', reviews: [review({ state: 'reviewing' })] }),
     task('available-reviewer', { reviewNotice: 'No reachable reviewer other than the author. Try again later.' }),
+    task('updating', { reviewNotice: 'Computer is draining for an app update.' }),
+    task('sizing', { reviewNotice: 'Waiting for you: change size before review. {"action":"split"}' }),
     task('review-in-transit', { reviewAttempt: 'new' }),
     task('merge-approved', { dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.' }),
     task('merge-retry', { mergeRequest: merge('retry') }),

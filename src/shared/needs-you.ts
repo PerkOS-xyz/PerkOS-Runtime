@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -33,7 +33,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
     if (state === undefined || state === 'queued' || state === 'reviewing') return undefined
   }
   const notice = task.reviewNotice
-  if (waitingForReviewer(notice)) return undefined
+  if (waitingForReviewer(notice) || isWorkRetryNotice(notice)) return undefined
   const exit = reviewExit(notice)
   if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair, today)))) return undefined
   if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined

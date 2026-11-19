@@ -3,6 +3,15 @@ import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, noticeLine, PERSO
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
+it.each([
+  ['Computer is draining for an app update.', 'the computer is updating', 'The computer is updating. The review retries after the update.'],
+  ['Waiting for you: change size before review.', 'the change needs sizing before review', 'The change needs sizing before review. Sparky checks its size and retries it.'],
+  ['Waiting for you: change size before review.\n{"note":"timed out during checks"}', 'the change needs sizing before review', 'The change needs sizing before review. Sparky checks its size and retries it.'],
+])('routes %s to an automatic retry', (notice, reason, line) => {
+  expect(reviewExit(notice)).toMatchObject({ kind: 'retry', reason })
+  expect(noticeLine(notice)).toBe(line)
+})
+
 it('gives the wait before an approved task is merged again by itself', () => {
   const minute = 60_000
   for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',
