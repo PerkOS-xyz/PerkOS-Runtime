@@ -11,6 +11,7 @@ import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Work } from '../src/main/core/work'
@@ -42,6 +43,11 @@ beforeEach(async () => {
   await ctx.plugin(Brakes)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+  await ctx.plugin(Roster)
+  ctx.oplog.write('global', 'node', target.ownerNode, {
+    name: target.ownerName,
+    agents: [{ id: target.agentId, name: target.agentName, role: 'developer', runtime: 'fake', accessLevels: ['ask', 'full'] }],
+  })
   await ctx.plugin(router, { dataDir })
   ctx.work.setBuilderLimit(1)
   const orgId = ctx.orgs.active()
@@ -64,6 +70,19 @@ function patch(fields: Record<string, unknown>) {
 function request(host: ApiHost = peer) {
   return createApi(ctx, host).handlers['router.handover']!(task.id, target, why)
 }
+
+it('refuses an incompatible destination and accepts it under Full access', () => {
+  ctx.oplog.write('global', 'node', target.ownerNode, {
+    agents: [{ id: target.agentId, name: target.agentName, role: 'developer', runtime: 'fake', accessLevels: ['full'] }],
+  })
+  expect(request()).toEqual({ moved: false, reason: 'The destination agent cannot work at this project’s access level.' })
+  expect(ctx.projects.task(task.id)?.agentId).toBe(builderId)
+  ctx.projects.setAccess(projectId, 'full')
+  expect(request()).toMatchObject({ moved: false })
+  ctx.oplog.write('global', 'node', target.ownerNode, { fullAccessProjects: [projectId] })
+  expect(request()).toEqual({ moved: true })
+  expect(ctx.projects.task(task.id)?.agentId).toBe(target.agentId)
+})
 
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()

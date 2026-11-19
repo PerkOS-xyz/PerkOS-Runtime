@@ -13,6 +13,7 @@ import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
@@ -55,6 +56,7 @@ beforeEach(async () => {
     { id: remote, name: 'Linked', url: '', linkedAt: 0, state: 'online', queued: [] },
     { id: 'offline', name: 'Offline', url: '', linkedAt: 0, state: 'offline', queued: [] },
   ] satisfies NodeView[])
+  await ctx.plugin(Roster)
   await ctx.plugin(router, { dataDir })
 })
 
@@ -435,6 +437,7 @@ it('journals a kept task only after two minutes and once per reason', async () =
 it('asks the full owner to hand over a task and lets the destination scheduler start it', async () => {
   const owner = await computer(join(dataDir, 'owner'))
   try {
+    await owner.plugin(Roster)
     await owner.plugin(router, { dataDir: join(dataDir, 'owner') })
     await owner.plugin(Scheduler)
     await ctx.plugin(ProjectChat)
@@ -443,6 +446,8 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     const self = ctx.nodes.self()
     const other = owner.nodes.self()
     const builder = ctx.bots.create({ name: 'Destination builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+    await ctx.roster.announce()
+    owner.oplog.apply('global', ctx.oplog.since('global', owner.oplog.vector('global')))
     const entered = vi.fn()
     ctx.effect(() => ctx.runtimes.add({
       id: 'fake',
@@ -508,6 +513,11 @@ it('asks for at most three of four movable tasks and uses each destination once'
   const [link] = ctx.nodes.list()
   vi.spyOn(ctx.nodes, 'list').mockReturnValue(Array.from({ length: 4 }, (_, index) => ({ ...link!, id: 'destination-' + index })))
   vi.spyOn(ctx.nodes, 'call').mockImplementation(async id => ({ ...status(), nodeId: id }))
+  for (const node of ctx.nodes.list()) {
+    ctx.oplog.write('global', 'node', node.id, {
+      name: node.name, agents: [{ ...status().builders[0]!, role: 'developer', accessLevels: ['ask', 'full'] }],
+    })
+  }
   const handover = vi.spyOn(ctx.router, 'handover')
   const waiting = Array.from({ length: 4 }, () => task())
   await advance(300)

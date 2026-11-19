@@ -49,6 +49,18 @@ async function core(): Promise<void> {
   await ctx.plugin(router, { dataDir })
 }
 
+it('reports only builders compatible with each project’s access', async () => {
+  await core()
+  const bot = ctx.bots.create({ ...agent, name: 'Full only', runtime: 'grok' })
+  const ask = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Ask first' })
+  const full = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Full' })
+  ctx.projects.setAccess(full.id, 'full')
+  const status = ctx.router.status()
+  expect(status.builders).toContainEqual(expect.objectContaining({ id: bot.id, accessLevels: ['full'] }))
+  expect(status.projects[ask.id]?.builders).toEqual([])
+  expect(status.projects[full.id]?.builders).toEqual([bot.id])
+})
+
 it('reports the builder slots, queue, availability and last finish across businesses', async () => {
   await core()
   let finish: (() => void) | undefined
@@ -83,9 +95,9 @@ it('reports the builder slots, queue, availability and last finish across busine
   const self = ctx.nodes.self()
   expect(status).toMatchObject({ version: 1, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
   expect(status.builders).toEqual([
-    { id: first.id, name: first.name, runtime: 'fake', free: false },
-    { id: second.id, name: second.name, runtime: 'fake', free: false },
-    { id: free.id, name: free.name, runtime: 'fake', free: true },
+    { id: first.id, name: first.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: false },
+    { id: second.id, name: second.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: false },
+    { id: free.id, name: free.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
     [project.id]: { folder: false, held: false, builders: [first.id, free.id] },

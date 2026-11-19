@@ -191,6 +191,7 @@ const TEST_TIMEOUT_MS = 90_000
 class SubscriptionRuntime implements BotRuntime {
   readonly id: string
   readonly worksInFolders: boolean
+  readonly accessLevels: BotRuntime['accessLevels']
   private stopped = false
   private cached: { at: number; account: Account } | undefined
   private modelCatalog: RuntimeModel[] = []
@@ -235,6 +236,7 @@ class SubscriptionRuntime implements BotRuntime {
     private readonly here: () => string = computerName,
   ) {
     this.id = vendor.id
+    this.accessLevels = vendor.accessLevels
     this.worksInFolders = vendor.agent !== undefined
   }
 

@@ -184,6 +184,7 @@ function toolTitle(name: string, input: unknown, folder: string | undefined): st
 }
 
 export interface Vendor {
+  readonly accessLevels?: readonly AccessMode[]
   id: string
   label: string
   /** Shown under the label, such as "Your Claude subscription". */
@@ -714,6 +715,7 @@ export const GROK: Vendor = {
     'grok-4-1-fast-reasoning': 2_000_000, 'grok-4-1-fast-non-reasoning': 2_000_000,
   },
   id: 'grok',
+  accessLevels: ['full'],
   label: 'Grok',
   where: 'Your SuperGrok or X Premium subscription',
   binary: 'grok',
