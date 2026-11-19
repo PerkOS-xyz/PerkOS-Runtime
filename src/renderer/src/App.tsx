@@ -1041,9 +1041,11 @@ function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>
   return <ProjectChat {...props} live={live} />
 }
 
-function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live'>) {
-  const live = useLiveTurn(sparkyChatId(props.project.id))
-  return <SparkyPanel {...props} live={live} />
+function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' | 'completed'>) {
+  const chatId = sparkyChatId(props.project.id)
+  const live = useLiveTurn(chatId)
+  const completed = useCompletedTurn(chatId)
+  return <SparkyPanel {...props} live={live} completed={completed} />
 }
 
 function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {
