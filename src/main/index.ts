@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, runUpdateCommand } from './core/auto-update'
+import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -205,7 +205,9 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
+        const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
+        const saved = readUpdateSettings()
+        const nodeId = ctx.nodes.self().id
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
@@ -213,7 +215,7 @@ async function main(): Promise<void> {
           root,
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched' || event === 'update.waiting') ctx.log.flush() },
-          enabled: saved.enabled === true,
+          enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,
           waitingSince: saved.waitingSince,
@@ -235,6 +237,10 @@ async function main(): Promise<void> {
         ctx.nodes.updater = updater
         Object.assign(updater.status, ctx.nodes.version)
         ctx.nodes.version = updater.status
+        const stopWatchingMerger = ctx.on('projects/changed', projects => {
+          const enabled = updateEnabled(readUpdateSettings().enabled, nodeId, projects)
+          if (enabled !== updater.status.keepLatest) updater.setEnabled(enabled)
+        })
         // The emergency stop holds updates too.
         const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
         const timer = setInterval(check, 5 * 60_000)
@@ -242,7 +248,7 @@ async function main(): Promise<void> {
         const waiting = setInterval(() => {
           if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
-        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
+        ctx.effect(() => () => { stopWatchingMerger(); clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }
