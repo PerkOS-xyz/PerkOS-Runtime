@@ -9,7 +9,10 @@ export function ShotEditor() {
     perkos: { projects: { file: async (_id: string, path: string) => ({ path, text }) } },
   })
   return (
-    <main className="stage" data-shot-ready style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)', height: '100vh', overflow: 'hidden' }}>
+    <main className="workspace desk-workspace" data-shot-ready style={{ height: '100vh' }}>
+      <aside className="desk-side desk-left" data-open="false" aria-label="Project files">
+        <div className="desk-rail"><span>Files</span></div>
+      </aside>
       <div className="board-area">
         <div className="desk-center-tabs" role="tablist" aria-label="What the middle shows">
           <button type="button" role="tab" aria-selected={false}>Board</button>
@@ -17,6 +20,9 @@ export function ShotEditor() {
         </div>
         <ProjectEditor projectId="shot" path="src/lines.ts" />
       </div>
+      <aside className="desk-side desk-right" data-open="false" aria-label="Sparky">
+        <div className="desk-rail"><span>Sparky</span></div>
+      </aside>
     </main>
   )
 }
