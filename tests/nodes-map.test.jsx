@@ -384,3 +384,11 @@ it('draws directional review totals and separated merge tracks from saved facts'
   expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('6 6')
   expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
 })
+
+it('selects the requested computer on the map and focuses it in the list', async () => {
+  await render({ focus: { nodeId: 'mini' } })
+  expect(panel().textContent).toContain('Mac mini')
+  localStorage.setItem('perkos.nodes.mode', 'list')
+  await act(async () => radio('List').click())
+  expect(document.activeElement).toBe(container.querySelector('#node-mini'))
+})

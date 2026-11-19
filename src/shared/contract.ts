@@ -1748,6 +1748,13 @@ export interface PerkosApi {
     /** Show the scope's folder in the file manager. Only on the computer itself. */
     open(scopeId: string): Promise<void>
   }
+  /** The recap on Home: when the person last pressed "Got it", shared by all their computers. */
+  recap: {
+    /** When the person last looked, in milliseconds, or undefined when they never pressed "Got it". */
+    seen(): Promise<number | undefined>
+    /** Write the mark now; every computer then shows the same range. @returns the time written. */
+    markSeen(): Promise<number>
+  }
   /** How this device chooses folders on the computer. */
   folders: {
     info(): Promise<FolderInfo>

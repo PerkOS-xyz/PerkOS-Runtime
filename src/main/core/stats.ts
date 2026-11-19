@@ -10,7 +10,10 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RepairStep, repairStepOf } from '../../shared/self-repair'
-import type { StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
+import { firstDone, heldTime } from '../../shared/recap'
+import { projectScope, TASK } from './board'
+import type {} from './oplog'
+import type { StatDone, StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
 import { activityStats, type ActivityReview } from '../../shared/activity-stats'
 import { causeOf } from './health'
 import type {} from './bots'
@@ -27,7 +30,7 @@ declare module '@deepseek-ai/cordis' {
 /** The file names the journal writes (see `Log`). */
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
-const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed|not_started|cancelled)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started|abandoned))"/
+const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed|not_started|cancelled)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started|abandoned)|scheduler\.(?:held|released))"/
 /** The events the self-repair score reads (see `src/shared/self-repair.ts`); tested on the raw line before it is parsed. */
 const REPAIR_EVENT = /"event":"(?:repair\.[a-z_]+|review\.asked_(?:person|again)|health\.[a-z_-]+|coordination\.settled|task\.(?:sent_back|approved|stopped))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
@@ -52,16 +55,19 @@ export function stepOf(line: string): StatStep | undefined {
   try {
     const entry = JSON.parse(line) as Record<string, unknown>
     const at = typeof entry['ts'] === 'string' ? Date.parse(entry['ts']) : NaN
-    const taskId = entry['taskId']
-    if (!Number.isFinite(at) || typeof taskId !== 'string' || taskId === '') return undefined
+    const step = matched[1] as StatStepName
+    // A scheduler line belongs to a project, not to a task.
+    const scheduler = step.startsWith('scheduler.')
+    const taskId = scheduler ? '' : entry['taskId']
+    if (!Number.isFinite(at) || typeof taskId !== 'string' || (taskId === '' && !scheduler)) return undefined
     const data = typeof entry['data'] === 'object' && entry['data'] !== null ? entry['data'] as Record<string, unknown> : {}
     const mergedAt = typeof data['mergedAt'] === 'number' ? data['mergedAt'] : typeof data['mergedAt'] === 'string' ? Date.parse(data['mergedAt']) : NaN
-    const step = matched[1] as StatStepName
     if (step === 'merge.merged' && data['via'] === 'local') return undefined
     const reviewId = entry['reviewId']
     if (step !== 'review.not_started' && step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
     return {
       at, step, taskId,
+      ...(scheduler && typeof data['limit'] === 'number' ? { limit: data['limit'] } : {}),
       // Older check lines omit the project; the service fills it from the task.
       projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
       ...(typeof entry['agentId'] === 'string' && entry['agentId'] !== '' ? { agentId: entry['agentId'] } : {}),
@@ -80,6 +86,8 @@ export class Stats extends Service {
   private readonly kept = new Map<string, Kept>()
   /** The longest time a whole file took to read from its first byte, in milliseconds. */
   private coldMs = 0
+  /** The first UTC day the journal holds. */
+  private journalFrom: number | undefined
 
   constructor(ctx: Context, config: { dataDir: string }) {
     super(ctx, 'stats')
@@ -98,9 +106,10 @@ export class Stats extends Service {
     const readMs = performance.now() - began
 
     const steps: StatStep[] = []
+    const scheduler: StatStep[] = []
     const repairs: RepairStep[] = []
     for (const kept of this.kept.values()) {
-      for (const step of kept.steps) steps.push(step)
+      for (const step of kept.steps) (step.step.startsWith('scheduler.') ? scheduler : steps).push(step)
       // A health notice belongs to no project: it comes only with every project.
       for (const step of kept.repairs) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) repairs.push(step)
     }
@@ -123,7 +132,6 @@ export class Stats extends Service {
     // The whole journal of every task that has a step in the range, so a start before the range still pairs.
     const inRange = new Set<string>()
     for (const step of resolved) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) inRange.add(step.taskId)
-    const own = resolved.filter(step => inRange.has(step.taskId))
 
     const projects = this.ctx.projects.list()
     const reviews: StatReview[] = []
@@ -145,6 +153,7 @@ export class Stats extends Service {
         reviews.push({
           id: record.id, projectId: record.projectId, taskId: record.taskId, round: record.round, agentId: record.agentId, nodeId: record.nodeId,
           state: record.state, timedOut: record.state === 'failed' && TIMED_OUT.test(record.note),
+          ...(record.state === 'failed' ? { cause: causeOf(record.note, 'other') } : {}),
           createdAt: record.createdAt,
           ...(record.reasons === undefined ? {} : { reasons: record.reasons }),
           ...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
@@ -160,12 +169,32 @@ export class Stats extends Service {
       tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(task.code === undefined || task.code === '' ? {} : { code: task.code }) })
     }
 
+    // Tasks that went to Done in the range and are still Done, from the shared status history: it holds what the
+    // journal only writes since task.done existed, and what a computer that is now offline did.
+    const done: StatDone[] = []
+    const oplog = this.ctx.get('oplog')
+    if (oplog !== undefined) {
+      for (const project of projects) {
+        if (projectId !== undefined && project.id !== projectId) continue
+        const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+        const history = oplog.history(projectScope(project.id), TASK, 'status').map(change => ({ taskId: change.entityId, status: String(change.value), at: change.at }))
+        for (const [taskId, at] of firstDone(history, new Map([...board].map(([id, task]) => [id, task.status])), { from, to })) {
+          const task = board.get(taskId)!
+          done.push({ taskId, projectId: project.id, at, name: task.name, ...(task.code === undefined ? {} : { code: task.code }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
+        }
+      }
+    }
+    for (const task of done) inRange.add(task.taskId)
+    const own = resolved.filter(step => inRange.has(step.taskId))
+    const held = heldTime(scheduler.filter(step => projectId === undefined || step.projectId === projectId), { from, to }, Date.now())
+
     const self = this.ctx.nodes.self()
     return {
       nodeId: self.id, nodeName: self.name, from, to,
       projects: projects.map(project => ({ id: project.id, name: project.name, ...(project.review === undefined ? {} : { review: project.review }) })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
-      steps: own, reviews, tasks, repairs,
+      steps: own, reviews, tasks, repairs, done, held,
+      ...(this.journalFrom === undefined ? {} : { journalFrom: this.journalFrom }),
       ...(todayFrom === undefined ? {} : {
         activity: activityStats(self.id, { from, to, todayFrom },
           projects.filter(project => projectId === undefined || project.id === projectId).flatMap(project => this.ctx.projects.board(project.id)),
@@ -185,6 +214,8 @@ export class Stats extends Service {
     let names: string[] = []
     try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unread.push('') }
     for (const name of [...this.kept.keys()]) if (!names.includes(name)) this.kept.delete(name)
+    const first = [...names].sort()[0]
+    this.journalFrom = first === undefined ? undefined : Date.parse(first.slice(0, 10))
     let slowest = 0
     for (const name of names) {
       const began = performance.now()

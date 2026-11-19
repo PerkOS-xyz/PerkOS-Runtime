@@ -87,6 +87,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
+  const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
+  const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' }>()
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
@@ -704,7 +706,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     <AppShell
       boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
-      tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
+      tab={tab} onNavigate={to => { setNodeFocus(undefined); if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projectsWaiting={allProjects.filter(item => item.waiting).length}
@@ -856,6 +858,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpenChat={openChat}
             onOpenProject={openProject}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
+            onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
+            onOpenProjectSettings={(id, orgId) => { openProject(id, orgId); setSettingFocus({ projectId: id, field: 'reviewLimit' }) }}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return
@@ -912,13 +916,15 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             project={project}
             {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
             onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
+            {...(settingFocus?.projectId === project.id ? { focusSetting: settingFocus.field } : {})}
+            onFocused={() => setSettingFocus(undefined)}
             tasks={tasks}
             agents={agents}
             crews={crews}
             localId={localId}
             linkedNodes={nodes}
             work={work.filter(run => run.projectId === project.id)}
-            onOpenNodes={() => setView('nodes')}
+            onOpenNodes={() => { setNodeFocus(undefined); setView('nodes') }}
             liveWork
             onEdit={() => setProjectDialog({ project })}
             maximized={boardMaximized}
@@ -967,7 +973,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
             local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
             projects={projects}
             onChat={(nodeId, botId) => {
