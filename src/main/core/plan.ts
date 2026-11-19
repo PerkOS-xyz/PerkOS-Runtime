@@ -1,3 +1,4 @@
+import { buildNumber, formatBuildVersion } from '../../shared/build-version'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { APP_OWNS_GIT, beyondAnAgent, stripGitInstructions } from '../../shared/auto-run-check'
@@ -94,6 +95,7 @@ export function cleanPlanTasks(tasks: readonly unknown[]): PlanTask[] {
 /** A computer and the agents on it that may take a project's tasks, as Sparky reads them. */
 export interface TeamComputer {
   name: string
+  version?: string
   online: boolean
   busy: number
   agents: Array<{ name: string; role: string }>
@@ -101,7 +103,7 @@ export interface TeamComputer {
 
 /** @returns the computers and their agents, one block each, for a prompt to Sparky. */
 export function describeComputers(computers: readonly TeamComputer[]): string {
-  return `The computers and their agents, as "name: role":\n${computers.map(computer => `${short(computer.name)} (${computer.online ? 'online' : 'offline'}, ${computer.busy} ${computer.busy === 1 ? 'task' : 'tasks'} running):\n${computer.agents.map(agent => `- ${agent.name}: ${agent.role || 'generalist'}`).join('\n') || '- no agents'}`).join('\n')}`
+  return `The computers and their agents, as "name: role":\n${computers.map(computer => `${short(computer.name)}${buildNumber(computer.version) === undefined ? '' : ` ${formatBuildVersion(computer.version)}`} (${computer.online ? 'online' : 'offline'}, ${computer.busy} ${computer.busy === 1 ? 'task' : 'tasks'} running):\n${computer.agents.map(agent => `- ${agent.name}: ${agent.role || 'generalist'}`).join('\n') || '- no agents'}`).join('\n')}`
 }
 
 /**

@@ -3,8 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-// Only the tabs and the voice section are looked at here: the other sections are stood in for by their names.
-vi.mock('../src/renderer/src/nodes/useComputer', () => ({ useComputer: () => ({}), ComputerUpdateSetting: () => null }))
+// Stand in for sections that require their own settings fixtures.
 vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
 vi.mock('../src/renderer/src/settings/RuntimeSection', () => ({ RuntimeSection: ({ title }) => <section><h3>{title}</h3></section> }))
 vi.mock('../src/renderer/src/settings/FreeProviders', () => ({ FreeProviders: () => null }))
@@ -19,6 +18,7 @@ let root
 const onTab = vi.fn()
 const setDailyHour = vi.fn(async value => value)
 const setBuilderLimit = vi.fn(async value => value)
+const keepLatest = vi.fn(async () => {})
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
   await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
@@ -32,9 +32,11 @@ beforeEach(() => {
   onTab.mockClear()
   setBuilderLimit.mockClear()
   setDailyHour.mockClear()
+  keepLatest.mockClear()
   vi.stubGlobal('perkos', {
     reports: { dailyHour: async () => 18, setDailyHour },
-    nodes: { builderLimit: async () => 'auto', setBuilderLimit },
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => ({ updatesSupported: true, keepLatest: true }), keepLatest },
+    onEvent: () => () => {},
     router: { takes: async () => true },
     runtimes: { refresh: vi.fn(async () => {}) },
   })
@@ -43,6 +45,16 @@ beforeEach(() => {
   root = createRoot(container)
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
+
+it('says updates are on in Settings and lets the person turn them off', async () => {
+  await settings('models')
+  const label = [...container.querySelectorAll('label')].find(label => label.textContent.includes('Keep this computer on the latest main'))
+  expect(label.textContent).toContain('· On')
+  const checkbox = label.querySelector('input')
+  expect(checkbox.checked).toBe(true)
+  await act(async () => { checkbox.click() })
+  expect(keepLatest).toHaveBeenCalledExactlyOnceWith(false)
+})
 
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')

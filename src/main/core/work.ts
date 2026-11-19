@@ -31,10 +31,10 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { buildersFor, sparkyOf } from '../../shared/setup'
+import { NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { resolveRuntimeIdentity } from './runtime'
+import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
@@ -122,8 +122,6 @@ interface Run {
 }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
-
-const NO_BUILDER = 'No agent on this computer can build it: add a builder here or choose another computer.'
 
 /**
  * The prompt an agent works a task from: the project's goal, the task, and the person's last note.
@@ -391,6 +389,13 @@ export class Work extends Service {
     ctx.on('bots/changed', () => {
       reviewersChanged()
       this.next()
+    })
+    ctx.on('runtimes/changed', reviewersChanged)
+    ctx.on('projects/changed', () => {
+      for (const id of this.reviewerWait.keys()) {
+        if (this.ctx.projects.task(id)?.reviewNotice === NO_ACCESS_REVIEWER) this.reviewerWait.delete(id)
+      }
+      retryReviews()
     })
     ctx.on('nodes/changed', reviewersChanged)
     ctx.on('roster/reviewCapability', () => {
@@ -730,9 +735,9 @@ export class Work extends Service {
       const self = this.ctx.nodes.self()
       const reviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}`)
+      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}:${localRuntimeAccess(this.ctx, bot.runtime)}`)
       const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))
-        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}`))
+        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}:${agent.accessLevels ?? ''}:${node.fullAccessProjects ?? ''}`))
       return [...here, ...there].sort().join(',')
     } catch { return '' }
   }
@@ -999,6 +1004,10 @@ export class Work extends Service {
     if (agent === undefined) throw new Error('That agent no longer exists.')
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
+    if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) {
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
+      throw new Error(NO_ACCESS_BUILDER)
+    }
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
     const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(taskId) ?? []
     if (waits.length > 0) {
@@ -1966,9 +1975,17 @@ export class Work extends Service {
 
   assignedAgent(task: Task): string | undefined {
     const { agentId } = task
-    if (agentId !== undefined && task.pin?.agentId === undefined && this.ctx.projects.owns(task)
-      && this.ctx.bots.get(agentId) === undefined) return undefined
+    if (agentId === undefined || !this.ctx.projects.owns(task)) return agentId
+    const agent = this.ctx.bots.get(agentId)
+    if (agent === undefined) return task.pin?.agentId === undefined ? undefined : agentId
+    const project = this.ctx.projects.project(task.projectId)
+    if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) return undefined
     return agentId
+  }
+
+  private waitForBuilder(task: Task, waitNotice: string): Task {
+    if (task.waitNotice === waitNotice && task.agentId === undefined && task.dispatchState === undefined) return task
+    return this.ctx.projects.record(task.id, { status: 'Backlog', agentId: null, agentName: null, dispatchState: null, error: null, waitNotice })
   }
 
   /**
@@ -1985,19 +2002,26 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const noBuilder = (current = task, notice = NO_BUILDER): Task => {
+      const waiting = this.waitForBuilder(current, notice)
+      if (!freeOnly) throw new Error(notice)
+      return waiting
+    }
     const router = this.ctx.get('router')
     if (router !== undefined) {
       const picked = router.pick(task)
-      if (freeOnly && picked?.builder.free !== true) return { ...task, agentId: undefined, agentName: undefined }
-      if (picked === undefined) throw new Error(NO_BUILDER)
+      if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
+      if (freeOnly && !picked.builder.free) {
+        return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
+      }
       const { builder, rule } = picked
-      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name })
+      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null })
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }
-    const { sparky, candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
+    const { sparky, candidates, waitNotice } = projectBuilders(this.ctx, project)
     const first = candidates[0]
-    if (first === undefined) throw new Error(NO_BUILDER)
+    if (first === undefined) return noBuilder(task, waitNotice)
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
       const prompt = [
@@ -2010,7 +2034,15 @@ export class Work extends Service {
       const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000), undefined, undefined, undefined, undefined, undefined, task.id).catch(this.caught('work.step', 'work.ts pick builder', '', { taskId: task.id }))
       chosen = pickByName(reply, candidates) ?? first
     }
-    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
+    const current = this.ctx.projects.task(taskId)
+    const settings = this.ctx.projects.project(project.id)
+    const agent = this.ctx.bots.get(chosen.id)
+    if (current === undefined || !this.ctx.projects.owns(current) || this.assignedAgent(current) !== undefined) return current ?? task
+    if (settings === undefined || agent === undefined || agent.runtime !== chosen.runtime
+      || !localRuntimeAccess(this.ctx, agent.runtime).includes(settings.access ?? 'ask')) {
+      return noBuilder(current, settings === undefined ? undefined : projectBuilders(this.ctx, settings).waitNotice)
+    }
+    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name, waitNotice: null })
   }
 
   /**
@@ -2084,6 +2116,8 @@ export class Work extends Service {
       }
       if ('error' in picked) throw new Error(picked.error)
       if (this.gone()) throw new Error('Review stopped.')
+      const project = summaryOnly || typeof subject?.projectId !== "string" ? undefined : this.ctx.projects.project(subject.projectId)
+      if (project !== undefined && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       journalRun.runtime = picked.runtime.id
       const selection = { model: picked.model, status: picked.status, effort: agent.effort }
       let identity = resolveRuntimeIdentity(selection)
@@ -2533,21 +2567,24 @@ export class Work extends Service {
     return review === undefined ? task.feedback ?? 'Read the reviewer notes.' : withoutPublicationRequests(review.note, task) || review.note
   }
 
-  reviewCandidates(task: Task, project: Project) {
+  reviewCandidates(task: Task, project: Project, requireAccess = true) {
     const self = this.ctx.nodes.self()
     const orgs = this.ctx.orgs.list()
     const business = reviewBusiness(project, orgs)
-    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
+    const local = { nodeId: self.id, name: self.name, fullAccessProjects: undefined, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
     const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && node.updateDraining !== true)]
-    return nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
+    return nodes.flatMap(node => node.agents.filter(agent => (!requireAccess || (node.nodeId === self.id
+      ? localRuntimeAccess(this.ctx, agent.runtime ?? '').includes(project.access ?? 'ask')
+      : supportsRemoteAccess(project, node, agent.runtime, 'accessLevels' in agent ? agent.accessLevels : undefined)))
+      && agent.role.trim().toLowerCase() === 'reviewer'
       && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
       && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
   }
 
-  private async reviewerRoute(candidate: ReturnType<Work['reviewCandidates']>[number]) {
+  private async reviewerRoute(candidate: ReturnType<Work['reviewCandidates']>[number], project: Project) {
     const picked = candidate.node.nodeId === this.ctx.nodes.self().id ? await this.ctx.chats.pick(candidate.agent as Bot) : undefined
-    if (picked && 'error' in picked) return undefined
+    if (picked && ('error' in picked || !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask'))) return undefined
     const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
       : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
     return !picked && window === undefined ? undefined : { picked, window }
@@ -2561,7 +2598,7 @@ export class Work extends Service {
     // Silent: a reviewer whose route cannot be read only drops out of the budget; picking one says its own error.
     const routes = await Promise.all(this.availableReviewCandidates(task, project)
       .filter(({ node, agent }) => !draining.has(node.nodeId) && supportsReview(agent.runtime ?? ''))
-      .map(candidate => this.reviewerRoute(candidate).catch(() => undefined)))
+      .map(candidate => this.reviewerRoute(candidate, project).catch(() => undefined)))
     const budgets = routes.flatMap(route => route === undefined ? [] : [diffBudget(route.window)])
     return budgets.length === 0 ? undefined : Math.max(...budgets)
   }
@@ -2680,6 +2717,8 @@ export class Work extends Service {
           if (size > MAX_VALUE) throw storageNotice()
         }
         this.waitForReviewer(task)
+        if (this.reviewCandidates(task, project, false).some(({ agent }) => supportsReview(agent.runtime ?? ''))
+          && !this.reviewCandidates(task, project).some(({ agent }) => supportsReview(agent.runtime ?? ''))) throw new Error(NO_ACCESS_REVIEWER)
         throw new Error(available.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       }
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
@@ -2740,7 +2779,7 @@ export class Work extends Service {
       if (!largeDiff) this.reviewerWait.delete(task.id)
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
-        const route = await this.reviewerRoute(candidate)
+        const route = await this.reviewerRoute(candidate, project)
         if (this.gone() || route === undefined) return undefined
         const { picked, window } = route
         const promptTrims: ContextTrim[] = []
@@ -2757,7 +2796,8 @@ export class Work extends Service {
           return
         }
         const fresh = this.ctx.projects.task(task.id)
-        if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
+        const settings = this.ctx.projects.project(project.id)
+        if (fresh === undefined || reviewSource(fresh) !== source || settings?.review !== 'reviewer' || settings.access !== project.access) return
         const round = Math.min(task.reviewRoundLimit ?? 3, (task.reviewRounds ?? 0) + 1)
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
@@ -2849,6 +2889,8 @@ export class Work extends Service {
     let firstLine = false
     let read: ReviewRecord['read']
     try {
+      const project = this.ctx.projects.project(record.projectId)
+      if (project !== undefined && !localRuntimeAccess(this.ctx, runtime ?? '').includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       let answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => {
         // Journal how long the reviewer took to its first line of output.
         if (!firstLine && began !== undefined && text.length > 0) {
@@ -3358,6 +3400,11 @@ export class Work extends Service {
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined) return
+    if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')
+      || (!('error' in picked) && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask'))) {
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
+      return
+    }
     const checkFields = taskJournal(task)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {

@@ -8,8 +8,10 @@ import { type ApiHost, COORDINATOR_NO_AGENTS, createApi, NOT_FROM_A_DEVICE, VIEW
 import { Bots } from '../src/main/core/bots'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Stats } from '../src/main/core/stats'
 import { RemoteAccess } from '../src/main/remote'
 import type { Bot, NodeView } from '../src/shared/contract'
 import { askingOf, type Asking } from '../src/shared/initiator'
@@ -186,6 +188,46 @@ describe('a coordinator creating and editing agents', () => {
     expect(here.bots.get(local.id)?.name).toBe('Cook')
     await expect(callTool(client, 'agent_update', { agent: 'Cook', avatar: 'x' })).rejects.toThrow('Remove unknown field avatar.')
     expect(calls.filter(([method]) => method === 'nodes.call').map(([, args]) => args[1])).toEqual(['runtimes.list', 'bots.create', 'bots.list', 'bots.update'])
+  })
+})
+
+describe('the coordinator self-repair score', () => {
+  let client: Coordinator
+  let projectId: string
+
+  beforeEach(async () => {
+    for (const [index, ctx] of [here, studio].entries()) {
+      const dataDir = dirs[index]!
+      await ctx.plugin(Projects, { dataDir })
+      await ctx.plugin(Stats, { dataDir })
+    }
+    projectId = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime', goal: '' }).id
+    here.log.write('info', 'repair.retried', { projectId, taskId: 'local-task' })
+    studio.log.write('info', 'repair.retried', { projectId, taskId: 'linked-task' })
+    const api = createApi(here, helper(false)).handlers
+    client = { call: async (method: string, args: unknown[] = []) => api[method]!(...args) } as unknown as Coordinator
+  })
+
+  it('counts journal entries from the paired computer and a linked computer', async () => {
+    expect(await callTool(client, 'self_repair', { project: projectId, days: 2 })).toMatchObject({
+      project: 'Runtime', total: { repaired: 2 }, days: [{ repaired: 0 }, { repaired: 2 }], missing: [],
+    })
+  })
+
+  it.each(['local', 'linked', 'offline'] as const)('reports a %s failure and journals it once', async failure => {
+    const local = failure === 'local'
+    const reason = failure === 'offline' ? 'That linked computer is offline.' : 'Statistics failed.'
+    if (failure === 'offline') vi.mocked(here.nodes.call).mockRejectedValueOnce(new Error(reason))
+    else vi.spyOn(local ? here.stats : studio.stats, 'facts').mockImplementationOnce(() => { throw new Error(reason) })
+
+    expect(await callTool(client, 'self_repair', { project: projectId })).toMatchObject({
+      total: { repaired: 1 },
+      missing: [{ ...(local ? { id: here.nodes.self().id, name: here.nodes.self().name } : { id: 'node-studio', name: 'Studio' }), error: reason }],
+    })
+    const reads = async (ctx: Context) => (await ctx.log.query({ eventPrefix: 'error.caught' })).entries
+      .filter(entry => (entry.data as { code?: string })?.code === 'stats.read')
+    expect(await reads(here)).toEqual([expect.objectContaining({ data: expect.objectContaining({ message: reason }) })])
+    expect(await reads(studio)).toEqual([])
   })
 })
 

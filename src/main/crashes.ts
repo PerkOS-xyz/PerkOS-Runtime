@@ -127,12 +127,37 @@ function errorText(error: unknown): { message: string; stack?: string } {
   return { message: String(error) }
 }
 
-interface ProcessLike { on(event: 'uncaughtException' | 'unhandledRejection', listener: (error: unknown) => void): unknown }
+type TerminalStream = 'stdout' | 'stderr'
+type ErrorStream = { on(event: 'error', listener: (error: unknown) => void): unknown }
+interface ProcessLike extends Record<TerminalStream, ErrorStream> {
+  on(event: 'uncaughtException' | 'unhandledRejection', listener: (error: unknown) => void): unknown
+}
 interface ChildGone { type: string; reason: string; exitCode: number; name?: string; serviceName?: string }
 interface AppLike { on(event: 'child-process-gone', listener: (event: unknown, details: ChildGone) => void): unknown }
 
+let recordTerminalLoss: ((stream: TerminalStream, code: string) => void) | undefined
+
+function handleTerminalError(stream: TerminalStream, error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code !== 'EIO' && code !== 'EPIPE') throw error
+  recordTerminalLoss?.(stream, code)
+}
+
+/** A console implementation can also throw synchronously while writing to a closed terminal. */
+export function guardConsoleWrite(stream: TerminalStream, write: () => void): void {
+  try { write() } catch (error) { handleTerminalError(stream, error) }
+}
+
 /** The main process's uncaught errors and helper processes that went. A helper that ended by itself is no crash. */
 export function guardProcess(keeper: CrashKeeper, proc: ProcessLike, app: AppLike): void {
+  let terminalLossRecorded = false
+  recordTerminalLoss = (stream, code) => {
+    if (terminalLossRecorded) return
+    terminalLossRecorded = true
+    keeper.record('warn', 'app.terminal_lost', 'The app could not write to its terminal', { stream, code })
+  }
+  proc.stdout.on('error', error => handleTerminalError('stdout', error))
+  proc.stderr.on('error', error => handleTerminalError('stderr', error))
   proc.on('uncaughtException', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
   proc.on('unhandledRejection', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
   app.on('child-process-gone', (_event, details) => {

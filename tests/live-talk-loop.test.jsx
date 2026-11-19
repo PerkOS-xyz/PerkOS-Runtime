@@ -459,3 +459,25 @@ it('keeps one microphone for the whole conversation, and lets it go however the 
   expect(kept()).toBe(false)
 })
 
+
+
+it('passes the spoken reply with the answer’s id and speaks the direct result without another model turn', async () => {
+  const onSpokenSend = vi.fn((text, id) => text === 'Yes.' && id === 'proposal' ? 'result-proposal' : undefined)
+  await show([], undefined, { onSpokenSend })
+  await press(button('Live conversation'))
+  await hear('Close this cycle')
+  expect(sent).toHaveBeenCalledExactlyOnceWith('Close this cycle')
+  const asked = [{ role: 'user', content: 'Close this cycle', at: 1 }]
+  await show(asked, turn, { onSpokenSend })
+  const replied = [...asked, { id: 'proposal', role: 'assistant', content: 'Close Cycle 2. Say yes to confirm.', at: 2 }]
+  await show(replied, undefined, { onSpokenSend })
+  await act(async () => voice.end())
+  await hear('Yes.')
+  expect(onSpokenSend).toHaveBeenLastCalledWith('Yes.', 'proposal')
+  expect(sent).toHaveBeenCalledTimes(1)
+  const news = [...replied, { id: 'news', role: 'assistant', content: 'Other board news.', at: 3 }]
+  await show(news, undefined, { onSpokenSend })
+  expect(voice.said).toEqual(['Close Cycle 2. Say yes to confirm.'])
+  await show([...news, { id: 'result-proposal', role: 'assistant', content: 'Done: Close Cycle 2.', at: 4 }], undefined, { onSpokenSend })
+  expect(voice.said).toEqual(['Close Cycle 2. Say yes to confirm.', 'Done: Close Cycle 2.'])
+})
