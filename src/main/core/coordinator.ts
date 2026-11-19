@@ -644,7 +644,8 @@ export class Coordinator extends Service {
     const apply = (decision: Rethink | undefined): string | undefined => {
       if (signal.aborted) return undefined
       const current = this.ctx.projects.task(task.id)
-      if (current?.status !== 'In progress' || !this.ctx.projects.owns(current) || isPart(current)
+      if (current?.status !== task.status || current.reviewNotice !== task.reviewNotice || !this.ctx.projects.owns(current) || isPart(current)
+        || current.reviewAttempt !== undefined || current.dispatchState === 'awaiting_merge'
         || current.agentId !== task.agentId || current.name !== task.name || current.prompt !== task.prompt || current.acceptance !== task.acceptance
         || decision?.action !== 'split') return undefined
       return this.splitReview(project, current, decision, note, undefined, true, started)?.note

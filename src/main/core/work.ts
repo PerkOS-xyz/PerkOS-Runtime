@@ -7,7 +7,7 @@ import { isReviewReason, REVIEW_REASON_LABELS } from '../../shared/review-reason
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { postReviewEscalation, readRethink } from './coordinator'
-import { BUILD_SIZE_NOTICE, recordSizeRepair } from './repair'
+import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
@@ -41,7 +41,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, type PullRequests, shipTask } from './ship'
@@ -297,7 +297,6 @@ export interface WorkConfig {
 export const REVIEW_RESUMED = 'Resumed after a restart.'
 /** A review older than this is not resumed: its owner gives up on it at 30 minutes anyway. */
 const REVIEW_RESUME_MS = 20 * 60_000
-const REVIEW_UPDATE_DRAINING = 'Computer is draining for an app update.'
 const MAX_REVIEW_ATTEMPTS = 3
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
@@ -343,6 +342,7 @@ export class Work extends Service {
   private mergeLine: Promise<unknown> = Promise.resolve()
   readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
+  private readonly sizeRetryStop = new AbortController()
   private readonly reviewEdits = new Map<string, { source: string; until: number; timer: NodeJS.Timeout }>()
   /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
   private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()
@@ -360,6 +360,7 @@ export class Work extends Service {
     ctx.effect(() => () => {
       this.disposed = true
       this.activity.dispose()
+      this.sizeRetryStop.abort()
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
@@ -401,6 +402,7 @@ export class Work extends Service {
       this.deferQueued()
       this.resumeDeferred()
       this.next()
+      retryReviews()
     })
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
@@ -2366,9 +2368,19 @@ export class Work extends Service {
         }
       }
       const coordinator = this.ctx.get('coordinator')
-      if (project.review !== 'reviewer' && coordinator === undefined) continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
         if (snapshot.status !== 'Review' || this.editingTask(snapshot.id)) continue
+        if (isBuildSizeNotice(snapshot.reviewNotice)) {
+          if (snapshot.agentId !== undefined && this.ctx.bots.get(snapshot.agentId) !== undefined
+            && snapshot.reviewAttempt === undefined && snapshot.dispatchState !== 'awaiting_merge'
+            && this.ctx.projects.owns(snapshot) && !this.runs.has(snapshot.id)
+            && !this.reviewing.has(snapshot.id) && !this.ctx.nodes.updater?.updating) {
+            this.reviewing.add(snapshot.id)
+            void this.retryBuildSize(project, snapshot).catch(this.caught('work.step', 'work.ts retryBuildSize', undefined, { taskId: snapshot.id }))
+              .finally(() => this.reviewing.delete(snapshot.id))
+          }
+          continue
+        }
         if (snapshot.reviewNotice === roundTwoRethinking) {
           const review = snapshot.reviews?.findLast(each => each.state === 'sent back' && each.finishedAt !== undefined && each.note.trim() !== '')
           if (review?.finishedAt !== undefined) {
@@ -2410,6 +2422,40 @@ export class Work extends Service {
       if (task?.reviewNotice === REVIEW_AGAIN && task.reviewAttempt !== undefined && this.ctx.projects.owns(task)) continue
       clearTimeout(edit.timer)
       this.reviewEdits.delete(taskId)
+    }
+  }
+
+  private async retryBuildSize(project: Project, task: Task): Promise<void> {
+    const coordinator = this.ctx.get('coordinator')
+    const proposal = readRethink(task.reviewNotice ?? '')
+    const limits = limitSummary(buildLimits(project, await this.largestReviewBudget(task, project)))
+    const instruction = 'Build the assigned task as one change. If it comes out over the limit, the app reviews it and the person merges it.'
+    const signal = this.sizeRetryStop.signal
+    if (signal.aborted || this.braked()) return
+    const canSplit = coordinator !== undefined && !coordinator.isSplitPart(task)
+    const feedback = !canSplit
+      ? await this.consult([
+        'Size this task and tell its builder how to finish it as one change.',
+        `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
+        limits,
+        'Keep every requirement and test. Reply with concise guidance for the builder.',
+      ].join('\n\n'), AbortSignal.any([signal, AbortSignal.timeout(120_000)]), task.id, 'repair')
+        .catch(this.caught('work.step', 'work.ts size task', '', { taskId: task.id }))
+      : await coordinator.splitOversized(project, task, limits, proposal, signal)
+    const current = this.ctx.projects.task(task.id)
+    if (signal.aborted || current?.status !== 'Review' || current.reviewNotice !== task.reviewNotice
+      || current.agentId !== task.agentId || current.reviewAttempt !== undefined || current.dispatchState === 'awaiting_merge'
+      || !this.ctx.projects.owns(current) || this.braked() || this.editingTask(task.id)) return
+    this.startTask(task.id, undefined, true)
+    this.ctx.projects.record(task.id, {
+      sizeRepair: 'sized', feedbackBy: 'sparky',
+      feedback: feedback?.trim() ? feedback.trim() + '\n\n' + instruction : instruction,
+    })
+    for (const question of coordinator?.messages(project.id) ?? []) {
+      if (question.taskId === task.id && question.kind === 'question' && question.to === 'person'
+        && question.ok !== true && question.text === 'Review the change size') {
+        coordinator?.close(project.id, question.id, 'Sparky retried the change size.')
+      }
     }
   }
 
@@ -3339,7 +3385,7 @@ export class Work extends Service {
         await gitExclude(folder, '.perkos/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
-        if (task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split') {
+        if (task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
           try {
             let current: MergeBaseResult | undefined
             try {
@@ -3441,7 +3487,7 @@ export class Work extends Service {
           return
         }
       } else if (proposal?.action === 'split' && empty && !canSplit) {
-        sizeNotice = `${BUILD_SIZE_NOTICE}. ${answer.trim()}`
+        sizeNotice = `${finished.sizeRepair === 'sized' ? BUILD_SIZE_RETRY_STOPPED : BUILD_SIZE_NOTICE}. ${answer.trim()}`
       }
       if (sizeNotice === undefined && changeSize !== undefined) {
         this.ctx.get('log')?.write('info', 'size.measured', {
@@ -3468,11 +3514,10 @@ export class Work extends Service {
       const reviewed = this.ctx.projects.record(taskId, {
         status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null,
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
-        ...(sizeNotice === undefined ? {} : { sizeRepair: 'handed' as const }),
         ...(sizeNotice === undefined ? {} : { reviewNotice: sizeNotice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
       }, { kind: 'agent', agentId: agent.id })
-      if (sizeNotice !== undefined && ready.sizeRepair !== 'handed') {
+      if (sizeNotice?.startsWith(BUILD_SIZE_RETRY_STOPPED)) {
         recordSizeRepair(this.ctx, reviewed, sizeNotice)
         const coordinator = this.ctx.get('coordinator')
         if (coordinator) coordinator.ask(reviewed, 'Review the change size', undefined, sizeNotice)
