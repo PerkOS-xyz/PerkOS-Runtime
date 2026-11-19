@@ -60,12 +60,17 @@ it('renders the map shot with work tracks and numbers for all four computers', a
   expect(numbers('mini')).toContain('1 Done')
   expect(numbers('box')).toContain('1 Done')
   expect(container.querySelectorAll('.netmap-card[data-online="false"]')).toHaveLength(1)
+  expect(panel().textContent).toContain('v0.1.1234 · 2 builds behind')
   expect(container.querySelector('.netmap-range-tiles').textContent).toContain('Typical build')
   expect(container.querySelector('.netmap-explainer h2').textContent).toBe('How work moves')
   const active = container.querySelector('.netmap-live-work').textContent
   expect(active).toContain('Queued for review TASK-216')
   expect(active).toContain('Reviewing TASK-217')
   expect(active).toContain('Merging TASK-218')
+
+  const studio = container.querySelector('.netmap-card input[value="studio"]')
+  await act(async () => studio.click())
+  expect(panel().textContent).toContain('v0.1.1236 · Up to date')
 })
 
 it('opens on the map when a computer is linked, on the list otherwise, and remembers the choice', async () => {

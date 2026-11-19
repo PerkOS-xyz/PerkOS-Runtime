@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Activity, ChevronUp, Cpu, Mic, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
-import { version as appVersion } from '../../../../package.json'
+import { buildNumber, formatBuildVersion } from '../../../shared/build-version'
 import { useComputer } from '../nodes/useComputer'
 import type { Profile } from '../../../shared/contract'
 import type { SettingsTab } from './SettingsView'
@@ -30,10 +30,12 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
   onRunSetup: () => void
 }) {
   const computer = useComputer()
-  const commit = computer.version ?? 'unknown'
-  const shortCommit = commit === 'unknown' ? commit : commit.slice(0, 7)
-  const label = computer.updatingTo ? `Updating to ${computer.updatingTo.slice(0, 7)}` : `v${appVersion} · ${shortCommit}`
-  const title = `${computer.versionCommit ?? commit}${computer.versionDate ? ` · ${computer.versionDate}` : ''}${computer.updatingTo ? ` · Updating to ${computer.updatingTo}` : ''} · Click to copy ${shortCommit}`
+  const legacyCommit = buildNumber(computer.version) === undefined ? computer.version : undefined
+  const commit = computer.versionCommit ?? legacyCommit
+  const shortCommit = commit?.slice(0, 7) ?? 'unknown'
+  const version = formatBuildVersion(computer.version)
+  const label = computer.updatingTo ? version + ' · Updating' : version
+  const title = [version, commit, computer.versionDate, computer.updatingTo && 'Updating to ' + computer.updatingTo, 'Click to copy ' + shortCommit].filter(Boolean).join(' · ')
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
 
@@ -84,7 +86,7 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
       <button type="button" className="user-version" title={title} aria-label={`${label}. Copy commit`} onClick={() => { void navigator.clipboard.writeText(shortCommit).catch(() => undefined) }}>
         <span className="user-version-full">{label}</span>
         <span className="user-version-short">
-          {shortCommit}
+          {version}
           {computer.updatingTo && <span className="user-version-updating">Updating</span>}
         </span>
       </button>

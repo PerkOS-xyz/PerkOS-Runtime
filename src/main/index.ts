@@ -96,7 +96,7 @@ async function main(): Promise<void> {
     },
     electronMetrics: () => electronMetrics,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
-    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
   crashes.attach(ctx.log)
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
@@ -195,7 +195,6 @@ async function main(): Promise<void> {
     stopClosed()
     stopWatching()
   }
-  ctx.nodes.version = { version: __PERKOS_VERSION__, versionCommit: __PERKOS_COMMIT__, versionDate: __PERKOS_DATE__ }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))

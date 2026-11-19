@@ -1,0 +1,164 @@
+import type { Bot, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
+import type { RouterStatus } from '../shared/routing'
+import type { Coordinator } from './client'
+
+type Computer = Pick<NodeView, 'id' | 'name' | 'state' | 'lastSeenAt' | 'problem' | 'version'>
+type Agent = Pick<Bot, 'id' | 'name' | 'runtime'> & { model?: string }
+type BuilderStatus = { cores: number; running: number; limit: number }
+
+const columns = ['Backlog', 'In progress', 'Review', 'Done'] as const satisfies readonly TaskStatus[]
+const counts = (): Record<TaskStatus, number> => ({ Backlog: 0, 'In progress': 0, Review: 0, Done: 0 })
+
+function rounded(value: number | undefined): number | null {
+  return value === undefined || !Number.isFinite(value) ? null : Math.round(value * 10) / 10
+}
+
+function errorText(reason: unknown): string {
+  return (reason instanceof Error ? reason.message : String(reason)).slice(0, 300)
+}
+
+async function readComputer(client: Coordinator, computer: Computer, local: boolean) {
+  const errors: Record<string, string> = {}
+  const read = async <T>(method: string, args: unknown[] = []): Promise<T | undefined> => {
+    try {
+      return await (local ? client.call<T>(method, args) : client.call<T>('nodes.call', [computer.id, method, args]))
+    } catch (error) {
+      errors[method] = errorText(error)
+    }
+  }
+
+  const [load, slots, routing, bots, work] = computer.state === 'offline'
+    ? [undefined, undefined, undefined, await read<Agent[]>('bots.list'), undefined] as const
+    : await Promise.all([
+        // The sampler includes the latest sample even when the history is empty.
+        read<NodeLoad>('nodes.load', [Date.now()]),
+        read<BuilderStatus>('nodes.builderStatus'),
+        read<RouterStatus>('router.status'),
+        read<Agent[]>('bots.list'),
+        read<WorkState[]>('tasks.work'),
+      ])
+  const online = load != null || slots != null || routing != null || work != null
+  const latest = load?.latest
+  const cores = latest?.cores ?? slots?.cores
+  const loadPerCore = latest && cores ? latest.loadAverage.map(value => rounded(100 * value / cores)) : null
+
+  return {
+    id: computer.id,
+    name: computer.name,
+    online,
+    lastSeenAt: online ? Date.now() : computer.lastSeenAt ?? null,
+    ...(!online && { reason: computer.problem ?? errors['nodes.load'] ?? 'This computer is offline.' }),
+    ...(online && Object.keys(errors).length > 0 && { errors }),
+    version: computer.version ?? null,
+    cores: cores ?? null,
+    loadAverage: latest?.loadAverage.map(rounded) ?? null,
+    loadPerCorePercent: loadPerCore,
+    cpuBusyPercent: rounded(latest?.cpuBusy ?? routing?.load?.cpuBusy),
+    memoryFreePercent: rounded(latest?.memoryFreePercent),
+    swapUsedPercent: rounded(latest?.swapUsedPercent),
+    builderSlots: { used: slots?.running ?? routing?.working ?? null, allowed: slots?.limit ?? routing?.limit ?? null },
+    agents: bots ?? routing?.builders ?? [],
+    work,
+  }
+}
+
+function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self: string, now: number) {
+  const midnight = new Date(now).setHours(0, 0, 0, 0)
+  const group = (computerId: string, name: string) => ({
+    computerId, name, byColumn: counts(), doneToday: 0,
+    agents: new Map<string | null, { agentId: string | null; name: string | null; byColumn: ReturnType<typeof counts> }>(),
+  })
+  const totals = new Map<string, ReturnType<typeof group>>(
+    computers.map(computer => [computer.id, group(computer.id, computer.name)]),
+  )
+  for (const task of tasks) {
+    const computerId = task.ownerNode ?? task.createdOn ?? self
+    const computer = totals.get(computerId) ?? group(computerId, task.ownerName ?? computerId)
+    totals.set(computerId, computer)
+    computer.byColumn[task.status]++
+    const at = task.statusAt ?? task.mergeRequest?.mergedAt ?? task.updatedAt
+    if (task.status === 'Done' && at >= midnight && at <= now) computer.doneToday++
+    const agentId = task.agentId ?? null
+    const agent = computer.agents.get(agentId) ?? { agentId, name: task.agentName ?? agentId, byColumn: counts() }
+    agent.byColumn[task.status]++
+    computer.agents.set(agentId, agent)
+  }
+  return [...totals.values()].map(({ agents, ...computer }) => ({ ...computer, agents: [...agents.values()] }))
+}
+
+export async function workload(client: Coordinator, project?: string) {
+  const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
+  const projectIds = project === undefined
+    ? client.call<Pick<Project, 'id'>[]>('projects.list').then(projects => projects.map(p => p.id))
+    : Promise.resolve([project])
+  const nodesAndReadings = Promise.all([
+    client.call<Pick<Computer, 'id' | 'name' | 'version'>>('nodes.self'),
+    client.call<Computer[]>('nodes.list'),
+  ]).then(async ([self, linked]) => {
+    const nodes: Computer[] = [{ ...self, state: 'online' }, ...linked.filter(node => node.id !== self.id)]
+    return { nodes, readings: await Promise.all(nodes.map(node => readComputer(client, node, node.id === self.id))) }
+  })
+  const [ids, { nodes, readings }] = await Promise.all([projectIds, nodesAndReadings])
+  const liveProjects = new Set(readings.flatMap(({ work }) =>
+    (work ?? []).filter(run => run.state === 'working').map(run => run.projectId)))
+  for (const id of ids) liveProjects.delete(id)
+  const extraIds = [...liveProjects]
+  const [boards, activityBoards] = await Promise.all([
+    Promise.all(ids.map(readBoard)),
+    Promise.allSettled(extraIds.map(readBoard)),
+  ])
+  const tasks = boards.flat()
+  const activityTasks = [...tasks, ...activityBoards.flatMap(board => board.status === 'fulfilled' ? board.value : [])]
+  const activityBoardErrors = activityBoards.flatMap((board, i) => board.status === 'rejected'
+    ? [{ project: extraIds[i], reason: errorText(board.reason) }] : [])
+  const cards = new Map<string, Task>()
+  for (const task of activityTasks) {
+    cards.set(task.id, task)
+    // Review runs use the review round's ID in tasks.work.
+    for (const review of task.reviews ?? []) cards.set(review.id, task)
+  }
+  const computers = readings.map(({ agents, work, ...computer }) => {
+    const active = new Map(work?.filter(run => run.state === 'working').map(run => [run.agentId, run]))
+    return {
+      ...computer,
+      agents: agents.map(({ id, name, runtime, model }: Agent) => {
+        const run = active.get(id)
+        const task = run && cards.get(run.taskId)
+        return {
+          id, name, runtime, model: model === undefined ? null : model || 'default',
+          activity: run === undefined ? (work === undefined ? null : 'idle')
+            : run.phase === 'review' ? 'reviewing' : run.phase === 'checks' ? 'checking' : 'building',
+          task: run === undefined ? null : { code: task?.code ?? null, name: task?.name ?? run.taskLabel ?? null, column: task?.status ?? null },
+        }
+      }),
+    }
+  })
+
+  const totals = taskCounts(tasks, nodes, nodes[0]!.id, Date.now())
+  const labels = computers.map(computer => computer.name)
+  const charts = [
+    {
+      title: 'Load per core by computer (%)', kind: 'bar', labels,
+      series: ['1 minute', '5 minutes', '15 minutes'].map((label, i) => ({
+        label, values: computers.map(computer => computer.loadPerCorePercent?.[i] ?? null),
+      })),
+    },
+    {
+      title: 'CPU busy by computer (%)', kind: 'bar', labels,
+      series: [{ label: 'CPU busy', values: computers.map(computer => computer.cpuBusyPercent) }],
+    },
+    {
+      title: 'Tasks by column per computer', kind: 'stacked bar',
+      labels: totals.map(computer => computer.name),
+      series: columns.map(label => ({ label, values: totals.map(computer => computer.byColumn[label]) })),
+    },
+    {
+      title: 'Agents and their current tasks', kind: 'table', labels: ['Computer', 'Agent', 'Activity', 'Task code', 'Task name', 'Column'],
+      series: computers.flatMap(computer => computer.agents.map(agent => ({
+        label: agent.name,
+        values: [computer.name, agent.name, agent.activity, agent.task?.code ?? null, agent.task?.name ?? null, agent.task?.column ?? null],
+      }))),
+    },
+  ]
+  return { project: project ?? null, computers, tasks: totals, charts, ...(activityBoardErrors.length > 0 && { activityBoardErrors }) }
+}

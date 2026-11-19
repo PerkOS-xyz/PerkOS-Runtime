@@ -25,6 +25,7 @@
  * (default 3170), PERKOS_WEB_ROOT (default the built window in out/renderer),
  * PERKOS_KNOWLEDGE_DIR (default the data folder's `knowledge`).
  */
+import { readBuildVersion } from '../main/build-version'
 import { acquireInstanceLock } from '../main/instance-lock'
 import { createInterface, emitKeypressEvents } from 'node:readline'
 import { homedir } from 'node:os'
@@ -54,6 +55,7 @@ const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
 const { ctx, remote } = await startCore({
   dataDir, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`),
   ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }),
+  build: readBuildVersion(resolve(import.meta.dirname, '../..')),
   remote: { webRoot, port, forceOn: true },
 })
 // Written before the process exits on an error nobody caught, so the journal says why it ended.

@@ -1,9 +1,11 @@
-import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
+import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
+import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
 import type { LogPage, LogQuery } from '../shared/logs'
 import { selfRepairScore } from '../shared/self-repair'
 import type { StatFacts } from '../shared/stats'
+import { workload } from './workload'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -13,12 +15,13 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
 export const tools = [
+  tool('workload', 'Read every computer’s load, builder slots, agent activity, and task counts with chart data. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
-  tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
+  tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
@@ -47,6 +50,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'workload') return workload(client, input.project as string | undefined)
   if (name === 'logs_query') {
     const self = await client.call<{ id: string; name: string }>('nodes.self')
     const nodes = input.computer === 'all' ? [self, ...await client.call<Array<{ id: string; name: string }>>('nodes.list')] : [{ id: input.computer as string ?? self.id, name: input.computer as string ?? self.name }]
@@ -91,11 +95,17 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
   if (name === 'list_agents') {
-    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    type Computer = { id: string; name: string } & ComputerVersion
+    const self = await client.call<Computer>('nodes.self')
     const remote = input.computer && input.computer !== self.id
     const agents = await client.call<Bot[]>(remote ? 'nodes.call' : 'bots.list', remote ? [input.computer, 'bots.list', []] : [])
-    const computers = await client.call<{ id: string; name: string }[]>('nodes.list')
-    return { computer: input.computer ?? self.id, agents: agents.map(a => ({ id: a.id, name: a.name })), computers: [self, ...computers.map(n => ({ id: n.id, name: n.name }))] }
+    const computers = [self, ...await client.call<Computer[]>('nodes.list')]
+    const latest = latestKnownBuild(computers)
+    return {
+      computer: input.computer ?? self.id,
+      agents: agents.map(a => ({ id: a.id, name: a.name })),
+      computers: computers.map(n => ({ id: n.id, name: n.name, version: formatBuildVersion(n.version), buildStatus: buildStatus(n.version, latest) })),
+    }
   }
   if (name === 'list_runtimes' || name === 'agent_create' || name === 'agent_update') {
     const self = await client.call<{ id: string; name: string }>('nodes.self')
