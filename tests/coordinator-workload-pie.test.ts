@@ -64,3 +64,15 @@ it('uses board counts and preserves the other shares when a computer cannot answ
   })
   expect(call).toHaveBeenCalledWith('nodes.call', ['studio', 'nodes.load', [expect.any(Number)]])
 })
+
+it('returns zero percentages when there are no agents', async () => {
+  const { client } = fixture()
+  expect(await callTool(client, 'workload', { project: 'project' })).toMatchObject({
+    charts: expect.arrayContaining([
+      { title: 'Agent status across computers', kind: 'pie', slices: [
+        { label: 'Busy', value: 0, percent: 0 },
+        { label: 'Idle', value: 0, percent: 0 },
+      ] },
+    ]),
+  })
+})

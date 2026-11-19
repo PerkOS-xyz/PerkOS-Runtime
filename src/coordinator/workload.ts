@@ -13,6 +13,16 @@ function rounded(value: number | undefined): number | null {
   return value === undefined || !Number.isFinite(value) ? null : Math.round(value * 10) / 10
 }
 
+function pieChart(title: string, slices: { label: string; value: number }[]) {
+  const total = slices.reduce((sum, { value }) => sum + value, 0)
+  return {
+    title, kind: 'pie',
+    slices: slices.map(slice => ({
+      ...slice, percent: total === 0 ? 0 : Math.round(100 * slice.value / total),
+    })),
+  }
+}
+
 function errorText(reason: unknown): string {
   return (reason instanceof Error ? reason.message : String(reason)).slice(0, 300)
 }
@@ -139,7 +149,11 @@ export async function workload(client: Coordinator, project?: string) {
     label: name,
     value: byColumn.Backlog + byColumn['In progress'] + byColumn.Review,
   }))
-  const openTotal = openTasks.reduce((sum, { value }) => sum + value, 0)
+  const activities = computers.flatMap(computer => computer.agents.map(agent => agent.activity))
+  const agentStatus = [
+    { label: 'Busy', value: activities.filter(activity => activity !== null && activity !== 'idle').length },
+    { label: 'Idle', value: activities.filter(activity => activity === 'idle').length },
+  ]
   const labels = computers.map(computer => computer.name)
   const charts = [
     {
@@ -164,12 +178,8 @@ export async function workload(client: Coordinator, project?: string) {
         values: [computer.name, agent.name, agent.activity, agent.task?.code ?? null, agent.task?.name ?? null, agent.task?.column ?? null],
       }))),
     },
-    {
-      title: 'Open tasks by computer', kind: 'pie',
-      slices: openTasks.map(slice => ({
-        ...slice, percent: openTotal === 0 ? 0 : Math.round(100 * slice.value / openTotal),
-      })),
-    },
+    pieChart('Open tasks by computer', openTasks),
+    pieChart('Agent status across computers', agentStatus),
   ]
   return { project: project ?? null, computers, tasks: totals, charts, ...(activityBoardErrors.length > 0 && { activityBoardErrors }) }
 }
