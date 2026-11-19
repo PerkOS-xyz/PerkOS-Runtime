@@ -108,6 +108,10 @@ it('returns compact project counts, live work, rounded load, and chart series', 
         { label: idle.name, values: ['Laptop', 'Idle', 'idle', null, null, null] },
         { label: reviewer.name, values: ['Studio', 'Reviewer', 'reviewing', 'TASK-2', 'Review it', 'Review'] },
       ] },
+      { title: 'Open tasks by computer', kind: 'pie', slices: [
+        { label: 'Laptop', value: 2, percent: 67 },
+        { label: 'Studio', value: 1, percent: 33 },
+      ] },
     ],
   })
   expect(JSON.stringify(answer)).not.toMatch(/older sample|private run output/)
