@@ -354,7 +354,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     expect(cards(notes)).toMatchObject({ repository: true, components: ['open-tasks'] })
     expect(cards(noRepo)).toMatchObject({
       repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
-      load: [{ name: 'Unassigned', open: 2 }], problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
+      problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
     })
     expect(summary.review).toEqual(expect.arrayContaining([
       expect.objectContaining({ taskId: task.id, reason: 'Dispatch failed', action: 'open' }),

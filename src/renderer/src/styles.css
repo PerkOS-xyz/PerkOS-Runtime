@@ -2058,6 +2058,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-chart-legend li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; }
 .home-chart-legend i { width: 8px; height: 8px; border-radius: 50%; }
 .home-flow { display: flex; height: 10px; gap: 2px; overflow: hidden; border-radius: 8px; background: var(--line); }
+.home-load-preview { width: 100%; }
+.home-load-preview .home-load { margin-top: 8px; }
+.home-load-detail + .home-load-detail { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.home-load-detail { overflow-wrap: anywhere; }
 .home-load li { display: grid; grid-template-columns: 1fr auto; gap: 4px; overflow-wrap: anywhere; }
 .home-load i { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: linear-gradient(to right, var(--chart-1) var(--load, 0%), var(--line) var(--load, 0%)); }
 .home-card .home-chart-number { font-size: 20px; color: var(--text); }

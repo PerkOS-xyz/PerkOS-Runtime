@@ -1,6 +1,8 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { ProjectProgress } from '../../../shared/contract'
 import { repositoryComponent, type HomeComponent } from '../../../shared/desks'
+
+import { ComputerLoadCard } from './ComputerLoadCard'
 
 type Part = { label: string; count: number; color: string }
 const backlog = 'var(--chart-3)'
@@ -64,15 +66,8 @@ function ProjectChart({ component, project }: { component: HomeComponent; projec
         <div className="home-chart-body"><Circle parts={parts} ring>{count}</Circle><Legend parts={parts} /></div>
       </section>
     }
-    case 'load': {
-      const peak = Math.max(1, ...home.load.map(agent => agent.open))
-      return <section className="home-card" aria-label="Load">
-        <h3>Load</h3>
-        {home.load.length === 0 ? <p>No open work.</p> : <ul className="home-load">{home.load.map((agent, index) => (
-          <li key={index}><span>{agent.name}</span><b>{agent.open}</b><i aria-hidden="true" style={{ '--load': `${agent.open / peak * 100}%` } as CSSProperties} /></li>
-        ))}</ul>}
-      </section>
-    }
+    case 'load':
+      return <ComputerLoadCard key={project.projectId} projectId={project.projectId} />
     case 'open-tasks': {
       const parts = taskParts(project)
       return <section className="home-card" aria-label="Open tasks">

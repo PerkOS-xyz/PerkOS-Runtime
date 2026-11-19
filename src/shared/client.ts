@@ -160,6 +160,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     home: {
       summary: () => call('home.summary'),
+      workload: projectId => call('home.workload', projectId),
     },
     profile: {
       get: () => call('profile.get'),

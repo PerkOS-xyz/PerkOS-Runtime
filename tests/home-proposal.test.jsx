@@ -242,7 +242,6 @@ it('always shows Needs you and project rings, and switches cards with the select
     components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
     repository: true,
     problems: { failed: 1, sentBack: 0, mergeBlocked: 1 },
-    load: [{ name: 'Builder', open: 2 }],
     pullRequests: 1,
     merges: 2,
   }
@@ -251,8 +250,24 @@ it('always shows Needs you and project rings, and switches cards with the select
     { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, components: ['open-tasks'] } },
     { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
   ]
+  const computers = [
+    { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
+    { id: 'peer', name: 'Studio', builderSlots: { used: 0, allowed: 2 }, agents: [] },
+    { id: 'off', name: 'Mini', reason: 'Link closed', builderSlots: { used: null, allowed: null }, agents: [] },
+  ]
+  const workload = vi.fn(async () => ({
+    computers,
+    load: { labels: computers.map(computer => computer.name), series: [
+      { label: '1 minute', values: [120, 30, null] },
+      { label: '5 minutes', values: [80, 0, null] },
+      { label: '15 minutes', values: [60, 40, null] },
+    ] },
+    tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
+  }))
+  window.perkos.home = { workload }
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
   await home([], undefined, { summary: { ...summary, projects } })
-  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label'))
+  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label') ?? document.getElementById(card.getAttribute('aria-labelledby'))?.textContent)
   const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
   const always = () => {
     expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
@@ -260,13 +275,29 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
 
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks', 'Pull requests', 'Merges'])
+  expect(cards()).toEqual(['Flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
+  expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
+  const rows = [...container.querySelectorAll('.home-load li')]
+  expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
+  expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
+  expect(container.textContent).not.toContain('Ship bars')
+  await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
+  const details = [...container.querySelectorAll('.home-load-detail')]
+  expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
+  expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
+  expect(details[1].textContent).toContain('5 minutes: 0%')
+  expect(details[2].textContent).toContain('Link closed')
+  expect(details[2].textContent).toContain('Backlog: 2')
+  await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
+  expect(workload).toHaveBeenCalledTimes(2)
   await act(async () => { rings()[1].click() })
+  expect(workload).toHaveBeenCalledTimes(2)
   always()
   expect(cards()).toEqual(['Open tasks'])
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks'])
+  expect(cards()).toEqual(['Flow', 'Problems', 'Load per core', 'Open tasks'])
+  expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')

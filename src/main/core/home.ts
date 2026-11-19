@@ -44,12 +44,10 @@ function workingProjects(work: WorkState[]): string {
   return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
 }
 
-function projectHome(tasks: readonly Task[], bots: readonly Bot[], components: ProjectHome['components'], repository: boolean): ProjectHome {
+function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean): ProjectHome {
   const open = tasks.filter(task => task.status !== 'Done')
-  const counts = new Map<string | undefined, number>()
   const problems = { failed: 0, sentBack: 0, mergeBlocked: 0 }
   for (const task of open) {
-    counts.set(task.agentId, (counts.get(task.agentId) ?? 0) + 1)
     const latest = task.reviews?.at(-1)
     if (repository && task.mergeRequest?.state === 'blocked') problems.mergeBlocked++
     else if (task.dispatchState === 'failed' || latest?.state === 'failed') problems.failed++
@@ -58,7 +56,6 @@ function projectHome(tasks: readonly Task[], bots: readonly Bot[], components: P
   return {
     components: components.filter(component => repository || !repositoryComponent(component)),
     repository,
-    load: [...counts].map(([id, count]) => ({ name: bots.find(bot => bot.id === id)?.name ?? (id === undefined ? 'Unassigned' : 'Unavailable agent'), open: count })),
     problems,
     pullRequests: repository ? new Set(open.map(task => task.pr ?? task.mergeRequest?.pr).filter(Boolean)).size : 0,
     merges: repository ? tasks.filter(task => task.mergeRequest?.state === 'merged').length : 0,
@@ -244,7 +241,7 @@ export class Home extends Service {
         doneToday: doneToday(tasks),
         review: tasks.filter(task => task.status === 'Review').length,
         working: tasks.filter(task => task.status === 'In progress').length,
-        home: projectHome(tasks, bots, components, repository),
+        home: projectHome(tasks, components, repository),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }
