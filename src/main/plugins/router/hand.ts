@@ -75,7 +75,7 @@ export class RouterHand extends Service {
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
         folder: hasFolder(project.folder),
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,
-        builders: (byBusiness.get(project.orgId) ?? []).filter(id => !cannotRunCommands(this.ctx.bots.get(id), project.id)),
+        builders: (byBusiness.get(project.orgId) ?? []).filter(id => !cannotRunCommands(this.ctx.bots.get(id))),
       }])),
     }
   }

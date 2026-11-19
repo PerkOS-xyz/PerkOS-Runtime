@@ -1,6 +1,4 @@
 [
-  {"size":"1280x800","view":"board","chat":"closed","density":"full"},
-  {"size":"1024x800","view":"board","chat":"closed","density":"compact"},
-  {"size":"721x800","view":"board","chat":"closed","density":"compact"},
-  {"size":"390x844","view":"board","chat":"closed","density":"compact"}
+  {"size":"1280x800","view":"nodes","chat":"closed"},
+  {"size":"1280x800","view":"nodes-map","chat":"closed"}
 ]

@@ -290,7 +290,7 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent, project.id) && (agent.business === undefined || same(agent.business, business))) }))
+    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent) && (agent.business === undefined || same(agent.business, business))) }))
     return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 

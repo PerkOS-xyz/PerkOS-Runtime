@@ -242,7 +242,7 @@ it('sends an approved catch-up conflict to an able replacement for a marked buil
   await work.work.catchUp(task.id)
   await expect.poll(() => now().agentId).toBe(replacement.id)
   expect(start).toHaveBeenCalledWith(task.id, expect.anything())
-  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt']))
+  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt'], true))
   expect(now().catchUps).toBe(1)
   expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).not.toThrow()
 }, 60_000)

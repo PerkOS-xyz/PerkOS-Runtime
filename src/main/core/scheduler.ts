@@ -131,7 +131,7 @@ export class Scheduler extends Service {
       const sample = load?.latest
       const use = sample && Date.now() - sample.at < 60_000 ? sample.cpuBusy : 100 * capacity.running / Math.max(1, capacity.cores)
       const sparky = sparkyOf(bots)
-      return bots.filter(bot => !cannotRunCommands(bot, project.id) && (!commandRetry || bot.commandOutcome === 'ran')
+      return bots.filter(bot => !cannotRunCommands(bot) && (!commandRetry || bot.commandOutcome === 'ran')
         && bot.id !== sparky?.id && bot.role.trim().toLowerCase() !== 'reviewer'
         && !(local && this.ctx.work.busy(bot.id))
         && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
@@ -207,21 +207,24 @@ export class Scheduler extends Service {
         if (task.ownerNode !== self || task.status !== 'Backlog' || task.dispatchState !== 'command_retry'
           || (waiting.get(task.id)?.length ?? 0) > 0 || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const agent = this.ctx.bots.get(task.agentId ?? '')
-        if (agent !== undefined && cannotRunCommands(agent, project.id)) {
+        if (agent !== undefined && cannotRunCommands(agent)) {
           await this.ctx.work.retryWithoutCommands(task, agent, project)
           continue
         }
+        if (!slotAvailable(task)) continue
         try {
           this.ctx.work.start(task.id, { kind: 'sparky' })
           started.push(task.id)
           free -= 1
-        } catch { /* A temporary pause can clear before the next look. */ }
+        } catch {
+          // Work.start journals refusals. The retry stays queued for the next look.
+        }
       }
       for (const task of board) {
         if (task.ownerNode !== self || task.status !== 'Backlog' || task.dispatchState !== undefined
           || (waiting.get(task.id)?.length ?? 0) > 0) continue
         const agent = this.ctx.bots.get(task.agentId ?? '')
-        if (agent !== undefined && cannotRunCommands(agent, project.id)) await this.ctx.work.retryWithoutCommands(task, agent, project)
+        if (agent !== undefined && cannotRunCommands(agent)) await this.ctx.work.retryWithoutCommands(task, agent, project)
       }
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
@@ -253,7 +256,7 @@ export class Scheduler extends Service {
           if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
           const agent = this.ctx.bots.get(agentId ?? '')
-          if (cannotRunCommands(agent, project.id)) continue
+          if (cannotRunCommands(agent)) continue
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
             if (hasSlot && task.waitNotice !== undefined) this.ctx.projects.record(task.id, { waitNotice: null })
             if (agentId === undefined) continue

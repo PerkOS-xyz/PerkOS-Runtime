@@ -24,7 +24,7 @@ export type CommandOutcome = 'ran' | 'denied'
 export interface Bot {
   /** Its latest build or chat reported a command ran. */
   commandOutcome?: 'ran'
-  /** When the build exclusion expires for each affected project. */
+  /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
   commandDeniedUntil?: Record<string, number>
   id: string
   name: string

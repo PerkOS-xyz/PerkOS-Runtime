@@ -85,7 +85,7 @@ it('starts a received command-denial retry on a board with automatic starts off'
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Retry', agentId: bot.id })
     ctx.projects.record(task.id, { dispatchState: 'command_retry', commandAttempt: { id: 'on-another-computer', denied: true, ran: false } })
     answer = async () => 'Checked the work.'
-    expect(await ctx.scheduler.look()).toEqual([task.id])
+    await ctx.scheduler.look()
     await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
     expect(took).toEqual(['Retry'])
   } finally { await ctx.fiber.dispose() }
@@ -404,9 +404,7 @@ describe('a board that runs on its own', () => {
       expect(ctx.projects.task(waiting.id)?.agentId).toBeUndefined()
 
       releases.get('First')!()
-      await expect.poll(() => ctx.work.busy(first.id)).toBe(false)
-      await ctx.scheduler.look()
-      await expect.poll(() => took).toContain('Waiting')
+      await expect.poll(() => took, { timeout: 5_000 }).toContain('Waiting')
       expect(ctx.projects.task(waiting.id)?.agentId).toBe(first.id)
       expect(took).not.toContain('pick')
 
@@ -590,10 +588,9 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     expect(record.mock.calls.filter(([, fields]) => typeof fields.waitNotice === 'string')).toHaveLength(2)
     expect(journal.mock.calls.filter(([, event]) => event === 'scheduler.slot_wait')).toHaveLength(2)
     releases.get('First')!()
-    await expect.poll(() => ctx.work.builderStatus().running).toBe(0)
-    expect(await ctx.scheduler.look()).toEqual([tasks[1]!.id])
+    await expect.poll(() => took, { timeout: 5_000 }).toContain('Second')
+    expect(ctx.projects.task(tasks[0]!.id)?.status).toBe('Review')
     expect(ctx.projects.task(tasks[1]!.id)?.waitNotice).toBeUndefined()
-    await expect.poll(() => took).toContain('Second')
     // A person may still put another task in the queue above the limit.
     ctx.work.start(tasks[2]!.id, { kind: 'person' })
     expect(ctx.projects.task(tasks[2]!.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })

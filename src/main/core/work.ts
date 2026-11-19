@@ -962,7 +962,6 @@ export class Work extends Service {
     const queued = this.runs.get(taskId)
     if (queued !== undefined) {
       if (queued.state.state === 'queued' && by !== undefined && manualStart(by)) {
-        this.ctx.bots.clearCommandDenial(queued.state.agentId, queued.state.projectId)
         queued.by = by
         queued.manual = true
         this.ctx.projects.record(taskId, { startedBy: initiatorText(by) })
@@ -981,8 +980,7 @@ export class Work extends Service {
     }
     const agent = this.ctx.bots.get(task.agentId)
     if (agent === undefined) throw new Error('That agent no longer exists.')
-    if (manualStart(by)) this.ctx.bots.clearCommandDenial(agent.id, task.projectId)
-    else if (cannotRunCommands(agent, task.projectId)) {
+    if (cannotRunCommands(agent)) {
       this.queueCommandRetry(task, agent)
       return
     }
@@ -1844,7 +1842,7 @@ export class Work extends Service {
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
       task = current
-      if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId, false, undefined, manualStart(by))
+      if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId)
     } catch (error) {
       this.logStartRefused(taskId, error, by)
       throw error
@@ -1864,7 +1862,7 @@ export class Work extends Service {
    * @param commandRetry - the signal for a replacement build that requires command evidence.
    * @returns the current task, with the agent recorded when picked.
    */
-  async pickAgent(taskId: string, freeOnly = false, commandRetry?: AbortSignal, force = false): Promise<Task> {
+  async pickAgent(taskId: string, freeOnly = false, commandRetry?: AbortSignal): Promise<Task> {
     if (commandRetry?.aborted) throw new Error('Stopped.')
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
@@ -1872,7 +1870,7 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const eligible = (bot: Bot): boolean => (force || !cannotRunCommands(bot, task.projectId))
+    const eligible = (bot: Bot): boolean => !cannotRunCommands(bot)
       && (commandRetry === undefined || (bot.id !== task.agentId && bot.commandOutcome === 'ran'))
     const retry = commandRetry === undefined ? {} : {
       status: 'Backlog' as const,
@@ -2826,7 +2824,7 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 200) } })
     const agent = this.ctx.bots.get(task.agentId ?? '')
-    if (agent !== undefined && cannotRunCommands(agent, task.projectId)) this.queueCommandRetry(task, agent)
+    if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent)
     else this.start(taskId, from)
   }
 
@@ -2870,7 +2868,7 @@ export class Work extends Service {
     const bots = this.ctx.bots.list()
     const sparky = sparkyOf(bots)
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
-    const team = bots.filter(bot => !cannotRunCommands(bot, projectId) && (bot.orgId === undefined || bot.orgId === project.orgId))
+    const team = bots.filter(bot => !cannotRunCommands(bot) && (bot.orgId === undefined || bot.orgId === project.orgId))
     const board = this.ctx.projects.board(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const prompt = [
@@ -2946,7 +2944,7 @@ export class Work extends Service {
         this.push(true)
         continue
       }
-      if (cannotRunCommands(agent, task.projectId) && !run.manual) {
+      if (cannotRunCommands(agent)) {
         this.runs.delete(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -3093,7 +3091,9 @@ export class Work extends Service {
       this.activity.forget(run.state.taskId)
       const current = this.ctx.projects.task(run.state.taskId)
       if (review === undefined && current?.dispatchState === 'command_retry' && this.ctx.projects.owns(current)) {
-        try { this.startTask(current.id, { kind: 'sparky' }) } catch { /* The scheduler retries when work can start here. */ }
+        try { this.startTask(current.id, { kind: 'sparky' }) } catch (error) {
+          this.logStartRefused(current.id, error, { kind: 'sparky' })
+        }
       }
       this.note()
       this.push(true)
@@ -3325,7 +3325,7 @@ export class Work extends Service {
     const project = this.ctx.projects.project(task.projectId)
     if (!project) return
     const queued = this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'command_retry' })
-    void this.retryWithoutCommands(queued, agent, project, AbortSignal.timeout(125_000))
+    void this.retryWithoutCommands(queued, agent, project, AbortSignal.timeout(125_000), task.commandBlockId)
       .catch(this.caught('work.step', 'work.ts command retry', undefined, { taskId: task.id }))
   }
 
@@ -3342,7 +3342,8 @@ export class Work extends Service {
     }
     try {
       if (!current()) return
-      const replacement = await this.pickAgent(task.id, false, signal).catch(() => undefined)
+      const replacement = await this.pickAgent(task.id, false, signal)
+        .catch(this.caught('work.step', 'work.ts pick replacement builder', undefined, { taskId: task.id }))
       if (replacement !== undefined) {
         journalCommandRepair(this.ctx, task, runId, agent, true)
         if (replacement.dispatchState === 'command_retry' && !this.runs.has(task.id)) this.start(replacement.id, { kind: 'sparky' })
@@ -3356,7 +3357,7 @@ export class Work extends Service {
       if (moved) journalCommandRepair(this.ctx, task, runId, agent, true)
       else if (current()) {
         this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: `${agent.name} cannot run commands.` })
-        journalCommandRepair(this.ctx, task, runId, agent, false)
+        if (task.commandBlockId !== runId) journalCommandRepair(this.ctx, task, runId, agent, false)
       }
     } finally {
       this.commandRetries.delete(task.id)

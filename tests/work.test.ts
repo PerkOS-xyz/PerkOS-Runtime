@@ -19,7 +19,7 @@ import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/c
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { AutoUpdate } from '../src/main/core/auto-update'
-import { cannotRunCommands, COMMAND_RETRY_MS } from '../src/shared/command-status'
+import { cannotRunCommands } from '../src/shared/command-status'
 import { needsYou } from '../src/shared/needs-you'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
@@ -129,14 +129,14 @@ it('moves a build with denied commands to a proven local builder before review',
       const logged = (await ctx.log.query({ eventPrefix: 'build.no_commands' })).entries
       expect(logged).toHaveLength(1)
       expect(logged[0]).toMatchObject({ agentId: scout, nodeId: ctx.nodes.self().id, taskId: blocked.id, runId: ctx.projects.task(blocked.id)?.commandAttempt?.id })
-      expect(cannotRunCommands(ctx.bots.get(scout), blocked.projectId)).toBe(true)
+      expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
       const unassigned = ctx.projects.createTask({ projectId: blocked.projectId, name: 'Pick a builder', ownerNode: ctx.nodes.self().id })
       expect((await ctx.work.pickAgent(unassigned.id)).agentId).toBe(ready.id)
       const next = task('Another build')
       commandReports = () => [{ type: 'command', outcome: 'ran' }]
       ctx.chats.send(scout, 'Can you run a command?')
       await until(() => ctx.bots.get(scout)?.commandOutcome === 'ran')
-      expect(cannotRunCommands(ctx.bots.get(scout), blocked.projectId)).toBe(false)
+      expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
       ctx.work.start(next.id)
       await until(() => ctx.projects.task(next.id)?.status === 'Review')
     } finally { unblock() }
@@ -175,6 +175,9 @@ it.each([true, false])('moves to another computer when an able builder is there 
     } else {
       expect(current).toMatchObject({ ownerNode: ctx.nodes.self().id, agentId: scout, error: 'Scout cannot run commands.', dispatchState: 'failed' })
       expect(needsYou({ id: item.projectId }, [current])).toMatchObject([{ taskId: item.id, reason: expect.stringContaining('Scout cannot run commands') }])
+      ctx.work.start(item.id, { kind: 'person' })
+      await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
+      expect(ctx.projects.task(item.id)?.commandBlockId).toBe(current.commandBlockId)
     }
     const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
     expect(entries).toHaveLength(1)
@@ -219,39 +222,34 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
     expect(ctx.projects.task(refused.id)?.error).toBeUndefined()
     expect(ctx.projects.task(refused.id)?.status).toBe('Review')
     expect(ctx.projects.task(refused.id)?.commandAttempt?.denied).toBe(false)
-    expect(cannotRunCommands(ctx.bots.get(scout), refused.projectId)).toBe(false)
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
 
     commandReports = () => [{ type: 'command', outcome: 'denied', input: { command: 'git status' } }]
     const allowed = task('Inside the allow list')
     ctx.work.start(allowed.id)
     await until(() => ctx.projects.task(allowed.id)?.dispatchState === 'failed')
-    expect(cannotRunCommands(ctx.bots.get(scout), refused.projectId)).toBe(true)
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the mark per project and clears it on edit, runtime change, expiry, or a person starting work', async () => {
+it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
     const item = task('Start it myself')
     const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
-    const mark = () => ctx.bots.observeCommand(scout, 'denied', item.projectId)
-    const marked = () => cannotRunCommands(ctx.bots.get(scout), item.projectId)
-    mark()
-    expect(marked()).toBe(true)
-    expect(cannotRunCommands(ctx.bots.get(scout), other.id)).toBe(false)
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
-    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
+    ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    expect(marked()).toBe(false)
-    mark()
-    ctx.bots.update(scout, { runtime: 'grok' })
-    expect(marked()).toBe(false)
-    ctx.bots.update(scout, { runtime: 'fake' })
-    mark()
-    expect(cannotRunCommands(ctx.bots.get(scout), item.projectId, Date.now() + COMMAND_RETRY_MS)).toBe(false)
+    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
     ctx.work.start(item.id, { kind: 'person' })
-    expect(marked()).toBe(false)
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
+    expect(ctx.work.states()).toHaveLength(0)
+    commandReports = () => [{ type: 'command', outcome: 'ran' }]
+    ctx.chats.send(scout, 'Can you run a command?')
+    await until(() => !cannotRunCommands(ctx.bots.get(scout)))
+    ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
   } finally { await ctx.fiber.dispose() }
 })

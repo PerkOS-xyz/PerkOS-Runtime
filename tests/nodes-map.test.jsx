@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
@@ -47,7 +47,9 @@ const buttonIn = (element, label) => [...element.querySelectorAll('button')].fin
 
 it('renders the map shot with work tracks and numbers for all four computers', async () => {
   installNodesMapShotApi()
-  await act(async () => root.render(<ShotNodesMap />))
+  await act(async () => root.render(<StrictMode><ShotNodesMap /></StrictMode>))
+  expect(container.querySelector('[data-shot-ready]')).not.toBeNull()
+  expect(panel().textContent).toContain('Cannot run commands')
 
   const titles = kind => [...container.querySelectorAll(`[data-kind="${kind}"] .netmap-track-chip title`)].map(title => title.textContent)
   expect(titles('review')).toContain('MacBook Pro → Mac Studio: 1 · Mac Studio → MacBook Pro: 1')
