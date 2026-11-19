@@ -49,6 +49,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
   activeIds?: ReadonlySet<string>
   /** Use fixed reasons for reports that must omit free-form text. */
   publicReasons?: boolean
+  /** A surface with fixed reasons can still offer the pull request action. */
+  includePullRequests?: boolean
   repairsToday?: number | undefined
 } = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
@@ -88,7 +90,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
       reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
       since: Number.isFinite(since) ? since : task.updatedAt,
       action: manual ? 'open-pull-request' : 'open',
-      ...(manual && pr && !publicReasons ? { pr } : {}),
+      ...(manual && pr && (!publicReasons || options.includePullRequests) ? { pr } : {}),
     })
   }
   return items.sort((a, b) => a.since - b.since)

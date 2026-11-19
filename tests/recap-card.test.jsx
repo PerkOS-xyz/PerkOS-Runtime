@@ -32,7 +32,7 @@ async function home(api, shown = summary, handlers = {}) {
   await act(async () => {})
 }
 
-it('lists what waits once, under Waiting for you, and never with the old group', async () => {
+it('lists what waits once, under Needs you beside the recap', async () => {
   const done = [{ taskId: 'd1', projectId: 'p1', at: Date.now() - 1000, name: 'Done one', ownerNode: 'n1', code: 'P-9' }]
   await home({
     recap: { seen: async () => Date.now() - 6 * 3_600_000, markSeen: async () => Date.now() },
@@ -40,7 +40,7 @@ it('lists what waits once, under Waiting for you, and never with the old group',
     nodes: { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } },
   })
   const text = container.querySelector('.home-pick').textContent
-  expect(text).toContain('Waiting for you')
+  expect(text).toContain('Needs you')
   expect(text).not.toContain('Waiting for your review')
   expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
   // The longest wait first, with its own button.

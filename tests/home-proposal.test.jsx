@@ -42,13 +42,13 @@ async function talk(history, live, more) {
 const alone = () => container.querySelector('main').dataset.alone
 const buttons = () => [...container.querySelectorAll('.home-start')].map(each => each.textContent)
 
-it('meets the person with Sparky alone, and opens the talk with the first word', async () => {
+it('shows the dashboard beside Sparky and opens the talk with the first word', async () => {
   await home(said('It is two tasks from done.\nACTION: open Cafe site'))
-  // Only him and the box to write in: no earlier talk, no map, and nothing proposed out of its talk.
+  expect(container.querySelector('.home-dashboard').nextElementSibling.className).toBe('home-sparky')
   expect(alone()).toBe('true')
   expect(container.querySelector('[data-history]').textContent).toBe('')
   expect(container.querySelector('.home-map')).toBeNull()
-  // The knowledge side is there from the start, folded at the edge with the button that opens it.
+  // The dashboard keeps the knowledge panel folded until opened.
   expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
@@ -59,7 +59,7 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   expect(sent).toHaveBeenCalledExactlyOnceWith('Hello')
   expect(alone()).toBe('false')
   expect(container.querySelector('[data-history]').textContent).toContain('It is two tasks from done.')
-  // The knowledge side starts folded away, so the talk has the window; one press opens it, another folds it, and the choice is kept.
+  // Opening and folding knowledge preserves the conversation and records the choice.
   expect(container.querySelector('.home-map')).toBeNull()
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   await act(async () => { container.querySelector('.home-map-rail button').click() })
@@ -80,11 +80,8 @@ it('arrives with the knowledge side as the person left it, and keeps a narrow wi
   expect(container.querySelector('.home-map')).not.toBeNull()
   expect(container.querySelector('.home-map-rail')).toBeNull()
   expect(buttons()).not.toContain('Map and notes')
-  // A window too narrow for a second column hides the knowledge side: the first view must not keep half the window for it.
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
-  const narrow = css.slice(css.lastIndexOf('@media (max-width: 720px) {', css.indexOf(".home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 0; }")))
-  expect(narrow).toContain(".stage.home[data-knowledge='closed'], .stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr); }")
-  expect(css.indexOf(narrow)).toBeGreaterThan(css.indexOf(".stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }"))
+  expect(css).toMatch(/@media \(max-width: 720px\) \{\s*\.stage\.home \{ grid-template-columns: minmax\(0, 1fr\); overflow-y: auto;/)
 })
 
 it('opens on a press, and whenever an answer is on its way', async () => {
@@ -235,4 +232,45 @@ it('offers the first day its own starts until there is a project', async () => {
   act(() => root.unmount()); root = createRoot(container)
   await home([], undefined, { summary: empty })
   expect(buttons().slice(0, 3)).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
+})
+
+
+it('always shows Needs you and project rings, and switches cards with the selected project', async () => {
+  const baseline = summary.projects[0]
+  const development = {
+    components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    repository: true,
+    problems: { failed: 1, sentBack: 0, mergeBlocked: 1 },
+    load: [{ name: 'Builder', open: 2 }],
+    pullRequests: 1,
+    merges: 2,
+  }
+  const projects = [
+    { ...baseline, name: 'Development', home: development },
+    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, components: ['open-tasks'] } },
+    { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
+  ]
+  await home([], undefined, { summary: { ...summary, projects } })
+  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label'))
+  const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
+  const always = () => {
+    expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
+    expect(container.querySelector('[aria-label="Project rings"]')).not.toBeNull()
+  }
+
+  always()
+  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks', 'Pull requests', 'Merges'])
+  await act(async () => { rings()[1].click() })
+  always()
+  expect(cards()).toEqual(['Open tasks'])
+  await act(async () => { rings()[2].click() })
+  always()
+  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks'])
+  expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
+  await act(async () => { container.querySelector('.home-project-charts button').click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')
+
+  await home([], undefined, { summary: undefined })
+  always()
+  expect(rings()).toHaveLength(0)
 })

@@ -28,7 +28,7 @@ function span(ms: number): string {
  * 7 days, what the app repaired alone, what it handed to the person, and what was moved by hand.
  * @param missing - the names of the linked computers that did not answer.
  */
-export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: readonly StatFacts[]; missing: readonly string[]; now?: number }) {
+export function SelfRepairCard({ facts, missing, now = Date.now(), showReasons = true }: { facts: readonly StatFacts[]; missing: readonly string[]; now?: number; showReasons?: boolean }) {
   const projects = new Map<string, SelfRepairProjectInfo>()
   const steps: RepairStep[] = []
   for (const fact of facts) {
@@ -66,7 +66,7 @@ export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: re
                 )
               })}
             </span>
-            {project.total.topHanded.length > 0 && (
+            {showReasons && project.total.topHanded.length > 0 && (
               <ul className="self-repair-reasons">
                 {project.total.topHanded.map(reason => <li key={reason.reason} className="resume-meta">{reason.reason}: {reason.tasks.join(', ')}</li>)}
               </ul>
@@ -109,5 +109,5 @@ export function SelfRepair() {
     return () => { listening = false }
   }, [])
   if (read === undefined) return null
-  return <SelfRepairCard facts={read.facts} missing={read.missing} />
+  return <SelfRepairCard facts={read.facts} missing={read.missing} showReasons={false} />
 }
