@@ -10,21 +10,19 @@ const headlines = {
   repair: { title: 'Self-repair', summary: (n: number) => n === 0 ? 'No repair or size activity reported' : `Activity in ${n} ${n === 1 ? 'project' : 'projects'} this week` },
 }
 
-export function HomeCard({ kind, count, action, overview, children }: {
-  kind: keyof typeof headlines
-  count: number
+export function HomeCard({ action, overview, children, ...content }: {
   action: { label: string; run: () => void; disabled?: boolean }
   overview?: ReactNode
   children: ReactNode
-}) {
+} & ({ kind: keyof typeof headlines; count: number } | { kind: 'flow'; overview: ReactNode })) {
   const [expanded, setExpanded] = useState(false)
   const id = useId()
-  const { title, summary } = headlines[kind]
+  const title = content.kind === 'flow' ? 'Development flow' : headlines[content.kind].title
   return (
     <section className="home-card" aria-labelledby={id}>
       <div>
         <h2 id={id}>{title}</h2>
-        <p>{summary(Number.isSafeInteger(count) && count >= 0 ? count : 0)}</p>
+        {content.kind !== 'flow' && <p>{headlines[content.kind].summary(Number.isSafeInteger(content.count) && content.count >= 0 ? content.count : 0)}</p>}
       </div>
       {overview}
       <div className="home-card-actions">
