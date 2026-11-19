@@ -3,7 +3,7 @@
  * answer, and the wizard points Sparky at the first model that can.
  */
 import { SPARKY_AVATAR } from './avatars'
-import type { Bot, RuntimeAction, RuntimeStatus } from './contract'
+import type { AccessMode, Bot, Project, RosterNode, RuntimeAction, RuntimeStatus } from './contract'
 
 /** The runtimes Sparky prefers: this computer first, then the person's own subscriptions, then free models online. */
 const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'free']
@@ -33,10 +33,29 @@ export function sparkyOf(bots: readonly Bot[]): Bot | undefined {
   return bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 }
 
-export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
+export const NO_BUILDER = 'No builder on this computer supports the project’s access level.'
+export const NO_ACCESS_REVIEWER = 'No reachable reviewer supports the project’s access level.'
+
+/** Older peers only announce a runtime id. Grok has always required Full access for board work. */
+export function runtimeAccess(runtime?: string, levels?: readonly AccessMode[]): readonly AccessMode[] {
+  return levels ?? (runtime === 'grok' ? ['full'] : ['ask', 'full'])
+}
+
+/** A peer must be able to take the task under both computers’ settings. */
+export function supportsRemoteAccess(
+  project: Pick<Project, 'id' | 'access'>,
+  node: Pick<RosterNode, 'fullAccessProjects'> | undefined,
+  runtime?: string,
+  levels?: readonly AccessMode[],
+): boolean {
+  const supported = runtimeAccess(runtime, levels)
+  return supported.includes(project.access ?? 'ask') && supported.includes(node?.fullAccessProjects?.includes(project.id) ? 'full' : 'ask')
+}
+
+export function buildersFor(bots: readonly Bot[], orgId: string, supportsAccess: (bot: Bot) => boolean = () => true): { sparky: Bot | undefined; candidates: Bot[] } {
   const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
   const sparky = sparkyOf(eligible)
-  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }
+  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer' && supportsAccess(bot)) }
 }
 
 /**

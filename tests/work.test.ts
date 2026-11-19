@@ -549,7 +549,7 @@ describe('automatic agent selection', () => {
         yield scenario === 'unknown reply' ? 'Unknown agent' : reviewer.name
       }
       if (scenario === 'no builders') {
-        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No agent on this computer can build it: add a builder here or choose another computer.')
+        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No builder on this computer supports the project’s access level.')
         expect(ctx.projects.task(item.id)?.status).toBe('Backlog')
         expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()
         expect(ctx.projects.task(item.id)?.agentName).toBeUndefined()

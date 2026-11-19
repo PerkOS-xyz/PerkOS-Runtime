@@ -362,9 +362,11 @@ it("adds a board task with the evidence in the app's own project instead", async
   const { ctx } = await machine()
   ctx.nodes.updateOrigin = 'git@github.com:PerkOS-xyz/PerkOS-Runtime.git'
   const { project: made, tasks } = project(ctx, 'PerkOS-xyz/PerkOS-Runtime')
+  ctx.bots.create({ name: 'Grok builder', role: 'developer', runtime: 'grok', model: '', instructions: '' })
   for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
   const fix = ctx.projects.board(made.id).find(task => task.name.startsWith('Fix a repeated failure'))
-  expect(fix).toMatchObject({ priority: 'High', ownerNode: ctx.nodes.self().id })
+  expect(fix).toMatchObject({ priority: 'High', ownerNode: ctx.nodes.self().id, waitNotice: 'No builder on this computer supports the project’s access level.' })
+  expect(fix?.agentId).toBeUndefined()
   expect(fix?.prompt).toContain(tasks[0]!.code!)
   expect(questions(ctx, made.id)).toHaveLength(0)
   // Once per cause and version.

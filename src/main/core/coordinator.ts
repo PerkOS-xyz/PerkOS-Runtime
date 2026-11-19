@@ -1,3 +1,4 @@
+import { supportsRemoteAccess } from '../../shared/setup'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt, taskJournal } from './attempt-journal'
@@ -290,7 +291,11 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))) }))
+    const roster = this.ctx.roster.list().map(node => ({
+      ...node,
+      agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))
+        && supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)),
+    }))
     return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 

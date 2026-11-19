@@ -368,6 +368,36 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each([false, true])('waits for a compatible runtime with router enabled = %s', async enabled => {
+    const ctx = await core()
+    try {
+      if (enabled) {
+        await ctx.plugin(Brakes)
+        await ctx.plugin(router, { dataDir })
+      }
+      const runtime = ctx.runtimes.get('fake')!
+      ctx.effect(() => ctx.runtimes.add({ ...runtime, id: 'full-only', accessLevels: ['full'] }))
+      const bot = ctx.bots.create({ ...agent, name: 'Full only', runtime: 'full-only' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Ask first' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', agentId: bot.id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      const waiting = ctx.projects.task(task.id)!
+      expect(waiting).toMatchObject({ status: 'Backlog', waitNotice: 'No builder on this computer supports the project’s access level.' })
+      expect(waiting.agentId).toBeUndefined()
+      expect(waiting.dispatchState).toBeUndefined()
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)?.waitNotice).toBe(waiting.waitNotice)
+
+      ctx.projects.setAccess(project.id, 'full')
+      expect(await ctx.scheduler.look()).toEqual([task.id])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(bot.id)
+      expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('routes to the free builder idle longest without asking Sparky', async () => {
     const ctx = await core()
     try {
@@ -489,6 +519,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'access', expected: 'linux' },
     { mode: 'pinned', expected: undefined },
     { mode: 'fallback', expected: 'studio' },
     { mode: 'runtime', expected: 'linux' },
@@ -518,7 +549,7 @@ describe('waiting task rebalancing', () => {
       vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
-        if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
+        if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: mode === 'access' && id === 'studio' ? 'grok' : (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
         if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
         if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }

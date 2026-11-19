@@ -1,4 +1,5 @@
-import type { Project, Task } from './contract'
+import { runtimeAccess } from './setup'
+import type { AccessMode, Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
 export const ROUTING_VERSION = 1
@@ -17,7 +18,7 @@ export interface RouterStatus {
   working: number
   queued: number
   load?: { cpuBusy: number; at: number }
-  builders: Array<{ id: string; name: string; runtime: string; free: boolean; idleSince?: number }>
+  builders: Array<{ id: string; name: string; runtime: string; accessLevels?: readonly AccessMode[]; free: boolean; idleSince?: number }>
   projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
 }
 
@@ -56,7 +57,7 @@ interface Promised {
 }
 
 export interface RouteInput {
-  project: { id: string; merger?: { nodeId: string } | undefined }
+  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined }
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
@@ -114,6 +115,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return status.builders.filter(builder => builders?.includes(builder.id)
+    && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
 
