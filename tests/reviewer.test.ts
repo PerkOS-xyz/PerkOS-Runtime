@@ -2569,48 +2569,74 @@ it('gives a 70 KB diff to the only eligible local reviewer on a Sparky retry', a
   expect(record.diff).toBeUndefined()
 })
 
-it('retries a waiting large review when the relayed reviewer publishes support', async () => {
+it('retries a refused large review when one relayed reviewer publishes support', async () => {
   const owner = await machine()
   const relay = await machine()
   const remote = await machine()
+  const older = await machine()
   const { task: t, project } = task(owner, 'reviewer')
   const reader = reviewer(remote)
+  const olderReader = reviewer(older)
   remote.runtimes.get('builtin')!.contextWindow = () => 131_072
+  older.runtimes.get('builtin')!.contextWindow = () => 131_072
   await remote.roster.announce()
+  await older.roster.announce()
   const remoteId = remote.nodes.self().id
+  const olderIdentity = older.nodes.self()
+  vi.spyOn(older.nodes, 'self').mockReturnValue({ ...olderIdentity, largeReviewDiffs: false })
+  older.nodes.publishVersion()
   const identity = remote.nodes.self()
   const advertise = vi.spyOn(remote.nodes, 'self').mockReturnValue({ ...identity, largeReviewDiffs: false })
   remote.nodes.publishVersion()
   const relayId = relay.nodes.self().id
   vi.spyOn(owner.nodes, 'reachable').mockImplementation(() => new Set([relayId]))
-  vi.spyOn(relay.nodes, 'reachable').mockImplementation(() => new Set([remoteId]))
+  vi.spyOn(relay.nodes, 'reachable').mockImplementation(() => new Set([remoteId, olderIdentity.id]))
   await relay.roster.announce()
   const sync = (from: Context, to: Context) =>
     to.oplog.apply('global', from.oplog.since('global', to.oplog.vector('global')))
   sync(remote, relay)
+  sync(older, relay)
   sync(relay, owner)
   expect(owner.roster.reviewReachable().has(remoteId)).toBe(true)
   expect(owner.roster.supportsLargeReviewDiffs(remoteId)).toBe(false)
 
   const diff = 'x'.repeat(70 * 1024)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
-  owner.projects.record(t.id, { status: 'Review', worktree: '/fake', repair: {
+  const scope = `project:${project.id}`
+  for (const [peer, agent] of [[remote, reader], [older, olderReader]] as const) {
+    peer.projects.adopt(project)
+    const { id: nodeId, name: nodeName } = peer.nodes.self()
+    owner.projects.createReview({
+      id: `refused-${nodeId}`, projectId: project.id, taskId: t.id, round: 1,
+      nodeId, nodeName, agentId: agent.id, agentName: agent.name,
+      source: reviewSource({ ...t, result: 'Result', worktree: '/fake', reviewTree: 'review-tree' }), diff, prompt: 'Review',
+      createdAt: Date.now(), state: 'queued', note: '',
+    })
+    peer.oplog.apply(scope, owner.oplog.since(scope, peer.oplog.vector(scope)))
+    const record = peer.projects.reviews(project.id).find(review => review.nodeId === nodeId)!
+    peer.projects.recordReview(record, { state: 'failed', note: 'diff is larger than 64 KB.', finishedAt: Date.now() })
+    owner.oplog.apply(scope, peer.oplog.since(scope, owner.oplog.vector(scope)))
+  }
+  expect(owner.projects.reviews(project.id).map(review => review.state)).toEqual(['failed', 'failed'])
+  owner.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', repair: {
     version: '', count: 1, done: [], times: [], note: '',
     localReviewNotice: 'diff is larger than 64 KB. Tried 7 reviewers on 3 computers; none can receive it.',
   } })
-  const notice = 'diff is larger than 64 KB. Tried 0 reviewers on 0 computers; none can receive it.'
+  const notice = 'diff is larger than 64 KB. Tried 2 reviewers on 2 computers; none can receive it.'
   await expect.poll(() => owner.projects.task(t.id)?.reviewNotice).toBe(notice)
   await owner.work.reviewTasks()
-  expect(owner.projects.reviews(project.id)).toHaveLength(0)
+  expect(owner.projects.reviews(project.id).map(review => review.state)).toEqual(['failed', 'failed'])
 
   advertise.mockRestore()
   remote.nodes.publishVersion()
   sync(remote, relay)
   sync(relay, owner)
   expect(owner.roster.supportsLargeReviewDiffs(remoteId)).toBe(true)
-  await expect.poll(() => owner.projects.reviews(project.id)[0]).toMatchObject({
-    nodeId: remoteId, agentId: reader.id, diff,
-  })
+  const queued = () => owner.projects.reviews(project.id).filter(review => review.state === 'queued')
+  await expect.poll(() => queued().map(({ nodeId, agentId }) => ({ nodeId, agentId }))).toEqual([
+    { nodeId: remoteId, agentId: reader.id },
+  ])
+  expect(queued()[0]?.diff).toBe(diff)
 })
 
 it.each([
@@ -2667,7 +2693,7 @@ it('skips a computer that refused a large diff and asks the next reviewer in the
   const roster = [remoteRosterNode(bId, first.id, first.name), remoteRosterNode('next', 'next-r', 'Next reviewer')]
   for (const node of roster) node.agents[0]!.contextWindow = 262_144
   vi.spyOn(a.roster, 'list').mockReturnValue(roster)
-  vi.spyOn(a.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
+  const supportsLargeReviewDiffs = vi.spyOn(a.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100 * 1024))
   a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', reviewRounds: 1 })
   await a.work.reviewTasks()
@@ -2676,6 +2702,7 @@ it('skips a computer that refused a large diff and asks the next reviewer in the
   const scope = `project:${project.id}`
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   b.projects.recordReview(record, { state: 'failed', note: 'diff is larger than 64 KB.', finishedAt: Date.now() })
+  supportsLargeReviewDiffs.mockImplementation(async id => id !== bId)
   a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
   await a.work.reviewTasks()
   const next = a.projects.reviews(project.id).find(review => review.nodeId === 'next')
