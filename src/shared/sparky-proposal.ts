@@ -139,8 +139,7 @@ export function parseProposal(json: string): ProposedAction[] {
 
 /** Only a standalone answer in live conversation can confirm a pending card. */
 export function spokenProposalDecision(text: string): boolean | undefined {
-  const reply = text.trim().replace(/[.!?]+$/, '').trim().toLowerCase()
-  if (reply === 'yes' || reply === 'do it') return true
-  if (reply === 'no' || reply === 'cancel') return false
-  return undefined
+  const reply = text.normalize('NFC').trim().toLowerCase().replace(/^[¡¿]+|[.!?]+$/g, '').trim().replace(/\s+/g, ' ')
+  if (reply === '') return undefined
+  return ['yes', 'do it', 'go ahead', 'sí', 'si', 'hazlo', 'adelante'].includes(reply)
 }

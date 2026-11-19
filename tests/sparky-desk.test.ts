@@ -579,8 +579,10 @@ describe('Sparky proposals', () => {
       '[{"kind":"note","task":"TASK-1","note":" "}]',
       '[{"kind":"goal","goal":"Ship","permissions":"full"}]',
     ]) expect(() => parseProposal(payload)).toThrow()
-    expect(['Yes.', 'Do it!', 'No', 'Cancel', 'Yes, but change the priority'].map(spokenProposalDecision))
-      .toEqual([true, true, false, false, undefined])
+    expect(['Yes.', 'Do it!', ' Go ahead ', '¡SÍ!', 'Hazlo.', 'Adelante'].map(spokenProposalDecision))
+      .toEqual([true, true, true, true, true, true])
+    expect(['No', 'Cancel', 'Yes, but change the priority', 'Sí, pero espera', ''].map(spokenProposalDecision))
+      .toEqual([false, false, false, false, undefined])
   })
 
   it('rejects permissions, unrelated settings and malformed setting values', () => {

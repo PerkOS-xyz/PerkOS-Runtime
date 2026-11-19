@@ -147,7 +147,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   onTalk?: (phase: LivePhase) => void
   onSend: (text: string) => void
   /** Handle a spoken reply to an app card and return the id of the result to wait for. */
-  onSpokenSend?: (text: string, answerId: string | undefined) => string | undefined
+  onSpokenSend?: (text: string, proposalId: string) => string | undefined
   onStop: () => void
 }) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -306,7 +306,7 @@ function Composer({ speaker, history, live, completed, notice, placeholder, abov
             }}
           />
           {/* A live conversation that stopped says why on its own line: the reason is not written twice. */}
-          <DictationControl dictation={talk.dictation} quiet={talk.state.failed === true && line === talk.dictation.error} />
+          <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={talk.state.failed === true && line === talk.dictation.error} />
           {talking && (
             <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
               <AudioLines size={18} aria-hidden="true" />
