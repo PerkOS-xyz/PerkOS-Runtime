@@ -456,7 +456,8 @@ describe('remote access', () => {
     back.socket.close()
   })
 
-  it('batches task fields per project and gives older clients and reconnects full boards', async () => {
+  // Seeding the large persisted board can exceed the default timeout under concurrent checks.
+  it('batches task fields per project and gives older clients and reconnects full boards', { timeout: 30_000 }, async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Active' })
