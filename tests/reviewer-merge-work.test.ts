@@ -30,15 +30,16 @@ afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = un
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
-const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit', 'diff limit']
-it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+const changes = ['none', 'name', 'prompt', 'acceptance', 'branch files', 'branch head', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit', 'diff limit']
+it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 'branch files'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
   const checking = join(dir, 'checking')
-  const check = phase === 'running' ? `node -e "require('node:fs').writeFileSync('${checking}', 'running'); setTimeout(() => {}, 30000)"` : 'node -e "process.exit(0)"'
+  const proceed = join(dir, 'proceed')
+  const check = `node -e "const fs = require('node:fs'); fs.appendFileSync('${checking}', 'x'); ${phase === 'running' ? `setInterval(() => { if (fs.existsSync('${proceed}')) process.exit(0) }, 20)` : ''}"`
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
@@ -87,9 +88,14 @@ it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['q
       }
       else if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
       else if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
-      else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
-      else if (change === 'diff limit') ctx!.projects.setMergePolicy(project.id, project.mergeSensitivePaths!, project.mergeMaxLines!, 80_000)
-      else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
+      else if (change === 'sensitive paths') ctx!.projects.setMergePolicy(project.id, ['feature.txt'], project.mergeMaxLines!)
+      else if (change === 'line limit') ctx!.projects.setMergePolicy(project.id, project.mergeSensitivePaths!, 0)
+      else if (change === 'diff limit' || change === 'check time') ctx!.projects.setMergePolicy(project.id, project.mergeSensitivePaths!, project.mergeMaxLines!, change === 'diff limit' ? 80_000 : undefined, change === 'check time' ? 20 : undefined)
+      else if (change === 'name' || change === 'prompt' || change === 'acceptance') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
+      else if (change === 'branch files' || change === 'branch head') {
+        writeFileSync(join(repo, 'feature.txt'), 'Edited during checks\n')
+        if (change === 'branch head') { git(repo, 'add', 'feature.txt'); git(repo, 'commit', '-qm', 'Edit during checks') }
+      }
       else if (change === 'send back') {
         // Exercise the send-back writes without starting a builder in this merge fixture.
         const start = vi.spyOn(ctx!.work, 'start').mockImplementation(() => {})
@@ -103,14 +109,35 @@ it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['q
       await expect.poll(() => existsSync(checking), mergeWait).toBe(true)
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')
       mutate()
+      writeFileSync(proceed, '')
     }
-    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(change === 'stop' ? 'Merge stopped by the person.' : (change === 'none' || change === 'update') ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    const shouldMerge = ['none', 'update', 'diff limit', 'check time'].includes(change)
+    const notices: Record<string, string> = {
+      stop: 'Merge stopped by the person.',
+      'review mode': 'Waiting for you: person review required',
+      'sensitive paths': 'Needs a manual merge on GitHub: changes feature.txt (a sensitive path)',
+      'line limit': 'Needs a manual merge on GitHub: 1 changed lines, over the 0-line limit',
+      'branch files': 'Waiting for you: task branch changed during checks',
+      'branch head': 'Waiting for you: task branch changed during checks',
+    }
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(shouldMerge
+      ? "Merged by PerkOS Runtime after Reviewer's review" : notices[change] ?? 'Waiting for you: task changed during checks')
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
-    expect(merged).toBe(change === 'none' || change === 'update')
+    expect(merged).toBe(shouldMerge)
+    const setting = ({ 'review mode': 'review', 'sensitive paths': 'mergeSensitivePaths', 'line limit': 'mergeMaxLines', 'diff limit': 'mergeMaxDiff', 'check time': 'checkMinutes' } as Record<string, string>)[change]
+    if (setting) {
+      expect(journal).toHaveBeenCalledWith('info', 'merge.retried', expect.objectContaining({
+        taskId: task.id, taskCode: task.code, data: expect.objectContaining({ settings: [setting] }),
+      }))
+      expect(ctx.projects.task(task.id)?.repair).toEqual(task.repair)
+      expect(ctx.projects.task(task.id)?.mergeAgain).toBeUndefined()
+    } else {
+      expect(journal).not.toHaveBeenCalledWith('info', 'merge.retried', expect.anything())
+    }
+    if (change === 'check time') expect(readFileSync(checking, 'utf8')).toBe('xx')
     if (change === 'stop') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))
-      expect(journal).not.toHaveBeenCalledWith('info', 'merge.retried', expect.anything())
       await ctx.work.reviewTasks()
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Merge stopped by the person.')
       expect(merged).toBe(false)

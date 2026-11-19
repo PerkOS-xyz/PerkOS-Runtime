@@ -45,6 +45,11 @@ it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Waiting for you: checks: Tests').waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(15 * 60_000)
   expect(reviewExit('Needs a manual merge on GitHub: changes package.json').kind).toBe('person')
 })
+it.each(['task', 'task branch'])('leaves a merge to the person when the %s changed during checks', changed => {
+  const notice = `Waiting for you: ${changed} changed during checks`
+  expect(reviewExit(notice)).toMatchObject({ kind: 'person', waitMs: 0 })
+  expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+})
 it.each([
   ['1315 changed lines, over the 1000-line limit', 'person', 'it is larger than the merge limit', 0],
   ['diff too large for sonnet', 'another reviewer', 'the diff was too large for the reviewer', 0],
