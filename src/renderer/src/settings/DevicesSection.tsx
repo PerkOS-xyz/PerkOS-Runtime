@@ -2,6 +2,7 @@ import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
+import { ConnectAgent } from './ConnectAgent'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -116,6 +117,8 @@ export function DevicesSection() {
         </>
       )}
 
+      {window.runtimeAgentConnection && <ConnectAgent connection={window.runtimeAgentConnection} enabled={status.enabled} />}
+
       {status.devices.length > 0 && (
         <ul className="devices-list" aria-label="Paired devices">
           {status.devices.map(device => (
@@ -127,7 +130,7 @@ export function DevicesSection() {
               </div>
               {device.scope !== undefined && (
                 <div className="segmented devices-scope" role="radiogroup" aria-label={`What ${device.name} may do`}>
-                  {SCOPES.map(([scope, label]) => (
+                  {SCOPES.filter(([scope]) => !device.mcp || scope !== 'act').map(([scope, label]) => (
                     <button key={scope} type="button" role="radio" aria-checked={device.scope === scope} onClick={() => device.scope !== scope && run(async () => window.perkos.remote.setScope(device.id, scope))}>{label}</button>
                   ))}
                 </div>
