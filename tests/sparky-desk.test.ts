@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -525,6 +525,121 @@ describe('Sparky proposals', () => {
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
+  const peer = { id: 'omarchy', name: 'Omarchy', url: 'http://omarchy', state: 'online' as const, linkedAt: 0, queued: [] }
+  const peerBots = [
+    { id: 'sparky', name: 'Sparky', runtime: 'local', role: 'coordinator' },
+    { id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder' },
+  ]
+
+  function linkPeer(ctx: Context) {
+    const folder = join(dataDir, 'nodes', peer.id)
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'cache.json'), JSON.stringify({ bots: peerBots }))
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+    vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: peerBots.slice(0, 1) }])
+    return vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+      if (method === 'bots.list') return peerBots
+      if (method === 'tasks.work') return []
+      if (method === 'nodes.load') return { memoryPressure: true, latest: null, series: [] }
+      throw new Error('Unavailable in test')
+    })
+  }
+
+  it('moves an unstarted task to a linked builder missing from its roster announcement after confirmation', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task: started } = stuck(ctx)
+      const builder = ctx.bots.create({ name: 'Studio builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      linkPeer(ctx)
+      const update = { kind: 'update' as const, task: task.code!, computer: peer.id, agent: 'codex' }
+      expect(() => checkActions(project, ctx.projects.board(project.id), assignments(ctx, project), [{ ...update, task: started.id }])).toThrow('already started')
+      const proposal = await offer(ctx, project.id, [update])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(builder.id)
+      await proposal.decide(true)
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex', agentName: 'Codex', status: 'Backlog' })
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Move ' + task.code + ' Menu to Codex on Omarchy.')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows local and linked agents, their runtimes and current work, and each computer’s memory state', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      const call = linkPeer(ctx)
+      call.mockImplementation(async (_id, method) => {
+        if (method === 'bots.list') return peerBots
+        if (method === 'tasks.work') return [{ taskId: 'running', taskLabel: 'TASK-250', agentId: 'codex' }]
+        if (method === 'nodes.load') return { memoryPressure: true, latest: null, series: [] }
+        throw new Error('Unavailable in test')
+      })
+      const local = sparkyOf(ctx.bots.list())!
+      const self = ctx.nodes.self()
+      ctx.sparkyDesk.send(project.id, 'What are the agents doing?', false)
+      await until(() => requests.length === 1)
+      const brief = requests[0]!.bot.instructions
+      expect(brief).toContain(self.name + ' [' + self.id + '] (here, memory: unknown)')
+      expect(brief).toContain(local.name + ' [' + local.id + '] (echo): idle')
+      expect(brief).toContain('Omarchy [omarchy] (online, memory: short)')
+      expect(brief).toContain('Codex [codex] (codex): TASK-250')
+      expect(brief).toContain('Sparky [sparky] (local): idle')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('identifies which linked computer did not provide live work and memory data', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      linkPeer(ctx).mockImplementation(async (_id, method) => {
+        if (method === 'bots.list') return peerBots
+        throw new Error('The link did not reply')
+      })
+      ctx.sparkyDesk.send(project.id, 'What are the agents doing?', false)
+      await until(() => requests.length === 1)
+      expect(requests[0]!.bot.instructions).toContain([
+        'Omarchy [omarchy] (online, memory: unknown)',
+        '- No reply for current work',
+        '- No reply for memory',
+      ].join('\n'))
+      expect(requests[0]!.bot.instructions).toContain('Codex [codex] (codex): unknown')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('leaves older health notes out once newer results show the same checks passed', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      let now = Date.now() - 1_000
+      await ctx.plugin(Log, { dataDir, now: () => new Date(now) })
+      const prefix = 'Merge checks fail without the change on ' + ctx.nodes.self().name + ': '
+      const obsolete = ctx.coordinator.notify(project.id, prefix + 'Typecheck: Yesterday’s error.', undefined, 'old')
+      ctx.coordinator.notify(project.id, prefix + 'Tests: Still failing.', undefined, 'current')
+      ctx.coordinator.notify(project.id, prefix + 'Lint: Failed again.', undefined, 'regressed')
+      const messages = ctx.coordinator.messages.bind(ctx.coordinator)
+      const yesterday = Date.now() - 25 * 60 * 60_000
+      vi.spyOn(ctx.coordinator, 'messages').mockImplementation(id => messages(id).map(message =>
+        message.id === obsolete ? { ...message, ts: yesterday - 1_000 } : message))
+      const check = (label: string, status: string, phase = 'merge', reused = false) =>
+        ctx.log.write('info', 'check.finished', { projectId: project.id, taskId: task.id, data: { label, status, phase, reused } })
+      now = yesterday
+      check('Typecheck', 'passed')
+      // Use a later clock for the results, then wait until they are in the journal's read window.
+      now = Date.now() + 1
+      check('Tests', 'passed', 'work')
+      check('Tests', 'passed', 'merge', true)
+      check('Lint', 'passed')
+      now++
+      check('Lint', 'failed')
+      await wait(5)
+      ctx.sparkyDesk.send(project.id, 'What is still failing?')
+      await until(() => requests.length === 1)
+      expect(requests[0]!.bot.instructions).not.toContain('Yesterday’s error')
+      expect(requests[0]!.bot.instructions).toContain('Still failing')
+      expect(requests[0]!.bot.instructions).toContain('Failed again')
+      expect(ctx.coordinator.messages(project.id).find(message => message.id === obsolete)?.ok).not.toBe(true)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('reads the project journals and fresh board before proposing fixes for the observed failures', async () => {
     const ctx = await core()
     try {
@@ -906,9 +1021,10 @@ describe('Sparky proposals', () => {
   it('keeps both agent and computer proposals off the merger and busy builders', async () => {
     const ctx = await core(true)
     try {
-      const { project, task } = stuck(ctx)
+      const { project } = stuck(ctx)
       const self = ctx.nodes.self()
       const local = ctx.bots.create({ name: 'Laptop builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', agentId: local.id })
       ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: local.id, name: self.name })
       const peer = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [] }
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
