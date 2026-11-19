@@ -72,6 +72,18 @@ export interface SparkyStatus {
   merged: MergedItem[]
   running: RunningItem[]
   groups: StatusGroup[]
+  computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
+  failures?: string
+}
+
+export function computerStatusText(status: SparkyStatus): string {
+  return (status.computers ?? []).map(computer => {
+    const seen = computer.state === 'here' ? 'this computer, seen now'
+      : computer.state + ', last seen ' + (computer.lastSeenAt === undefined ? 'unknown' : new Date(computer.lastSeenAt).toISOString())
+    const tasks = computer.waiting.slice(0, 5).join(', ')
+    const more = computer.waiting.length > 5 ? ' and ' + (computer.waiting.length - 5) + ' more' : ''
+    return [computer.name, ' (' + seen + '). Waiting on it: ', tasks || 'nothing', more, '.'].join('')
+  }).join('\n')
 }
 
 /** One line of a proactive message: what happened to which task. */

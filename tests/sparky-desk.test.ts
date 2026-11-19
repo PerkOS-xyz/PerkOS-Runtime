@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
 import type { ChatMessage } from '../src/shared/contract'
@@ -27,7 +27,7 @@ import { sharedData } from './shared-data'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
-let answer: string
+let answer: string | ((request: RuntimeChatRequest) => string)
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-sparky-desk-'))
@@ -44,7 +44,7 @@ const echo: BotRuntime = {
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     requests.push(request)
-    yield { type: 'text', delta: answer }
+    yield { type: 'text', delta: typeof answer === 'string' ? answer : answer(request) }
   },
 }
 
@@ -124,7 +124,7 @@ describe("a project's own chat with Sparky", () => {
     ctx.sparkyDesk.send(project.id, 'And now?')
     await until(() => ctx.sparkyDesk.history(project.id).length === 5)
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(1)
-    ctx.sparkyDesk.status(project.id)
+    await ctx.sparkyDesk.status(project.id)
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(2)
     expect(requests).toHaveLength(2)
     await ctx.fiber.dispose()
@@ -394,6 +394,77 @@ describe('Sparky proposals', () => {
     await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
+
+  it('reads the project journals and fresh board before proposing fixes for the observed failures', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      let now = Date.now() - 25 * 60 * 60_000
+      await ctx.plugin(Log, { dataDir, now: () => new Date(now) })
+      const fields = { projectId: project.id, taskId: task.id }
+      ctx.log.write('warn', 'merge.blocked', { ...fields, msg: 'Outside the window' })
+      now += 2 * 60 * 60_000
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'Default branch advanced' } })
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'Default branch advanced' } })
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'A different merge block' } })
+      ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
+      ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
+      ctx.log.write('info', 'repair.retried', { ...fields, data: { reason: 'The review stopped' } })
+      ctx.log.write('info', 'repair.asked', { ...fields, data: { reason: 'The merge needs attention' } })
+      ctx.log.write('warn', 'check.finished', {
+        ...fields, data: { status: 'failed', untouchedFailedFiles: ['tests/connection.test.ts', 'tests/owned.test.ts'], ownFailedFiles: ['tests/owned.test.ts'] },
+      })
+      const lastSeenAt = now
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'away', name: 'Build computer', url: 'http://away', state: 'offline', linkedAt: now, lastSeenAt, queued: [] },
+        { id: 'reviewer', name: 'Review computer', url: 'http://reviewer', state: 'online', linkedAt: now, lastSeenAt, queued: [] },
+      ])
+      vi.spyOn(ctx.nodes, 'call').mockResolvedValue({
+        entries: [{ ...fields, ts: new Date(now).toISOString(), event: 'review.failed', msg: 'The review process stopped unexpectedly' }],
+        positions: ['end'], start: 'start', cursor: null, truncated: false,
+      })
+      const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Sync inventory', ownerNode: 'away' })
+      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
+
+      answer = ({ bot }) => {
+        const blocks = /Default branch advanced \((\d+) occurrences/.exec(bot.instructions)?.[1]
+        const stops = /The review process stopped unexpectedly \((\d+) occurrences/.exec(bot.instructions)?.[1]
+        if (!blocks || !stops) return 'I need the journal counts.'
+        return 'The default branch keeps advancing during merges, and a review process repeatedly stops.'
+          + '\nPROPOSE: ' + JSON.stringify([
+            { kind: 'create', name: 'Handle default branch updates during merge', prompt: 'Investigate the ' + blocks + ' blocks when the default branch advanced.', acceptance: 'A merge can recover when the default branch advances.' },
+            { kind: 'create', name: 'Investigate repeated review stops', prompt: 'Investigate the ' + stops + ' review stops.', acceptance: 'Cover the failure and recovery in a test.' },
+          ])
+      }
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Fix what is failing.')
+      ctx.projects.record(task.id, { status: 'Done' })
+      await until(() => requests.length === 1)
+      const brief = requests[0]!.bot.instructions
+      expect(brief).toContain('Default branch advanced (2 occurrences')
+      expect(brief).toContain('A different merge block (1 occurrence')
+      expect(brief).toContain('The review process stopped unexpectedly (3 occurrences; 1 distinct task: ' + task.code)
+      expect(brief).toContain('tests/connection.test.ts (1 affected task')
+      expect(brief).toContain('1 repaired alone, 1 handed to you, 1 moved by hand (33%)')
+      expect(brief).toContain('The merge needs attention (1)')
+      expect(brief).toContain('Build computer (offline, last seen ' + new Date(lastSeenAt).toISOString() + ')')
+      expect(brief).toContain('Waiting on it: ' + waiting.code + ' Sync inventory')
+      expect(brief).toContain('Journal unavailable on: Build computer')
+      expect(brief).not.toMatch(/Outside the window|tests\/owned\.test\.ts|Waiting for its merge/)
+      expect(brief).toContain(task.code + ' Checkout page (Done)')
+      expect(brief).toContain('propose concrete create actions')
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)?.card).toMatchObject({
+        kind: 'proposal', available: true, rows: [
+          { label: 'Create 2 tasks', details: [
+            expect.stringContaining('What to do: Investigate the 2 blocks when the default branch advanced.'),
+            expect.stringContaining('What to do: Investigate the 3 review stops.'),
+          ] },
+        ],
+      })
+      expect(ctx.projects.board(project.id).map(each => each.id)).toEqual(expect.arrayContaining([task.id, waiting.id]))
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('hides the protocol and rejects invalid payloads and privileged or extra fields', () => {
     expect(splitProposal('Here is a plan.\nPROPO')).toEqual({ text: 'Here is a plan.' })
