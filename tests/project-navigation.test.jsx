@@ -18,7 +18,6 @@ vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
-vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky }) => <button data-open-sparky onClick={onSparky}>Sparky</button> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
@@ -66,7 +65,7 @@ let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 let historyOf = async () => []
 let listeners
 let setActive
-async function start(saved, unknown = false, overrides = {}) {
+async function start(saved, unknown = false, overrides = {}, welcomeVersion) {
   joined.overrides = overrides
   boardRenders = 0
   vi.useFakeTimers()
@@ -90,15 +89,36 @@ async function start(saved, unknown = false, overrides = {}) {
     chats: { live: vi.fn(() => liveOf()), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
-    nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }), watchLoad: resolved(undefined) },
+    nodes: { self: resolved({ id: 'here', name: 'Mac', version: welcomeVersion ?? 'test' }), watchLoad: resolved(undefined) },
     onEvent: fn => { listeners.push(fn); return () => { listeners = listeners.filter(listener => listener !== fn) } },
   }
   container = document.createElement('div')
   root = createRoot(container)
   await act(async () => { root.render(<App />) })
-  await act(async () => { vi.advanceTimersByTime(10001) })
+  if (welcomeVersion === undefined) await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; liveOf = async () => []; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('keeps the welcome open through playback and the fade when a clip starts late', async () => {
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+  try {
+    await start(undefined, false, {}, '0.0.42')
+    const video = container.querySelector('.hero video')
+    expect(video.src).toContain('sparky-splash-01-halo-arena.mp4')
+    act(() => vi.advanceTimersByTime(3000))
+    act(() => video.dispatchEvent(new Event('playing')))
+    act(() => vi.advanceTimersByTime(7917))
+    expect(container.querySelector('.hero video')).toBe(video)
+    act(() => video.dispatchEvent(new Event('ended')))
+    act(() => vi.advanceTimersByTime(799))
+    expect(container.querySelector('.hero-team').dataset.splash).toBe('fading')
+    act(() => vi.advanceTimersByTime(1))
+    expect(container.querySelector('.hero')).toBeNull()
+    expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+  } finally {
+    play.mockRestore()
+  }
+})
+
 it('rechecks sign-ins on window focus and removes the listener when unmounted', async () => {
   await start()
   const refresh = window.perkos.runtimes.refresh
