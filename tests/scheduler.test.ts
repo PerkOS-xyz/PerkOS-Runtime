@@ -338,7 +338,7 @@ describe('a board that runs on its own', () => {
     const flaky = ctx.projects.createTask({ projectId: project.id, name: 'Flaky', agentId: claude.id })
     const long = ctx.projects.createTask({ projectId: project.id, name: 'Long', agentId: codex.id })
     ctx.projects.setAutoRun(project.id, true)
-    await expect.poll(() => ctx.projects.task(flaky.id)?.dispatchState, { timeout: 10_000 }).toBe('failed')
+    await expect.poll(() => ctx.projects.task(flaky.id)?.dispatchState, { timeout: 5000 }).toBe('failed')
     expect(took.filter(each => each === 'Flaky')).toHaveLength(2)
     expect(ctx.projects.task(flaky.id)).toMatchObject({ status: 'Backlog', failures: 2, error: expect.stringContaining('The model is down.') })
 
@@ -354,7 +354,7 @@ describe('a board that runs on its own', () => {
     await expect.poll(() => ctx.projects.task(flaky.id)?.status).toBe('Review')
     expect(ctx.projects.task(flaky.id)?.failures).toBeUndefined()
     await ctx.fiber.dispose()
-  }, 15_000)
+  })
 
   it('has Sparky pick the agent of a task given to this computer only, and leaves other computers\' tasks alone', async () => {
     const ctx = await core()
@@ -440,7 +440,7 @@ describe('a board that runs on its own', () => {
 
       await finishRun(ctx, first.task)
       await ctx.scheduler.look()
-      await expect.poll(() => took, { timeout: 5_000 }).toContain('Waiting')
+      await expect.poll(() => took).toContain('Waiting')
       expect(ctx.projects.task(waiting.id)?.agentId).toBe(first.bot.id)
       expect(took).not.toContain('pick')
 

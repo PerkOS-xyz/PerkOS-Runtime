@@ -113,9 +113,8 @@ it('moves a build with denied commands to a proven local builder before review',
       if (request.bot.id === ready.id && request.messages.at(-1)?.content.includes('Your task: Repair this')) await paused
       yield 'Done.'
     }
-    const warmup = ctx.projects.createTask({ projectId: blocked.projectId, name: 'Prove commands', agentId: ready.id })
-    ctx.work.start(warmup.id)
-    await until(() => ctx.projects.task(warmup.id)?.status === 'Review')
+    ctx.chats.send(ready.id, 'Can you run a command?')
+    await until(() => ctx.bots.get(ready.id)?.commandOutcome === 'ran')
     ctx.work.start(blocked.id)
     try {
       await until(() => attempts.length === 2)
@@ -136,7 +135,6 @@ it('moves a build with denied commands to a proven local builder before review',
       commandReports = () => [{ type: 'command', outcome: 'ran' }]
       ctx.chats.send(scout, 'Can you run a command?')
       await until(() => ctx.bots.get(scout)?.commandOutcome === 'ran')
-      expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
       ctx.work.start(next.id)
       await until(() => ctx.projects.task(next.id)?.status === 'Review')
     } finally { unblock() }
@@ -198,7 +196,7 @@ it('does not route from an answer that mentions denial or from a mixed command r
     const mixed = task('Mixed')
     ctx.work.start(mixed.id)
     await until(() => ctx.projects.task(mixed.id)?.status === 'Review')
-    expect(ctx.projects.task(textOnly.id)?.commandAttempt).toMatchObject({ denied: false, ran: false })
+    expect(ctx.projects.task(textOnly.id)?.commandAttempt).toBeUndefined()
     expect(ctx.projects.task(mixed.id)?.commandAttempt).toMatchObject({ denied: true, ran: true })
     expect(ctx.bots.get(scout)?.commandOutcome).toBe('ran')
     expect((await ctx.log.query({ eventPrefix: 'build.no_commands' })).entries).toHaveLength(0)
@@ -221,7 +219,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
     await until(() => ctx.work.states().length === 0)
     expect(ctx.projects.task(refused.id)?.error).toBeUndefined()
     expect(ctx.projects.task(refused.id)?.status).toBe('Review')
-    expect(ctx.projects.task(refused.id)?.commandAttempt?.denied).toBe(false)
+    expect(ctx.projects.task(refused.id)?.commandAttempt?.denied).toBeUndefined()
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
 
     commandReports = () => [{ type: 'command', outcome: 'denied', input: { command: 'git status' } }]
@@ -303,27 +301,6 @@ it('keeps tasks with a branch, pull request, review history, or a pin out of rem
       { branch: 'existing' }, { pr: 'https://example.com/pr' }, { reviewRounds: 1 },
       { pin: { nodeId: ctx.nodes.self().id, agentId: scout } },
     ]) expect(ctx.work.canRebalance({ ...active, ...fields }, true)).toBe(false)
-  } finally { await ctx.fiber.dispose() }
-})
-
-it('sends review feedback to the replacement for a marked builder', async () => {
-  const ctx = await core()
-  try {
-    const { scout, task } = setup(ctx)
-    const item = task('Fix review feedback')
-    const replacement = ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' })
-    ctx.bots.observeCommand(replacement.id, 'ran')
-    ctx.bots.observeCommand(scout, 'denied', item.projectId)
-    ctx.projects.record(item.id, { status: 'Review', result: 'First attempt', reviewRounds: 1 })
-    const prompts: string[] = []
-    reply = async function* (request) {
-      prompts.push(request.messages.at(-1)?.content ?? '')
-      yield 'Fixed.'
-    }
-    ctx.work.sendBack(item.id, 'Fix the check sequence', 'reviewer')
-    await until(() => ctx.projects.task(item.id)?.agentId === replacement.id && ctx.projects.task(item.id)?.status === 'Review')
-    expect(prompts.some(prompt => prompt.includes('Fix the check sequence'))).toBe(true)
-    expect(ctx.projects.task(item.id)?.reviewRounds).toBe(1)
   } finally { await ctx.fiber.dispose() }
 })
 

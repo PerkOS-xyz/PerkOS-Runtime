@@ -3469,7 +3469,7 @@ export class Work extends Service {
       } finally {
         if (!this.gone()) {
           const current = this.ctx.projects.task(taskId)
-          if (current?.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
+          if ((denied || ran || current?.commandAttempt?.denied) && current?.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
             this.ctx.projects.record(taskId, { commandAttempt: { id: attempt.runId, denied, ran } })
           }
           if (!ran) this.ctx.bots.observeCommand(agent.id, denied ? 'denied' : undefined, project.id, agent.runtime)

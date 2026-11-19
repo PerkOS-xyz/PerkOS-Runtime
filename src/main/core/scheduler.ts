@@ -240,14 +240,15 @@ export class Scheduler extends Service {
       const board = this.ctx.projects.board(project.id)
       const waiting = waitingFor(board)
       if (!updating) for (const task of board) {
-        if (task.ownerNode !== self || task.status !== 'Backlog' || task.dispatchState !== 'command_retry'
-          || (waiting.get(task.id)?.length ?? 0) > 0 || this.ctx.work.states().some(run => run.taskId === task.id)) continue
+        const retry = task.dispatchState === 'command_retry'
+        if (task.ownerNode !== self || task.status !== 'Backlog' || (!retry && task.dispatchState !== undefined)
+          || (waiting.get(task.id)?.length ?? 0) > 0 || (retry && this.ctx.work.states().some(run => run.taskId === task.id))) continue
         const agent = this.ctx.bots.get(task.agentId ?? '')
         if (agent !== undefined && cannotRunCommands(agent)) {
           await this.ctx.work.retryWithoutCommands(task, agent, project)
           continue
         }
-        if (!slotAvailable(task)) continue
+        if (!retry || !slotAvailable(task)) continue
         try {
           this.ctx.work.start(task.id, { kind: 'sparky' })
           started.push(task.id)
@@ -255,12 +256,6 @@ export class Scheduler extends Service {
         } catch {
           // Work.start journals refusals. The retry stays queued for the next look.
         }
-      }
-      if (!updating) for (const task of board) {
-        if (task.ownerNode !== self || task.status !== 'Backlog' || task.dispatchState !== undefined
-          || (waiting.get(task.id)?.length ?? 0) > 0) continue
-        const agent = this.ctx.bots.get(task.agentId ?? '')
-        if (agent !== undefined && cannotRunCommands(agent)) await this.ctx.work.retryWithoutCommands(task, agent, project)
       }
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
