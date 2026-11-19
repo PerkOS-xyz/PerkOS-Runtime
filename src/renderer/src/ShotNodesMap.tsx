@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, CheckSlots, NodeView, PerkosApi, Project, RuntimeStatus } from '../../shared/contract'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { useNetworkStats } from './nodes/useNetworkStats'
+import { seedNetworkStats } from './nodes/useNetworkStats'
 import type { StatFacts, StatReview, StatStep } from '../../shared/stats'
 
 const noop = () => {}
@@ -89,19 +88,14 @@ export function installNodesMapShotApi() {
     stats: { get: async (range: { from: number; to: number }) => stats('laptop', range) },
     onEvent: () => noop,
   } as unknown as PerkosApi
+  // The Mini was reachable earlier. Seed its last answer before mounting the offline map.
+  const to = Date.now()
+  seedNetworkStats(window.perkos, '7d', stats('mini', { from: to - 7 * 86_400_000, to }), to)
 }
 
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
 
-const beforeMiniWentOffline = nodes.filter(node => node.id === 'mini').map(node => ({ ...node, state: 'online' as const }))
-
 export function ShotNodesMap() {
-  // Read the mini while reachable so the real map can show its last saved answer offline.
-  const [ready, setReady] = useState(false)
-  const { facts } = useNetworkStats('7d', beforeMiniWentOffline, !ready)
-  const hasMini = facts.some(fact => fact.nodeId === 'mini')
-  useEffect(() => { if (hasMini) setReady(true) }, [hasMini])
-  if (!ready) return null
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
     <NodesView
       nodes={nodes}

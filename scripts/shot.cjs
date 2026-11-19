@@ -54,6 +54,21 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
           await new Promise(resolve => requestAnimationFrame(resolve))
         })()`)
       }
+      if (view === 'nodes-map') {
+        await window.webContents.executeJavaScript(`(() => {
+          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
+          const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
+            .find(label => label.textContent === 'Cannot run commands')
+          if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
+            throw new Error('Builder command status did not render in the Nodes map')
+          }
+          row.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+          const bounds = status.getBoundingClientRect()
+          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
+            throw new Error('Builder command status is outside the screenshot')
+          }
+        })()`)
+      }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')

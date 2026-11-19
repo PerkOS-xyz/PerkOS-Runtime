@@ -49,7 +49,9 @@ it('renders the map shot with work tracks and numbers for all four computers', a
   installNodesMapShotApi()
   await act(async () => root.render(<StrictMode><ShotNodesMap /></StrictMode>))
   expect(container.querySelector('[data-shot-ready]')).not.toBeNull()
-  expect(panel().textContent).toContain('Cannot run commands')
+  const builder = panel().querySelector('[data-bot="l1"]')
+  expect(builder.querySelector('.netmap-row-name').textContent).toContain('Builder')
+  expect(builder.textContent).toContain('Cannot run commands')
 
   const titles = kind => [...container.querySelectorAll(`[data-kind="${kind}"] .netmap-track-chip title`)].map(title => title.textContent)
   expect(titles('review')).toContain('MacBook Pro → Mac Studio: 1 · Mac Studio → MacBook Pro: 1')
@@ -389,7 +391,9 @@ it('draws directional review totals and separated merge tracks from saved facts'
 
 it('shows a current command denial in the map panel and clears it when the mark clears', async () => {
   await render({ local: { ...local, bots: [{ ...local.bots[0], commandDeniedUntil: { p: Date.now() + 60_000 } }] } })
-  expect(panel().textContent).toContain('Cannot run commands')
+  const builder = panel().querySelector('[data-bot="l1"]')
+  expect(builder.querySelector('.netmap-row-name').textContent).toContain('Builder')
+  expect(builder.textContent).toContain('Cannot run commands')
   await render()
   expect(panel().textContent).not.toContain('Cannot run commands')
 })

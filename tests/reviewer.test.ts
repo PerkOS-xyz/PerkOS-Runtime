@@ -1939,15 +1939,22 @@ it('gives a review that used up its attempts three more after the app version ch
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   answer = async () => 'VERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
-  await ctx.work.reviewTasks()
+  // Wait for the owner to reconcile the last failed review before changing versions.
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks()
+    const current = ctx.projects.task(t.id)
+    return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
+  }).toEqual({ attempt: undefined, attempts: 3, failed: true })
+  expect(ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed')).toHaveLength(3)
   // Each attempt asks once more to restate an unreadable verdict.
   expect(asked).toHaveLength(6)
   answer = async () => 'Checked the change.\nVERDICT: approve'
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
-  await ctx.work.reviewTasks()
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks()
+    return ctx.projects.task(t.id)?.reviewedBy
+  }).toBeDefined()
   expect(asked).toHaveLength(7)
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
@@ -2302,17 +2309,18 @@ it('keeps a running review on priority edits and replaces it once after text edi
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
-    await ctx.work.reviewTasks()
+    // Skip the reconciliation cooldown while the test controls the clock.
+    await ctx.work.reviewTasks(true)
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
     await vi.advanceTimersByTimeAsync(20_000)
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     await vi.advanceTimersByTimeAsync(29_999)
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1)
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
   } finally {
     vi.useRealTimers()
   }
