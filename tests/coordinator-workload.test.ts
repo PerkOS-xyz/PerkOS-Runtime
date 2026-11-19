@@ -112,6 +112,10 @@ it('returns compact project counts, live work, rounded load, and chart series', 
         { label: 'Laptop', value: 2, percent: 67 },
         { label: 'Studio', value: 1, percent: 33 },
       ] },
+      { title: 'Agent status across computers', kind: 'pie', slices: [
+        { label: 'Busy', value: 3, percent: 75 },
+        { label: 'Idle', value: 1, percent: 25 },
+      ] },
     ],
   })
   expect(JSON.stringify(answer)).not.toMatch(/older sample|private run output/)
@@ -147,6 +151,12 @@ it('uses the linked computer’s saved agents without showing them as idle', asy
       { id: remote.id, online: false, reason: 'Link closed', lastSeenAt: 123,
         agents: [{ id: reviewer.id, activity: null, task: null }] },
     ],
+    charts: expect.arrayContaining([
+      { title: 'Agent status across computers', kind: 'pie', slices: [
+        { label: 'Busy', value: 2, percent: 67 },
+        { label: 'Idle', value: 1, percent: 33 },
+      ] },
+    ]),
   })
   expect(call.mock.calls.filter(([method]) => method === 'nodes.call')).toEqual([
     ['nodes.call', [remote.id, 'bots.list', []]],

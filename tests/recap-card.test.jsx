@@ -52,12 +52,21 @@ it('gives each Home card one working quick action and keeps details behind Maxim
   const markSeen = vi.fn(async () => Date.now())
   await home(
     { recap: { ...recap, markSeen }, stats: { get }, nodes },
-    { ...summary, review: [{ ...waiting[0], reason: raw }], chats: [{ botId: 'scout', orgId: 'o1', at: Date.now(), snippet: raw }] },
+    { ...summary, review: [{ ...waiting[0], reason: raw }, waiting[1]], chats: [{ botId: 'scout', orgId: 'o1', at: Date.now(), snippet: raw }] },
     { onOpenProject, onOpenChat },
   )
-  const cards = [...container.querySelectorAll('.home-card')]
+  const cards = [...container.querySelectorAll('.home-card:has([data-home-quick])')]
   expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Recap', 'Projects', 'Conversations', 'Self-repair'])
-  const detailText = [raw, 'Cafe site', raw, raw]
+  expect(container.querySelector('.home-pick').textContent).not.toContain(raw)
+  const needsYou = container.querySelector('.recap-wait')
+  expect(needsYou.textContent).toContain('Needs your attention · Mac mini')
+  await maximize('Needs you')
+  const waitingDialog = needsYou.querySelector('dialog[open]')
+  expect(waitingDialog.querySelector('dd').textContent).toContain('Ready to merge')
+  expect([...waitingDialog.querySelectorAll('dd')].map(reason => reason.textContent)).toContain(raw)
+  await act(async () => { waitingDialog.querySelector('header button').click() })
+  expect(needsYou.textContent).not.toContain(raw)
+  const detailText = ['Since you looked', 'Cafe site', raw, raw]
   for (const [index, card] of cards.entries()) {
     const title = card.querySelector('h2').textContent
     expect(card.querySelectorAll('button')).toHaveLength(2)
@@ -80,24 +89,27 @@ it('gives each Home card one working quick action and keeps details behind Maxim
   expect(get.mock.calls.length).toBeGreaterThan(readsBeforeRefresh + 1)
 })
 
-it('lists what waits once, under Waiting for you, and never with the old group', async () => {
+it('lists what waits once, under Needs you beside the recap', async () => {
   const done = [{ taskId: 'd1', projectId: 'p1', at: Date.now() - 1000, name: 'Done one', ownerNode: 'n1', code: 'P-9' }]
   await home({
     recap: { seen: async () => Date.now() - 6 * 3_600_000, markSeen: async () => Date.now() },
     stats: { get: async () => facts({ done }) },
-    nodes: { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } },
-  })
-  await maximize('Recap')
-  const text = container.querySelector('.home-card-detail').textContent
-  expect(text).toContain('Waiting for you')
+    nodes: { ...nodes, list: async () => [{ id: 'n2', name: 'Mac Studio', state: 'offline' }] },
+  }, { ...summary, review: [waiting[0], { ...waiting[1], ownerNode: 'n2' }] })
+  const text = container.querySelector('.home-pick').textContent
+  expect(text).toContain('Needs you')
   expect(text).not.toContain('Waiting for your review')
   expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
   // The longest wait first, with its own button.
   const rows = [...container.querySelectorAll('.recap-wait li')]
   expect(rows[0].textContent).toContain('P-2')
+  expect(rows[0].querySelector('.recap-meta').textContent).toContain('Mac Studio')
   expect(rows[0].querySelector('button').textContent).toBe('Open the pull request')
   expect(rows[1].querySelector('button').textContent).toBe('Open')
   expect(text.split('Fix the menu')).toHaveLength(2)
+  await maximize('Recap')
+  expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
+  expect(container.querySelector('.home-card-detail .recap-wait')).toBeNull()
   expect(container.querySelector('.recap-hero').textContent).toBe('1 task Done')
   expect(container.querySelector('.recap-head h3').textContent).toBe('Since you looked, 6 h ago')
 })
@@ -154,7 +166,6 @@ it('opens the pull request, not the project, from Open the pull request', async 
   const onOpenProject = vi.fn()
   const shown = { ...summary, review: summary.review.map(item => item.action === 'open-pull-request' ? { ...item, pr: 'https://github.com/o/r/pull/7' } : item) }
   await home({ recap, stats: { get: async () => facts() }, nodes, openExternal }, shown, { onOpenProject })
-  await maximize('Recap')
   const button = [...container.querySelectorAll('.recap-wait button')].find(item => item.textContent === 'Open the pull request')
   await act(async () => { button.click() })
   expect(openExternal).toHaveBeenCalledWith('https://github.com/o/r/pull/7')
@@ -167,7 +178,7 @@ it('shows a plain headline when nothing waits', async () => {
     stats: { get: async () => facts() },
     nodes: { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } },
   }, { ...summary, review: [] })
-  expect(container.querySelector('.home-card p').textContent).toBe('Nothing waiting for you')
+  expect(container.querySelector('.home-card:has([aria-label="Maximize Recap"]) p').textContent).toBe('Nothing waiting for you')
   expect(container.querySelector('.recap-head')).toBeNull()
 })
 
@@ -178,7 +189,7 @@ it('writes the seen mark from the quick action and opens the Today details next'
   expect(container.querySelector('.recap-held')).toBeNull()
   expect(container.querySelector('.recap-handled')).toBeNull()
   await act(async () => { container.querySelector('.home-card-detail-head button').click() })
-  await act(async () => { container.querySelector('.home-card [data-home-quick]').click() })
+  await act(async () => { container.querySelector('.home-card:has([aria-label="Maximize Recap"]) [data-home-quick]').click() })
   expect(markSeen).toHaveBeenCalledOnce()
   await maximize('Recap')
   expect(container.querySelector('.recap-head h3').textContent).toBe('Today')

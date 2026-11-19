@@ -2017,10 +2017,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .topbar-sparky { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 5px; border-radius: 999px; border: 1px solid var(--sparky-30); background: linear-gradient(135deg, var(--ember-08), var(--sparky-08)); color: var(--text); font-size: 13px; font-weight: 600; transition: border-color 150ms ease, box-shadow 150ms ease; }
 .topbar-sparky:hover { border-color: var(--sparky-60); box-shadow: 0 0 18px -6px var(--sparky-70); }
 
-/* ── Home: Sparky on the left, the knowledge graph on the right ────── */
+/* Home dashboard and Sparky */
 
-.stage.home { display: grid; grid-template-columns: minmax(360px, 0.85fr) minmax(0, 1.15fr); }
-.home-sparky { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: radial-gradient(ellipse at 15% 0%, var(--sparky-10), var(--transparent) 55%), var(--bg-55); }
+.stage.home { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+.home-sparky { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: radial-gradient(ellipse at 15% 0%, var(--sparky-10), var(--transparent) 55%), var(--bg-55); }
 .home-sparky-head { display: flex; align-items: center; gap: 14px; padding: 20px 24px 14px; }
 .home-sparky-face { flex: none; display: grid; place-items: center; width: 92px; height: 92px; border-radius: 50%; background: radial-gradient(circle, var(--sparky-24), var(--ember-06) 55%, var(--transparent) 70%); animation: hero-breathe 5s ease-in-out infinite; }
 .home-sparky-face[data-live='true'] { background: radial-gradient(circle, var(--sparky-36), var(--ember-10) 55%, var(--transparent) 72%); }
@@ -2032,9 +2032,37 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-sparky > .home-empty { padding: 0 24px; }
 
 .home-pick { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-72); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
-.home-pick-intro { display: flex; align-items: flex-start; gap: 10px; }
-.home-pick-intro p { margin: 2px 0 0; font-size: 14px; line-height: 1.5; color: var(--text-muted); }
-/* The recap on Home: Done on the left, what waits on the right; narrow, what waits comes first. */
+.home-dashboard { min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 2.5vw, 28px); }
+.home-dashboard .home-pick { gap: 16px; border: 0; padding: 0; background: var(--transparent); animation: none; }
+.home-dashboard .recap-wait { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-72); }
+.home-dashboard .recap-wait h3 { font: 650 15px var(--font-display); text-transform: none; letter-spacing: normal; }
+.home-card { min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-72); }
+.home-card h2, .home-project-charts h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.home-card h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.home-card p { margin: 0; color: var(--text-muted); }
+.home-project-charts { display: grid; gap: 10px; }
+.home-project-charts header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.home-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; }
+.home-rings, .home-chart-legend, .home-load { margin: 0; padding: 0; list-style: none; }
+.home-rings { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-rings li { min-width: 0; max-width: 100%; }
+.home-rings button { display: flex; align-items: center; gap: 8px; padding: 6px 9px; text-align: left; overflow-wrap: anywhere; }
+.home-rings button[aria-pressed='true'] { border-color: var(--ember-soft); }
+.home-rings small { display: block; color: var(--text-muted); }
+.home-circle { display: grid; flex: none; place-items: center; width: 64px; aspect-ratio: 1; border-radius: 50%; }
+.home-circle > span { display: grid; place-items: center; width: 75%; aspect-ratio: 1; border-radius: 50%; background: var(--surface); font-size: 15px; font-weight: 650; }
+.home-rings .home-circle { width: 42px; }
+.home-rings .home-circle > span { font-size: 10px; }
+.home-chart-body { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.home-chart-legend, .home-load { display: grid; gap: 6px; flex: 1; font-size: 12px; }
+.home-chart-legend li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; }
+.home-chart-legend i { width: 8px; height: 8px; border-radius: 50%; }
+.home-flow { display: flex; height: 10px; gap: 2px; overflow: hidden; border-radius: 8px; background: var(--line); }
+.home-load li { display: grid; grid-template-columns: 1fr auto; gap: 4px; overflow-wrap: anywhere; }
+.home-load i { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: linear-gradient(to right, var(--chart-1) var(--load, 0%), var(--line) var(--load, 0%)); }
+.home-card .home-chart-number { font-size: 20px; color: var(--text); }
+.home-sparky .home-voice { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 9px 14px; border-color: var(--ember-soft); background: var(--sparky-15); font-weight: 650; }
+/* Home recap and waiting work */
 .recap { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); min-width: 0; }
 .recap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .recap-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
@@ -2042,8 +2070,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .recap-switch button { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--transparent); color: var(--text-muted); font-size: 12px; }
 .recap-switch button[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); }
 .recap-wrap { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.recap-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
-@container (max-width: 520px) { .recap-body { grid-template-columns: minmax(0, 1fr); } .recap-wait { order: -1; } }
 .recap-done, .recap-wait { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .recap-wait h3 { margin: 0; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--warn); }
 .recap-wait ul, .recap-tasks, .recap-numbers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -2053,7 +2079,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .recap-meta, .recap-none, .recap-foot p, .recap-sentence { font-size: 12px; color: var(--text-muted); margin: 0; overflow-wrap: anywhere; }
 .recap-hero { align-self: flex-start; padding: 0; border: 0; background: var(--transparent); color: var(--ember); font-size: 26px; font-weight: 700; text-align: left; }
 .recap-tasks button { display: block; width: 100%; padding: 4px 0; border: 0; background: var(--transparent); color: var(--text); text-align: left; font-size: 12.5px; overflow-wrap: anywhere; }
-.recap-numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-wrap: anywhere; font-size: 12.5px; color: var(--text-muted); }
+.recap-numbers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-wrap: anywhere; font-size: 12.5px; color: var(--text-muted); }
 .recap-numbers b { color: var(--ok); }
 .recap-bar { display: flex; gap: 2px; border-radius: 6px; overflow: hidden; min-width: 0; }
 .recap-part { min-width: 0; padding: 4px 6px; border: 0; color: var(--primary-ink); font-size: 11.5px; text-align: left; overflow-wrap: anywhere; }
@@ -2431,8 +2457,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .board-area > .terminal-panel { margin-bottom: 10px; }
 
   .stage.home { grid-template-columns: minmax(0, 1fr); }
-  .home-map { display: none; }
-  .home-sparky { border-right: 0; }
   .home-sparky-head { padding: 14px 16px 8px; }
   .home-sparky-face { width: 64px; height: 64px; }
   .home-sparky-head h1 { font-size: 20px; }
@@ -3337,14 +3361,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 }
 .home-start[data-proposed='true'] { font-weight: 650; border-color: var(--ember-soft-70); }
 
-/* Sparky alone: on arriving at Home there is only him, in the middle, and the box to write in. */
-.stage.home[data-alone='true'] { grid-template-columns: minmax(0, 1fr); }
-.home[data-alone='true'] .home-sparky { border-right: 0; align-items: center; justify-content: safe center; overflow-y: auto; padding: 36px 24px; background: radial-gradient(ellipse 60% 55% at 50% 34%, var(--sparky-15), var(--transparent) 70%), radial-gradient(ellipse 45% 40% at 50% 60%, var(--ember-08), var(--transparent) 70%), var(--bg-55); }
-.home[data-alone='true'] .home-sparky > * { flex: none; width: min(660px, 100%); }
-.home[data-alone='true'] .home-sparky-head { flex-direction: column; gap: 18px; padding: 0 0 22px; text-align: center; animation: rise 460ms ease both; }
-.home[data-alone='true'] .home-sparky-face { width: 172px; height: 172px; }
-.home[data-alone='true'] .home-sparky-head h1 { font-size: 30px; }
-.home[data-alone='true'] .home-sparky-head p { font-size: 25px; }
+/* Keep the introductory conversation compact until the person opens it. */
+.home[data-alone='true'] .home-sparky { justify-content: safe center; overflow-y: auto; padding: 24px 18px; }
+.home[data-alone='true'] .home-sparky > * { flex: none; }
+.home[data-alone='true'] .home-sparky-head { flex-direction: column; gap: 12px; padding: 0 0 18px; text-align: center; }
+.home[data-alone='true'] .home-sparky-face { width: 110px; height: 110px; }
 .home[data-alone='true'] .transcript { display: none; }
 .home[data-alone='true'] .composer { padding: 0 0 16px; animation: rise 460ms ease 90ms both; }
 .home[data-alone='true'] .composer-box { padding: 13px 12px 13px 20px; border-radius: 22px; border-color: var(--ember-soft-42); box-shadow: 0 0 0 1px var(--ember-soft-10), 0 0 30px -4px var(--sparky-50), 0 0 84px -16px var(--ember-60); animation: box-glow 4.4s ease-in-out infinite; }
@@ -3352,9 +3373,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home[data-alone='true'] .composer textarea { font-size: 16px; }
 .home[data-alone='true'] .home-starts { justify-content: center; margin-bottom: 22px; animation: rise 460ms ease 160ms both; }
 .home[data-alone='true'] .home-sparky > .home-starts { width: min(840px, 100%); }
-/* He is already there, in the middle. */
-.home[data-alone='true'] .home-pick-intro > :not(p) { display: none; }
-.home[data-alone='true'] .home-pick { animation: rise 460ms ease 230ms both; }
 .home[data-alone='true'] .home-sparky > .notice { align-self: center; width: auto; max-width: min(660px, 100%); margin: 0 0 14px; }
 @keyframes box-glow {
   0%, 100% { box-shadow: 0 0 0 1px var(--ember-soft-10), 0 0 30px -4px var(--sparky-50), 0 0 84px -16px var(--ember-60); }
@@ -3364,7 +3382,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .home[data-alone='true'] .home-sparky-head, .home[data-alone='true'] .composer, .home[data-alone='true'] .composer-box, .home[data-alone='true'] .home-starts, .home[data-alone='true'] .home-pick { animation: none; }
 }
 
-/* A narrow window has no map beside the talk: the first view does not offer one, and keeps the small sizes. */
+/* Smaller greeting for the stacked Home layout. */
 @media (max-width: 720px) {
   .home-start[data-opens='map'] { display: none; }
   .home[data-alone='true'] .home-sparky { padding: 20px 14px; }
@@ -3498,29 +3516,21 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .app[data-rail-minimized='true'] .user-row { display: flex; justify-content: center; padding: 8px 0; }
 }
 
-/* Home's knowledge side folds into a slim strip at the right, and starts that way: the talk has the window. */
-.stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr) 46px; }
-.home[data-alone='false'][data-knowledge='closed'] .home-sparky { align-items: center; }
-.home[data-alone='false'][data-knowledge='closed'] .home-sparky > * { width: min(900px, 100%); }
-/* The first view has the knowledge side too: folded at the right edge, or open beside Sparky, who stays in the middle of his half. */
-.stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 1px solid var(--line); }
-.home-map-rail { display: flex; flex-direction: column; align-items: center; padding: 14px 0; min-height: 0; border-left: 1px solid var(--line); }
-/* Easy to find: it is the only way in to what this computer knows. */
-.home-map-rail button { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 7px; border-color: var(--line-strong); background: var(--white-02); color: var(--text-muted); }
+.home-map-rail { display: flex; justify-content: flex-end; margin-bottom: 12px; }
+.home-map-rail button { display: flex; align-items: center; gap: 6px; padding: 5px 9px; color: var(--text-muted); }
 .home-map-rail button svg { color: var(--ember-soft); }
-.home-map-rail button:hover { color: var(--text); border-color: var(--ember-soft-50); background: var(--ember-08); }
-.home-map-rail span { writing-mode: vertical-rl; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; }
+.home-dashboard .home-map { display: block; height: 400px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: 14px; }
 .home-map-fold { position: absolute; top: 12px; right: 12px; z-index: 4; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-color: var(--transparent); color: var(--text-faint); }
 .home-map-fold:hover { color: var(--text); border-color: var(--line-strong); }
 .home-map .home-legend { top: 52px; }
 /* The notes keep their own buttons clear of the fold's corner. */
 .home-map .kn { padding-top: 52px; }
 @media (max-width: 720px) {
-  /* A narrow window has no knowledge side: Home is one column whatever was chosen in a wider one. */
-  .stage.home[data-knowledge='closed'], .stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr); }
-  .home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 0; }
-  .home-map-rail { display: none; }
+  .stage.home { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .home-dashboard { overflow: visible; }
+  .home .home-sparky { order: -1; border-left: 0; border-bottom: 1px solid var(--line); }
+  .home[data-alone='true'] .home-sparky { overflow: visible; }
+  .home-sparky .transcript { min-height: 12rem; max-height: 40dvh; }
 }
 
 .changes-context { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }

@@ -31,16 +31,23 @@ export function HomeCard({ kind, count, action, children }: {
         </button>
       </div>
       {expanded && (
-        <dialog className="dialog home-card-detail" aria-labelledby={id + '-detail'}
-          ref={element => { if (element && !element.open) element.showModal() }}
-          onClose={() => setExpanded(false)}>
-          <header className="home-card-detail-head">
-            <h2 id={id + '-detail'}>{title}</h2>
-            <button type="button" className="ghost" autoFocus onClick={event => event.currentTarget.closest('dialog')?.close()}>Close</button>
-          </header>
-          {children}
-        </dialog>
+        <HomeCardDetail title={title} onClose={() => setExpanded(false)}>{children}</HomeCardDetail>
       )}
     </section>
+  )
+}
+
+export function HomeCardDetail({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const id = useId()
+  return (
+    <dialog className="dialog home-card-detail" aria-labelledby={id}
+      ref={element => { if (element && !element.open) element.showModal() }}
+      onClose={onClose}>
+      <header className="home-card-detail-head">
+        <h2 id={id}>{title}</h2>
+        <button type="button" className="ghost" autoFocus onClick={event => event.currentTarget.closest('dialog')?.close()}>Close</button>
+      </header>
+      {children}
+    </dialog>
   )
 }
