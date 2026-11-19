@@ -27,6 +27,9 @@ import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../sr
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
+// Repair can hand work to the reviewer, whose reconciliation cooldown can last five seconds.
+vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
+
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
 afterEach(async () => {
@@ -81,6 +84,44 @@ function stuck(ctx: Context, taskId: string, notice: string, after: number) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it.each(['empty', 'changed', 'dirty', 'unapproved'] as const)('rechecks a reviewer shipping notice on the next repair pass: %s', async scenario => {
+  const ctx = await machine()
+  const { task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const folder = join(machines.at(-1)!.dir, 'worktree')
+  mkdirSync(folder)
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  sh('init', '-q', '-b', 'main')
+  sh('config', 'user.name', 'Test')
+  sh('config', 'user.email', 'test@example.com')
+  sh('commit', '-qm', 'Base', '--allow-empty')
+  sh('checkout', '-qb', 'task')
+  if (scenario === 'changed' || scenario === 'dirty') writeFileSync(join(folder, 'change.txt'), 'Change\n')
+  if (scenario === 'changed') {
+    sh('add', '.')
+    sh('commit', '-qm', 'Change')
+  }
+  const reviewNotice = 'Waiting for you: no GitHub destination'
+  ctx.projects.record(task.id, { status: 'Review', worktree: folder, branch: 'task', reviewNotice,
+    ...(scenario === 'unapproved' ? {} : { reviewedBy: 'Reviewer', reviewedAt: Date.now() }) })
+
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  const current = ctx.projects.task(task.id)
+  const { entries } = await ctx.log.query({ eventPrefix: 'task.closed_empty', taskId: task.id })
+  if (scenario === 'empty') {
+    const note = 'Nothing to merge: the branch has no change over main.'
+    expect(current?.status).toBe('Done')
+    expect(current?.reviewNotice).toBeUndefined()
+    expect(current?.proof).toContainEqual(expect.objectContaining({ status: 'passed', note }))
+    expect(entries).toEqual([expect.objectContaining({ data: { reason: note } })])
+  } else {
+    expect(current).toMatchObject({ status: 'Review', reviewNotice })
+    expect(entries).toEqual([])
+  }
+})
 
 it.each([false, true])('asks immediately about the line limit, replacing an older question: %s', async older => {
   const ctx = await machine(); const { project, task } = board(ctx)

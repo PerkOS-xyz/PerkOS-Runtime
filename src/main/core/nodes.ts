@@ -184,7 +184,7 @@ export class Nodes extends Service {
   }
   updateOrigin = ''
 
-  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }): void {
+  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
     const file = join(this.config.dataDir, 'auto-update.json')
     writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
   }

@@ -5,5 +5,11 @@ import { defineConfig } from 'vitest/config'
 process.env.NODE_ENV = 'test'
 
 export default defineConfig({
-  test: { env: { NODE_ENV: 'test' }, setupFiles: ['./tests/browser-storage.setup.js'] },
+  test: {
+    // A worker can also spawn Git and Node processes or run a TypeScript compiler.
+    // Leave capacity for those children and checks running in other worktrees.
+    maxWorkers: 2,
+    env: { NODE_ENV: 'test' },
+    setupFiles: ['./tests/browser-storage.setup.js'],
+  },
 })

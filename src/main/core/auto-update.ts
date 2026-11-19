@@ -63,6 +63,9 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     busy: () => boolean
+    blockingRuns?: () => string[]
+    waitingSince?: Record<string, number>
+    saveWaitingSince?: (waits: Record<string, number>) => void
     changed: () => void
     relaunch: () => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
@@ -70,6 +73,7 @@ export class AutoUpdate {
     run?: typeof runUpdateCommand
   }) {
     this.lastTurnAt = options.lastTurnAt ?? -Infinity
+    for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
   }
   /**
@@ -93,6 +97,12 @@ export class AutoUpdate {
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
+  private readonly waitSince = new Map<string, number>()
+  private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
+
+  noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
+    if (this.updating) this.held[kind].add(taskId)
+  }
 
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
@@ -195,6 +205,7 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let waiting = false
+    let waitedMs = 0
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
@@ -235,6 +246,8 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.status.keepLatest) return
       if (this.target !== target) {
+        this.held.starts.clear()
+        this.held.reviews.clear()
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
@@ -264,7 +277,15 @@ export class AutoUpdate {
         this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
-      if (this.drainingAt === undefined || this.options.busy()) return
+      const busy = this.options.busy()
+      if (busy && !this.waitSince.has(target)) {
+        this.waitSince.set(target, now)
+        this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
+        try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
+        catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
+      }
+      if (this.drainingAt === undefined || busy) return
+      waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
       if (this.forcedAt !== undefined) {
         this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
       }
@@ -351,7 +372,7 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
-        this.options.log?.('update.relaunched', { target })
+        this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
         await this.options.relaunch()
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
