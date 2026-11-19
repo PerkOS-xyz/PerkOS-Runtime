@@ -1,8 +1,8 @@
-import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'electron-vite'
 import type { Plugin } from 'vite'
+import { readBuildVersion } from './src/main/build-version'
 
 /** The dev server injects an inline React Refresh script that the production CSP would block. */
 const devCsp: Plugin = {
@@ -11,16 +11,7 @@ const devCsp: Plugin = {
   transformIndexHtml: html => html.replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/, ''),
 }
 
-let version = 'unknown'
-let versionCommit = 'unknown'
-let versionDate = ''
-try {
-  versionCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-  versionDate = execFileSync('git', ['show', '-s', '--format=%cI', 'HEAD'], { encoding: 'utf8' }).trim()
-  version = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-} catch {
-  // Source archives and machines without git can still build.
-}
+const { version, commit: versionCommit, date: versionDate } = readBuildVersion(resolve('.'))
 
 export default defineConfig({
   main: {

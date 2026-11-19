@@ -9,7 +9,7 @@ import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcro
 
 let root
 let listeners
-const initial = { id: 'mini', name: 'Mac mini', url: 'http://mini:3170', state: 'online', linkedAt: 1, queued: [], version: '4f60a52', updatingTo: '66d3146', updateError: 'old failure' }
+const initial = { id: 'mini', name: 'Mac mini', url: 'http://mini:3170', state: 'online', linkedAt: 1, queued: [], version: '0.1.98', versionCommit: '4f60a52', updatingTo: '66d3146', updateError: 'old failure' }
 function Chip({ onRender }) {
   onRender?.()
   const { nodes, teams } = useNodes()
@@ -30,7 +30,7 @@ async function mount(onRender) {
   listeners = new Set()
   window.perkos = {
     nodes: {
-      self: vi.fn().mockResolvedValue({ id: 'studio', name: 'Mac Studio', version: '21843bd' }),
+      self: vi.fn().mockResolvedValue({ id: 'studio', name: 'Mac Studio', version: '0.1.100', latestBuild: 102 }),
       list: vi.fn().mockResolvedValue([initial]),
       call: vi.fn(async (_id, method) => method === 'projects.overview' ? [{ projectId: 'project', orgId: 'org', name: 'Runtime', folder: '/tmp/runtime', working: 0, waiting: 0, threads: [], updatedAt: 0 }] : []),
     },
@@ -46,15 +46,21 @@ async function mount(onRender) {
 }
 function listener(event) { for (const callback of listeners) callback(event) }
 function expectVersion(container, version) {
-  expect(container.querySelector('.rail-chip[data-local="false"]').textContent).toBe(`Mac mini · ${version}`)
-  expect(container.querySelector('.rail-folder-where').textContent).toBe(`Mac mini · ${version}`)
-  expect(container.querySelector('[aria-label="Mac mini"] h2').textContent).toBe(`Mac mini · ${version}`)
+  expect(container.querySelector('.rail-chip[data-local="false"]').textContent).toBe(`Mac mini · v${version}`)
+  expect(container.querySelector('.rail-folder-where').textContent).toBe(`Mac mini · v${version}`)
+  expect(container.querySelector('[aria-label="Mac mini"] h2').textContent).toBe(`Mac mini · v${version}`)
 }
 it('updates the chip immediately when a linked computer reports a new version', async () => {
   const container = await mount()
-  expect(container.textContent).toContain('Mac mini · 4f60a52')
-  act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'computer', computer: { version: '66d3146' } } }))
-  expectVersion(container, '66d3146')
+  expect(container.textContent).toContain('Mac mini · v0.1.98')
+  const remote = container.querySelector('[aria-label="Mac mini"]')
+  expect(remote.textContent).toContain('4 builds behind')
+  expect(remote.querySelector('h2').title).toBe('4f60a52')
+  expect(container.querySelector('[aria-label="This computer"]').textContent).toContain('2 builds behind')
+  act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'computer', computer: { version: '0.2.102' } } }))
+  expect(remote.textContent).toContain('Up to date')
+  expect(remote.querySelector('h2').title).toBe('')
+  expectVersion(container, '0.2.102')
   expect(container.querySelector('[aria-label="Mac mini"]').textContent).not.toContain('old failure')
   expect(window.perkos.nodes.list).toHaveBeenCalledTimes(1)
 })
@@ -78,9 +84,9 @@ it('reads a linked computer\'s projects again when it comes online', async () =>
 })
 it('reloads the linked version when its event stream resets after restart', async () => {
   const container = await mount()
-  window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '66d3146', updatingTo: undefined, updateError: undefined }])
+  window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '0.2.102', updatingTo: undefined, updateError: undefined }])
   await act(async () => listener({ type: 'node/reset', nodeId: 'mini' }))
-  expectVersion(container, '66d3146')
+  expectVersion(container, '0.2.102')
 })
 
 it('reads only when local and linked assignments change and skips equal overview updates', async () => {

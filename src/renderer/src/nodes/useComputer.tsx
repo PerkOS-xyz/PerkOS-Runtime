@@ -1,13 +1,12 @@
 import { useEffect, useState } from 'react'
+import { formatBuildVersion } from '../../../shared/build-version'
+import { computerUpdateLine } from './nodeLine'
 import type { ComputerVersion } from '../../../shared/contract'
 
 export function computerLabel(name: string, computer: ComputerVersion): string {
-  const version = computer.version ? ` · ${computer.version}` : ''
-  if (!computer.updatingTo) return `${name}${version}`
-  const update = computer.updatePending
-    ? `Update to ${computer.updatingTo} waits for merges to settle`
-    : `Updating to ${computer.updatingTo} after the current runs`
-  return `${name}${version} · ${update}`
+  const version = computer.version === undefined ? '' : ' · ' + formatBuildVersion(computer.version)
+  const update = computerUpdateLine(computer)
+  return name + version + (update === undefined ? '' : ' · ' + update)
 }
 
 export function useComputer() {

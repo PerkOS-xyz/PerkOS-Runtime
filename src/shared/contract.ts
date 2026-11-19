@@ -703,6 +703,7 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  version?: string
   /** Forced update drain; relayed so indirect peers do not assign new reviews. */
   updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
@@ -982,6 +983,7 @@ export interface HealthComputer {
   local: boolean
   online: boolean
   version?: string
+  versionCommit?: string
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
@@ -1155,6 +1157,8 @@ export interface ComputerVersion {
   versionCommit?: string
   versionDate?: string
   version?: string
+  /** First-parent build count last fetched from the upstream default branch. */
+  latestBuild?: number
   updatesSupported?: boolean
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
