@@ -14,6 +14,7 @@ it.each([
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
   { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
+  { view: 'editor', density: undefined, chat: 'closed' },
 ])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
