@@ -1,9 +1,11 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { ProjectHome, ProjectProgress, TaskStatus } from '../../../shared/contract'
 import { repositoryComponent, type HomeComponent } from '../../../shared/desks'
 import { dayOf, selfRepairKey, selfRepairKind, type RepairStep, type SelfRepairKind } from '../../../shared/self-repair'
 import { HomeCard } from './HomeCard'
 import { repairWeek, type useRepairFacts } from './SelfRepair'
+
+import { ComputerLoadCard } from './ComputerLoadCard'
 
 type Part = { label: string; count: number; color: string }
 const backlog = 'var(--chart-3)'
@@ -74,7 +76,7 @@ function ProblemsChart({ projectId, repair }: { projectId: string; repair: Repai
   const status = read === undefined ? (refreshing ? 'Loading problems…' : 'Problem history is unavailable.')
     : read.missing.length > 0 ? `Problem history unavailable from ${read.missing.join(', ')}.` : undefined
   return (
-    <HomeCard kind="problems" count={rows.length} action={{ label: 'Refresh', run: refresh, disabled: refreshing }} overview={
+    <HomeCard kind="problems" count={rows.length} action={{ label: 'Refresh', run: refresh, disabled: refreshing }} preview={
       <>
         {read !== undefined && <div className="home-chart-body"><Circle parts={groups} ring>{rows.length}</Circle><Legend parts={groups} /></div>}
         {status !== undefined && <p role="status">{status}</p>}
@@ -139,15 +141,8 @@ function ProjectChart({ component, project, repair, onOpen }: { component: HomeC
       return home.flow === undefined ? null : <DevelopmentFlow flow={home.flow} onOpen={onOpen} />
     case 'problems':
       return <ProblemsChart key={project.projectId} projectId={project.projectId} repair={repair} />
-    case 'load': {
-      const peak = Math.max(1, ...home.load.map(agent => agent.open))
-      return <section className="home-card" aria-label="Load">
-        <h3>Load</h3>
-        {home.load.length === 0 ? <p>No open work.</p> : <ul className="home-load">{home.load.map((agent, index) => (
-          <li key={index}><span>{agent.name}</span><b>{agent.open}</b><i aria-hidden="true" style={{ '--load': `${agent.open / peak * 100}%` } as CSSProperties} /></li>
-        ))}</ul>}
-      </section>
-    }
+    case 'load':
+      return <ComputerLoadCard key={project.projectId} projectId={project.projectId} />
     case 'open-tasks': {
       const parts = taskParts(project)
       return <section className="home-card" aria-label="Open tasks">
