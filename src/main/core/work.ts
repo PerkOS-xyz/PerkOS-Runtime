@@ -79,6 +79,7 @@ const CATCH_UP_EXHAUSTED = `Main conflicted with it again after ${CATCH_UP_LIMIT
 const CATCH_UP_WAIT_MS = 4_000
 const MERGE_FIRST_MS = 10_000
 const MERGE_RETRY_MS = 5_000
+const MERGEABLE_RETRY_MS = 3_000
 type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
@@ -1357,14 +1358,20 @@ export class Work extends Service {
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
     this.mergeBusy.add(task.id)
     try {
-      const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
+      const pullRequest = ['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]
+      let pr = JSON.parse(await this.github(pullRequest))
+      for (let retry = 0; retry < 3 && pr.state === 'open' && pr.mergeable === null && !this.gone(); retry++) {
+        await new Promise<void>(resolve => { setTimeout(resolve, MERGEABLE_RETRY_MS) })
+        if (this.gone()) return
+        pr = JSON.parse(await this.github(pullRequest))
+      }
       if (this.gone()) return
       if (pr.state === 'closed' && pr.merged === true) {
         if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt, mergeAttemptRecorded: task.mergeRequest.mergeAttemptRecorded } : {}) }, LOOKING, null)
         return
       }
       // A waiting update lets merges go on; only one being put in place holds a new merge card.
-      if (this.ctx.nodes.updater?.applying) return
+      if (this.ctx.nodes.updater?.applying || (pr.mergeable !== true && pr.mergeable !== false)) return
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       let tries = sameHead ? old.tries : undefined
@@ -1400,7 +1407,6 @@ export class Work extends Service {
         const repo = JSON.parse(await this.github(['api', `repos/${task.pushRepo}`]))
         if (pr.base.ref !== repo.default_branch) throw new Error('The pull request does not target the default branch')
         if (pr.mergeable === false) throw new Error(MERGE_CARD_CONFLICT)
-        if (pr.mergeable !== true) throw new Error('The pull request cannot be merged yet')
         if (pr.additions + pr.deletions > (project.mergeMaxLines ?? 600)) throw new Error(`Needs a manual merge on GitHub: ${pr.additions + pr.deletions} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
         await requireGithubChecks(task.pushRepo!, pr.head.sha, this.github)
         const files = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${pr.number ?? task.pr!.split('/').pop()}/files?per_page=100`])) as { filename: string; previous_filename?: string; patch?: string }[]

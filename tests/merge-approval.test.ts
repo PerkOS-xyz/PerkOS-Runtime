@@ -53,15 +53,14 @@ it('repeated acceptance consumes the request once', async () => {
   expect(recordMerge.mock.calls.filter(([, value]) => value.state === 'merging')).toHaveLength(1)
 })
 
-it.each(['checks', 'mergeable'])('a blocked %s card recovers without a new commit', async gate => {
+it('a card blocked by checks recovers without a new commit', async () => {
   const { work, task, project, github } = fixture()
   delete (task as { mergeRequest?: unknown }).mergeRequest
   const normal = github.getMockImplementation()!
   let pending = true
   github.mockImplementation(async args => {
     const value = JSON.parse(await normal(args))
-    if (pending && gate === 'checks' && args[1]?.includes('/check-runs')) value.check_runs = [{ name: 'Tests', conclusion: null }]
-    if (pending && gate === 'mergeable' && args[1]?.endsWith('/pulls/81')) value.mergeable = null
+    if (pending && args[1]?.includes('/check-runs')) value.check_runs = [{ name: 'Tests', conclusion: null }]
     return JSON.stringify(value)
   })
   await work.prepareMerge(project, task)
