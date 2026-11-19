@@ -781,6 +781,8 @@ export interface HomeWorkload {
 
 export interface ProjectHome {
   components: import('./desks').HomeComponent[]
+  /** Board task names by column, supplied for the development flow. */
+  flow?: Record<TaskStatus, Pick<Task, 'id' | 'name'>[]>
   repository: boolean
   problems: { failed: number; sentBack: number; mergeBlocked: number }
   pullRequests: number
@@ -1386,6 +1388,7 @@ export interface NodeLoadSample {
 }
 
 export interface NodeLoad {
+  memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
 }

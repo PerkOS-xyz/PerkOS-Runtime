@@ -321,7 +321,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
 
   try {
     const development = ctx.desks.get('development')
-    const research = readDesk({ ...development, id: 'research', name: 'Research', home: ['open-tasks'] })
+    const research = readDesk({ ...development, id: 'research', name: 'Research', home: ['flow', 'open-tasks'] })
     vi.spyOn(ctx.desks, 'get').mockImplementation(id => id === research.id ? research : development)
     const listed = ctx.desks.list()
     vi.spyOn(ctx.desks, 'list').mockReturnValue([...listed, { ...listed[0]!, id: research.id, name: research.name }])
@@ -337,6 +337,9 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     }
     const dev = add('Development', development, repository)
     const notes = add('Research', research, repository)
+    const withoutDesk = ctx.projects.create({ name: 'Without a desk', orgId: ctx.orgs.active() })
+    const building = ctx.projects.createTask({ projectId: dev, name: 'Build the card', status: 'In progress' })
+    const done = ctx.projects.createTask({ projectId: dev, name: 'Finish the layout', status: 'Done' })
     // Keep the plain folder outside a Git worktree even when the test temp directory is inside one.
     const bare = join(dataDir, 'bare')
     execFileSync('git', ['init', '--bare', '--quiet', bare])
@@ -351,10 +354,18 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     const summary = await ctx.home.summary()
     const cards = (id: string) => summary.projects.find(item => item.projectId === id)?.home
     expect(cards(dev)).toMatchObject({ repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] })
+    expect(cards(dev)?.flow).toEqual({
+      Backlog: [], 'In progress': [{ id: building.id, name: building.name }], Review: [], Done: [{ id: done.id, name: done.name }],
+    })
     expect(cards(notes)).toMatchObject({ repository: true, components: ['open-tasks'] })
+    expect(cards(notes)?.flow).toBeUndefined()
+    expect(cards(withoutDesk.id)?.flow).toBeUndefined()
     expect(cards(noRepo)).toMatchObject({
       repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
       problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
+    })
+    expect(cards(noRepo)?.flow).toEqual({
+      Backlog: [{ id: task.id, name: task.name }], 'In progress': [], Review: [{ id: blocked.id, name: blocked.name }], Done: [],
     })
     expect(summary.review).toEqual(expect.arrayContaining([
       expect.objectContaining({ taskId: task.id, reason: 'Dispatch failed', action: 'open' }),

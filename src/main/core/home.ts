@@ -44,7 +44,13 @@ function workingProjects(work: WorkState[]): string {
   return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
 }
 
-function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean): ProjectHome {
+function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean, development: boolean): ProjectHome {
+  const flow: ProjectHome['flow'] = development && components.includes('flow')
+    ? { Backlog: [], 'In progress': [], Review: [], Done: [] }
+    : undefined
+  if (flow !== undefined) {
+    for (const { id, name, status } of tasks) flow[status].push({ id, name })
+  }
   const open = tasks.filter(task => task.status !== 'Done')
   const problems = { failed: 0, sentBack: 0, mergeBlocked: 0 }
   for (const task of open) {
@@ -54,7 +60,8 @@ function projectHome(tasks: readonly Task[], components: ProjectHome['components
     else if (latest?.state === 'sent back') problems.sentBack++
   }
   return {
-    components: components.filter(component => repository || !repositoryComponent(component)),
+    components: components.filter(component => (component !== 'flow' || development) && (repository || !repositoryComponent(component))),
+    ...(flow === undefined ? {} : { flow }),
     repository,
     problems,
     pullRequests: repository ? new Set(open.map(task => task.pr ?? task.mergeRequest?.pr).filter(Boolean)).size : 0,
@@ -241,7 +248,7 @@ export class Home extends Service {
         doneToday: doneToday(tasks),
         review: tasks.filter(task => task.status === 'Review').length,
         working: tasks.filter(task => task.status === 'In progress').length,
-        home: projectHome(tasks, components, repository),
+        home: projectHome(tasks, components, repository, deskId === 'development'),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }

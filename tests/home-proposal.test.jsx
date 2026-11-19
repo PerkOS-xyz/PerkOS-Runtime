@@ -240,6 +240,12 @@ it('always shows Needs you and project rings, and switches cards with the select
   const baseline = summary.projects[0]
   const development = {
     components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    flow: {
+      Backlog: [{ id: 't1', name: 'Plan the landing page' }],
+      'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
+      Review: [{ id: 't4', name: 'Check the layout' }],
+      Done: [],
+    },
     repository: true,
     problems: { failed: 1, sentBack: 0, mergeBlocked: 1 },
     pullRequests: 1,
@@ -247,7 +253,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
   const projects = [
     { ...baseline, name: 'Development', home: development },
-    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, components: ['open-tasks'] } },
+    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, flow: undefined, components: ['flow', 'open-tasks'] } },
     { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
   ]
   const computers = [
@@ -265,9 +271,8 @@ it('always shows Needs you and project rings, and switches cards with the select
     tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
   }))
   window.perkos.home = { workload }
-  HTMLDialogElement.prototype.showModal = function () { this.open = true }
   await home([], undefined, { summary: { ...summary, projects } })
-  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label') ?? document.getElementById(card.getAttribute('aria-labelledby'))?.textContent)
+  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.querySelector('h2, h3').textContent)
   const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
   const always = () => {
     expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
@@ -275,28 +280,55 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
 
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
-  expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
-  const rows = [...container.querySelectorAll('.home-load li')]
-  expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
-  expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
-  expect(container.textContent).not.toContain('Ship bars')
-  await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
-  const details = [...container.querySelectorAll('.home-load-detail')]
-  expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
-  expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
-  expect(details[1].textContent).toContain('5 minutes: 0%')
-  expect(details[2].textContent).toContain('Link closed')
-  expect(details[2].textContent).toContain('Backlog: 2')
-  await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
-  expect(workload).toHaveBeenCalledTimes(2)
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
+  const flow = container.querySelector('.home-chart-grid > section')
+  expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
+    ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
+  ])
+  expect(flow.textContent).not.toContain('Build the menu')
+  await act(async () => { flow.querySelector('[data-home-quick]').click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+  opened.mockClear()
+  const dialogPrototype = HTMLDialogElement.prototype
+  const originalShowModal = dialogPrototype.showModal
+  dialogPrototype.showModal = function () { this.open = true }
+  try {
+    await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
+    const groups = [...flow.querySelectorAll('dialog section')].map(group => [
+      group.querySelector('h3').textContent,
+      [...group.querySelectorAll('li, p')].map(item => item.textContent),
+    ])
+    expect(groups).toEqual([
+      ['Waiting to start', ['Plan the landing page']], ['Building', ['Build the menu', 'Add the footer']],
+      ['Reviewed and checked', ['Check the layout']], ['Done', ['No tasks']],
+    ])
+    await act(async () => { flow.querySelector('dialog').dispatchEvent(new Event('close')) })
+    expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
+    const rows = [...container.querySelectorAll('.home-load li')]
+    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
+    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
+    expect(container.textContent).not.toContain('Ship bars')
+    await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
+    expect(workload).toHaveBeenCalledTimes(2)
+    await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
+    const details = [...container.querySelectorAll('.home-load-detail')]
+    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
+    expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
+    expect(details[1].textContent).toContain('5 minutes: 0%')
+    expect(details[2].textContent).toContain('Link closed')
+    expect(details[2].textContent).toContain('Backlog: 2')
+  } finally {
+    if (originalShowModal === undefined) delete dialogPrototype.showModal
+    else dialogPrototype.showModal = originalShowModal
+  }
   await act(async () => { rings()[1].click() })
   expect(workload).toHaveBeenCalledTimes(2)
   always()
   expect(cards()).toEqual(['Open tasks'])
+  expect(container.querySelector('dialog')).toBeNull()
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load per core', 'Open tasks'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks'])
   expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })
