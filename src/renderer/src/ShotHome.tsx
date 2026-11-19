@@ -21,7 +21,7 @@ const facts = ({ from, to }: { from: number; to: number }): StatFacts => ({
 
 if (new URLSearchParams(location.search).get('shot') === 'home') {
   window.perkos = {
-    recap: { seen: async () => Date.now() - 6 * hour },
+    recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
     stats: { get: async (range: { from: number; to: number }) => facts(range) },
     nodes: {
       self: async () => computers[0],
