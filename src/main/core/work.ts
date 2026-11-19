@@ -1280,7 +1280,7 @@ export class Work extends Service {
     const project = this.ctx.projects.project(task.projectId)!
     if (automatic && (!project.mergeAfterApproval || task.approvalBy !== 'person')) return
     const request = task.mergeRequest
-    if (!request || request.id !== requestId || ownerMergeLine(project, task) !== undefined) return
+    if (!request || request.id !== requestId || this.ownerHandlesMerge(project, task)) return
     if (!accept && request.state === 'dismissed') {
       this.ctx.projects.recordMerge(task, { ...request, state: 'retry' }, by)
       await this.prepareMerge(project, this.ctx.projects.task(taskId)!)
@@ -1344,9 +1344,14 @@ export class Work extends Service {
     return withGitTiming({ projectId: task.projectId, taskCode: task.code }, () => this.prepareTaskMerge(project, task))
   }
 
+  private ownerHandlesMerge(project: Project, task: Task): boolean {
+    return task.ownerNode !== undefined && ownerMergeLine(project, task) !== undefined
+      && (task.reviewNotice === 'Merge stopped by the person.' || this.ctx.projects.owns(task) || this.ctx.nodes.reachable().has(task.ownerNode))
+  }
+
   private async prepareTaskMerge(project: Project, task: Task): Promise<void> {
     if (this.ctx.nodes.updater?.draining || task.dispatchState !== 'awaiting_merge') return
-    if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
+    if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || this.ownerHandlesMerge(project, task)) return
     this.mergeBusy.add(task.id)
     try {
       const pullRequest = ['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]
@@ -1384,7 +1389,6 @@ export class Work extends Service {
         (blockedLines !== undefined && Number(blockedLines) > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
         || old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
-        || / does this task, so only it records the work\.$/.test(old.reason)
       )
       if (sameHead && !retrying && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
@@ -1421,7 +1425,7 @@ export class Work extends Service {
       } catch (error) { request.state = 'blocked'; request.reason = error instanceof Error ? error.message : String(error) }
       if (this.gone()) return
       const current = this.ctx.projects.task(task.id)
-      if (!current || current.dispatchState !== 'awaiting_merge' || current.pr !== task.pr || current.approvedHead !== task.approvedHead || ownerMergeLine(project, current) !== undefined) return
+      if (!current || current.dispatchState !== 'awaiting_merge' || current.pr !== task.pr || current.approvedHead !== task.approvedHead || this.ownerHandlesMerge(project, current)) return
       if (request.state === 'blocked') request.blockedAt = sameHead && old.state === 'blocked' && old.reason === request.reason && !retrying
         ? old.blockedAt ?? (this.mergeCardReasonSince(task) || Date.now())
         : Date.now()
