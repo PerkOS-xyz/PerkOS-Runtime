@@ -1342,10 +1342,12 @@ export class Work extends Service {
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           if (this.gone()) return false
           const fresh = this.ctx.projects.task(taskId)
-          const settings = this.ctx.projects.project(project.id)
-          return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && settings?.checkMinutes === project.checkMinutes && JSON.stringify(settings?.merger) === JSON.stringify(project.merger)
+          return fresh?.name === task.name && fresh.prompt === task.prompt && fresh.acceptance === task.acceptance
+            && fresh.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr
+            && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
         }, request.head, {
           ...options,
+          currentProject: () => this.ctx.projects.project(project.id),
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
           attemptFinished: history.attemptFinished,
           waitingToRetry: reason => {
@@ -1480,14 +1482,14 @@ export class Work extends Service {
     const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
       if (this.gone()) return false
       const current = this.ctx.projects.task(taskId)
-      const settings = this.ctx.projects.project(project.id)
       return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current)
         && reviewSource(current) === source && current.reviewedAt === record.finishedAt
         && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
         && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
-        && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
-        && settings.mergeMaxDiff === project.mergeMaxDiff && settings.checkMinutes === project.checkMinutes
-    }, undefined, { ...options, attemptFinished: history.attemptFinished, ...(idle ? { idle } : {}) }), undefined, fields)
+    }, undefined, {
+      ...options, currentProject: () => this.ctx.projects.project(project.id),
+      attemptFinished: history.attemptFinished, ...(idle ? { idle } : {}),
+    }), undefined, fields)
     if (this.gone()) return undefined
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
     const log = this.ctx.get('log')

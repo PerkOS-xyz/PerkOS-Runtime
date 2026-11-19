@@ -3648,7 +3648,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .desk-file:disabled { opacity: 0.5; cursor: default; }
 .desk-files-empty { margin: 12px; font-size: 12.5px; line-height: 1.5; color: var(--text-faint); }
 .desk-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 12px 16px 16px; }
-.desk-editor > .code-frame { flex: 1; min-height: 0; overflow: auto; margin: 0; }
+.desk-editor > .code-frame { flex: 1; min-height: 0; min-width: 0; margin: 0; display: flex; flex-direction: column; overflow: hidden; }
+.desk-editor .code-view { flex: 1; min-height: 0; max-height: none; }
+.desk-editor .code-view .cm-editor { flex: 1; min-height: 0; max-height: none; }
+.desk-editor .code-view .cm-scroller { overflow: auto; }
 .desk-editor-head { display: flex; align-items: center; gap: 8px; padding-bottom: 8px; font-size: 12px; }
 .desk-editor-head code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); color: var(--text); }
 .desk-editor-empty { align-items: center; justify-content: center; gap: 8px; font-size: 13px; color: var(--text-faint); }

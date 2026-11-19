@@ -236,7 +236,12 @@ console.log(JSON.stringify(value));
     ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
-    if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
+    if (scenario === 'automatic disabled during merge') {
+      expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
+      expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
+        expect.objectContaining({ taskCode: task.code, data: { attempt: 1, settings: ['mergeAfterApproval'] } }),
+      ])
+    }
     const line = ctx.projectChat.history(project.id).at(-1)
     if (remoteOwner) {
       expect(line).toMatchObject({ source: 'PerkOS Runtime', content: expect.stringMatching(/Merged by Test merger after your approval/) })
@@ -253,7 +258,8 @@ console.log(JSON.stringify(value));
   if (ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
     const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
-    const tries = scenario === 'automatic retries twice' ? 3 : isolatedRetry ? 2 : mergedElsewhere ? 0 : 1
+    const reran = isolatedRetry || scenario === 'automatic disabled during merge'
+    const tries = scenario === 'automatic retries twice' ? 3 : reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
       expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),

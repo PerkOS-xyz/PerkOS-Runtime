@@ -4,7 +4,7 @@ import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory } from '../src/shared/review'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -1778,9 +1778,10 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
   const policy = ctx.projects.setMergePolicy(project.id, [], 600, 80_000)
-  const folder = machines.at(-1)!.dir
+  const folder = join(machines.at(-1)!.dir, 'repo')
+  mkdirSync(folder)
   const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
-  const origin = join(folder, 'origin')
+  const origin = join(machines.at(-1)!.dir, 'origin')
   sh('init', '-q', '--bare', '-b', 'main', origin)
   sh('init', '-q', '-b', 'main')
   sh('config', 'user.name', 'Test'); sh('config', 'user.email', 'test@example.com')

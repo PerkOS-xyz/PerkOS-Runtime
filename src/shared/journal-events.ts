@@ -60,7 +60,7 @@ export const journalEvents = {
   'merge.prepared': [],
   'merge.ready': ['reason'],
   'merge.ready.repeated': repeatFields,
-  'merge.retried': ['attempt', 'files', 'passed'],
+  'merge.retried': ['attempt', 'files', 'passed', 'settings'],
   'merge.retry': ['reason'],
   'merge.stopped': [],
   'node.check-failed': ['reason'],
