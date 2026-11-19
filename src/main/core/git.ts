@@ -11,6 +11,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
@@ -61,8 +62,26 @@ function operation(binary: string, args: readonly string[]): string {
   return gitCommands.has(command) ? `git.${command}` : 'git.other'
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+function refLockFailure(result: Run): boolean {
+  return result.code !== 0 && /cannot lock ref|unable to update local ref/i.test(result.stderr + '\n' + result.stdout)
+}
+
+async function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
   const op = operation(binary, args)
+  const attempt = () => runOnce(op, binary, args, cwd, timeoutMs, env, signal, maxBuffer, network)
+  let result = await attempt()
+  if (op === 'git.fetch' || op === 'git.push') {
+    for (const wait of [100, 200, 400]) {
+      if (signal?.aborted || !refLockFailure(result)) break
+      await delay(wait)
+      if (signal?.aborted) break
+      result = await attempt()
+    }
+  }
+  return result
+}
+
+function runOnce(op: string, binary: string, args: readonly string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal | undefined, maxBuffer: number, network: boolean | undefined): Promise<Run> {
   const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
   let timeout = false
   return timed(op, () => new Promise<Run>(resolve => {
@@ -105,7 +124,7 @@ interface GitRun {
 
 async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
-  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs)
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs, signal)
   // The repository this folder is tied to has to name the folder as its own: see `tieOf`.
   const top = topOf(folder)
   const tie = top === undefined ? 'own' : tieOf(top)
@@ -338,7 +357,7 @@ const signInToGitHub = (repo: string): string => `GitHub did not let this comput
  * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
  * `pull --ff-only`.
  */
-async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
+async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
   const [command, ...rest] = args
   const flags = rest.filter(arg => arg.startsWith('-'))
   const words = rest.filter(arg => !arg.startsWith('-'))
@@ -354,7 +373,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const name = merge?.startsWith('refs/heads/') === true ? merge.slice('refs/heads/'.length) : ''
     if (remote !== undefined && remote !== '' && remote !== 'origin') return refused(`This branch follows ${remote.slice(0, 60)}, not origin. This computer brings from origin only: bring it up to date in a terminal.`)
     if (remote !== 'origin' || name === '' || (await git(folder, ['check-ref-format', `refs/heads/${name}`])).code !== 0) return refused('This branch does not follow a branch of origin, so there is nothing to bring it up to date from.')
-    const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs)
+    const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs, signal)
     if (fetched.code !== 0) return fetched
     return git(folder, ['merge', '--ff-only', `refs/remotes/origin/${name}`], timeoutMs)
   }
@@ -412,7 +431,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
     const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
       `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
-    ], clean, timeoutMs, env, undefined, undefined, !isAbsolute(url) && !url.startsWith('file://'))
+    ], clean, timeoutMs, env, signal, undefined, !isAbsolute(url) && !url.startsWith('file://'))
     if (!address.github) return await bring(address.url, [])
 
     // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
@@ -426,7 +445,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     // GitHub's ssh address, with ssh told never to stop and ask.
     Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
     const second = await bring(`git@github.com:${address.repo}.git`, [])
-    return second.code === 0 ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
+    return second.code === 0 || refLockFailure(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
   } finally { await rm(clean, { recursive: true, force: true }) }
 }
 
