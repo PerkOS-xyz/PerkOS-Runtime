@@ -79,6 +79,21 @@ export interface DeskSparky {
   groups?: SparkyGroup[]
 }
 
+/** Optional Home cards. Needs you and project rings are part of every Home. */
+export const HOME_COMPONENTS = ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] as const
+export type HomeComponent = typeof HOME_COMPONENTS[number]
+
+export function repositoryComponent(component: HomeComponent): boolean {
+  return component === 'pull-requests' || component === 'merges'
+}
+
+function readHome(value: unknown): HomeComponent[] {
+  if (!Array.isArray(value) || value.length > HOME_COMPONENTS.length) return fail('home', 'must list the cards to show.')
+  const cards = value.map((card, index) => oneOf(card, HOME_COMPONENTS, `home[${index}]`, 'The card'))
+  if (new Set(cards).size !== cards.length) return fail('home', 'lists a card twice.')
+  return cards
+}
+
 export interface Desk {
   id: string
   /** The format of the file: can this app read it. */
@@ -92,6 +107,7 @@ export interface Desk {
   steps: DeskStep[]
   /** The project's Sparky chat; the default greeting and every group when absent. */
   sparky?: DeskSparky
+  home?: HomeComponent[]
 }
 
 /** How a desk shows in a list, before it is opened. */
@@ -280,6 +296,7 @@ export function readDesk(value: unknown): Desk {
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
+    ...(value['home'] === undefined ? {} : { home: readHome(value['home']) }),
     ...(value['sparky'] === undefined ? {} : { sparky: readSparky(value['sparky']) }),
   }
 }

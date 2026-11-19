@@ -48,6 +48,16 @@ const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
 
+it('puts the voice action before typing in the voice-first composer', async () => {
+  await show([], undefined, { voiceFirst: true })
+  const talk = container.querySelector('.home-voice')
+  expect(talk.textContent).toBe('Talk to Sparky')
+  expect(talk.compareDocumentPosition(container.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  await press(talk)
+  expect(talk.textContent).toBe('End conversation')
+  expect(mic.begin).toHaveBeenCalled()
+})
+
 it('leaves each step of the conversation in the journal, with how long things were and never the words', async () => {
   const kept = []
   window.runtimeSpeech = { note: vi.fn(async (step, detail) => { kept.push([step, detail]) }) }
@@ -159,7 +169,9 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
   try {
     await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
     const face = container.querySelector('.home-sparky-face')
-    await press(button('Live conversation'))
+    const talk = container.querySelector('button.home-voice')
+    expect(talk.textContent).toBe('Talk to Sparky')
+    await press(talk)
     expect(face.dataset.talk).toBe('listening')
     await hear('Hello Sparky')
     expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')

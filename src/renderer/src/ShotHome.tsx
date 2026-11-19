@@ -1,9 +1,23 @@
-import type { HomeSummary, PerkosApi } from '../../shared/contract'
+import type { Bot, HomeSummary, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
-import { RecapCard } from './home/RecapCard'
+import type { SpeechApi } from '../../shared/speech'
+import { AppShell } from './AppShell'
+import { HomeView } from './home/HomeView'
+import { SPARKY_AVATAR } from '../../shared/avatars'
 
 const hour = 3_600_000
-const project = { projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 24, done: 21, doneToday: 21, review: 3, working: 0, agentIds: [], at: 0 }
+const project: ProjectProgress = {
+  projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 36, done: 21, doneToday: 21,
+  review: 3, working: 5, agentIds: [], at: 0,
+  home: {
+    repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    load: [{ name: 'Codex 1', open: 6 }, { name: 'Codex 2', open: 5 }, { name: 'Codex 3', open: 4 }],
+    problems: { failed: 1, sentBack: 2, mergeBlocked: 0 }, pullRequests: 3, merges: 18,
+  },
+}
+const research: ProjectProgress = { projectId: 'research', orgId: 'perkos', name: 'Customer research', total: 8, done: 5, doneToday: 0, review: 0, working: 2, agentIds: [], at: 0 }
+const sparky: Bot = { id: 'sparky', name: 'Sparky', role: 'coordinator', avatar: SPARKY_AVATAR, runtime: 'local', model: '', instructions: '', createdAt: 0 }
+const noop = () => {}
 const computers = [{ id: 'here', name: 'PerkOS' }, { id: 'mini', name: 'Mac mini' }, { id: 'studio', name: 'Mac Studio' }]
 const waiting: HomeSummary['review'] = [
   { taskId: 'task-22', code: 'TASK-22', name: 'Check the paired phone layout', projectId: project.projectId, orgId: project.orgId, reason: 'Ready for your review', ownerNode: 'mini', since: Date.now() - 2 * hour, action: 'open' },
@@ -20,20 +34,30 @@ const facts = ({ from, to }: { from: number; to: number }): StatFacts => ({
 })
 
 if (new URLSearchParams(location.search).get('shot') === 'home') {
+  // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
+  window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
+    desks: { list: async () => [] },
     recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
     stats: { get: async (range: { from: number; to: number }) => facts(range) },
     nodes: {
       self: async () => computers[0],
       list: async () => computers.slice(1).map(computer => ({ ...computer, state: 'offline' })),
+      call: async () => { throw new Error('Computer is offline') },
     },
   } as unknown as PerkosApi
 }
 
 export function ShotHome() {
-  return <main className="stage overview" data-shot-ready><div className="overview-scroll">
-    <section className="home-pick">
-      <RecapCard projects={[project]} waiting={waiting} onOpenProject={() => {}} onOpenNodes={() => {}} onOpenProjectSettings={() => {}} />
-    </section>
-  </div></main>
+  return (
+    <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={2} nodeCount={3} onlineNodeCount={1} shotReady>
+      <HomeView
+        profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
+        summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
+        bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
+        onOpenChat={noop} onOpenProject={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
+        onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
+      />
+    </AppShell>
+  )
 }

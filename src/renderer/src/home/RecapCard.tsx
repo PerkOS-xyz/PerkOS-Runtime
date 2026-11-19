@@ -5,7 +5,7 @@ import {
   rangeLabel, recapRange, weekTable, type RecapRange, type RecapView,
 } from '../../../shared/recap'
 import { statsTable, type StatFacts } from '../../../shared/stats'
-import { HomeCard } from './HomeCard'
+import { HomeCard, HomeCardDetail } from './HomeCard'
 
 type Waiting = HomeSummary['review'][number]
 type Project = HomeSummary['projects'][number]
@@ -69,7 +69,6 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   }, [view, seen])
 
   const facts = loaded === undefined || loaded === 'failed' ? undefined : loaded
-  const sorted = useMemo(() => [...waiting].sort((a, b) => a.since - b.since), [waiting])
   const done = useMemo(() => distinctDone(facts?.facts ?? []), [facts])
   const table = useMemo(() => (facts === undefined || facts.facts.length === 0 ? undefined : statsTable(facts.facts, { by: 'computer', now: facts.range.to })), [facts])
 
@@ -86,33 +85,7 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   const names = new Map((facts?.computers ?? []).map(computer => [computer.id, computer.name]))
   const projectOf = (projectId: string): Project | undefined => projects.find(project => project.projectId === projectId)
 
-  const column = (
-    <div className="recap-wait" data-recap="waiting">
-      <h3>Waiting for you</h3>
-      {sorted.length === 0
-        ? <p className="recap-none">Nothing waits for you.</p>
-        : (
-          <ul>
-            {sorted.map(item => (
-              <li key={item.taskId ?? item.questionId}>
-                <div className="recap-wait-text">
-                  <span className="recap-wait-name">{item.code === undefined ? '' : <b>{item.code} </b>}{item.name}</span>
-                  <span className="recap-meta">{[item.reason, item.ownerNode === undefined ? undefined : names.get(item.ownerNode), duration(Math.max(0, now - item.since))].filter(Boolean).join(' · ')}</span>
-                </div>
-                <button type="button" className="ghost" onClick={() => { if (item.action === 'open') onOpenProject(item.projectId, item.orgId); else if (item.pr) void window.perkos.openExternal(item.pr) }}>{item.action === 'open-pull-request' ? 'Open the pull request' : 'Open'}</button>
-              </li>
-            ))}
-          </ul>
-        )}
-    </div>
-  )
-
-  if (facts === undefined || table === undefined) {
-    // No computer answered: what waits is still known from the board.
-    return sorted.length === 0 ? null : (
-      <HomeCard kind="recap" count={sorted.length} action={action}>{column}</HomeCard>
-    )
-  }
+  if (facts === undefined || table === undefined) return null
 
   const range = facts.range
   const number = (metric: string): number => {
@@ -124,11 +97,9 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   const doneProjects = new Set(done.map(task => task.projectId)).size
   const doneComputers = new Set(done.flatMap(task => (task.ownerNode === undefined || task.ownerNode === '' ? [] : [task.ownerNode]))).size
   const parts = computerParts(done, names)
-  const merged = number('mergedByApp') + number('mergedByHand')
   const busy = table.rows.find(row => row.metric === 'busyMs')?.combined
   const held = heldLine(combineHeld(facts.facts))
-  const handled = handledLine(number('failed'), number('timedOut'), table.rows.flatMap(row =>
-    row.metric.startsWith('failed:') && typeof row.combined === 'number' ? [{ name: row.label, count: row.combined }] : []))
+  const handled = handledLine(number('failed'), number('timedOut'))
   const week = view === 'week'
   const buckets = week ? dayBuckets(done.map(task => task.at), now) : []
   const heldProject = held === undefined ? undefined : projectOf(held.projectId)
@@ -150,43 +121,39 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
         </div>
       </header>
       <div className="recap-wrap">
-        <div className="recap-body">
-          <div className="recap-done" data-recap="done">
-            <button type="button" className="recap-hero" aria-expanded={list} onClick={() => setList(open => !open)}>{done.length} {done.length === 1 ? 'task' : 'tasks'} Done</button>
-            {list && (
-              <ul className="recap-tasks" aria-label="Tasks that reached Done">
-                {done.map(task => {
-                  const project = projectOf(task.projectId)
-                  return (
-                    <li key={task.taskId}>
-                      <button type="button" disabled={project === undefined} onClick={() => project !== undefined && onOpenProject(project.projectId, project.orgId)}>
-                        {task.code === undefined ? '' : <b>{task.code} </b>}{task.name}
-                        <span className="recap-meta"> · {[project?.name, task.ownerNode === undefined ? undefined : names.get(task.ownerNode)].filter(Boolean).join(' · ')}</span>
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-            {sentence !== '' && <p className="recap-sentence">{sentence}</p>}
-            <ul className="recap-numbers">
-              <li><b>{merged}</b> pull requests merged{number('mergedByApp') > 0 ? ` · ${number('mergedByApp')} by the app` : ''}</li>
-              <li><b>{number('tasksReviewed')}</b> tasks reviewed · {number('reviewedTwice')} needed another round</li>
-              <li>Agents busy <b>{typeof busy === 'number' ? duration(busy) : '0 min'}</b></li>
+        <div className="recap-done" data-recap="done">
+          <button type="button" className="recap-hero" aria-expanded={list} onClick={() => setList(open => !open)}>{done.length} {done.length === 1 ? 'task' : 'tasks'} Done</button>
+          {list && (
+            <ul className="recap-tasks" aria-label="Tasks that reached Done">
+              {done.map(task => {
+                const project = projectOf(task.projectId)
+                return (
+                  <li key={task.taskId}>
+                    <button type="button" disabled={project === undefined} onClick={() => project !== undefined && onOpenProject(project.projectId, project.orgId)}>
+                      {task.code === undefined ? '' : <b>{task.code} </b>}{task.name}
+                      <span className="recap-meta"> · {[project?.name, task.ownerNode === undefined ? undefined : names.get(task.ownerNode)].filter(Boolean).join(' · ')}</span>
+                    </button>
+                  </li>
+                )
+              })}
             </ul>
-            {parts.length > 0 && (
-              <div className="recap-bar" role="group" aria-label="Done by computer">
-                {parts.map((part, index) => {
-                  const style = { flexGrow: part.count, background: part.nodeId === undefined ? 'var(--text-muted)' : `var(--chart-${(index % 3) + 1})` }
-                  const text = <>{part.name} <b>{part.count}</b></>
-                  return part.nodeId === undefined || onOpenNodes === undefined
-                    ? <span key={part.nodeId ?? part.name} className="recap-part" style={style} title={`${part.name}: ${part.count}`}>{text}</span>
-                    : <button key={part.nodeId} type="button" className="recap-part" style={style} title={`${part.name}: ${part.count}`} onClick={() => onOpenNodes(part.nodeId!)}>{text}</button>
-                })}
-              </div>
-            )}
-          </div>
-          {column}
+          )}
+          {sentence !== '' && <p className="recap-sentence">{sentence}</p>}
+          <ul className="recap-numbers">
+            <li><b>{number('tasksReviewed')}</b> tasks reviewed · {number('reviewedTwice')} needed another round</li>
+            <li>Agents busy <b>{typeof busy === 'number' ? duration(busy) : '0 min'}</b></li>
+          </ul>
+          {parts.length > 0 && (
+            <div className="recap-bar" role="group" aria-label="Done by computer">
+              {parts.map((part, index) => {
+                const style = { flexGrow: part.count, background: part.nodeId === undefined ? 'var(--text-muted)' : `var(--chart-${(index % 3) + 1})` }
+                const text = <>{part.name} <b>{part.count}</b></>
+                return part.nodeId === undefined || onOpenNodes === undefined
+                  ? <span key={part.nodeId ?? part.name} className="recap-part" style={style} title={`${part.name}: ${part.count}`}>{text}</span>
+                  : <button key={part.nodeId} type="button" className="recap-part" style={style} title={`${part.name}: ${part.count}`} onClick={() => onOpenNodes(part.nodeId!)}>{text}</button>
+              })}
+            </div>
+          )}
         </div>
         {held !== undefined && (
           <p className="recap-held">
@@ -229,7 +196,69 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
       </footer>
     </div>
   )
-  return <HomeCard kind="recap" count={sorted.length} action={action}>{details}</HomeCard>
+  return <HomeCard kind="recap" count={waiting.length} action={action}>{details}</HomeCard>
+}
+
+export function NeedsYouCard({ waiting, onOpenProject }: {
+  waiting: readonly Waiting[]
+  onOpenProject: (projectId: string, orgId: string) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map())
+  const hasOwners = waiting.some(item => item.ownerNode !== undefined)
+  useEffect(() => {
+    const api = window.perkos.nodes
+    if (!hasOwners || api === undefined) return
+    let active = true
+    void Promise.all([
+      api.self().catch(() => undefined),
+      api.list().catch(() => []),
+    ]).then(([self, linked]) => {
+      const computers = self === undefined ? linked : [self, ...linked]
+      if (active) setNames(new Map(computers.map(node => [node.id, node.name])))
+    })
+    return () => { active = false }
+  }, [hasOwners])
+
+  const now = Date.now()
+  const sorted = useMemo(() => [...waiting].sort((a, b) => a.since - b.since), [waiting])
+  return (
+    <section className="recap-wait" aria-label="Needs you" data-recap="waiting">
+      <h3>Needs you</h3>
+      {waiting.length > 0 && <button type="button" className="ghost" aria-haspopup="dialog" aria-label="Maximize Needs you" onClick={() => setExpanded(true)}>Maximize</button>}
+      {waiting.length === 0
+        ? <p className="recap-none">Nothing waits for you.</p>
+        : (
+          <ul>
+            {sorted.map(item => (
+              <li key={item.taskId ?? item.questionId}>
+                <div className="recap-wait-text">
+                  <span className="recap-wait-name">{item.code === undefined ? '' : <b>{item.code} </b>}{item.name}</span>
+                  <span className="recap-meta">{[
+                    item.action === 'open-pull-request' ? 'Pull request needs attention' : 'Needs your attention',
+                    item.ownerNode === undefined ? undefined : names.get(item.ownerNode),
+                    duration(Math.max(0, now - item.since)),
+                  ].filter(Boolean).join(' · ')}</span>
+                </div>
+                <button type="button" className="ghost" onClick={() => { if (item.action === 'open') onOpenProject(item.projectId, item.orgId); else if (item.pr) void window.perkos.openExternal(item.pr) }}>{item.action === 'open-pull-request' ? 'Open the pull request' : 'Open'}</button>
+              </li>
+            ))}
+          </ul>
+        )}
+      {expanded && (
+        <HomeCardDetail title="Needs you" onClose={() => setExpanded(false)}>
+          <dl>
+            {sorted.map(item => (
+              <div key={item.taskId ?? item.questionId}>
+                <dt>{[item.code, item.name].filter(Boolean).join(' ')}</dt>
+                <dd>{item.reason}</dd>
+              </div>
+            ))}
+          </dl>
+        </HomeCardDetail>
+      )}
+    </section>
+  )
 }
 
 /** The weekly report: one column per computer (or project) and Combined. */
@@ -251,7 +280,7 @@ function WeekTable({ facts, by, onBy }: { facts: Loaded; by: 'computer' | 'proje
           </tr>
         </thead>
         <tbody>
-          {view.rows.map(row => (
+          {view.rows.filter(row => !row.metric.startsWith('merged')).map(row => (
             <tr key={row.metric}>
               <th scope="row">{row.label}</th>
               {row.cells.map((text, index) => {

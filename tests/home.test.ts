@@ -1,5 +1,6 @@
 import { waitingNotice } from '../src/main/notices'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -15,6 +16,8 @@ import { ProjectChat } from '../src/main/core/project-chat'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Desks } from '../src/main/plugins/desks'
+import { readDesk } from '../src/shared/desks'
 
 let dataDir: string
 
@@ -300,6 +303,64 @@ it('counts the same board work on Home, compact cards, and in notices', async ()
     expect(overview).toMatchObject({ waiting: count, waitingSince: waiting.statusAt })
     expect((await ctx.home.summary()).review).toHaveLength(count)
     expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: ctx.nodes.self().id, hub: false }).count).toBe(count)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reads the desk’s Home cards, checks for a repository, and summarizes waiting work in fixed language', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Desks)
+  await ctx.plugin(Home)
+
+  try {
+    const development = ctx.desks.get('development')
+    const research = readDesk({ ...development, id: 'research', name: 'Research', home: ['open-tasks'] })
+    vi.spyOn(ctx.desks, 'get').mockImplementation(id => id === research.id ? research : development)
+    const listed = ctx.desks.list()
+    vi.spyOn(ctx.desks, 'list').mockReturnValue([...listed, { ...listed[0]!, id: research.id, name: research.name }])
+    const repository = join(dataDir, 'repo')
+    mkdirSync(repository)
+    execFileSync('git', ['init', '--quiet', repository])
+
+    const add = (name: string, desk: typeof development, path?: string) => {
+      const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
+      ctx.projects.setDesk(project.id, desk, [])
+      if (path !== undefined) ctx.projects.setFolder(project.id, path)
+      return project.id
+    }
+    const dev = add('Development', development, repository)
+    const notes = add('Research', research, repository)
+    // Keep the plain folder outside a Git worktree even when the test temp directory is inside one.
+    const bare = join(dataDir, 'bare')
+    execFileSync('git', ['init', '--bare', '--quiet', bare])
+    const plain = join(bare, 'notes')
+    mkdirSync(plain)
+    const noRepo = add('No repository', development, plain)
+    const task = ctx.projects.createTask({ projectId: noRepo, name: 'Collect notes', status: 'Backlog' })
+    ctx.projects.record(task.id, { dispatchState: 'failed', error: 'raw tool output', pr: 'https://github.com/example/repo/pull/1' })
+    const blocked = ctx.projects.createTask({ projectId: noRepo, name: 'Read notes', status: 'Review' })
+    ctx.projects.record(blocked.id, { reviewNotice: 'Needs a manual merge on GitHub: raw tool output', pr: 'https://github.com/example/repo/pull/2' })
+
+    const summary = await ctx.home.summary()
+    const cards = (id: string) => summary.projects.find(item => item.projectId === id)?.home
+    expect(cards(dev)).toMatchObject({ repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] })
+    expect(cards(notes)).toMatchObject({ repository: true, components: ['open-tasks'] })
+    expect(cards(noRepo)).toMatchObject({
+      repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
+      load: [{ name: 'Unassigned', open: 2 }], problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
+    })
+    expect(summary.review).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskId: task.id, reason: 'Dispatch failed', action: 'open' }),
+      expect.objectContaining({ taskId: blocked.id, reason: 'Needs a decision', action: 'open' }),
+    ]))
+    expect(JSON.stringify(summary.review)).not.toMatch(/raw tool output|github\.com/)
   } finally {
     await ctx.fiber.dispose()
   }
