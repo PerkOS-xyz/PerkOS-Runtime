@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Wrench } from 'lucide-react'
 import type { NodeView } from '../../../shared/contract'
 import { type RepairStep, selfRepairLine, selfRepairScore, type SelfRepairProjectInfo, sizeScore, sizeScoreLine } from '../../../shared/self-repair'
 import type { StatFacts } from '../../../shared/stats'
+import { HomeCard } from './HomeCard'
 
 /** How many days the card looks back, today included. */
 const DAYS = 7
@@ -28,7 +28,7 @@ function span(ms: number): string {
  * 7 days, what the app repaired alone, what it handed to the person, and what was moved by hand.
  * @param missing - the names of the linked computers that did not answer.
  */
-export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: readonly StatFacts[]; missing: readonly string[]; now?: number }) {
+export function SelfRepairCard({ facts, missing, onRefresh, refreshing = false, now = Date.now() }: { facts: readonly StatFacts[]; missing: readonly string[]; onRefresh: () => void; refreshing?: boolean; now?: number }) {
   const projects = new Map<string, SelfRepairProjectInfo>()
   const steps: RepairStep[] = []
   for (const fact of facts) {
@@ -43,8 +43,7 @@ export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: re
   const measuredOnly = [...projects.values()].filter(project => !scored.has(project.id) && (sizes.get(project.id)?.measured ?? 0) > 0)
   if (week.length === 0 && measuredOnly.length === 0 && missing.length === 0) return null
   return (
-    <div className="home-pick-group self-repair" aria-label="Self-repair">
-      <h3><Wrench aria-hidden="true" />Self-repair</h3>
+    <HomeCard kind="repair" count={week.length + measuredOnly.length} action={{ label: 'Refresh', run: onRefresh, disabled: refreshing }}>
       {week.map(project => {
         const day = today.get(project.projectId)
         const size = sizes.get(project.projectId)
@@ -82,13 +81,15 @@ export function SelfRepairCard({ facts, missing, now = Date.now() }: { facts: re
         </div>
       ))}
       {missing.length > 0 && <span className="resume-meta" role="note">Without {missing.join(', ')}: {missing.length === 1 ? 'it' : 'they'} did not answer.</span>}
-    </div>
+    </HomeCard>
   )
 }
 
 /** Reads the facts of this computer and of each linked one, then shows the card. */
 export function SelfRepair() {
   const [read, setRead] = useState<{ facts: StatFacts[]; missing: string[] } | undefined>(undefined)
+  const [requested, setRequested] = useState(0)
+  const [loaded, setLoaded] = useState(0)
   useEffect(() => {
     let listening = true
     const now = Date.now()
@@ -105,9 +106,9 @@ export function SelfRepair() {
       if (!listening) return
       const facts = [...(own === undefined ? [] : [own]), ...answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))]
       setRead({ facts, missing: answers.filter(each => each.facts === undefined).map(each => each.node.name) })
-    })().catch(() => undefined)
+    })().catch(() => undefined).finally(() => { if (listening) setLoaded(requested) })
     return () => { listening = false }
-  }, [])
+  }, [requested])
   if (read === undefined) return null
-  return <SelfRepairCard facts={read.facts} missing={read.missing} />
+  return <SelfRepairCard facts={read.facts} missing={read.missing} refreshing={loaded !== requested} onRefresh={() => setRequested(request => request + 1)} />
 }
