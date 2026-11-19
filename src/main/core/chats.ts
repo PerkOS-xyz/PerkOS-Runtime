@@ -50,6 +50,9 @@ export interface ChatThread {
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
   brief?: (botId: string, runs?: string) => string
+  /** A chat without a workspace can turn its completed answer into an app card. */
+  readOnly?: boolean
+  finish?: (message: ChatMessage, turnId: string) => ChatMessage
   /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
@@ -376,7 +379,14 @@ export class Chats extends Service {
     void this.runAll(thread, content, turnId, controller).finally(() => {
       this.running.delete(thread.id)
       if (!this.disposed) this.note(thread.id, undefined)
-    }).catch((error: unknown) => { if (!this.disposed) this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error) })
+    }).catch((error: unknown) => {
+      if (this.disposed) return
+      this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error)
+      if (thread.finish !== undefined) this.ctx.emit('turn/event', {
+        type: 'turn/error', botId: thread.botId, chatId: thread.id, turnId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
     return { turnId }
   }
 
@@ -429,7 +439,7 @@ export class Chats extends Service {
     emit({ type: 'turn/start', botId, chatId, turnId, source })
     if (limit.warn !== undefined) emit({ type: 'turn/status', botId, chatId, turnId, text: limit.warn })
 
-    const folder = shared ? undefined : (this.folder(chatId) ?? thread.folder?.())
+    const folder = shared || thread.readOnly === true ? undefined : (this.folder(chatId) ?? thread.folder?.())
     const access = this.folder(chatId) === undefined && thread.access !== undefined ? thread.access() : this.access(chatId)
     const engine = this.ctx.get('engine')
     if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
@@ -542,7 +552,8 @@ export class Chats extends Service {
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
-      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
+      const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
+      const message = thread.finish?.(raw, turnId) ?? raw
       this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }

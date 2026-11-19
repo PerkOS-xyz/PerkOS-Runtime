@@ -712,6 +712,7 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  version?: string
   /** Forced update drain; relayed so indirect peers do not assign new reviews. */
   updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
@@ -991,6 +992,7 @@ export interface HealthComputer {
   local: boolean
   online: boolean
   version?: string
+  versionCommit?: string
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
@@ -1164,6 +1166,8 @@ export interface ComputerVersion {
   versionCommit?: string
   versionDate?: string
   version?: string
+  /** First-parent build count last fetched from the upstream default branch. */
+  latestBuild?: number
   updatesSupported?: boolean
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
@@ -1532,6 +1536,7 @@ export interface PerkosApi {
       send(id: string, text: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
       did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>
       /** The person read the chat. */

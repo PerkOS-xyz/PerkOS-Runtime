@@ -4,15 +4,32 @@ import type { BrowserWindow } from 'electron'
 import type { Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
+const onNotice = vi.hoisted(() => vi.fn())
 vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: class {
   static isSupported() { return true }
-  on() {}
+  on = onNotice
   show = show
 } }))
-import { notifyWork } from '../src/main/notify'
+import { notifyWork, showNotice } from '../src/main/notify'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('keeps system notices working when their console writes fail', () => {
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {
+    throw Object.assign(new Error('write EIO'), { code: 'EIO' })
+  })
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {
+    throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+  })
+  const window = { isDestroyed: () => false } as BrowserWindow
+  expect(() => showNotice(window, 'Title', 'Body')).not.toThrow()
+  expect(show).toHaveBeenCalledOnce()
+  expect(info).toHaveBeenCalledOnce()
+  const failed = onNotice.mock.calls.find(([event]) => event === 'failed')![1]
+  expect(() => failed({}, 'System refused the notice')).not.toThrow()
+  expect(error).toHaveBeenCalledOnce()
+})
 
 it('delivers startup, focused reminders, one hold transition, settlement, and disposes', () => {
   vi.useFakeTimers()

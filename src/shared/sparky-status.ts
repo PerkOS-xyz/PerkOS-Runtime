@@ -89,6 +89,7 @@ export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
+  | { kind: 'proposal'; intro: string; rows: Array<{ label: string; details: string[] }>; available: boolean }
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10

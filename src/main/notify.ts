@@ -11,6 +11,7 @@ import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
+import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import type {} from './milestones'
@@ -51,9 +52,13 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
     if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
   notice.on('close', release)
-  notice.on('failed', (_event, error) => { release(); noticeFailed(typeof error === 'string' ? new Error(error) : error); console.error('[notice] Failed', { title, error }) })
+  notice.on('failed', (_event, error) => {
+    release()
+    noticeFailed(typeof error === 'string' ? new Error(error) : error)
+    guardConsoleWrite('stderr', () => console.error('[notice] Failed', { title, error }))
+  })
   notice.show()
-  console.info('[notice] Shown', { title, body })
+  guardConsoleWrite('stdout', () => console.info('[notice] Shown', { title, body }))
 }
 
 /**

@@ -2,14 +2,17 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
+import { parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
 import type { ChatMessage } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { LiveTurns } from '../src/main/core/live'
+import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
@@ -18,16 +21,19 @@ import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { assignments, checkActions } from '../src/main/core/sparky-proposals'
 import { Work } from '../src/main/core/work'
 import { Milestones, watchMilestones } from '../src/main/milestones'
 import { sharedData } from './shared-data'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
+let answer: string
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-sparky-desk-'))
   requests = []
+  answer = 'TASK-1 waits on its checks: press Send back with a note.'
 })
 
 afterEach(() => {
@@ -39,7 +45,7 @@ const echo: BotRuntime = {
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     requests.push(request)
-    yield { type: 'text', delta: 'TASK-1 waits on its checks: press Send back with a note.' }
+    yield { type: 'text', delta: answer }
   },
 }
 
@@ -82,6 +88,38 @@ function stuck(ctx: Context) {
 }
 
 describe("a project's own chat with Sparky", () => {
+  it('reads full named tasks from this project and compact records for other open tasks', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const agent = sparkyOf(ctx.bots.list())!.id
+      const computer = ctx.nodes.self().id
+      const prompt = 'Keep the existing chart filters. ' + 'Show totals. '.repeat(25)
+      const acceptance = 'Totals match source data. ' + 'Retain exports. '.repeat(20)
+      const named = ctx.projects.createTask({
+        projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
+      })
+      const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
+      ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
+      ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
+      ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
+      await until(() => requests.length > 0)
+      const instructions = requests[0]!.bot.instructions
+      expect(instructions).toContain('Tasks named in the request:')
+      expect(instructions).toContain(JSON.stringify({
+        task: named.code, name: named.name, status: 'Done', prompt: prompt.trim(), acceptance: acceptance.trim(),
+        waits: [task.code], agent, computer,
+      }))
+      expect(instructions).toContain(JSON.stringify({
+        task: open.code, name: open.name, status: 'Backlog', prompt: prompt.slice(0, 120) + ' [shortened]',
+        acceptance: acceptance.slice(0, 120) + ' [shortened]', waits: [named.code], agent: null, computer: null,
+      }))
+      expect(instructions).not.toContain('Foreign project prompt')
+      expect(instructions).not.toContain('Archived')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
@@ -376,5 +414,283 @@ describe("a project's own chat with Sparky", () => {
     ctx.projects.record(waiting.id, { status: 'In progress', dispatchState: 'queued' })
     expect(said(project.id, 'start', [waiting.id])).toMatchObject({ content: `You started ${waiting.code} Price list.`, card: { taskIds: [waiting.id] } })
     await ctx.fiber.dispose()
+  })
+})
+
+
+describe('Sparky proposals', () => {
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  const offer = async (ctx: Context, projectId: string, actions: unknown[]) => {
+    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+    const api = createApi(ctx, { ...host, local: true }).handlers
+    const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
+    await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
+    return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
+  }
+
+  it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
+    const ctx = await core()
+    let projectId: string
+    let proposalId: string
+    try {
+      await ctx.plugin(LiveTurns)
+      projectId = stuck(ctx).project.id
+      const seen: string[] = []
+      ctx.on('turn/event', event => {
+        if ('chatId' in event && event.chatId === sparkyChatId(projectId)) seen.push(event.type)
+      })
+      // Echo yields text and closes without a separate final chunk.
+      proposalId = (await offer(ctx, projectId, [{ kind: 'goal', goal: 'Roast coffee' }])).id
+      expect(seen).toContain('turn/start')
+      expect(ctx.live.list()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+
+    const reopened = await core()
+    try {
+      expect(reopened.sparkyDesk.history(projectId)).toContainEqual(expect.objectContaining({
+        id: proposalId, card: expect.objectContaining({ kind: 'proposal', available: true }),
+      }))
+      const api = createApi(reopened, { ...host, local: true }).handlers
+      await api['projects.sparky.decideProposal']!(projectId, proposalId, true, 'button')
+      expect(reopened.projects.project(projectId)?.goal).toBe('Roast coffee')
+      expect(reopened.sparkyDesk.history(projectId)).toContainEqual(expect.objectContaining({
+        id: proposalId, card: expect.objectContaining({ kind: 'proposal', available: false }),
+      }))
+      await expect(api['projects.sparky.decideProposal']!(projectId, proposalId, true, 'button')).rejects.toThrow('no longer available')
+    } finally { await reopened.fiber.dispose() }
+  })
+
+  it('clears the live snapshot if answer finalization fails before a terminal event', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(LiveTurns)
+      const chatId = sparkyChatId(stuck(ctx).project.id)
+      const errors: string[] = []
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/error' && event.chatId === chatId) errors.push(event.error)
+      })
+      ctx.chats.converse({
+        id: chatId, botId: sparkyOf(ctx.bots.list())!.id, readOnly: true,
+        finish: () => { throw new Error('Could not save the answer.') },
+      }, 'What changed?')
+      await until(() => errors.length > 0)
+      expect(errors).toEqual(['Could not save the answer.'])
+      expect(ctx.live.list()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('hides the protocol and rejects invalid payloads and privileged or extra fields', () => {
+    expect(splitProposal('Here is a plan.\nPROPO')).toEqual({ text: 'Here is a plan.' })
+    const json = '[{"kind":"create","name":" Menu ","waits":[]}]'
+    expect(splitProposal('Here is a plan.\nPROPOSE: ' + json)).toEqual({ text: 'Here is a plan.', json })
+    expect(parseProposal(json)).toEqual([{ kind: 'create', name: 'Menu', waits: [] }])
+    for (const payload of [
+      '[]', '{', '[null]', '[{"kind":"approve","task":"TASK-1"}]',
+      '[{"kind":"merge","task":"TASK-1"}]', '[{"kind":"access","access":"full"}]',
+      '[{"kind":"update","task":"TASK-1","status":"Done"}]',
+      '[{"kind":"create","name":"Menu","priority":"Urgent"}]',
+      '[{"kind":"create","name":"Menu","router":true,"agent":"builder"}]',
+      '[{"kind":"note","task":"TASK-1","note":" "}]',
+      '[{"kind":"goal","goal":"Ship","permissions":"full"}]',
+    ]) expect(() => parseProposal(payload)).toThrow()
+    expect(['Yes.', 'Do it!', 'No', 'Cancel', 'Yes, but change the priority'].map(spokenProposalDecision))
+      .toEqual([true, true, false, false, undefined])
+  })
+
+  it('checks task scope, assignment, cycle and the combined dependency edits', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const second = ctx.projects.createTask({ projectId: project.id, name: 'Second', parents: [task.id] })
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
+      const foreign = ctx.projects.createTask({ projectId: other.id, name: 'Foreign' })
+      const check = (actions: unknown[]) => checkActions(ctx.projects.project(project.id)!, ctx.projects.board(project.id),
+        assignments(ctx, project), parseProposal(JSON.stringify(actions)))
+      expect(() => check([{ kind: 'start', task: foreign.id }])).toThrow('not in this project')
+      expect(() => check([{ kind: 'update', task: task.id, waits: [second.id] }])).toThrow('create a cycle')
+      expect(() => check([{ kind: 'create', name: 'Menu', computer: 'fake' }])).toThrow('known computer')
+      expect(() => check([{ kind: 'create', name: 'Menu', computer: ctx.nodes.self().id, agent: 'fake' }])).toThrow('agent is unavailable')
+      expect(() => check([{ kind: 'create', name: 'Menu', router: true }])).toThrow('routing is off')
+      expect(() => check([{ kind: 'close-cycle', cycle: 2 }])).toThrow('current open cycle')
+      const create = { kind: 'create', name: 'Charts', key: 'charts' }
+      const wait = { kind: 'update', task: task.code, waits: ['@charts'] }
+      expect(() => check([wait, create])).toThrow('Task @charts is not in this project')
+      expect(() => check([create, create])).toThrow('Duplicate task key')
+      expect(() => check([{ ...create, waits: [task.code] }, wait])).toThrow('create a cycle')
+      expect(() => check([{ ...create, waits: ['@charts'] }])).toThrow('Task @charts is not in this project')
+      expect(check([
+        { kind: 'drop-wait', task: second.id, parent: task.id },
+        { kind: 'update', task: task.id, waits: [second.id] },
+        { kind: 'note', task: task.id, note: 'Look at the logs' },
+        { kind: 'stop', task: second.id },
+        { kind: 'review-again', task: task.id },
+        { kind: 'send-back', task: task.id, note: 'Fix the checks' },
+      ]).map(entry => entry.call)).toEqual([
+        ['tasks.update', second.id, { parents: [] }, project.id],
+        ['tasks.update', task.id, { parents: [second.id] }, project.id],
+        ['tasks.note', task.id, 'Look at the logs'],
+        ['tasks.stop', second.id],
+        ['tasks.reviewAgain', task.id],
+        ['tasks.sendBack', task.id, 'Fix the checks'],
+      ])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('replaces incompatible agents on creates and updates, keeps fitting agents, and clears old failures', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
+      const builder = ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const named = ctx.bots.create({ name: 'Named builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout', agentId: grok.id })
+      ctx.projects.record(task.id, { dispatchState: 'failed', failures: 3, error: 'Full access required', waitNotice: 'Old notice' })
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', name: 'Menu', agent: grok.id },
+        { kind: 'update', task: task.id, agent: grok.id },
+        { kind: 'create', name: 'Prices', agent: named.id },
+      ])
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      const reason = 'Grok 1 cannot build this task at the project’s access level, so Sparky chose Local builder.'
+      expect(message?.content).toContain(reason)
+      const rows = message?.card?.kind === 'proposal' ? message.card.rows : []
+      expect(rows.map(row => row.details.includes(reason))).toEqual([true, true, false])
+
+      await proposal.decide(true)
+      const updated = ctx.projects.task(task.id)
+      expect(updated?.agentId).toBe(builder.id)
+      expect(updated?.error).toBeUndefined()
+      expect(updated?.waitNotice).toBeUndefined()
+      expect(updated?.dispatchState).toBeUndefined()
+      expect(updated?.failures).toBeUndefined()
+      const created = ctx.projects.board(project.id).filter(each => each.id !== task.id)
+      expect(created.map(each => [each.name, each.agentId])).toEqual(expect.arrayContaining([
+        ['Menu', builder.id], ['Prices', named.id],
+      ]))
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('leaves the create for the router when no builder fits on the proposed computer', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const self = ctx.nodes.self()
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
+      const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', agent: grok.id }])
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      expect(message?.content).toContain('Grok 1 cannot build this task at the project’s access level, so Sparky chose the router.')
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task?.agentId).toBeUndefined()
+      expect(task?.placement).toBeDefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('checks the receiving computer’s access level when replacing a peer agent', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      const full = ctx.projects.setAccess(project.id, 'full')
+      const peer = {
+        id: 'peer', name: 'Peer', url: 'http://peer', state: 'online' as const, linkedAt: 0, queued: [],
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{
+        nodeId: peer.id, name: peer.name, busy: 0, agents: [
+          { id: 'full-only', name: 'Full only', role: 'builder', runtime: 'echo', accessLevels: ['full'] },
+          { id: 'fits', name: 'Fits both', role: 'builder', runtime: 'echo', accessLevels: ['ask', 'full'] },
+        ],
+      }])
+      const [action] = checkActions(full, [], assignments(ctx, full), [{ kind: 'create', name: 'Menu', agent: 'full-only' }])
+      expect(action?.call).toEqual(['tasks.create', { projectId: full.id, name: 'Menu', ownerNode: peer.id, agentId: 'fits' }])
+      expect(action?.assignmentReason).toContain('Sparky chose Fits both.')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows named waits on the confirmation card and saves the actual IDs of tasks created in the proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', name: 'Charts', key: 'charts' },
+        { kind: 'create', name: 'Exports', key: 'exports', waits: ['@charts'] },
+        { kind: 'update', task: task.code, waits: ['@charts', '@exports'] },
+        { kind: 'update', task: '@charts', acceptance: 'Pie charts show totals' },
+      ])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!.card
+      expect(card?.kind === 'proposal' && card.rows[1]?.details).toEqual(['Waits: Charts, Exports'])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      const charts = board.find(each => each.name === 'Charts')!
+      const exports = board.find(each => each.name === 'Exports')!
+      expect(charts).toMatchObject({ code: expect.any(String), acceptance: 'Pie charts show totals' })
+      expect(exports.parents).toEqual([charts.id])
+      expect(ctx.projects.task(task.id)?.parents).toEqual([charts.id, exports.id])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('runs one confirmed group through the window handlers and journals who confirmed each action', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project, task } = stuck(ctx)
+      const { id: computer, name } = ctx.nodes.self()
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'close-cycle', cycle: 1 },
+        { kind: 'create', name: 'Menu', prompt: 'Show prices', acceptance: 'All prices shown', waits: [task.code], computer },
+        { kind: 'create', name: 'Order form', computer },
+        { kind: 'update', task: task.code, priority: 'High', prompt: 'Add mobile styling' },
+        { kind: 'goal', goal: 'Sell roasted coffee' },
+      ])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!.card
+      expect(card?.kind === 'proposal' && card.rows.map(row => row.label)).toEqual([
+        'Close Cycle 1', 'Create 2 tasks on ' + name, 'Change ' + task.code + ' Checkout page', 'Change the project goal',
+      ])
+      const paired = createApi(ctx, { ...host, local: false, scope: 'act' }).handlers
+      expect(() => paired['projects.sparky.decideProposal']!(project.id, proposal.id, true, 'button')).toThrow('Runtime window')
+      const accepted = proposal.decide(true, 'voice')
+      await expect(proposal.decide(true)).rejects.toThrow('no longer available')
+      await accepted
+      const board = ctx.projects.board(project.id)
+      expect(board).toHaveLength(3)
+      expect(board.find(each => each.name === 'Menu')).toMatchObject({ ownerNode: computer, prompt: 'Show prices', acceptance: 'All prices shown', parents: [task.id], cycleId: ctx.projects.currentCycleId(project.id) })
+      expect(ctx.projects.task(task.id)).toMatchObject({ priority: 'High', prompt: 'Add mobile styling' })
+      expect(ctx.projects.project(project.id)?.goal).toBe('Sell roasted coffee')
+      expect(ctx.projects.cycles(project.id)[0]?.closedAt).toBeDefined()
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('Done: Create Menu.')
+      const entries = (await ctx.log.query()).entries.filter(entry => entry.event === 'sparky.action')
+      expect(entries).toHaveLength(5)
+      for (const entry of entries) expect(entry).toMatchObject({ projectId: project.id, by: 'person:window', data: { proposalId: proposal.id, via: 'voice', outcome: 'done' } })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('cancels or rechecks every action before any call and reports the first runtime failure', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const canceled = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Canceled' }])
+      await canceled.decide(false)
+      await expect(canceled.decide(true)).rejects.toThrow('no longer available')
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Proposal canceled.')
+
+      const stale = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Stale' }, { kind: 'review-again', task: task.code }])
+      ctx.projects.record(task.id, { status: 'Backlog' })
+      await stale.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toMatch(/Action 2: .*not in Review.*\n2 remaining actions were skipped/)
+      expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
+
+      const failing = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Changed' }, { kind: 'create', name: 'Blocked' }, { kind: 'goal', goal: 'Skipped' }])
+      const attempted: unknown[][] = []
+      await ctx.sparkyDesk.decideProposal(project.id, failing.id, true, 'button', { kind: 'person' }, (...call) => {
+        attempted.push(call)
+        if (call[0] === 'tasks.create') throw new Error('Computer unavailable')
+      })
+      expect(attempted.map(call => call[0])).toEqual(['projects.update', 'tasks.create'])
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Change the project goal.\nCould not create Blocked: Computer unavailable\n1 remaining action was skipped.')
+    } finally { await ctx.fiber.dispose() }
   })
 })

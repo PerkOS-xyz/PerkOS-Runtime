@@ -39,7 +39,7 @@ describe('networkModel', () => {
 
   it('takes the problem or update line from nodeLine()', () => {
     const model = build({ nodes: [node('a', 'A', { problem: 'It no longer knows this computer.' }), node('b', 'B', { updatingTo: 'abc' }), node('c', 'C')] })
-    expect(model.computers.map(item => item.notice)).toEqual([undefined, 'It no longer knows this computer.', 'Updating to abc after the current runs', undefined])
+    expect(model.computers.map(item => item.notice)).toEqual([undefined, 'It no longer knows this computer.', 'Updating after the current runs', undefined])
   })
 
   it('gives each agent its role, runtime, doing and state', () => {

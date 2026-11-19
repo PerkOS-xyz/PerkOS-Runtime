@@ -21,11 +21,11 @@ it('relays draining status through the roster and clears it after an update', as
   await owner.plugin(Roster)
   await peer.plugin(Roster)
   const sync = () => owner.oplog.apply('global', peer.oplog.since('global', owner.oplog.vector('global')))
-  peer.nodes.version = { updateDraining: true }
+  peer.nodes.version = { updateDraining: true, version: '0.1.1234' }
   peer.nodes.publishVersion()
   await peer.roster.announce()
   sync()
-  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toHaveProperty('updateDraining', true)
+  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toMatchObject({ updateDraining: true, version: '0.1.1234' })
   peer.nodes.version = {}
   peer.nodes.publishVersion()
   await peer.roster.announce()

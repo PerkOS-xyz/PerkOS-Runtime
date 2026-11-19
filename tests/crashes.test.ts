@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createApi } from '../src/main/api'
-import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
+import { CrashKeeper, guardConsoleWrite, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -132,8 +132,9 @@ it.each(['closed', 'render-process-gone'])('cancels hang recovery on %s', event 
 
 it('journals helper processes that went and the main process errors, also those from before the journal was there', () => {
   const keeper = new CrashKeeper(build)
-  const proc = new EventEmitter(); const app = new EventEmitter()
-  guardProcess(keeper, proc as never, app as never)
+  const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+  const app = new EventEmitter()
+  guardProcess(keeper, proc, app)
   proc.emit('uncaughtException', new Error('boom at startup'))
   const log = journal(); keeper.attach(log)
   proc.emit('unhandledRejection', 'no reason')
@@ -142,6 +143,33 @@ it('journals helper processes that went and the main process errors, also those 
   expect(log.lines.map(line => line.event)).toEqual(['crash.main_error', 'crash.main_error', 'crash.child_gone'])
   expect(log.lines[0]!.fields.data).toEqual(expect.objectContaining({ kind: 'main_error', message: 'boom at startup', commit: build.commit }))
   expect(log.lines[2]!.fields.data).toEqual(expect.objectContaining({ process: 'GPU', reason: 'crashed', exitCode: 5 }))
+})
+
+it.each(['stdout', 'stderr', 'console'] as const)('journals the first terminal write failure from %s and keeps going', first => {
+  const keeper = new CrashKeeper(build)
+  const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+  guardProcess(keeper, proc, new EventEmitter())
+  const eio = Object.assign(new Error('write EIO'), { code: 'EIO' })
+  const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+  if (first === 'console') guardConsoleWrite('stderr', () => { throw eio })
+  else proc[first].emit('error', eio)
+
+  const log = journal()
+  keeper.attach(log)
+  proc.stdout.emit('error', epipe)
+  proc.stderr.emit('error', epipe)
+  guardConsoleWrite('stdout', () => { throw epipe })
+  const other = Object.assign(new Error('write EBADF'), { code: 'EBADF' })
+  expect(() => proc.stderr.emit('error', other)).toThrow(other)
+  expect(() => guardConsoleWrite('stderr', () => { throw other })).toThrow(other)
+  expect(log.lines).toEqual([
+    expect.objectContaining({
+      level: 'warn',
+      event: 'app.terminal_lost',
+      fields: expect.objectContaining({ data: { stream: first === 'console' ? 'stderr' : first, code: 'EIO', ...build } }),
+    }),
+  ])
+  expect(log.flush).toHaveBeenCalledTimes(1)
 })
 
 it('saves the report only from this computer\'s own window, through its save dialog', async () => {

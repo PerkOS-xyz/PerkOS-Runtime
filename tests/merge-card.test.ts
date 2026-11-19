@@ -4,10 +4,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { projectScope, TASK } from '../src/main/core/board'
 import { Log, type LogEntry } from '../src/main/core/log'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
@@ -28,7 +30,7 @@ it('places merge approval below the PR inside the card and suppresses the review
   expect(card).toContain("!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined)")
 })
 
-it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head', 'mergeable after retry', 'conflict after retry', 'still unknown', 'unknown without a card'] as const)('prepares a person-approved merge card: %s', async scenario => {
+it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head', 'mergeable after retry', 'conflict after retry', 'still unknown', 'unknown without a card', 'old ownership refusal', 'owner merging'] as const)('prepares a merge card: %s', async scenario => {
   const sensitive = scenario === 'sensitive path'
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-merge-card-'))
   const ctx = new Context()
@@ -61,6 +63,38 @@ it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head'
     ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', branch: 'task' })
     const work = ctx.work as unknown as { prepareMerge(project: Project, task: Task): Promise<void> }
     const prepare = () => work.prepareMerge(ctx.projects.project(project.id)!, ctx.projects.task(task.id)!)
+    if (scenario === 'old ownership refusal' || scenario === 'owner merging') {
+      await ctx.plugin(ProjectChat)
+      ctx.projects.setMergePolicy(project.id, [], 2000)
+      const approved = ctx.projects.task(task.id)!
+      if (scenario === 'old ownership refusal') {
+        ctx.projects.recordMerge(approved, { id: 'card', pr: approved.pr!, head, state: 'blocked', reason: 'Other does this task, so only it records the work.', summary: '' })
+      }
+      ctx.oplog.write(projectScope(project.id), TASK, task.id, {
+        ownerNode: 'other-computer', ownerName: 'Other',
+        ...(scenario === 'owner merging' ? { approvalBy: 'reviewer' } : {}),
+      })
+      const reachable = vi.spyOn(ctx.nodes, 'reachable').mockReturnValue(new Set(['other-computer']))
+      const notice = vi.spyOn(ctx.projectChat, 'manualMerge')
+      try {
+        github.mockClear()
+        await prepare()
+        if (scenario === 'owner merging') {
+          expect(github).not.toHaveBeenCalled()
+          expect(notice).not.toHaveBeenCalled()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toBeUndefined()
+          reachable.mockReturnValue(new Set())
+          await prepare()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'ready', head })
+        } else {
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ id: 'card', state: 'ready', head, reason: '' })
+        }
+      } finally {
+        notice.mockRestore()
+        reachable.mockRestore()
+      }
+      return
+    }
     if (scenario === 'mergeable after retry' || scenario === 'conflict after retry' || scenario === 'still unknown' || scenario === 'unknown without a card') {
       ctx.projects.setMergePolicy(project.id, [], 2000)
       if (scenario === 'still unknown') {

@@ -1,4 +1,5 @@
 import { CommandStatus } from './CommandStatus'
+import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
@@ -126,6 +127,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   onTask?: (projectId: string, taskId: string) => void
 }) {
   const computer = useComputer()
+  const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
@@ -229,6 +231,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               renderPanel={numbers => <NetworkPanel
                 key={selectedComputer.id}
                 computer={selectedComputer}
+                latestBuild={latestBuild}
                 merger={model.mergerNamed && model.mergerId === selectedComputer.id}
                 picked={selected?.id === selectedComputer.id ? selected.botId : undefined}
                 canEdit={!onDevice && (selectedComputer.here ? onEditLocal !== undefined : selectedComputer.online)}
@@ -254,7 +257,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
             <div>
-              <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <span>{buildStatus(computer.version, latestBuild)}</span>
               <span>This computer</span>
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
               {onDevice && computer.keepLatest && computer.updatingTo && <button type="button" className="ghost" onClick={() => {
@@ -279,7 +283,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
             <header className="computer-head">
               <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
               <div>
-                <h2>{computerLabel(node.name, node)}</h2>
+                <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
+                <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}

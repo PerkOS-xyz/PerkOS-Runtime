@@ -111,7 +111,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, card, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, card, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -144,6 +144,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   /** Told where the live conversation stands, so the page around it can show it. */
   onTalk?: (phase: LivePhase) => void
   onSend: (text: string) => void
+  /** Handle a spoken reply to an app card and return the id of the result to wait for. */
+  onSpokenSend?: (text: string, answerId: string | undefined) => string | undefined
   onStop: () => void
 }) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -255,6 +257,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       <Composer
         {...{ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, onStop }}
         {...(onTalk === undefined ? {} : { onTalk })}
+        {...(onSpokenSend === undefined ? {} : { onSpokenSend })}
         onSend={onSend}
         onTypedSend={send}
       />
@@ -262,13 +265,13 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   )
 }
 
-function Composer({ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, onTalk, onSend, onTypedSend, onStop }: Pick<
+function Composer({ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
   Parameters<typeof Conversation>[0],
-  'speaker' | 'history' | 'live' | 'notice' | 'placeholder' | 'above' | 'foot' | 'compact' | 'liveTalk' | 'onTalk' | 'onSend' | 'onStop'
+  'speaker' | 'history' | 'live' | 'notice' | 'placeholder' | 'above' | 'foot' | 'compact' | 'liveTalk' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
 > & { onTypedSend: (text: string) => void }) {
   const [draft, setDraft] = useState('')
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
-  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
+  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onSpokenSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
   const talking = liveTalk && talk.supported
   const line = talking ? liveLine(talk.state, speaker.name, !talk.voice ? 'no-voice' : talk.muted ? 'muted' : undefined) : ''
   useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
