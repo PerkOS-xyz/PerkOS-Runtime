@@ -1,3 +1,4 @@
+import { CommandStatus } from './CommandStatus'
 import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, Code, Laptop, MessageSquare, Monitor, Server, Sparkles, SquareTerminal, type LucideIcon } from 'lucide-react'
@@ -603,6 +604,7 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat,
                     <span className="netmap-row-name">{bot.name}{agent.state === undefined ? '' : <span className="netmap-sr">, {STATE_NAME[agent.state].toLowerCase()}</span>}</span>
                     <span className="netmap-row-role">{bot.role === '' ? 'Generalist' : bot.role}</span>
                     <span className="netmap-row-model">{agent.runtime}{agent.model === '' ? '' : ` · ${agent.model}`}</span>
+                    <CommandStatus bot={bot} map />
                     <AgentWeekLine week={stats?.week[bot.id]} role={bot.role} inline />
                     {summary !== undefined && <span className="netmap-agent-numbers" title={summary}>{summary}</span>}
                     <span className="netmap-doing" data-state={agent.state ?? 'unknown'}>{agent.doing}</span>

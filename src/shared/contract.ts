@@ -18,8 +18,15 @@ export type BuilderLimit = 'auto' | number
 /** The model used or expected for a turn, with the evidence for that name. */
 export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
+/** A runtime report about a command. */
+export type CommandOutcome = 'ran' | 'denied'
+
 /** A bot the person created. Stored locally. */
 export interface Bot {
+  /** Its latest build or chat reported a command ran. */
+  commandOutcome?: 'ran'
+  /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
+  commandDeniedUntil?: Record<string, number>
   id: string
   name: string
   /**
@@ -249,7 +256,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -306,6 +313,10 @@ export interface TaskNote {
 }
 
 export interface Task {
+  /** Identity of the notice left when no builder can take this task. */
+  commandBlockId?: string
+  /** The most recent build's command reports, keyed by its attempt run ID. */
+  commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
@@ -709,7 +720,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[] }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
   /** Projects configured for Full access on this computer. */
   fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
@@ -813,7 +824,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'

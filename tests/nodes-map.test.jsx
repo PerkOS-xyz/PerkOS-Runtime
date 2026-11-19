@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
@@ -47,7 +47,11 @@ const buttonIn = (element, label) => [...element.querySelectorAll('button')].fin
 
 it('renders the map shot with work tracks and numbers for all four computers', async () => {
   installNodesMapShotApi()
-  await act(async () => root.render(<ShotNodesMap />))
+  await act(async () => root.render(<StrictMode><ShotNodesMap /></StrictMode>))
+  expect(container.querySelector('[data-shot-ready]')).not.toBeNull()
+  const builder = panel().querySelector('[data-bot="l1"]')
+  expect(builder.querySelector('.netmap-row-name').textContent).toContain('Builder')
+  expect(builder.textContent).toContain('Cannot run commands')
 
   const titles = kind => [...container.querySelectorAll(`[data-kind="${kind}"] .netmap-track-chip title`)].map(title => title.textContent)
   expect(titles('review')).toContain('MacBook Pro → Mac Studio: 1 · Mac Studio → MacBook Pro: 1')
@@ -388,6 +392,15 @@ it('draws directional review totals and separated merge tracks from saved facts'
   expect(pair.dataset.dimmed).toBe('false')
   expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('6 6')
   expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
+})
+
+it('shows a current command denial in the map panel and clears it when the mark clears', async () => {
+  await render({ local: { ...local, bots: [{ ...local.bots[0], commandDeniedUntil: { p: Date.now() + 60_000 } }] } })
+  const builder = panel().querySelector('[data-bot="l1"]')
+  expect(builder.querySelector('.netmap-row-name').textContent).toContain('Builder')
+  expect(builder.textContent).toContain('Cannot run commands')
+  await render()
+  expect(panel().textContent).not.toContain('Cannot run commands')
 })
 
 it('selects the requested computer on the map and focuses it in the list', async () => {

@@ -1,3 +1,4 @@
+import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
@@ -351,6 +352,7 @@ function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }
               </button>
               <p className="agent-card-doing" data-busy={busy}>{doing}</p>
               {online && showTaskCounts && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
+              <CommandStatus bot={bot} />
               <AgentWeekLine week={week} role={bot.role} />
               {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">

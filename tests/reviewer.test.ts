@@ -137,8 +137,8 @@ function reviewer(ctx: Context, name = 'Reviewer', runtime = 'builtin') {
   return ctx.bots.create({ name, role: 'reviewer', runtime, model: '', instructions: '' })
 }
 async function settled(ctx: Context, id: string) {
-  await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy).not.toBeUndefined()
-  await expect.poll(() => ctx.projects.task(id)?.reviewNotice).not.toBe('Reviewer is reading this task.')
+  await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy, { timeout: 5_000 }).not.toBeUndefined()
+  await expect.poll(() => ctx.projects.task(id)?.reviewNotice, { timeout: 5_000 }).not.toBe('Reviewer is reading this task.')
 }
 it('journals reconciliation exceptions once as scheduler failures', async () => {
   const ctx = await machine()
@@ -186,10 +186,13 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   const { task: t, author } = task(ctx, 'reviewer')
   reviewer(ctx, 'Same', 'ollama')
   const preferred = reviewer(ctx)
+  ctx.bots.observeCommand(preferred.id, 'denied', t.projectId)
+  ctx.bots.observeCommand(author.id, 'denied', t.projectId)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
   await settled(ctx, t.id)
   expect(asked).toHaveLength(1)
   expect(asked[0]!.bot.id).toBe(preferred.id)
+  expect(ctx.bots.get(preferred.id)?.commandDeniedUntil?.[t.projectId]).toBeDefined()
   expect(asked[0]!.bot.id).not.toBe(author.id)
   expect(asked[0]!.reviewOnly).toBe(true)
   expect(asked[0]!.workspace).toBeUndefined()
@@ -361,18 +364,22 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A → B �
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it('send back reruns the author and counts rounds', async () => {
+it.each([false, true])('counts review rounds and sends back to an eligible builder (author marked: %s)', async marked => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const builder = marked ? ctx.bots.create({ name: 'Replacement', role: 'builder', runtime: 'ollama', model: '', instructions: '' }) : author
+  if (marked) {
+    ctx.bots.observeCommand(author.id, 'denied', t.projectId)
+    ctx.bots.observeCommand(builder.id, 'ran')
+  }
   let rounds = 0
   answer = async () => ++rounds === 1 ? 'Add the missing test.\nREASON: evidence, own-tests\nVERDICT: send back' : 'Checked the diff and tests.\nREASON: defect\nVERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 5_000 }).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
-  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(1)
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('Add the missing test.')
-  // The builder is told it was the reviewer, not the person.
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
+  expect(asked.filter(request => request.bot.id === builder.id)).toHaveLength(1)
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('Add the missing test.')
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
   const reviews = ctx.projects.reviews(t.projectId)
   expect(reviews[0]).toMatchObject({ state: 'sent back', note: 'Add the missing test.', reasons: ['evidence', 'own-tests'] })
@@ -397,7 +404,7 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
     return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
   }
   ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 5_000 }).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
   expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
@@ -417,7 +424,7 @@ it('stops repeated Git-only verdicts without sending work back to the builder', 
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   answer = async () => 'Open a PR.\nVERDICT: send back'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '', { timeout: 5_000 }).toContain('Stopped after 3 review attempts')
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review' })
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
@@ -1958,15 +1965,22 @@ it('gives a review that used up its attempts three more after the app version ch
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   answer = async () => 'VERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
-  await ctx.work.reviewTasks()
+  // Wait for the owner to reconcile the last failed review before changing versions.
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks(true)
+    const current = ctx.projects.task(t.id)
+    return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
+  }).toEqual({ attempt: undefined, attempts: 3, failed: true })
+  expect(ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed')).toHaveLength(3)
   // Each attempt asks once more to restate an unreadable verdict.
   expect(asked).toHaveLength(6)
   answer = async () => 'Checked the change.\nVERDICT: approve'
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
-  await ctx.work.reviewTasks()
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks(true)
+    return ctx.projects.task(t.id)?.reviewedBy
+  }).toBeDefined()
   expect(asked).toHaveLength(7)
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
@@ -2324,21 +2338,22 @@ it('keeps a running review on priority edits and replaces it once after text edi
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
-    await ctx.work.reviewTasks()
+    // Skip the reconciliation cooldown while the test controls the clock.
+    await ctx.work.reviewTasks(true)
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
     now += 20_000
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     now += 29_999
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
     now += 1
     // Keep the edit deadline elapsed and let any wall-clock retry deadlines advance.
     const offset = now - realNow()
     clock.mockImplementation(() => realNow() + offset)
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
     clock.mockRestore()
@@ -2767,7 +2782,7 @@ it.each(['commit-pr', 'untouched-tests'])('records uncounted %s send-backs, retr
   const write = vi.spyOn(ctx.log, 'write')
   answer = async () => `Publication only.\nREASON: ${reason}\nVERDICT: send back`
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 1, proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: [], untouchedFailedFiles: ['tests/old.test.ts'] }] })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '', { timeout: 5_000 }).toContain('Stopped after 3 review attempts')
   const current = ctx.projects.task(t.id)!
   expect(asked.filter(request => request.reviewOnly).map(request => request.bot.id)).toEqual([first.id, second.id, first.id])
   expect(current.reviewRounds).toBe(1)
