@@ -774,6 +774,8 @@ export interface RecentChat {
 
 export interface ProjectHome {
   components: import('./desks').HomeComponent[]
+  /** Board task names by column, supplied for the development flow. */
+  flow?: Record<TaskStatus, Pick<Task, 'id' | 'name'>[]>
   repository: boolean
   load: { name: string; open: number }[]
   problems: { failed: number; sentBack: number; mergeBlocked: number }
