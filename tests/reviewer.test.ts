@@ -1941,7 +1941,7 @@ it('gives a review that used up its attempts three more after the app version ch
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   // Wait for the owner to reconcile the last failed review before changing versions.
   await expect.poll(async () => {
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     const current = ctx.projects.task(t.id)
     return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
   }).toEqual({ attempt: undefined, attempts: 3, failed: true })
@@ -1952,7 +1952,7 @@ it('gives a review that used up its attempts three more after the app version ch
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
   await expect.poll(async () => {
-    await ctx.work.reviewTasks()
+    await ctx.work.reviewTasks(true)
     return ctx.projects.task(t.id)?.reviewedBy
   }).toBeDefined()
   expect(asked).toHaveLength(7)
