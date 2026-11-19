@@ -39,6 +39,27 @@ import { freePort } from './free-port'
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('waits when local and remote reviewers both require Full access', async () => {
+  const ctx = await machine()
+  const { task: change, project } = task(ctx)
+  reviewer(ctx, 'Local Grok', 'grok')
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  ctx.oplog.write('global', 'node', 'remote', {
+    name: 'Remote', busy: 0, fullAccessProjects: [project.id],
+    agents: [{ id: 'r', name: 'Remote reviewer', role: 'reviewer', runtime: 'builtin', contextWindow: 60000, accessLevels: ['full'] }],
+  })
+  ctx.projects.record(change.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(change.id)?.reviewNotice).toBe('No reachable reviewer supports the project’s access level.')
+  expect(ctx.projects.reviews(project.id)).toEqual([])
+  expect(reviewCardLine('reviewer', ctx.projects.task(change.id)!)).toBe('No reachable reviewer supports the project’s access level.')
+  expect(ctx.work.hasReviewer(project, change)).toBe(false)
+
+  ctx.projects.setAccess(project.id, 'full')
+  const full = ctx.projects.project(project.id)!
+  expect(ctx.work.reviewCandidates(change, full).map(({ agent }) => agent.name)).toEqual(['Local Grok', 'Remote reviewer'])
+  expect(ctx.work.hasReviewer(full, change)).toBe(true)
+})
+
 it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)

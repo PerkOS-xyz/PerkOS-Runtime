@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
@@ -72,8 +72,6 @@ export const PER_TASK = REPAIR_PER_TASK
 export { REPAIR_PER_DAY as PER_DAY }
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
-
-export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
 
 /** Journal the size question when a builder cannot split again. */
 export function recordSizeRepair(ctx: Context, task: Task, detail?: string): void {
@@ -231,7 +229,7 @@ export class Repair extends Service {
   private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
     if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
-    if (notice === undefined || notice.startsWith(BUILD_SIZE_NOTICE) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
+    if (notice === undefined || isWorkRetryNotice(notice) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const lines = /(\d+) changed lines, over the \d+-line limit/.exec(notice)?.[1]
     const chars = /(\d+) characters, over the \d+-character limit for automatic merge/.exec(notice)?.[1]
     if ((lines !== undefined && Number(lines) <= (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))

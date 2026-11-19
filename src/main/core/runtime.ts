@@ -3,7 +3,10 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { Context } from '@deepseek-ai/cordis'
+import { buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
+import { cannotRunCommands } from '../../shared/command-status'
 import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
@@ -76,6 +79,8 @@ export interface EngineRoute {
 export interface BotRuntime {
   /** Stable id stored on bots, such as `ollama`. */
   readonly id: string
+  /** Access levels supported for board tasks. Defaults to both for unrestricted runtimes. */
+  readonly accessLevels?: readonly AccessMode[]
   /** What this runtime reports now. Force rechecks cached sign-ins when a person opens models. */
   status(force?: boolean): Promise<RuntimeStatus>
   /** Run one action from `status().actions`. */
@@ -107,6 +112,18 @@ export interface BotRuntime {
    * @param seconds - how long; the runtime's default when absent.
    */
   cool?(routeId: string, reason: string, seconds?: number): void
+}
+
+export function localRuntimeAccess(ctx: Context, runtime: string): readonly AccessMode[] {
+  return runtimeAccess(runtime, ctx.get('runtimes')?.get(runtime)?.accessLevels)
+}
+
+export function projectBuilders(ctx: Context, project: Project) {
+  const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
+  const available = builders.filter(bot => !cannotRunCommands(bot))
+  const candidates = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
+  const waitNotice = candidates.length > 0 ? undefined : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
+  return { sparky, candidates, waitNotice }
 }
 
 const sourcePriority = { default: 0, flag: 1, reported: 2 }

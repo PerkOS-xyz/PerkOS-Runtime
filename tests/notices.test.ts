@@ -65,6 +65,10 @@ describe('what the person is told', () => {
     // What Sparky moves by itself is not news.
     expect(look([task({ code: 'TASK-7', reviewNotice: 'Waiting for you: checks: Tests' })])).toEqual([])
     expect(look([task({ code: 'TASK-7', reviewNotice: 'Review was interrupted. The person needs to review this task.' })])).toEqual([])
+    expect(look([
+      task({ id: 'updating', reviewNotice: 'Computer is draining for an app update.' }),
+      task({ id: 'sizing', reviewNotice: 'Waiting for you: change size before review. {"action":"split"}' }),
+    ], { sparky: false })).toEqual([])
     // The person's own approval is not a stop either.
     expect(look([task({ code: 'TASK-7', reviewNotice: 'Person decided.', dispatchState: 'awaiting_merge' })])).toEqual([])
     // What only the person can settle is told once, with what to do.

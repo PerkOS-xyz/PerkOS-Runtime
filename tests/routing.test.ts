@@ -44,6 +44,18 @@ const input = (patch: Partial<RouteInput> = {}): RouteInput => ({
   ...patch,
 })
 
+it('filters stale project builder lists by the destination runtime’s access levels', () => {
+  const dest = status('dest')
+  dest.builders[0]!.accessLevels = ['full']
+  const plan = input({ statuses: { ...input().statuses, dest } })
+  expect(routeMoves(plan).moves).toEqual([])
+  expect(routeMoves({ ...plan, project: { id: 'p', access: 'full' } }).moves).toMatchObject([{ to: { nodeId: 'dest' } }])
+
+  const placing = { ...plan, statuses: { dest }, board: [task('new', { agentId: undefined, placement: { at: now } })] }
+  expect(placeNew(placing)).toEqual([])
+  expect(placeNew({ ...placing, project: { id: 'p', access: 'full' } })).toMatchObject([{ to: { nodeId: 'dest' } }])
+})
+
 it('places behind the first parent even when its computer is full and its builder is busy', () => {
   const pending = task('new', { agentId: undefined, placement: { at: now }, parents: ['first', 'second'] })
   const parent = status('dest', { working: 3, builders: [{ ...status('dest').builders[0]!, free: false }] })

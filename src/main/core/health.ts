@@ -38,6 +38,7 @@ import type {} from './projects'
 import type {} from './roster'
 import type {} from './work'
 import type {} from './runtimes'
+import { localRuntimeAccess, projectBuilders } from './runtime'
 import { UPDATE_RESTORED } from './update-restore'
 
 declare module '@deepseek-ai/cordis' {
@@ -299,7 +300,8 @@ export class Health extends Service {
     if (next === undefined || (previous !== undefined && this.reviewerProposal(previous, self.id) !== undefined)) return settled
 
     settled += this.over('no-reviewer', REVIEWER_CAUSE)
-    const runtimes = this.ctx.get('runtimes')?.known() ?? []
+    const runtimes = (this.ctx.get('runtimes')?.known() ?? []).filter(runtime =>
+      localRuntimeAccess(this.ctx, runtime.id).includes(next.project.access ?? 'ask'))
     const authorIds = new Set(waiting.flatMap(({ task }) => task.agentId === undefined ? [] : [task.agentId]))
     const authorRuntime = next.task.agentId === undefined ? undefined : bots.get(next.task.agentId)?.runtime
     const agent = proposeReviewer(bots.list(), runtimes, authorRuntime, next.project, orgs, authorIds)
@@ -715,7 +717,7 @@ export class Health extends Service {
           const lastClosed = board.filter(task => task.status === 'Done' && task.healthCause === cause)
             .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0]
           const id = createHash('sha256').update(JSON.stringify([rule.id, project.id, cause, lastClosed?.id])).digest('hex').slice(0, 32)
-          this.ctx.projects.createTask({
+          const task = this.ctx.projects.createTask({
             projectId: project.id,
             ownerNode: self.id,
             priority: 'High',
@@ -724,10 +726,11 @@ export class Health extends Service {
             prompt: `${rule.text(self.name, cause, count)}\n\n${rule.fix(cause)}\n${evidence}`,
             acceptance: cause === MANY_TESTS ? 'The check folder runs successfully while other checks run.' : '20 passing runs in a row while other checks run.',
           }, undefined, id)
+          this.noteFixWaiting(task, project)
           continue
         }
         const tasks = [...new Set(recent.map(each => each.taskId).filter((id): id is string => id !== undefined))].map(id => this.ctx.projects.task(id)?.code ?? id).slice(0, 10)
-        this.ctx.projects.createTask({
+        const task = this.ctx.projects.createTask({
           projectId: project.id,
           ownerNode: self.id,
           priority: 'High',
@@ -736,6 +739,7 @@ export class Health extends Service {
           prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.not_started or review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })
+        this.noteFixWaiting(task, project)
       } else {
         const coordinator = this.ctx.get('coordinator')
         const messageId = coordinator?.notify(project.id, text, action)
@@ -789,5 +793,11 @@ export class Health extends Service {
     const origin = this.ctx.nodes.updateOrigin.toLowerCase().replace(/\.git$/, '')
     if (origin === '') return false
     return this.ctx.projects.board(project.id).some(task => task.pushRepo !== undefined && (origin.endsWith(`/${task.pushRepo.toLowerCase()}`) || origin.endsWith(`:${task.pushRepo.toLowerCase()}`)))
+  }
+
+  private noteFixWaiting(task: Task, project: Project): void {
+    if (task.status !== 'Backlog' || task.agentId !== undefined) return
+    const { waitNotice } = projectBuilders(this.ctx, project)
+    if (waitNotice !== undefined && task.waitNotice !== waitNotice) this.ctx.projects.record(task.id, { waitNotice })
   }
 }

@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
+import { localRuntimeAccess } from './runtime'
 import type { ComputerVersion, RosterNode } from '../../shared/contract'
 import type {} from './bots'
 import type {} from './nodes'
@@ -33,14 +34,19 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof item !== 'object' || item === null) return []
     const raw = item as Record<string, unknown>
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
-    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}), ...(typeof raw.commandDeniedUntil === 'object' && raw.commandDeniedUntil !== null ? { commandDeniedUntil: Object.fromEntries(Object.entries(raw.commandDeniedUntil).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) } : {}) }]
+    const levels = raw['accessLevels']
+    const access = Array.isArray(levels) && levels.every(level => level === 'ask' || level === 'full') ? { accessLevels: levels } : {}
+    return [{ ...access, id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}), ...(typeof raw.commandDeniedUntil === 'object' && raw.commandDeniedUntil !== null ? { commandDeniedUntil: Object.fromEntries(Object.entries(raw.commandDeniedUntil).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
-  return { nodeId, name: fields['name'], agents, reachable, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  const fullAccessProjects = Array.isArray(fields['fullAccessProjects'])
+    ? fields['fullAccessProjects'].filter((id): id is string => typeof id === 'string')
+    : undefined
+  return { nodeId, name: fields['name'], agents, reachable, fullAccessProjects, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
-  static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
+  static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats', 'projects']
   private lastPublished = ''
   private lastComputer = ''
   private disposed = false
@@ -54,6 +60,7 @@ export class Roster extends Service {
     ctx.on('runtimes/changed', () => this.announce())
     ctx.on('bots/changed', () => this.announce())
     ctx.on('orgs/changed', () => this.announce())
+    ctx.on('projects/changed', () => this.announce())
     ctx.on('nodes/changed', () => this.announce())
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') this.announce() })
     ctx.on('nodes/version', () => this.publishComputer())
@@ -109,7 +116,8 @@ export class Roster extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const bots = this.ctx.bots.list()
     const publish = (agents: RosterNode['agents']): void => {
-      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length, updateDraining: this.ctx.nodes.self().updateDraining === true }
+      const fullAccessProjects = this.ctx.projects.list().filter(project => project.access === 'full').map(project => project.id).sort()
+      const fields = { name: self.name, agents, fullAccessProjects, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length, updateDraining: this.ctx.nodes.self().updateDraining === true }
       const serialized = JSON.stringify(fields)
       if (serialized === this.lastPublished) return
       this.ctx.oplog.write('global', NODE, self.id, fields)
@@ -121,6 +129,7 @@ export class Roster extends Service {
       name: bot.name,
       role: bot.role,
       runtime: bot.runtime,
+      accessLevels: localRuntimeAccess(this.ctx, bot.runtime),
       business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId),
       contextWindow,
       ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}),

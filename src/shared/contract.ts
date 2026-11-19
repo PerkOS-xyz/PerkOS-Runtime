@@ -365,7 +365,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
-  sizeRepair?: 'retried' | 'split' | 'handed'
+  sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
@@ -719,7 +719,9 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; commandDeniedUntil?: Record<string, number> }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
+  /** Projects configured for Full access on this computer. */
+  fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
   busy: number
 }
