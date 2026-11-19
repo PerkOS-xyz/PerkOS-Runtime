@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
-import type { ChatMessage } from '../src/shared/contract'
+import type { ChatMessage, ReviewRecord, Task } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW } from '../src/main/api'
@@ -50,8 +50,9 @@ const echo: BotRuntime = {
 }
 
 /** @param lead - with the coordinator, whose settled messages the chat reads. */
-async function core(lead = false): Promise<Context> {
+async function core(lead = false, testDataDir = dataDir): Promise<Context> {
   const ctx = new Context()
+  const dataDir = testDataDir
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
@@ -87,7 +88,88 @@ function stuck(ctx: Context) {
   return { project, task }
 }
 
+function recordRun(ctx: Context, task: Task, source: string, output: string): void {
+  const node = ctx.nodes.self()
+  const record: ReviewRecord = {
+    id: 'review-' + task.id, projectId: task.projectId, taskId: task.id, round: 3,
+    agentId: 'reviewer', agentName: 'Reviewer', nodeId: node.id, nodeName: node.name,
+    state: 'queued', note: '', createdAt: 1, source: 'test', prompt: '', diff: '',
+  }
+  ctx.projects.createReview(record)
+  ctx.projects.recordReview(record, { state: 'sent back', note: source + ' reviewer found a regression.', finishedAt: 2 })
+  ctx.projects.record(task.id, {
+    result: source + ' builder handed in the changes.',
+    proof: [
+      { status: 'failed', label: 'Tests', note: output, at: 3 },
+      { status: 'passed', label: 'Typecheck', note: 'Passing output should stay out.', at: 4 },
+    ],
+  })
+}
+
 describe("a project's own chat with Sparky", () => {
+  it('includes recorded review notes, failed check output and the last builder result of a named local task', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Cart totals', ownerNode: ctx.nodes.self().id })
+      recordRun(ctx, task, 'Local', 'Assertion failed. ' + 'x'.repeat(900) + 'Beyond the excerpt.')
+      ctx.sparkyDesk.send(project.id, 'Why did ' + task.name + ' stop?')
+      await until(() => requests.length > 0)
+      const brief = requests[0]!.bot.instructions
+      expect(brief).toContain('Local reviewer found a regression.')
+      expect(brief).toContain('Failed check output: Tests: Assertion failed.')
+      expect(brief).toContain('[output shortened]')
+      expect(brief).toContain('Builder’s last result: Local builder handed in the changes.')
+      expect(brief).not.toContain('Beyond the excerpt.')
+      expect(brief).not.toContain('Passing output should stay out.')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('reads a finished task from its linked owner and reports when that computer goes offline', async () => {
+    const ctx = await core()
+    const remote = await core(false, join(dataDir, 'peer'))
+    try {
+      const owner = remote.nodes.self()
+      const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Peer project' })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'A finished task', status: 'Done', ownerNode: owner.id })
+      remote.projects.record(task.id, { result: 'Stale board result.' })
+      const scope = 'project:' + project.id
+      ctx.projects.adopt(project)
+      ctx.oplog.apply(scope, remote.oplog.since(scope, {}))
+      recordRun(remote, task, 'Remote', 'Remote test assertion.')
+      expect(ctx.projects.task(task.id)?.result).toBe('Stale board result.')
+
+      const peer = { id: owner.id, name: 'Build Studio', url: 'http://peer', linkedAt: 0, queued: [] }
+      const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...peer, state: 'online' }])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) => {
+        const api = createApi(remote, { local: false, peer: ctx.nodes.self().id, asking,
+          pickFolder: async () => undefined, openExternal: async () => undefined })
+        return await api.handlers[method]!(...args)
+      })
+      ctx.sparkyDesk.send(project.id, 'What happened to ' + task.code + '?')
+      await until(() => requests.length > 0)
+      const brief = requests[0]!.bot.instructions
+      expect(call).toHaveBeenCalledWith(owner.id, 'tasks.runEvidence', [project.id, task.id], expect.anything())
+      expect(brief).toContain('Remote reviewer found a regression.')
+      expect(brief).toContain('Failed check output: Tests: Remote test assertion.')
+      expect(brief).toContain('Builder’s last result: Remote builder handed in the changes.')
+      expect(brief).not.toContain('Stale board result.')
+
+      list.mockReturnValue([{ ...peer, state: 'offline' }])
+      call.mockClear()
+      ctx.sparkyDesk.send(project.id, 'Read ' + task.code + ' again.')
+      await until(() => requests.length > 1)
+      const offline = requests[1]!.bot.instructions
+      expect(offline).toContain('Build Studio is offline')
+      expect(offline).not.toContain('Stale board result.')
+      expect(offline).not.toContain('Remote test assertion.')
+      expect(call).not.toHaveBeenCalled()
+    } finally {
+      await remote.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('reads full named tasks from this project and compact records for other open tasks', async () => {
     const ctx = await core()
     try {
