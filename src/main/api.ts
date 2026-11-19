@@ -486,18 +486,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
       ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
     }),
-    'projects.pickFolder': async id => {
+    'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
       if (folder === undefined) return undefined
-      ctx.projects.setFolder(projectId, folder)
+      if (preview !== true) ctx.projects.setFolder(projectId, folder)
       return folder
     },
-    // A linked computer has no folder picker here: it types the folder's path, checked on the computer that owns it.
-    'projects.setFolderPath': (id, path) => {
+    'projects.setFolderPath': (id, path, picked) => {
       const projectId = text(id, 'project')
       if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
-      return ctx.projects.setFolder(projectId, checkFolderPath(text(path, 'folder'))).folder
+      const folder = text(path, 'folder')
+      if (picked === true) onThisComputer()
+      return ctx.projects.setFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
@@ -516,11 +517,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff, checkMinutes) => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       const projectId = text(id, 'project')
       const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
       const lines = typeof maxLines === 'number' ? maxLines : 600
+      if (checkMinutes !== undefined) return ctx.projects.setMergePolicy(projectId, globs, lines,
+        maxDiff == null || typeof maxDiff === 'number' ? maxDiff ?? undefined : Number.NaN,
+        typeof checkMinutes === 'number' ? checkMinutes : Number.NaN)
       return maxDiff === undefined
         ? ctx.projects.setMergePolicy(projectId, globs, lines)
         : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)

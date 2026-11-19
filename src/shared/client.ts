@@ -61,16 +61,18 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       plan: id => call('projects.plan', id),
       overview: () => call('projects.overview'),
       adopt: shared => call('projects.adopt', shared),
-      pickFolder: id => call('projects.pickFolder', id),
-      setFolderPath: (id, path) => call('projects.setFolderPath', id, path),
+      pickFolder: (id, preview) => preview === true ? call('projects.pickFolder', id, true) : call('projects.pickFolder', id),
+      setFolderPath: (id, path, picked) => picked === true ? call('projects.setFolderPath', id, path, true) : call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
       setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
-      setMergePolicy: (id, paths, maxLines, maxDiff) => maxDiff === undefined
-        ? call('projects.setMergePolicy', id, paths, maxLines)
-        : call('projects.setMergePolicy', id, paths, maxLines, maxDiff),
+      setMergePolicy: (id, paths, maxLines, maxDiff, checkMinutes) => checkMinutes !== undefined
+        ? call('projects.setMergePolicy', id, paths, maxLines, maxDiff, checkMinutes)
+        : maxDiff === undefined
+          ? call('projects.setMergePolicy', id, paths, maxLines)
+          : call('projects.setMergePolicy', id, paths, maxLines, maxDiff),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
