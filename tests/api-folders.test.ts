@@ -142,8 +142,21 @@ describe('folders by their path', () => {
   it('keeps the native picker in the computer\'s own window', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.pickFolder', project.id, true)).toBe(site)
+    expect(ctx.projects.project(project.id)?.folder).toBeUndefined()
     expect(await call(handlers, 'projects.pickFolder', project.id)).toBe(site)
     expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+
+  it('saves an exact picker path even when the folder name ends in a space', async () => {
+    const folder = site + ' '
+    mkdirSync(folder)
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, windowHost(folder))
+    const picked = await call(handlers, 'projects.pickFolder', project.id, true)
+    expect(picked).toBe(folder)
+    expect(await call(handlers, 'projects.setFolderPath', project.id, picked, true)).toBe(folder)
+    expect(ctx.projects.project(project.id)?.folder).toBe(folder)
   })
 })
 

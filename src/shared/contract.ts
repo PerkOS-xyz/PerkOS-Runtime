@@ -1454,10 +1454,10 @@ export interface PerkosApi {
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
     adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
-    /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
-    pickFolder(id: string): Promise<string | undefined>
-    /** Set the project's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
-    setFolderPath(id: string, path: string): Promise<string>
+    /** Choose a project folder on this computer. With preview, return the path without saving it. */
+    pickFolder(id: string, preview?: boolean): Promise<string | undefined>
+    /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
+    setFolderPath(id: string, path: string, picked?: boolean): Promise<string>
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>

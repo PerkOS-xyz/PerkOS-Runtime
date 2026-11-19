@@ -152,3 +152,35 @@ it('opens Knowledge and Terminal from the maximized header with the columns stil
   expect(host.querySelector('.terminal-panel')).toBeNull()
   expect(button('Restore')).toBeDefined()
 })
+
+it.each(['close button', 'Escape', 'outside click'])('confirms discarding project settings via %s', async method => {
+  const { showModal } = HTMLDialogElement.prototype
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  try {
+    await render()
+    const toggle = button('Project settings')
+    const panel = document.getElementById(toggle.getAttribute('popovertarget'))
+    await click(toggle)
+    const limit = panel.querySelector('[data-review-limit]')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '3')
+      limit.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const attemptClose = () => method === 'Escape' ? press('Escape', {}, limit)
+      : click(method === 'close button' ? panel.querySelector('[aria-label="Close project settings"]') : goal())
+    await attemptClose()
+    expect(host.querySelectorAll('dialog[open]')).toHaveLength(1)
+    expect(host.querySelector('dialog h2').textContent).toBe('Discard your changes?')
+    await click(button('Keep editing'))
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(limit.value).toBe('3')
+    await attemptClose()
+    await click(button('Discard'))
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('dialog')).toBeNull()
+    await click(toggle)
+    expect(limit.value).toBe('5')
+  } finally {
+    HTMLDialogElement.prototype.showModal = showModal
+  }
+})
