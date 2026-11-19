@@ -346,6 +346,11 @@ export class Nodes extends Service {
     writeJson(join(this.folder(nodeId), 'cache.json'), cache)
   }
 
+  /** The agent list last returned by a directly linked computer. */
+  knownBots(nodeId: string): Bot[] | undefined {
+    return (readJson(join(this.folder(nodeId), 'cache.json'), {}) as Partial<Cache>).bots
+  }
+
   onlineIds(): string[] {
     return Array.from(this.links).filter(([, link]) => link.open).map(([id]) => id)
   }

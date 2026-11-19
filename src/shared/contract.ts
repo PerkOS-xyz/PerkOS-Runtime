@@ -1380,6 +1380,7 @@ export interface NodeLoadSample {
 }
 
 export interface NodeLoad {
+  memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
 }

@@ -1,16 +1,18 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Project } from '../../shared/contract'
+import type { CoordinationMessage, Project } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import type { LogEntry } from '../../shared/logs'
 import { BY_HAND_EVENTS, HANDED_EVENTS, REPAIRED_EVENTS, repairStepOf, selfRepairLine, selfRepairScore } from '../../shared/self-repair'
 import { causeOf } from './health'
 import { queryAll } from './logs-query'
 
-const EVENTS = ['merge.blocked', 'review.failed', 'review.not_started', 'check.finished', 'merge.checks_failed',
+const EVENTS = ['merge.blocked', 'review.failed', 'review.not_started', 'check.finished', 'merge.checks_failed', 'merge.checks_without',
   ...BY_HAND_EVENTS, ...HANDED_EVENTS, ...REPAIRED_EVENTS, 'coordination.settled']
 
-export async function sparkyFailures(ctx: Context, project: Project, asking: Asking | null, signal?: AbortSignal): Promise<string> {
+export async function sparkyFailures(ctx: Context, project: Project, asking: Asking | null, messages: readonly CoordinationMessage[], signal?: AbortSignal): Promise<{ text: string; entries: LogEntry[] }> {
   const from = Date.now() - 86_400_000
+  const evidenceFrom = messages.reduce((oldest, message) => mergeHealthLabels(message) === undefined
+    ? oldest : Math.min(oldest, message.ts), from)
   const entries: LogEntry[] = []
   const linked = ctx.nodes.list()
   const reachable = asking === null ? [] : linked.filter(node => node.state === 'online')
@@ -20,18 +22,48 @@ export async function sparkyFailures(ctx: Context, project: Project, asking: Ask
   for (let pageNumber = 0; pageNumber < 4; pageNumber++) {
     signal?.throwIfAborted()
     const page = await queryAll(ctx, {
-      projectId: project.id, from: new Date(from).toISOString(), eventPrefixes: EVENTS, cursor, limit: 2000,
+      projectId: project.id, from: new Date(evidenceFrom).toISOString(), eventPrefixes: EVENTS, cursor, limit: 2000,
     }, targets, asking ?? undefined)
-    entries.push(...page.entries)
+    entries.push(...page.entries.filter(entry => entry.projectId === project.id))
     for (const computer of page.computers) if (!computer.answered) missing.add(computer.name)
     cursor = page.cursor
     if (cursor === null) break
   }
-  return [
+  return { entries, text: [
     failureText(project, entries, { from, to: Date.now() }),
     missing.size ? 'Journal unavailable on: ' + [...missing].join(', ') : '',
     cursor === null ? '' : 'Journal results are partial because the read reached its page limit.',
-  ].filter(Boolean).join('\n')
+  ].filter(Boolean).join('\n') }
+}
+
+function mergeHealthLabels(message: CoordinationMessage): string[] | undefined {
+  const prefix = 'Merge checks fail without the change on ' + message.fromName + ': '
+  if (message.ok === true || message.taskId !== undefined || message.key === undefined || !message.text.startsWith(prefix)) return undefined
+  return (message.text.slice(prefix.length).split(': ', 1)[0] ?? '').split(', ').filter(Boolean)
+}
+
+export function currentHealthNotes(messages: CoordinationMessage[], entries: readonly LogEntry[]): CoordinationMessage[] {
+  return messages.filter(message => {
+    const labels = mergeHealthLabels(message)
+    if (labels === undefined) return true
+    const evidence = entries.filter(entry => entry.nodeId === message.from && Date.parse(entry.ts) >= message.ts)
+    const latest = (matches: (entry: LogEntry) => boolean) =>
+      evidence.reduce<LogEntry | undefined>((found, entry) =>
+        matches(entry) && (found === undefined || entry.ts > found.ts) ? entry : found, undefined)
+    const base = latest(entry => (entry.event === 'merge.checks_without' || entry.event === 'merge.checks_back') && dataOf(entry).key === message.key)
+    const recordedChecks = base === undefined ? undefined : dataOf(base).checks
+    const checks = Array.isArray(recordedChecks) && recordedChecks.every(label => typeof label === 'string') ? recordedChecks : labels
+    const cutoff = Math.max(message.ts, base === undefined ? 0 : Date.parse(base.ts))
+    const results = checks.map(label => latest(entry => {
+      const data = dataOf(entry)
+      return entry.event === 'check.finished' && data.phase === 'merge' && data.reused !== true
+        && data.label === label.slice(0, 60) && (data.status === 'failed' || data.status === 'passed')
+        && Date.parse(entry.ts) > cutoff
+    }))
+    if (results.some(entry => entry !== undefined && dataOf(entry).status === 'failed')) return true
+    if (base?.event === 'merge.checks_back' && Date.parse(base.ts) > message.ts) return false
+    return results.length === 0 || results.some(entry => entry === undefined)
+  })
 }
 
 interface Count { count: number; tasks: Set<string> }
