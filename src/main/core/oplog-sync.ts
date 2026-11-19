@@ -130,7 +130,7 @@ export class OplogSync extends Service {
       this.timers.delete(nodeId)
       const scopes = this.pending.get(nodeId)
       this.pending.delete(nodeId)
-      // The sync journals its own failure.
+      // Silent: the sync journals its own failure.
       void this.sync(nodeId, scopes === 'all' || scopes === undefined ? undefined : [...scopes]).catch(() => undefined)
     }, delay)
     timer.unref()
@@ -156,7 +156,7 @@ export class OplogSync extends Service {
       conflicts: total.conflicts + pulled.conflicts + pushed.conflicts,
     }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports, only)))
     this.running.set(nodeId, run)
-    // The caller still receives the failure after this pass has journaled it.
+    // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {
       if (this.running.get(nodeId) === run) this.running.delete(nodeId)
     })
