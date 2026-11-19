@@ -52,8 +52,9 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
-  // What there is to pick up stays one press away.
-  expect(container.querySelector('.home-pick').textContent).toContain('Cafe site')
+  expect(container.querySelector('.home-card p').textContent).toBe('1 recent project')
+  await act(async () => { container.querySelector('.home-card [data-home-quick]').click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
 
   await act(async () => { container.querySelector('[data-say]').click() })
   expect(sent).toHaveBeenCalledExactlyOnceWith('Hello')

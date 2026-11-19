@@ -1,5 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban, UserPlus } from 'lucide-react'
+import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
@@ -12,6 +12,7 @@ import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { RecapCard } from './RecapCard'
 import { KnowledgeGraph } from './KnowledgeGraph'
 import { SelfRepair } from './SelfRepair'
+import { HomeCard } from './HomeCard'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -119,7 +120,12 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
   const review = summary?.review ?? []
   const projects = summary?.projects.slice(0, PICK) ?? []
-  const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
+  const chats = (summary?.chats ?? []).flatMap(item => {
+    const agent = bots.find(bot => bot.id === item.botId && bot.id !== sparky?.id)
+    return agent === undefined ? [] : [{ item, agent }]
+  }).slice(0, PICK)
+  const latestProject = projects[0]
+  const latestChat = chats[0]?.item
   const anything = review.length > 0 || projects.length > 0 || chats.length > 0
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
@@ -132,9 +138,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
         {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={26} />}
         <p>{summary === undefined ? 'Looking at your work…' : anything ? 'Here is where we left off. Pick something up, start a new project, or just ask me anything.' : 'Nothing to pick up yet. Start a project, or just ask me anything.'}</p>
       </div>
-      {projects.length > 0 && (
-        <div className="home-pick-group">
-          <h3><SquareKanban aria-hidden="true" />Projects</h3>
+      {latestProject !== undefined && (
+        <HomeCard kind="projects" count={projects.length} action={{ label: 'Open latest project', run: () => onOpenProject(latestProject.projectId, latestProject.orgId) }}>
           {projects.map(item => (
             <button key={item.projectId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
               <span className="resume-project" aria-hidden="true" />
@@ -146,26 +151,21 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               <ArrowRight className="resume-go" aria-hidden="true" />
             </button>
           ))}
-        </div>
+        </HomeCard>
       )}
-      {chats.length > 0 && (
-        <div className="home-pick-group">
-          <h3><MessageSquare aria-hidden="true" />Conversations</h3>
-          {chats.map(item => {
-            const agent = bots.find(bot => bot.id === item.botId)
-            if (agent === undefined) return null
-            return (
-              <button key={item.botId} type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
-                <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} />
-                <span className="resume-text">
-                  <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
-                  <span className="resume-meta">{item.fromAgent ? '' : 'You: '}{item.snippet}</span>
-                </span>
-                <ArrowRight className="resume-go" aria-hidden="true" />
-              </button>
-            )
-          })}
-        </div>
+      {latestChat !== undefined && (
+        <HomeCard kind="conversations" count={chats.length} action={{ label: 'Resume latest conversation', run: () => onOpenChat(latestChat.botId, latestChat.orgId) }}>
+          {chats.map(({ item, agent }) => (
+            <button key={item.botId} type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
+              <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} />
+              <span className="resume-text">
+                <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
+                <span className="resume-meta">{item.fromAgent ? '' : 'You: '}{item.snippet}</span>
+              </span>
+              <ArrowRight className="resume-go" aria-hidden="true" />
+            </button>
+          ))}
+        </HomeCard>
       )}
       {summary !== undefined && <SelfRepair />}
     </section>
