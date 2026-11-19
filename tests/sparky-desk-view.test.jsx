@@ -2,6 +2,7 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
 import { LiveStore, LiveStoreContext, useLiveTurn } from '../src/renderer/src/chat/live-store'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
@@ -85,6 +86,14 @@ async function type(element, value) {
   })
 }
 
+it('shows Sparky’s own head with a glow inside the board panel rings', async () => {
+  await mount()
+  const orb = container.querySelector('.sparky-presence .sparky-orb[data-phase="listening"]')
+  expect(orb.querySelector('img').getAttribute('src')).toBe(sparkyHead)
+  expect(orb.querySelector('.sparky-orb-halo')).not.toBeNull()
+  expect(orb.querySelectorAll('.sparky-orb-rings circle')).toHaveLength(2)
+})
+
 it('keeps the transcript and status cards out of the typing path on a 230-task board', async () => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
@@ -125,6 +134,7 @@ it('keeps the transcript and status cards out of the typing path on a 230-task b
 
   await act(async () => render({ turnId: 'live', source: 'Echo', text: 'Reviewing the board.' }))
   expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Speaking')
+  expect(container.querySelector('.sparky-orb[data-phase="speaking"] .sparky-orb-job')).not.toBeNull()
   expect(drawCard).not.toHaveBeenCalled()
   expect(input.value).toBe(draft + 'Check the latest reviews.')
   await act(async () => render(undefined))
