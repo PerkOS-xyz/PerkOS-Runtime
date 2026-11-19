@@ -268,7 +268,7 @@ export class SparkyDesk extends Service {
       const rows = proposalRows(checked)
       this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
       const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
-      return { ...message, id, content: [text, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
+      return { ...message, id, content: [text, ...checked.map(action => action.assignmentReason), summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
     } catch (error) {
       return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
     }

@@ -2,9 +2,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task, TaskDraft } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
 import type { ProposedAction } from '../../shared/sparky-proposal'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
 import { taskLabel, waitersOf } from '../../shared/tasks'
+import { projectBuilders } from './runtime'
 
-type Assignment = { id: string; name: string; agents: Array<{ id: string; name: string }> }
+type Agent = { id: string; name: string }
+type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
   | ['tasks.create', TaskDraft]
@@ -15,7 +19,7 @@ type WindowCall =
   | ['projects.update', string, { goal: string }]
 
 export type ProposalRow = { label: string; details: string[] }
-export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; creates?: string }
+export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; creates?: string; assignmentReason?: string }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -24,11 +28,19 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
   const roster = ctx.get('roster')?.list() ?? []
   const business = ctx.orgs.list().find(org => org.id === project.orgId)?.name
   return [
-    { ...nodes.self(), agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) },
-    ...nodes.list().map(node => ({
-      ...node,
-      agents: roster.find(entry => entry.nodeId === node.id)?.agents.filter(agent => agent.business === undefined || agent.business === business) ?? [],
-    })),
+    {
+      ...nodes.self(),
+      agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
+      candidates: projectBuilders(ctx, project).candidates,
+    },
+    ...nodes.list().map(node => {
+      const peer = roster.find(entry => entry.nodeId === node.id)
+      const agents = peer?.agents.filter(agent => agent.business === undefined || agent.business === business) ?? []
+      const { candidates } = buildersFor(agents.map(agent => ({
+        ...agent, avatar: agent.sparky === true ? SPARKY_AVATAR : undefined,
+      })), project.orgId)
+      return { ...node, agents, candidates: candidates.filter(agent => supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) }
+    }),
   ]
 }
 
@@ -77,6 +89,7 @@ export function checkActions(
             details.push('Waits: ' + (parents.map(taskLabel).join(', ') || 'None'))
           }
           let group: string | undefined
+          let assignmentReason: string | undefined
           if (action.kind === 'create' && action.router === true) {
             if (project.router?.moves !== true) throw new Error('Task routing is off for this project.')
             group = 'with the router'
@@ -89,14 +102,28 @@ export function checkActions(
             if (choices.length !== 1 || chosen === undefined) throw new Error('Choose one known computer for the assignment.')
             const bot = agent === undefined ? undefined : chosen.agents.find(each => each.id === agent)
             if (agent !== undefined && bot === undefined) throw new Error('That agent is unavailable on the chosen computer.')
-            patch.ownerNode = chosen.id
-            patch.agentId = bot?.id ?? ''
-            group = 'on ' + chosen.name
-            details.push('Assignment: ' + (bot?.name ?? 'Agent chosen when started') + ' on ' + chosen.name)
+            const eligible = bot === undefined ? undefined : chosen.candidates.find(each => each.id === bot.id)
+            const replacement = bot === undefined ? undefined : eligible ?? chosen.candidates[0]
+            const router = bot !== undefined && replacement === undefined && action.kind === 'create' ? project.router : undefined
+            if (router?.moves === true) {
+              group = 'with the router'
+              details.push('Assignment: router (' + router.name + ')')
+            } else {
+              patch.ownerNode = chosen.id
+              patch.agentId = replacement?.id ?? ''
+              group = 'on ' + chosen.name
+              details.push('Assignment: ' + (replacement?.name ?? 'Agent chosen when started') + ' on ' + chosen.name)
+            }
+            if (bot !== undefined && eligible === undefined) {
+              const choice = replacement?.name ?? (router?.moves === true ? 'the router' : 'automatic assignment on ' + chosen.name)
+              assignmentReason = bot.name + ' cannot build this task at the project’s access level, so Sparky chose ' + choice + '.'
+              details.push(assignmentReason)
+            }
           } else if (action.kind === 'create' && project.router?.moves === true) {
             group = 'with the router'
             details.push('Assignment: router (' + project.router.name + ')')
           }
+          const explanation = assignmentReason === undefined ? {} : { assignmentReason }
           if (action.kind === 'create') {
             const draft = { ...patch, name: action.name, projectId: project.id }
             const creates = action.key === undefined ? undefined : '@' + action.key
@@ -105,12 +132,12 @@ export function checkActions(
               board.push({ ...draft, id: creates, status: 'Backlog' })
             }
             return {
-              label: 'Create ' + action.name, details, ...(group === undefined ? {} : { group }),
+              label: 'Create ' + action.name, details, ...explanation, ...(group === undefined ? {} : { group }),
               call: ['tasks.create', draft], ...(creates === undefined ? {} : { creates }),
             }
           }
           Object.assign(task!, patch)
-          return { label: 'Change ' + label, details, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
+          return { label: 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }
         case 'close-cycle': {
           const cycle = project.cycles?.find(each => each.id === project.currentCycleId && each.number === action.cycle && each.closedAt === undefined)
