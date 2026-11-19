@@ -36,7 +36,7 @@ it.each([
   const maximized = view === 'board-maximized'
   expect(query).toEqual({ shot: maximized ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'nodes-map' ? 2 : 1)
+  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'nodes-map' ? 3 : 1)
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
   expect(exit).toHaveBeenCalledWith(0)
 })

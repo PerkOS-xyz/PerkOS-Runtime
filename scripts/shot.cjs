@@ -62,7 +62,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
           if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
             throw new Error('Builder command status did not render in the Nodes map')
           }
-          row.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+          row.scrollIntoView({ block: 'center', behavior: 'instant' })
           const bounds = status.getBoundingClientRect()
           if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
             throw new Error('Builder command status is outside the screenshot')
@@ -101,6 +101,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
         await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
+      if (projectSettings || view === 'nodes-map') await window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = await window.webContents.capturePage()
       if (image.isEmpty()) throw new Error('Capture returned an empty image')
       const captured = image.getSize()
