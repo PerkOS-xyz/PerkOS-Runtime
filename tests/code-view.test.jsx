@@ -37,3 +37,19 @@ it('shows very long lines without coloring', async () => {
 it('marks diff lines', () => {
   expect(lineMarks('diff --git\n@@ -1 +1 @@\n-a\n+b\n c', true)).toEqual(['file', 'hunk', 'remove', 'add', ''])
 })
+
+it('fills the Editor tab and scrolls inside itself', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const rule = selector => css.split('\n').find(line => line.startsWith(selector + ' {')) ?? ''
+  // The frame takes the space under the head and lets its children fill it.
+  expect(rule('.desk-editor > .code-frame')).toMatch(/flex: 1/)
+  expect(rule('.desk-editor > .code-frame')).toMatch(/flex-direction: column/)
+  expect(rule('.desk-editor > .code-frame')).not.toMatch(/overflow: auto/)
+  // The 360px cap of the small views does not apply, so the editor grows with the window.
+  expect(rule('.desk-editor .code-view')).toMatch(/max-height: none/)
+  expect(rule('.desk-editor .code-view')).toMatch(/flex: 1/)
+  expect(rule('.desk-editor .code-view .cm-editor')).toMatch(/max-height: none/)
+  expect(rule('.desk-editor .code-view .cm-editor')).toMatch(/flex: 1/)
+  expect(rule('.desk-editor .code-view .cm-scroller')).toMatch(/overflow: auto/)
+})
