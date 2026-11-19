@@ -53,3 +53,49 @@ it('defaults reachability to the network and saves Only this computer', async ()
     vi.unstubAllGlobals()
   }
 })
+
+it('opens a code, copies the selected client configuration and tests the same pairing', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  const pair = vi.fn(async () => ({ id: 'pairing', code: '012345', expiresAt: Date.now() + 30_000 }))
+  const test = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+  window.runtimeAgentConnection = { launch: async () => ({ command: '/PerkOS Bot', script: '/app/index.cjs', port: 3170 }), pair, test }
+  window.perkos = {
+    remote: { status: async () => ({ enabled: true, urls: ['http://127.0.0.1:3170'], devices: [], port: 3170 }) },
+    onEvent: () => () => {},
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const click = name => act(async () => {
+    [...container.querySelectorAll('button')].find(button => button.textContent === name).click()
+  })
+  try {
+    await act(async () => { root.render(<DevicesSection />) })
+    await click('Open pairing code')
+    expect(pair).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('012345')
+    expect(container.textContent).toContain('~/.claude.json')
+    const select = container.querySelector('.devices-mcp-client select')
+    await act(async () => {
+      select.value = 'openclaw'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(container.textContent).toContain('~/.openclaw/openclaw.json')
+    await click('Copy configuration')
+    expect(JSON.parse(writeText.mock.calls[0][0]).mcp.servers.perkos.args).toEqual(['/app/index.cjs', '3170', 'openclaw'])
+    await click('Test')
+    expect(container.querySelector('[role="status"]').textContent).toContain('No pairing call')
+    await click('Test')
+    expect(test.mock.calls).toEqual([['pairing'], ['pairing']])
+    expect(container.querySelector('[role="status"]').textContent).toContain('PerkOS received')
+    expect(container.textContent).not.toContain('012345')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    delete window.runtimeAgentConnection
+    delete navigator.clipboard
+    vi.unstubAllGlobals()
+  }
+})

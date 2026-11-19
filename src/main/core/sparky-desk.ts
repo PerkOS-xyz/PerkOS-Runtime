@@ -28,9 +28,10 @@ import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
-import { readJson, writeJson } from './store'
 import { sparkyFailures } from './sparky-failures'
 import { assignments, type CheckedAction, checkActions, proposalRows, runProposal } from './sparky-proposals'
+import { readJson, writeJson } from './store'
+import { namedTaskRunEvidence } from './task-run-evidence'
 import type {} from './bots'
 import type {} from './chats'
 import type {} from './coordinator'
@@ -84,7 +85,7 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
  * @param input.knowledge - the project's knowledge notes that fit the question, if any.
  * @returns instructions added to Sparky's own.
  */
-export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string }): string {
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string; evidence?: string }): string {
   const { project, business, status } = input
   return [
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
@@ -100,15 +101,27 @@ export function deskBrief(input: { project: Project; business: string; status: S
     input.tasks ?? '',
     input.actions ?? '',
     input.actions === undefined ? '' : proposalBrief,
+    input.evidence ?? '',
     input.knowledge ?? '',
   ].filter(part => part !== '').join('\n\n')
 }
 
-function taskContext(board: readonly Task[], text: string): { named: string; open: string } {
+function namedTasks(board: readonly Task[], text: string): Task[] {
   const words = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []
   const requested = words(text)
   const references = new Set(requested)
   const phrase = ' ' + requested.join(' ') + ' '
+  const byReference = (task: Task): boolean => references.has(task.id.toLowerCase()) || references.has(task.code?.toLowerCase() ?? '')
+  return [
+    ...board.filter(byReference),
+    ...board.filter(task => {
+      const name = words(task.name).join(' ')
+      return name !== '' && !byReference(task) && phrase.includes(' ' + name + ' ')
+    }),
+  ]
+}
+
+function taskContext(board: readonly Task[], named: readonly Task[]): { named: string; open: string } {
   const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
   const record = (task: Task) => ({
     task: task.code ?? task.id, name: task.name, status: task.status,
@@ -116,11 +129,6 @@ function taskContext(board: readonly Task[], text: string): { named: string; ope
     dispatch: task.dispatchState,
     merge: task.mergeRequest?.state,
   })
-  const byReference = (task: Task): boolean => references.has(task.id.toLowerCase()) || references.has(task.code?.toLowerCase() ?? '')
-  const named = [
-    ...board.filter(byReference),
-    ...board.filter(task => !byReference(task) && phrase.includes(' ' + words(task.name).join(' ') + ' ')),
-  ]
   let remaining = 16_000
   const namedRows = named.map(task => {
     const full = JSON.stringify({
@@ -235,16 +243,21 @@ export class SparkyDesk extends Service {
       readOnly: true,
       finish: (message, id) => this.propose(projectId, message, id, canPropose),
       brief: async (_botId, _runtime, signal) => {
-        const status = await this.latestStatus(project.id, asking, signal)
+        const board = this.ctx.projects.board(projectId)
+        const named = namedTasks(board, text)
+        const [status, evidence] = await Promise.all([
+          this.latestStatus(projectId, asking, signal),
+          namedTaskRunEvidence(this.ctx, named, asking),
+        ])
         signal?.throwIfAborted()
         const current = this.projectOf(projectId)
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         this.postChanged(projectId, status, 'status-refresh-' + turnId)
-        const tasks = taskContext(this.ctx.projects.board(projectId), text)
+        const tasks = taskContext(board, named)
         return {
           required: tasks.open,
           text: deskBrief({
-            project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
+            project: current, business: this.business(current), status, knowledge, tasks: tasks.named, evidence,
             ...(canPropose ? { actions: this.actionContext(current) } : {}),
           }),
         }
