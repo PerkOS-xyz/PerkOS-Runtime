@@ -22,13 +22,14 @@ const chatKey = 'perkos.projectChat.hidden'
 const project = { id: 'project', name: 'Project', goal: 'The full project description' }
 let host, root
 
-function Workspace() {
+function Workspace({ focusSetting, onFocused }) {
   const [maximized, setMaximized] = useBoardMaximized()
   const [knowledge, setKnowledge] = useState(false)
   const [chatHidden] = useState(readChatHidden)
   const [railMinimized] = useState(() => localStorage.getItem(railKey) === '1')
   return <AppShell boardMaximized={maximized} railExpanded={!railMinimized} railMinimized={railMinimized} onRailExpanded={noop} onRailMinimized={noop} tab="projects" onNavigate={noop} agentCount={0} projectCount={1} nodeCount={0} onlineNodeCount={0}>
     <ProjectBoard project={project} tasks={[]} agents={[]} crews={[]} work={[]} onEdit={noop}
+      focusSetting={focusSetting} onFocused={onFocused}
       maximized={maximized} onMaximized={setMaximized} knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
       chatHidden={chatHidden} chat={<div>Project chat</div>} />
   </AppShell>
@@ -182,5 +183,25 @@ it.each(['close button', 'Escape', 'outside click'])('confirms discarding projec
     expect(limit.value).toBe('5')
   } finally {
     HTMLDialogElement.prototype.showModal = showModal
+  }
+})
+
+it('opens Project settings and focuses Review limit when requested by Home', async () => {
+  const onFocused = vi.fn()
+  // jsdom applies the closed popover style without implementing showPopover.
+  const style = document.createElement('style')
+  style.textContent = '[aria-label="Project settings"] { display: block; }'
+  document.head.append(style)
+  try {
+    await act(async () => root.render(<Workspace focusSetting="reviewLimit" onFocused={onFocused} />))
+    const toggle = button('Project settings')
+    const panel = document.getElementById(toggle.getAttribute('popovertarget'))
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(panel.querySelector('[data-review-limit]'))
+    expect(onFocused).toHaveBeenCalledOnce()
+    await press('Escape', {}, document.activeElement)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  } finally {
+    style.remove()
   }
 })
