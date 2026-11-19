@@ -586,6 +586,25 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('identifies which linked computer did not provide live work and memory data', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      linkPeer(ctx).mockImplementation(async (_id, method) => {
+        if (method === 'bots.list') return peerBots
+        throw new Error('The link did not reply')
+      })
+      ctx.sparkyDesk.send(project.id, 'What are the agents doing?', false)
+      await until(() => requests.length === 1)
+      expect(requests[0]!.bot.instructions).toContain([
+        'Omarchy [omarchy] (online, memory: unknown)',
+        '- No reply for current work',
+        '- No reply for memory',
+      ].join('\n'))
+      expect(requests[0]!.bot.instructions).toContain('Codex [codex] (codex): unknown')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('leaves older health notes out once newer results show the same checks passed', async () => {
     const ctx = await core(true)
     try {
