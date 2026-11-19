@@ -296,7 +296,7 @@ export class Coordinator extends Service {
       agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))
         && supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)),
     }))
-    return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
+    return { roster, computers: roster.map(node => ({ name: node.name, ...(node.version === undefined ? {} : { version: node.version }), online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 
   /** @returns the project's messages, the newest first. */
