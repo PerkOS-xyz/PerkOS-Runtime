@@ -47,6 +47,7 @@ export class LiveTurns extends Service {
         return
       case 'turn/done':
       case 'turn/error':
+        if (event.type === 'turn/done' && event.message.card !== undefined && event.message.card.kind !== 'proposal') return
         if (same) this.turns.delete(event.chatId)
         return
     }

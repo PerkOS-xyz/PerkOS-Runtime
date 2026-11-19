@@ -787,7 +787,7 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
+  it('defers a remote reviewer merge to its reachable owner until it reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
     try {
@@ -795,6 +795,7 @@ describe('agents working their tasks', () => {
       const remote = task('Owned elsewhere')
       ctx.projects.setMerger(remote.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
       ctx.projects.reassign(remote.id, { ownerNode: 'another-computer', ownerName: 'Laptop', agentId: 'other-agent', agentName: 'Other agent' })
+      vi.spyOn(ctx.nodes, 'reachable').mockReturnValue(new Set(['another-computer']))
       const recordFromOwner = (record: Parameters<Projects['record']>[1]): void => {
         const owns = vi.spyOn(ctx.projects, 'owns').mockReturnValue(true)
         try { ctx.projects.record(remote.id, record) } finally { owns.mockRestore() }

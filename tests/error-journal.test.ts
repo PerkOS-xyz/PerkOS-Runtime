@@ -199,13 +199,13 @@ it('refuses diagnostics.report to a paired device and journals what the own wind
 it('says how the last run ended when it starts: crash when its marker was left, clean after a stop', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-errors-'))
   roots.push(dataDir)
-  const build = { version: '0.1.0', commit: 'abc1234' }
+  const build = { version: '0.1.1234', commit: 'abc1234' }
   // The last run left its marker: it did not stop cleanly.
   writeFileSync(join(dataDir, 'running.json'), JSON.stringify({ bootId: 'old', pid: 1, startedAt: 1_000, aliveAt: 61_000 }))
   const first = await journal(dataDir)
   noteStarted(first.ctx, { dataDir, build, now: () => T0 })
   const [crashed] = await ask(first.ctx, { eventPrefix: 'app.started' })
-  expect(crashed!.data).toMatchObject({ version: '0.1.0', commit: 'abc1234', pid: process.pid, previousExit: 'crash', previousUptimeMs: 60_000 })
+  expect(crashed!.data).toMatchObject({ version: '0.1.1234', commit: 'abc1234', pid: process.pid, previousExit: 'crash', previousUptimeMs: 60_000 })
   expect(typeof (crashed!.data as { bootId: string }).bootId).toBe('string')
   noteStopping(first.ctx, 'quit')
   await first.ctx.fiber.dispose()
