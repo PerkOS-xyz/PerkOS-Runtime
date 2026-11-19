@@ -9,26 +9,26 @@ const headlines = {
   repair: { title: 'Self-repair', summary: (n: number) => n === 0 ? 'No repair or size activity reported' : `Activity in ${n} ${n === 1 ? 'project' : 'projects'} this week` },
 }
 
-export function HomeCard({ kind, count, action, children }: {
-  kind: keyof typeof headlines
-  count: number
+export function HomeCard({ action, children, ...content }: {
   action: { label: string; run: () => void; disabled?: boolean }
   children: ReactNode
-}) {
-  const { title, summary } = headlines[kind]
+} & ({ kind: keyof typeof headlines; count: number } | { kind: 'flow'; overview: ReactNode })) {
+  const headline = content.kind === 'flow' ? undefined : headlines[content.kind]
   return (
     <HomeCardFrame
-      title={title}
-      summary={summary(Number.isSafeInteger(count) && count >= 0 ? count : 0)}
+      title={headline?.title ?? 'Development flow'}
+      summary={content.kind === 'flow' ? undefined : headline?.summary(Number.isSafeInteger(content.count) && content.count >= 0 ? content.count : 0)}
+      overview={content.kind === 'flow' ? content.overview : undefined}
       action={<button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>}
       details={children}
     />
   )
 }
 
-export function HomeCardFrame({ title, summary, action, details, children }: {
+export function HomeCardFrame({ title, summary, overview, action, details, children }: {
   title: string
-  summary?: string
+  summary?: string | undefined
+  overview?: ReactNode
   action?: ReactNode
   details: ReactNode
   children?: ReactNode
@@ -41,6 +41,7 @@ export function HomeCardFrame({ title, summary, action, details, children }: {
         <h2 id={id}>{title}</h2>
         {summary !== undefined && <p>{summary}</p>}
       </div>
+      {overview}
       <div className="home-card-actions">
         {action}
         <button type="button" className="ghost" aria-haspopup="dialog" aria-label={`Maximize ${title}`} onClick={() => setExpanded(true)}>

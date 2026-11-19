@@ -11,9 +11,18 @@ const project: ProjectProgress = {
   review: 3, working: 5, agentIds: [], at: 0,
   home: {
     repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    flow: {
+      Backlog: sampleTasks('Plan runtime follow-up', 7),
+      'In progress': sampleTasks('Improve runtime behavior', 5),
+      Review: sampleTasks('Check a runtime change', 3),
+      Done: sampleTasks('Finish a runtime fix', 21),
+    },
     load: [{ name: 'Codex 1', open: 6 }, { name: 'Codex 2', open: 5 }, { name: 'Codex 3', open: 4 }],
     problems: { failed: 1, sentBack: 2, mergeBlocked: 0 }, pullRequests: 3, merges: 18,
   },
+}
+function sampleTasks(name: string, count: number) {
+  return Array.from({ length: count }, (_, index) => ({ id: String(index), name: `${name} ${index + 1}` }))
 }
 const research: ProjectProgress = { projectId: 'research', orgId: 'perkos', name: 'Customer research', total: 8, done: 5, doneToday: 0, review: 0, working: 2, agentIds: [], at: 0 }
 const sparky: Bot = { id: 'sparky', name: 'Sparky', role: 'coordinator', avatar: SPARKY_AVATAR, runtime: 'local', model: '', instructions: '', createdAt: 0 }

@@ -240,6 +240,12 @@ it('always shows Needs you and project rings, and switches cards with the select
   const baseline = summary.projects[0]
   const development = {
     components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    flow: {
+      Backlog: [{ id: 't1', name: 'Plan the landing page' }],
+      'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
+      Review: [{ id: 't4', name: 'Check the layout' }],
+      Done: [],
+    },
     repository: true,
     problems: { failed: 1, sentBack: 0, mergeBlocked: 1 },
     load: [{ name: 'Builder', open: 2 }],
@@ -248,7 +254,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
   const projects = [
     { ...baseline, name: 'Development', home: development },
-    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, components: ['open-tasks'] } },
+    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, flow: undefined, components: ['flow', 'open-tasks'] } },
     { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
     { ...baseline, projectId: 'p4', name: 'No desk' },
   ]
@@ -257,25 +263,56 @@ it('always shows Needs you and project rings, and switches cards with the select
     taskId: 't' + index, since: index, reason: 'Ready for your review', action: 'open',
   }))
   await home([], undefined, { summary: { ...summary, projects, review } })
-  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label'))
+  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.querySelector('h2, h3').textContent)
   const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
   const always = () => {
     const card = container.querySelector('.home-card:has([aria-label="Maximize Needs you"])')
     expect(card.querySelector('h2').textContent).toBe('Needs you')
-    expect([...card.querySelectorAll('.needs-you-items p')].map(row => row.textContent)).toEqual(
-      rings().length === 0 ? [] : review.map(item => '“' + item.name + '” needs your attention.'),
+    expect([...card.querySelectorAll('.needs-you-items li')].map(row =>
+      [...row.children].map(child => [child.tagName, child.textContent]),
+    )).toEqual(
+      rings().length === 0 ? [] : review.map(item => [
+        ['P', '“' + item.name + '” needs your attention.'],
+        ['BUTTON', 'Open task'],
+      ]),
     )
     expect(container.querySelector('[aria-label="Project rings"]')).not.toBeNull()
   }
 
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks', 'Pull requests', 'Merges'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load', 'Open tasks', 'Pull requests', 'Merges'])
+  const flow = container.querySelector('.home-chart-grid > section')
+  expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
+    ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
+  ])
+  expect(flow.textContent).not.toContain('Build the menu')
+  await act(async () => { flow.querySelector('[data-home-quick]').click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+  opened.mockClear()
+  const dialogPrototype = HTMLDialogElement.prototype
+  const originalShowModal = dialogPrototype.showModal
+  dialogPrototype.showModal = function () { this.open = true }
+  try {
+    await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
+    const groups = [...flow.querySelectorAll('dialog section')].map(group => [
+      group.querySelector('h3').textContent,
+      [...group.querySelectorAll('li, p')].map(item => item.textContent),
+    ])
+    expect(groups).toEqual([
+      ['Waiting to start', ['Plan the landing page']], ['Building', ['Build the menu', 'Add the footer']],
+      ['Reviewed and checked', ['Check the layout']], ['Done', ['No tasks']],
+    ])
+  } finally {
+    if (originalShowModal === undefined) delete dialogPrototype.showModal
+    else dialogPrototype.showModal = originalShowModal
+  }
   await act(async () => { rings()[1].click() })
   always()
   expect(cards()).toEqual(['Open tasks'])
+  expect(container.querySelector('dialog')).toBeNull()
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Flow', 'Problems', 'Load', 'Open tasks'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load', 'Open tasks'])
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')
