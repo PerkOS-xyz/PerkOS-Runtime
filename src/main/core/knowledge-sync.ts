@@ -93,7 +93,7 @@ export class KnowledgeSync extends Service {
     if (pending !== undefined) clearTimeout(pending)
     const timer = setTimeout(() => {
       this.timers.delete(nodeId)
-      // The sync journals its own failure.
+      // Silent: the sync journals its own failure.
       void this.sync(nodeId).catch(() => undefined)
     }, delay)
     timer.unref()
@@ -118,7 +118,7 @@ export class KnowledgeSync extends Service {
       conflicts: total.conflicts + report.conflicts,
     }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports)))
     this.running.set(nodeId, run)
-    // The caller still receives the failure after this pass has journaled it.
+    // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {
       if (this.running.get(nodeId) === run) this.running.delete(nodeId)
     })
