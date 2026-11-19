@@ -19,6 +19,8 @@ vi.mock('../src/renderer/src/chat/speak', () => ({
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const { Conversation } = await import('../src/renderer/src/chat/Conversation')
+const { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } = await import('../src/renderer/src/chat/live-store')
+const { HomeView } = await import('../src/renderer/src/home/HomeView')
 
 const sparky = { id: 'sparky', name: 'Sparky', role: '', runtime: 'fake', model: '', instructions: '', createdAt: 1 }
 const turn = { turnId: 't', source: 'fake', text: '' }
@@ -135,6 +137,42 @@ it('listens, sends what was said, speaks the answer and listens again', async ()
   expect(mic.begin.mock.calls.length).toBeGreaterThan(listened)
   expect(line()).toBe('Sparky is listening. Speak, then pause.')
   expect(phases.filter((phase, index) => phase !== phases[index - 1])).toEqual(['off', 'listening', 'answering', 'speaking', 'listening'])
+})
+
+it('speaks a fast reply on Home when the turn starts and finishes between renders', async () => {
+  const store = new LiveStore()
+  const chatId = sparky.id
+  const event = { chatId, botId: sparky.id, turnId: 'fast' }
+  const start = () => store.handle({ ...event, type: 'turn/start', source: 'fake' })
+  const finish = content => store.handle({ ...event, type: 'turn/done', message: { role: 'assistant', content, at: 2 } })
+  // There may already be a completed reply when Home opens.
+  start()
+  finish('An old reply.')
+
+  function Home() {
+    const live = useLiveTurn(chatId)
+    const completed = useCompletedTurn(chatId)
+    return <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} live={live} completed={completed} onSend={sent} />
+  }
+  window.perkos = { desks: { list: async () => [] } }
+  try {
+    await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
+    const face = container.querySelector('.home-sparky-face')
+    await press(button('Live conversation'))
+    expect(face.dataset.talk).toBe('listening')
+    await hear('Hello Sparky')
+    expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')
+    expect(voice.said).toEqual([])
+
+    await act(async () => {
+      start()
+      finish('Hello back.')
+    })
+    expect(voice.said).toEqual(['Hello back.'])
+    expect(face.dataset.talk).toBe('speaking')
+    await act(async () => { voice.end() })
+    expect(face.dataset.talk).toBe('listening')
+  } finally { delete window.perkos }
 })
 
 it('keeps dictation as it was while no live conversation is on: words land in the box, unsent', async () => {

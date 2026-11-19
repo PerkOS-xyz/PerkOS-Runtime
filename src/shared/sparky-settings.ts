@@ -1,0 +1,65 @@
+import { REVIEW_LIMIT_MAX } from './review-limit'
+import { MAX_MERGE_MAX_LINES, isMergeMaxDiff, isCheckMinutes, isReviewRoundLimit } from './review'
+
+export const personOnlySettings = 'Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.'
+
+export const settingsBrief = [
+  'For a project setting, use {"kind":"setting","field":"...","value":...}. Use one action per field.',
+  'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair and rebalanceWaiting (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
+  'The card shows current and proposed values. Ask for clarification if the requested value or assignment is unclear. When proposing to enable automation, propose related assignments and limits first.',
+].join('\n')
+
+type SwitchField = 'routerMoves' | 'mergeAfterApproval' | 'autoRun' | 'selfRepair' | 'rebalanceWaiting'
+type NumberField = 'reviewLimit' | 'reviewRoundLimit' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes'
+type Merger = { nodeId: string; agentId: string }
+
+export type SettingAction = { kind: 'setting' } & (
+  | { field: SwitchField; value: boolean }
+  | { field: NumberField; value: number }
+  | { field: 'review'; value: 'person' | 'reviewer' }
+  | { field: 'router'; value: 'here' | 'nobody' }
+  | { field: 'merger'; value: Merger | null }
+)
+
+export function parseSetting(field: unknown, value: unknown): SettingAction {
+  const kind = 'setting'
+  switch (field) {
+    case 'review':
+      if (value === 'person' || value === 'reviewer') return { kind, field, value }
+      break
+    case 'router':
+      if (value === 'here' || value === 'nobody') return { kind, field, value }
+      break
+    case 'merger':
+      if (value === null) return { kind, field, value }
+      if (typeof value === 'object' && !Array.isArray(value)) {
+        const { nodeId, agentId } = value as Partial<Merger>
+        if (Object.keys(value).length === 2 && typeof nodeId === 'string' && nodeId.length > 0 && nodeId.length <= 200 &&
+            typeof agentId === 'string' && agentId.length > 0 && agentId.length <= 200) return { kind, field, value: { nodeId, agentId } }
+      }
+      break
+    case 'reviewLimit':
+    case 'mergeMaxLines':
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= (field === 'reviewLimit' ? REVIEW_LIMIT_MAX : MAX_MERGE_MAX_LINES)) return { kind, field, value }
+      break
+    case 'reviewRoundLimit':
+      if (isReviewRoundLimit(value)) return { kind, field, value }
+      break
+    case 'mergeMaxDiff':
+      if (isMergeMaxDiff(value)) return { kind, field, value }
+      break
+    case 'checkMinutes':
+      if (isCheckMinutes(value)) return { kind, field, value }
+      break
+    case 'routerMoves':
+    case 'mergeAfterApproval':
+    case 'autoRun':
+    case 'selfRepair':
+    case 'rebalanceWaiting':
+      if (typeof value === 'boolean') return { kind, field, value }
+      break
+    default:
+      throw new Error('That setting is unavailable in Sparky chat. ' + personOnlySettings)
+  }
+  throw new Error('Invalid value for ' + field + '.')
+}

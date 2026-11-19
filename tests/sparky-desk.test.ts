@@ -438,7 +438,8 @@ describe('Sparky proposals', () => {
     answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
-    await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
+    await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
+    expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
@@ -582,6 +583,102 @@ describe('Sparky proposals', () => {
       .toEqual([true, true, false, false, undefined])
   })
 
+  it('rejects permissions, unrelated settings and malformed setting values', () => {
+    const parse = (field: string, value: unknown) => parseProposal(JSON.stringify([{ kind: 'setting', field, value }]))
+    for (const field of ['access', 'allow', 'allowedCommands', 'folder', 'mergeSensitivePaths', 'routerSettings', '__proto__']) {
+      expect(() => parse(field, 'full')).toThrow('Only you can change access, allowed commands')
+    }
+    for (const [field, value] of [
+      ['autoRun', 'true'], ['router', { moves: true, settings: {} }],
+      ['merger', { nodeId: 'node', agentId: 'agent', name: 'Untrusted' }],
+      ['mergeMaxLines', 5_001], ['mergeMaxDiff', -1], ['checkMinutes', 4], ['reviewRoundLimit', 0],
+    ] as const) expect(() => parse(field, value)).toThrow('Invalid value')
+  })
+
+  it('directs permission changes to Project settings even if the model tries to propose one', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      answer = 'PROPOSE: [{"kind":"setting","field":"access","value":"full"}]'
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Give the agents full access.', true)
+      await until(() => replies.has(turnId))
+      const reply = replies.get(turnId)
+      expect(reply?.content).toContain('No proposal was made.')
+      expect(reply?.content).toContain('Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.')
+      expect(reply?.card).toBeUndefined()
+      expect(requests.at(-1)?.bot.instructions).toContain('Only you can change access')
+      expect(ctx.projects.project(project.id)?.access).toBe(project.access)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows both values for each setting and writes only after confirmation', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const { id: nodeId, name } = ctx.nodes.self()
+      const agent = sparkyOf(ctx.bots.list())!
+      ctx.projects.setReview(project.id, 'person')
+      const before = ctx.projects.setMergePolicy(project.id, ['private/**'], 700, 80_000, 12)
+      const changes = [
+        ['review', 'reviewer', 'Person', 'Reviewer agent'],
+        ['reviewLimit', 0, '5', '0 (no limit)'],
+        ['reviewRoundLimit', 4, '3', '4'],
+        ['router', 'here', 'Nobody', name + ' (task moves off)'],
+        ['routerMoves', true, name + ' (task moves off)', name + ' (task moves on)'],
+        ['merger', { nodeId, agentId: agent.id }, 'You, on GitHub', agent.name + ' on ' + name.split(' · ')[0]],
+        ['mergeAfterApproval', true, 'Ask me to merge', 'Merge on its own'],
+        ['mergeMaxLines', 900, '700 lines', '900 lines'],
+        ['mergeMaxDiff', 100_000, '80,000 characters', '100,000 characters'],
+        ['checkMinutes', 20, '12 minutes', '20 minutes'],
+        ['selfRepair', false, 'On', 'Off'],
+        ['rebalanceWaiting', false, 'On', 'Off'],
+        ['autoRun', true, 'Off', 'On'],
+      ] as const
+      const proposal = await offer(ctx, project.id, changes.map(([field, value]) => ({ kind: 'setting', field, value })))
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal').at(-1)?.card
+      expect(card?.kind === 'proposal' && card.rows.map(row => row.details)).toEqual(
+        changes.map(([, , current, next]) => ['Current: ' + current, 'Proposed: ' + next]),
+      )
+      expect(ctx.projects.project(project.id)).toEqual(before)
+      await proposal.decide(true)
+      expect(ctx.projects.project(project.id)).toMatchObject({
+        review: 'reviewer', reviewLimit: 0, reviewRoundLimit: 4, router: { nodeId, moves: true },
+        merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
+        checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+        mergeSensitivePaths: ['private/**'],
+      })
+      expect(ctx.projects.project(project.id)?.access).toBe(before.access)
+      const person = await offer(ctx, project.id, [
+        { kind: 'setting', field: 'merger', value: null }, { kind: 'setting', field: 'router', value: 'nobody' },
+      ])
+      await person.decide(true)
+      expect(ctx.projects.project(project.id)?.merger).toBeUndefined()
+      expect(ctx.projects.project(project.id)?.router).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('leaves canceled and stale settings proposals unapplied', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const action = { kind: 'setting', field: 'autoRun', value: true }
+      const canceled = await offer(ctx, project.id, [action])
+      await canceled.decide(false)
+      expect(ctx.projects.project(project.id)?.autoRun).toBeUndefined()
+
+      const stale = await offer(ctx, project.id, [action, { kind: 'setting', field: 'reviewRoundLimit', value: 4 }])
+      ctx.projects.setReviewRoundLimit(project.id, 2)
+      await stale.decide(true)
+      expect(ctx.projects.project(project.id)?.autoRun).toBeUndefined()
+      expect(ctx.projects.project(project.id)?.reviewRoundLimit).toBe(2)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('Ask Sparky for a new proposal')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('checks task scope, assignment, cycle and the combined dependency edits', async () => {
     const ctx = await core()
     try {
@@ -597,6 +694,11 @@ describe('Sparky proposals', () => {
       expect(() => check([{ kind: 'create', name: 'Menu', computer: ctx.nodes.self().id, agent: 'fake' }])).toThrow('agent is unavailable')
       expect(() => check([{ kind: 'create', name: 'Menu', router: true }])).toThrow('routing is off')
       expect(() => check([{ kind: 'close-cycle', cycle: 2 }])).toThrow('current open cycle')
+      expect(() => check([{ kind: 'setting', field: 'merger', value: { nodeId: ctx.nodes.self().id, agentId: 'fake' } }])).toThrow('available merging agent')
+      expect(() => check([{ kind: 'setting', field: 'routerMoves', value: true }])).toThrow('routing computer first')
+      expect(() => check([
+        { kind: 'setting', field: 'autoRun', value: true }, { kind: 'setting', field: 'autoRun', value: false },
+      ])).toThrow('one change per setting')
       const create = { kind: 'create', name: 'Charts', key: 'charts' }
       const wait = { kind: 'update', task: task.code, waits: ['@charts'] }
       expect(() => check([wait, create])).toThrow('Task @charts is not in this project')

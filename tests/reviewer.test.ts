@@ -1063,6 +1063,14 @@ it('three prior send-backs prevent a fourth reviewer round', async () => {
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked).toHaveLength(0)
 })
+it('stops at the configured project review round limit', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.projects.setReviewRoundLimit(t.projectId, 2)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 2 })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('2 reviewer rounds')
+  expect(asked).toHaveLength(0)
+})
 it('waits for a reviewer with a growing pause instead of trying at every change of the board', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const tries = vi.spyOn(ctx.work as unknown as { reviewTask(): Promise<void> }, 'reviewTask')

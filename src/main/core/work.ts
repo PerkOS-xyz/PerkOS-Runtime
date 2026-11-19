@@ -23,7 +23,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF } from '../../shared/review'
+import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -2397,7 +2397,7 @@ export class Work extends Service {
           const note = withoutPublicationRequests(record.note, task) || record.note
           const rounds = (task.reviewRounds ?? 0) + 1
           const coordinator = this.ctx.get('coordinator')
-          if (rounds >= (task.reviewRoundLimit ?? 3)) {
+          if (rounds >= (task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP)) {
             if (coordinator !== undefined && project.selfRepair !== false && task.reviewRoundLimitNote === undefined) {
               const thinking = this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null, reviewNotice: roundLimitRethinking(rounds) })
               void coordinator.roundLimit(task.id).catch((error: unknown) => {
@@ -2428,7 +2428,7 @@ export class Work extends Service {
           // A computer not updated yet still hands a look to the person: under these rules that is no decision, so
           // it is no verdict either. Another reviewer reads it; it never stops the task for the person.
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: OLD_LOOK_VERDICT, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: true } }) })
-          this.ctx.get('log')?.write('info', 'review.failed', { ...reviewJournal(record, task), msg: OLD_LOOK_VERDICT, data: { ...reviewTiming(record, record.startedAt, record.firstLineMs, record.finishedAt), ...reviewResult(OLD_LOOK_VERDICT, task.reviewRoundLimit ?? 3) } })
+          this.ctx.get('log')?.write('info', 'review.failed', { ...reviewJournal(record, task), msg: OLD_LOOK_VERDICT, data: { ...reviewTiming(record, record.startedAt, record.firstLineMs, record.finishedAt), ...reviewResult(OLD_LOOK_VERDICT, task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP) } })
         } else if ((record.state === 'failed' || record.state === 'not started' || record.state === 'cancelled') && record.finishedAt !== undefined) {
           const retry = task.reviewRetry
           if (this.refusedLargeReview(record)) {
@@ -2690,7 +2690,7 @@ export class Work extends Service {
     let attempt: string | undefined
     try {
       const rounds = task.reviewRounds ?? 0
-      if (rounds >= (task.reviewRoundLimit ?? 3)) throw new Error(stoppedReviewRounds(rounds))
+      if (rounds >= (task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP)) throw new Error(stoppedReviewRounds(rounds))
       const self = this.ctx.nodes.self()
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
       const activeReviews = this.ctx.projects.reviewSummaries(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
@@ -2845,7 +2845,10 @@ export class Work extends Service {
         const fresh = this.ctx.projects.task(task.id)
         const settings = this.ctx.projects.project(project.id)
         if (fresh === undefined || reviewSource(fresh) !== source || settings?.review !== 'reviewer' || settings.access !== project.access) return
-        const round = Math.min(task.reviewRoundLimit ?? 3, (task.reviewRounds ?? 0) + 1)
+        const limit = fresh.reviewRoundLimit ?? settings.reviewRoundLimit ?? REVIEW_ROUND_CAP
+        const rounds = fresh.reviewRounds ?? 0
+        if (rounds >= limit) return
+        const round = rounds + 1
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
         const create = (source: string) => this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, ...(promptTrims.length ? { promptTrims } : {}), tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), ...(resolution === undefined
@@ -2960,7 +2963,8 @@ export class Work extends Service {
       }
       if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
       // Older reviewers omit reasons. Keep retrying their publication-only verdicts as failed attempts.
-      const details = reviewResult(verdict.note, 3, verdict)
+      const limit = this.ctx.projects.task(record.taskId)?.reviewRoundLimit ?? this.ctx.projects.project(record.projectId)?.reviewRoundLimit ?? REVIEW_ROUND_CAP
+      const details = reviewResult(verdict.note, limit, verdict)
       const note = verdict.kind === 'send back' && verdict.reasonKind === undefined && !answer.split(/\r?\n/).some(line => labelled(line, 'REASON') !== undefined)
         ? withoutPublicationRequests(verdict.note, this.ctx.projects.task(record.taskId))
         : verdict.note
@@ -3069,7 +3073,7 @@ export class Work extends Service {
    * and any approval waiting to merge, and review the task again.
    * @param taskId - a task in Review that this computer owns.
    * @param repair - what Sparky did, kept on the task.
-   * @param fresh - the person asked for it: the reviewer gets its three rounds again.
+   * @param fresh - the person asked for it: the reviewer gets its rounds again.
    * @returns whether the task will be reviewed again.
    */
   repairReview(taskId: string, repair: TaskRepair, fresh = false): boolean {
