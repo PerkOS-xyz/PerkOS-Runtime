@@ -14,6 +14,7 @@ import { ShotLogs } from './ShotLogs'
 import { ShotEditor } from './ShotEditor'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
+import { Welcome } from './welcome/Welcome'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
 import { reportLongTasks } from './long-tasks'
@@ -40,7 +41,11 @@ if (root !== null) {
           <CrashBoundary>
             {start === 'reloaded' && <ReloadedNotice />}
             {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-            {shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
+            {shot === 'welcome' ? (
+              <div className="first-run" data-shot-ready>
+                <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
+              </div>
+            ) : shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>
