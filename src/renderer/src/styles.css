@@ -61,6 +61,9 @@
   --learned: rgb(var(--learned-rgb));
   --text-strong: #fff4ec;
   --lavender: #c9a7ff;
+  --chart-1: var(--info);
+  --chart-2: var(--ember-soft);
+  --chart-3: var(--lavender);
   --welcome-glow-rgb: 245, 106, 87;
   --voice-glow-rgb: 255, 45, 122;
   --voice-ember: #ff8a5a;
@@ -2023,6 +2026,41 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-pick { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-72); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
 .home-pick-intro { display: flex; align-items: flex-start; gap: 10px; }
 .home-pick-intro p { margin: 2px 0 0; font-size: 14px; line-height: 1.5; color: var(--text-muted); }
+/* The recap on Home: Done on the left, what waits on the right; narrow, what waits comes first. */
+.recap { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); min-width: 0; }
+.recap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.recap-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.recap-switch { display: flex; flex-wrap: wrap; gap: 4px; }
+.recap-switch button { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--transparent); color: var(--text-muted); font-size: 12px; }
+.recap-switch button[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); }
+.recap-wrap { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.recap-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@container (max-width: 520px) { .recap-body { grid-template-columns: minmax(0, 1fr); } .recap-wait { order: -1; } }
+.recap-done, .recap-wait { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.recap-wait h3 { margin: 0; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--warn); }
+.recap-wait ul, .recap-tasks, .recap-numbers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.recap-wait li { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
+.recap-wait-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.recap-wait-name { font-size: 13px; overflow-wrap: anywhere; }
+.recap-meta, .recap-none, .recap-foot p, .recap-sentence { font-size: 12px; color: var(--text-muted); margin: 0; overflow-wrap: anywhere; }
+.recap-hero { align-self: flex-start; padding: 0; border: 0; background: var(--transparent); color: var(--ember); font-size: 26px; font-weight: 700; text-align: left; }
+.recap-tasks button { display: block; width: 100%; padding: 4px 0; border: 0; background: var(--transparent); color: var(--text); text-align: left; font-size: 12.5px; overflow-wrap: anywhere; }
+.recap-numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-wrap: anywhere; font-size: 12.5px; color: var(--text-muted); }
+.recap-numbers b { color: var(--ok); }
+.recap-bar { display: flex; gap: 2px; border-radius: 6px; overflow: hidden; min-width: 0; }
+.recap-part { min-width: 0; padding: 4px 6px; border: 0; color: var(--primary-ink); font-size: 11.5px; text-align: left; overflow-wrap: anywhere; }
+.recap-held, .recap-handled { margin: 0; font-size: 12.5px; color: var(--warn); overflow-wrap: anywhere; }
+.recap-handled { color: var(--text-muted); }
+.recap-chart svg { width: 100%; height: auto; max-height: 120px; }
+.recap-bar-rect { fill: var(--ok); }
+.recap-bar-base { stroke: var(--line); }
+.recap-bar-count, .recap-bar-day { font-size: 9px; fill: var(--text-muted); }
+.recap-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.recap-week table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11.5px; }
+.recap-week th, .recap-week td { padding: 3px 4px; border-top: 1px solid var(--line); text-align: right; overflow-wrap: anywhere; font-weight: 400; }
+.recap-week th:first-child { text-align: left; width: 28%; }
+.recap-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+.recap-folded { margin: 0; padding: 6px 2px; font-size: 13px; color: var(--text-muted); }
 .home-pick-group { display: flex; flex-direction: column; gap: 2px; }
 .home-pick-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 4px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
 .home-pick-group h3 svg { width: 13px; height: 13px; color: var(--ember-soft); }

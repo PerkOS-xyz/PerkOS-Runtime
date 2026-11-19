@@ -232,7 +232,7 @@ export class Home extends Service {
     const review = projects.flatMap(project => {
       const tasks = boards.get(project.id) ?? []
       const byId = new Map(tasks.map(task => [task.id, task]))
-      return this.waiting(project, tasks).map(item => {
+      return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id)).map(item => {
         const agentId = item.taskId === undefined ? undefined : byId.get(item.taskId)?.agentId
         return { ...item, orgId: project.orgId, ...(agentId === undefined ? {} : { agentId }) }
       })

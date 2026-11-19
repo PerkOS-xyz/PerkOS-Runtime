@@ -20,8 +20,8 @@ vi.mock('../src/renderer/src/work/Dialogs', async importOriginal => ({
 
 let host, root, event, showPopover, hidePopover
 const openNodes = vi.fn()
-const render = (settings = {}, rows = tasks, computers = crews) => act(async () =>
-  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onOpenNodes={openNodes} onEdit={() => {}} />))
+const render = (settings = {}, rows = tasks, computers = crews, props = {}) => act(async () =>
+  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onOpenNodes={openNodes} onEdit={() => {}} {...props} />))
 const col = status => host.querySelector(`[data-status="${status}"]`)
 const line = status => col(status).querySelector('.column-progress')
 const review = () => line('Review')
@@ -280,4 +280,13 @@ it('dates a hold only after the window sees it start', async () => {
   await render({ reviewLimit: 10 })
   await render({ reviewLimit: 5 })
   expect(summary()).toMatch(/new tasks wait, since \d{2}:\d{2}/)
+})
+
+it('opens Project settings and focuses Review limit on request', async () => {
+  const onFocused = vi.fn()
+  await render({}, tasks, crews, { focusSetting: 'reviewLimit', onFocused })
+  const panel = host.querySelector('[aria-label="Project settings"]')
+  expect(showPopover.mock.instances).toContain(panel)
+  expect(document.activeElement).toBe(panel.querySelector('[data-review-limit]'))
+  expect(onFocused).toHaveBeenCalledOnce()
 })

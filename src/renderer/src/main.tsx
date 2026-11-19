@@ -5,6 +5,7 @@ import '@fontsource/ibm-plex-mono/400.css'
 import '@fontsource/ibm-plex-mono/500.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { ShotHome } from './ShotHome'
 import { ShotBoard } from './ShotBoard'
 import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
@@ -36,7 +37,7 @@ if (root !== null) {
           <CrashBoundary>
             {start === 'reloaded' && <ReloadedNotice />}
             {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-            {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'themes' ? (
+            {shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>

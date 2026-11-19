@@ -8,6 +8,7 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import { distinctDone } from './recap'
 import type { ReviewRecord } from './contract'
 import type { ActivityStats } from './activity-stats'
 import { REVIEW_REASON_LABELS } from './review-reasons'
@@ -18,9 +19,29 @@ export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
   | 'merge.ready' | 'merge.merging' | 'merge.blocked' | 'merge.merged'
   | 'review.started' | 'review.verdict' | 'review.failed' | 'review.resumed' | 'review.not_started' | 'review.cancelled' | 'check.abandoned' | 'check.finished' | 'check.waiting' | 'check.started'
+  | 'scheduler.held' | 'scheduler.released'
+
+/** A task that reached Done, from the history of its status in the shared records; only ids, a code and a name. */
+export interface StatDone {
+  taskId: string
+  projectId: string
+  /** When the task first went to Done in the range, in milliseconds. */
+  at: number
+  code?: string
+  name: string
+  ownerNode?: string
+}
+
+/** How long new work waited for room in Review in one project, from the journal's held and released lines. */
+export interface StatHeld {
+  projectId: string
+  ms: number
+  limit: number
+}
 
 /** One journal line, reduced to what the table needs. */
 export interface StatStep {
+  limit?: number
   /** Milliseconds since the epoch. */
   at: number
   step: StatStepName
@@ -52,6 +73,7 @@ export interface StatReview {
   reasons?: string[]
   /** A failed record whose note says the reviewer ran out of time; decided where the note is read. */
   timedOut: boolean
+  cause?: string
   createdAt: number
   startedAt?: number
   starts?: number[]
@@ -83,6 +105,12 @@ export interface StatFacts {
   /** The lines the self-repair score reads (`src/shared/self-repair.ts`), in the range. Missing from an older computer. */
   repairs?: RepairStep[]
   activity?: ActivityStats
+  /** Tasks that went to Done in the range and are still Done, from the shared status history; each id once. */
+  done?: StatDone[]
+  /** How long new work waited for room in Review, per project, from this computer's journal. */
+  held?: StatHeld[]
+  /** The first day this computer's journal holds data, as UTC midnight in milliseconds. */
+  journalFrom?: number
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
@@ -234,6 +262,10 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('failed', 'Failed', states('failed'))
   countRow('cancelled', 'Cancelled', states('cancelled'))
   countRow('timedOut', 'Timed out', recordsInRange.filter(record => record.state === 'failed' && record.timedOut).map(record => ofRecord(record)))
+  const otherFailures = recordsInRange.filter(record => record.state === 'failed' && !record.timedOut && record.cause !== undefined)
+  for (const cause of new Set(otherFailures.map(record => record.cause!))) {
+    countRow(`failed:${cause}`, cause, otherFailures.filter(record => record.cause === cause).map(record => ofRecord(record)))
+  }
 
   // A task's rows count in the column of the computer that gave its latest verdict.
   const verdicts = new Map<string, StatReview[]>()
@@ -277,7 +309,11 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('created', 'Tasks created', lines('task.created').map(item => ofStep(item)))
   countRow('startedTasks', 'Tasks started', lines('task.started').map(item => ofStep(item, { key: item.step.taskId })))
   countRow('runs', 'Runs', lines('task.started').map(item => ofStep(item)))
-  countRow('done', 'Tasks Done', lines('task.done').map(item => ofStep(item, { key: item.step.taskId })))
+  const sharedDone = facts.some(fact => fact.done !== undefined)
+  const done = distinctDone(facts).filter(task => keep(task.projectId) && inRange(task.at))
+  countRow('done', 'Tasks Done', sharedDone
+    ? done.map(task => ({ project: task.projectId, node: task.ownerNode ?? '', v: 1, key: task.taskId }))
+    : lines('task.done').map(item => ofStep(item, { key: item.step.taskId })))
   countRow('sentBackByPerson', 'Sent back by the person', lines('task.sent_back', step => step.by === 'person' || (step.by?.startsWith('person:') ?? false)).map(item => ofStep(item)))
 
   // ----- Merges, once per task across all computers.
@@ -349,7 +385,12 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   spreadRow('reviewToApproval', 'Review to approval', pair('task.approved', 'task.finished'))
   spreadRow('inReview', 'In Review', pair('task.done', 'task.finished'))
   spreadRow('approvalToDone', 'Approval to Done', pair('task.done', 'task.approved'))
-  spreadRow('startToDone', 'Start to Done', pair('task.done', 'task.started'))
+  spreadRow('startToDone', 'Start to Done', sharedDone
+    ? done.flatMap(task => {
+      const start = startsFor('task.started').get(task.taskId)?.[0]
+      return start === undefined || start.at > task.at ? [] : [{ project: task.projectId, node: task.ownerNode ?? '', v: task.at - start.at }]
+    })
+    : pair('task.done', 'task.started'))
 
   // ----- Agents, by busy time.
   const span = Math.max(1, Math.min(to, now) - from)
