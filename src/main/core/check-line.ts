@@ -195,8 +195,11 @@ export class CheckLine {
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
       if (index === -1) {
-        if (this.active.length > 0 || this.holdBuilders) break
-        index = 0
+        if (this.active.length > 0) break
+        // A held builder cannot make progress. Let queued merge retries finish
+        // so their merge operations can release the update drain.
+        index = this.pending.findIndex(entry => !this.holdBuilders || entry.turn.kind === 'merge')
+        if (index === -1) break
       }
       const entry = this.pending.splice(index, 1)[0]!
       if (entry.settled) continue
