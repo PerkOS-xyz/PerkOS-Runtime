@@ -169,7 +169,9 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
   try {
     await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
     const face = container.querySelector('.home-sparky-face')
-    await press(button('Live conversation'))
+    const talk = container.querySelector('button.home-voice')
+    expect(talk.textContent).toBe('Talk to Sparky')
+    await press(talk)
     expect(face.dataset.talk).toBe('listening')
     await hear('Hello Sparky')
     expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')

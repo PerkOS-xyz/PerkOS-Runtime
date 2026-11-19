@@ -52,12 +52,20 @@ it('gives each Home card one working quick action and keeps details behind Maxim
   const markSeen = vi.fn(async () => Date.now())
   await home(
     { recap: { ...recap, markSeen }, stats: { get }, nodes },
-    { ...summary, chats: [{ botId: 'scout', orgId: 'o1', at: Date.now(), snippet: raw }] },
+    { ...summary, review: [{ ...waiting[0], reason: raw }, waiting[1]], chats: [{ botId: 'scout', orgId: 'o1', at: Date.now(), snippet: raw }] },
     { onOpenProject, onOpenChat },
   )
   const cards = [...container.querySelectorAll('.home-card:has([data-home-quick])')]
   expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Recap', 'Projects', 'Conversations', 'Self-repair'])
   expect(container.querySelector('.home-pick').textContent).not.toContain(raw)
+  const needsYou = container.querySelector('.recap-wait')
+  expect(needsYou.textContent).toContain('Needs your attention · Mac mini')
+  await maximize('Needs you')
+  const waitingDialog = needsYou.querySelector('dialog[open]')
+  expect(waitingDialog.querySelector('dd').textContent).toContain('Ready to merge')
+  expect([...waitingDialog.querySelectorAll('dd')].map(reason => reason.textContent)).toContain(raw)
+  await act(async () => { waitingDialog.querySelector('header button').click() })
+  expect(needsYou.textContent).not.toContain(raw)
   const detailText = ['Since you looked', 'Cafe site', raw, raw]
   for (const [index, card] of cards.entries()) {
     const title = card.querySelector('h2').textContent
@@ -86,8 +94,8 @@ it('lists what waits once, under Needs you beside the recap', async () => {
   await home({
     recap: { seen: async () => Date.now() - 6 * 3_600_000, markSeen: async () => Date.now() },
     stats: { get: async () => facts({ done }) },
-    nodes: { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } },
-  })
+    nodes: { ...nodes, list: async () => [{ id: 'n2', name: 'Mac Studio', state: 'offline' }] },
+  }, { ...summary, review: [waiting[0], { ...waiting[1], ownerNode: 'n2' }] })
   const text = container.querySelector('.home-pick').textContent
   expect(text).toContain('Needs you')
   expect(text).not.toContain('Waiting for your review')
@@ -95,6 +103,7 @@ it('lists what waits once, under Needs you beside the recap', async () => {
   // The longest wait first, with its own button.
   const rows = [...container.querySelectorAll('.recap-wait li')]
   expect(rows[0].textContent).toContain('P-2')
+  expect(rows[0].querySelector('.recap-meta').textContent).toContain('Mac Studio')
   expect(rows[0].querySelector('button').textContent).toBe('Open the pull request')
   expect(rows[1].querySelector('button').textContent).toBe('Open')
   expect(text.split('Fix the menu')).toHaveLength(2)

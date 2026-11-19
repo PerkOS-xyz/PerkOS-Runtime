@@ -5,7 +5,7 @@ import {
   rangeLabel, recapRange, weekTable, type RecapRange, type RecapView,
 } from '../../../shared/recap'
 import { statsTable, type StatFacts } from '../../../shared/stats'
-import { HomeCard } from './HomeCard'
+import { HomeCard, HomeCardDetail } from './HomeCard'
 
 type Waiting = HomeSummary['review'][number]
 type Project = HomeSummary['projects'][number]
@@ -203,11 +203,29 @@ export function NeedsYouCard({ waiting, onOpenProject }: {
   waiting: readonly Waiting[]
   onOpenProject: (projectId: string, orgId: string) => void
 }) {
+  const [expanded, setExpanded] = useState(false)
+  const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map())
+  const hasOwners = waiting.some(item => item.ownerNode !== undefined)
+  useEffect(() => {
+    const api = window.perkos.nodes
+    if (!hasOwners || api === undefined) return
+    let active = true
+    void Promise.all([
+      api.self().catch(() => undefined),
+      api.list().catch(() => []),
+    ]).then(([self, linked]) => {
+      const computers = self === undefined ? linked : [self, ...linked]
+      if (active) setNames(new Map(computers.map(node => [node.id, node.name])))
+    })
+    return () => { active = false }
+  }, [hasOwners])
+
   const now = Date.now()
   const sorted = useMemo(() => [...waiting].sort((a, b) => a.since - b.since), [waiting])
   return (
     <section className="recap-wait" aria-label="Needs you" data-recap="waiting">
       <h3>Needs you</h3>
+      {waiting.length > 0 && <button type="button" className="ghost" aria-haspopup="dialog" aria-label="Maximize Needs you" onClick={() => setExpanded(true)}>Maximize</button>}
       {waiting.length === 0
         ? <p className="recap-none">Nothing waits for you.</p>
         : (
@@ -216,13 +234,29 @@ export function NeedsYouCard({ waiting, onOpenProject }: {
               <li key={item.taskId ?? item.questionId}>
                 <div className="recap-wait-text">
                   <span className="recap-wait-name">{item.code === undefined ? '' : <b>{item.code} </b>}{item.name}</span>
-                  <span className="recap-meta">{item.reason} · {duration(Math.max(0, now - item.since))}</span>
+                  <span className="recap-meta">{[
+                    item.action === 'open-pull-request' ? 'Pull request needs attention' : 'Needs your attention',
+                    item.ownerNode === undefined ? undefined : names.get(item.ownerNode),
+                    duration(Math.max(0, now - item.since)),
+                  ].filter(Boolean).join(' · ')}</span>
                 </div>
                 <button type="button" className="ghost" onClick={() => { if (item.action === 'open') onOpenProject(item.projectId, item.orgId); else if (item.pr) void window.perkos.openExternal(item.pr) }}>{item.action === 'open-pull-request' ? 'Open the pull request' : 'Open'}</button>
               </li>
             ))}
           </ul>
         )}
+      {expanded && (
+        <HomeCardDetail title="Needs you" onClose={() => setExpanded(false)}>
+          <dl>
+            {sorted.map(item => (
+              <div key={item.taskId ?? item.questionId}>
+                <dt>{[item.code, item.name].filter(Boolean).join(' ')}</dt>
+                <dd>{item.reason}</dd>
+              </div>
+            ))}
+          </dl>
+        </HomeCardDetail>
+      )}
     </section>
   )
 }
