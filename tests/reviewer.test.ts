@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -35,14 +35,8 @@ import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
-// Real Git and loopback I/O still need time when the full suite shares the host.
-vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000, expect: { poll: { interval: 10, timeout: 10_000 } } })
-
-beforeEach(() => {
-  // Keep reconciliation backoff independent of host load. The cooldown test
-  // advances this clock explicitly. Date and timers still drive review deadlines.
-  vi.spyOn(performance, 'now').mockReturnValue(0)
-})
+// These assertions observe background reconciliation, which can pause for up to five seconds.
+vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
@@ -142,10 +136,11 @@ it('applies a completed local review during the background reconciliation cooldo
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
   await ctx.work.reviewTasks()
+  const now = performance.now.bind(performance)
   const clock = vi.spyOn(performance, 'now')
   const summaries = ctx.projects.reviewSummaries.bind(ctx.projects)
   vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(projectId => {
-    clock.mockReturnValue(4_000)
+    clock.mockImplementation(() => now() + 4_000)
     return summaries(projectId)
   })
   await ctx.work.reviewTasks()
@@ -2301,24 +2296,27 @@ it('keeps a running review on priority edits and replaces it once after text edi
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
   expect(asked[0]?.signal?.aborted).toBe(false)
 
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  // Move the edit deadline forward while real timers keep reconciliation running.
+  let now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
     await ctx.work.reviewTasks()
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
-    await vi.advanceTimersByTimeAsync(20_000)
+    now += 20_000
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
     await ctx.work.reviewTasks()
-    await vi.advanceTimersByTimeAsync(29_999)
+    now += 29_999
+    await ctx.work.reviewTasks()
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
-    await vi.advanceTimersByTimeAsync(1)
+    now += 1
     await ctx.work.reviewTasks()
     // Keep the edited task past its settling deadline while the cancelled run exits.
-    await vi.waitFor(() => expect(ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer'), { timeout: 10_000 })
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
-    vi.useRealTimers()
+    clock.mockRestore()
   }
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(2)
