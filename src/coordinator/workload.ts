@@ -27,7 +27,7 @@ function errorText(reason: unknown): string {
   return (reason instanceof Error ? reason.message : String(reason)).slice(0, 300)
 }
 
-async function readComputer(client: Coordinator, computer: Computer, local: boolean) {
+async function readComputer(client: Pick<Coordinator, "call">, computer: Computer, local: boolean) {
   const errors: Record<string, string> = {}
   const read = async <T>(method: string, args: unknown[] = []): Promise<T | undefined> => {
     try {
@@ -96,7 +96,7 @@ function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self
   return [...totals.values()].map(({ agents, ...computer }) => ({ ...computer, agents: [...agents.values()] }))
 }
 
-export async function workload(client: Coordinator, project?: string) {
+export async function workload(client: Pick<Coordinator, "call">, project?: string) {
   const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
   const projectIds = project === undefined
     ? client.call<Pick<Project, 'id'>[]>('projects.list').then(projects => projects.map(p => p.id))
@@ -180,6 +180,6 @@ export async function workload(client: Coordinator, project?: string) {
     },
     pieChart('Open tasks by computer', openTasks),
     pieChart('Agent status across computers', agentStatus),
-  ]
+  ] as const
   return { project: project ?? null, computers, tasks: totals, charts, ...(activityBoardErrors.length > 0 && { activityBoardErrors }) }
 }

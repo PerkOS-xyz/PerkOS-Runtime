@@ -778,12 +778,18 @@ export interface RecentChat {
   fromAgent: boolean
 }
 
+type WorkloadResult = Awaited<ReturnType<typeof import('../coordinator/workload').workload>>
+export interface HomeWorkload {
+  load: WorkloadResult['charts'][0]
+  computers: WorkloadResult['computers']
+  tasks: WorkloadResult['tasks']
+}
+
 export interface ProjectHome {
   components: import('./desks').HomeComponent[]
   /** Board task names by column, supplied for the development flow. */
   flow?: Record<TaskStatus, Pick<Task, 'id' | 'name'>[]>
   repository: boolean
-  load: { name: string; open: number }[]
   problems: { failed: number; sentBack: number; mergeBlocked: number }
   pullRequests: number
   merges: number
@@ -1650,6 +1656,7 @@ export interface PerkosApi {
   }
   home: {
     summary(): Promise<HomeSummary>
+    workload(projectId: string): Promise<HomeWorkload>
   }
   /** The checks the app runs as it starts. */
   checks: {
