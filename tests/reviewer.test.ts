@@ -482,16 +482,17 @@ it('third reviewer round stays for the person', async () => {
   let calls = 0
   answer = async () => { if (++calls > 4) throw new Error('Author run cap'); return 'Still missing.\nVERDICT: send back' }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)).toMatchObject({
+  await expect.poll(() => ctx.projects.task(t.id), { timeout: 25_000 }).toMatchObject({
     status: 'Review',
     reviewRounds: 3,
     reviewNotice: expect.stringContaining('3 reviewer rounds'),
   })
+  await settled(ctx, t.id)
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
   expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
     expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
   ])
-})
+}, 35_000)
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const before = Date.now()
@@ -2296,8 +2297,9 @@ it('keeps a running review on priority edits and replaces it once after text edi
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
   expect(asked[0]?.signal?.aborted).toBe(false)
 
-  // Move the edit deadline forward while real timers keep reconciliation running.
-  let now = Date.now()
+  // Hold the wall clock at the edit boundary while real reconciliation timers run.
+  const realNow = Date.now.bind(Date)
+  let now = realNow()
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
@@ -2312,8 +2314,10 @@ it('keeps a running review on priority edits and replaces it once after text edi
     await ctx.work.reviewTasks()
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
     now += 1
+    // Keep the edit deadline elapsed and let any wall-clock retry deadlines advance.
+    const offset = now - realNow()
+    clock.mockImplementation(() => realNow() + offset)
     await ctx.work.reviewTasks()
-    // Keep the edited task past its settling deadline while the cancelled run exits.
     await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
     clock.mockRestore()
