@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, AudioLines, Square, Volume2, VolumeX } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
@@ -146,21 +146,45 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   onSend: (text: string) => void
   onStop: () => void
 }) {
-  const [draft, setDraft] = useState('')
   const scroller = useRef<HTMLDivElement>(null)
   // Follow the latest message while the person is at the bottom. Anything that
   // grows later, such as the lead filling in, keeps the end in view.
   const follow = useRef(!startAtTop)
   const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
-  const days = new Set<string>()
-  const now = new Date()
   const liveAuthor = authorOf(live?.botId)
-  // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
-  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
-  const talking = liveTalk && talk.supported
-  const line = talking ? liveLine(talk.state, speaker.name, !talk.voice ? 'no-voice' : talk.muted ? 'muted' : undefined) : ''
-  useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
+  const settled = useMemo(() => {
+    const days = new Set<string>()
+    const now = new Date()
+    return history.map((message, index) => {
+      const when = messageTime(message.at, now)
+      const divider = when !== undefined && !days.has(when.day)
+      if (when !== undefined) days.add(when.day)
+      const timestamp = <span className="msg-time">{when !== undefined && <time dateTime={when.iso} title={when.full}>{when.time}</time>}</span>
+      const dateDivider = divider && <div className="msg-date">{when?.label}</div>
+      if (message.role === 'user') return (
+        <Fragment key={message.id ?? `${message.at}-${index}`}>
+          {dateDivider}
+          <div className="msg user">{message.content}{timestamp}</div>
+        </Fragment>
+      )
+      const author = authorOf(message.botId)
+      return (
+        <Fragment key={message.id ?? `${message.at}-${index}`}>
+          {dateDivider}
+          <div className="msg-row">
+            <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
+            <div className="msg assistant">
+              <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
+              {message.tools !== undefined && <ToolTrail tools={message.tools} />}
+              {card?.(message) ?? (message.content !== '' && <AnswerText text={message.content} />)}
+              {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
+            </div>
+          </div>
+        </Fragment>
+      )
+    })
+  }, [history, speaker, team, compact, card])
 
   useEffect(() => {
     const element = scroller.current
@@ -191,12 +215,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
     if (element !== null) element.scrollTop = element.scrollHeight
   }, [live?.turnId])
 
-  const send = (): void => {
-    const text = draft.trim()
-    if (text === '' || live !== undefined) return
-    setDraft('')
+  const send = (text: string): void => {
     follow.current = true
-    talk.asked()
     onSend(text)
   }
 
@@ -216,34 +236,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       >
         {lead}
         {history.length === 0 && live === undefined && empty}
-        {history.map((message, index) => {
-          const when = messageTime(message.at, now)
-          const divider = when !== undefined && !days.has(when.day)
-          if (when !== undefined) days.add(when.day)
-          const timestamp = <span className="msg-time">{when !== undefined && <time dateTime={when.iso} title={when.full}>{when.time}</time>}</span>
-          const dateDivider = divider && <div className="msg-date">{when?.label}</div>
-          if (message.role === 'user') return (
-            <Fragment key={message.id ?? `${message.at}-${index}`}>
-              {dateDivider}
-              <div className="msg user">{message.content}{timestamp}</div>
-            </Fragment>
-          )
-          const author = authorOf(message.botId)
-          return (
-            <Fragment key={message.id ?? `${message.at}-${index}`}>
-              {dateDivider}
-              <div className="msg-row">
-                <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
-                <div className="msg assistant">
-                  <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
-                  {message.tools !== undefined && <ToolTrail tools={message.tools} />}
-                  {card?.(message) ?? (message.content !== '' && <AnswerText text={message.content} />)}
-                  {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
-                </div>
-              </div>
-            </Fragment>
-          )
-        })}
+        {settled}
         {live !== undefined && (
           <div className="msg-row">
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
@@ -259,11 +252,41 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       </div>
 
       {dock}
-      <div className="composer" data-compact={compact}>
-        {above}
-        {line !== '' && <p className="live-line" role={talk.state.failed === true ? 'alert' : 'status'} data-phase={talk.state.phase} data-failed={talk.state.failed}>{line}</p>}
-        <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
-          <div className="composer-row">
+      <Composer
+        {...{ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, onStop }}
+        {...(onTalk === undefined ? {} : { onTalk })}
+        onSend={onSend}
+        onTypedSend={send}
+      />
+    </>
+  )
+}
+
+function Composer({ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, onTalk, onSend, onTypedSend, onStop }: Pick<
+  Parameters<typeof Conversation>[0],
+  'speaker' | 'history' | 'live' | 'notice' | 'placeholder' | 'above' | 'foot' | 'compact' | 'liveTalk' | 'onTalk' | 'onSend' | 'onStop'
+> & { onTypedSend: (text: string) => void }) {
+  const [draft, setDraft] = useState('')
+  // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
+  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
+  const talking = liveTalk && talk.supported
+  const line = talking ? liveLine(talk.state, speaker.name, !talk.voice ? 'no-voice' : talk.muted ? 'muted' : undefined) : ''
+  useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
+
+  const send = (): void => {
+    const text = draft.trim()
+    if (text === '' || live !== undefined) return
+    setDraft('')
+    talk.asked()
+    onTypedSend(text)
+  }
+
+  return (
+    <div className="composer" data-compact={compact}>
+      {above}
+      {line !== '' && <p className="live-line" role={talk.state.failed === true ? 'alert' : 'status'} data-phase={talk.state.phase} data-failed={talk.state.failed}>{line}</p>}
+      <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
+        <div className="composer-row">
           <textarea
             rows={1}
             value={draft}
@@ -294,10 +317,9 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           {live !== undefined
             ? <button type="button" className="ghost send-stop" aria-label="Stop" title="Stop the answer" onClick={onStop}><Square size={14} aria-hidden="true" /></button>
             : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={draft.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>}
-          </div>
-          {foot !== undefined && <div className="composer-foot">{foot}</div>}
         </div>
+        {foot !== undefined && <div className="composer-foot">{foot}</div>}
       </div>
-    </>
+    </div>
   )
 }
