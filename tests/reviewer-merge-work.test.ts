@@ -134,7 +134,7 @@ const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has confl
  * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
  * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
  */
-async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean } = {}) {
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string } = {}) {
   dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
@@ -145,31 +145,40 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
   writeFileSync(join(repo, 'shared.txt'), 'one\ntwo\nthree\n')
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
   const earlier = git(repo, 'rev-parse', 'HEAD')
-  git(repo, 'switch', '-qc', 'task')
+  const branch = options.rebuiltBranch ?? 'task'
+  git(repo, 'switch', '-qc', branch)
   if (options.conflict) writeFileSync(join(repo, 'shared.txt'), 'one\ntask\nthree\n'); else writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
-  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', 'task')
-  const head = git(repo, 'rev-parse', 'HEAD'), tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', branch)
+  const previousRemote = git(repo, 'rev-parse', 'HEAD')
   // Main moves on after the approval.
   git(dir, 'clone', '-q', origin, other); identify(other)
   if (options.conflict) writeFileSync(join(other, 'shared.txt'), 'one\nmain\nthree\n'); else writeFileSync(join(other, 'other.txt'), 'Other\n')
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'Main moved'); git(other, 'push', '-q', 'origin', 'main')
+  if (options.rebuiltBranch !== undefined) {
+    git(repo, 'fetch', '-q', 'origin', 'main')
+    git(repo, 'reset', '-q', '--hard', 'origin/main')
+    writeFileSync(join(repo, 'feature.txt'), 'Rebuilt feature\n')
+    git(repo, 'add', 'feature.txt')
+    git(repo, 'commit', '-qm', 'Rebuild feature on main')
+  }
+  const head = git(repo, 'rev-parse', 'HEAD'), tree = git(repo, 'rev-parse', 'HEAD^{tree}')
   scratchPush(dir, origin)
   const transport = join(dir, 'transport/git')
   writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
   const puts: string[][] = []
-  const mainIn = () => { try { git(origin, 'merge-base', '--is-ancestor', 'main', 'task'); return true } catch { return false } }
+  const mainIn = () => { try { git(origin, 'merge-base', '--is-ancestor', 'main', branch); return true } catch { return false } }
   ctx = new Context()
   await ctx.plugin(Log, { dataDir: dir })
   const journal = vi.spyOn(ctx.log, 'write')
   await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
-  const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: head }
+  const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: previousRemote }
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
     pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
     github: async args => {
       if (args.includes('PUT')) { puts.push(args); return JSON.stringify({ merged: true }) }
       if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
-      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: mainIn(), head: { sha: git(origin, 'rev-parse', 'task'), ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: mainIn(), head: { sha: git(origin, 'rev-parse', branch), ref: branch, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
       if (args[1] === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
       throw new Error(`Unexpected GitHub call ${args}`)
     },
@@ -179,16 +188,42 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
   ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
   const finishedAt = Date.now()
-  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree,
+  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch, pushRepo: 'a/b', pr: pr.url, reviewTree: tree,
     ...(options.viaReview ? { reviewAttempt: 'review' } : { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', approvedHead: options.approvedHead === 'earlier' ? earlier : head, reviewedBy: 'Reviewer', reviewedAt: finishedAt, reviewNotice: options.notice ?? CATCH_UP_NOTICE }) })
   const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
   ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt })
   const now = () => ctx!.projects.task(task.id)!
-  return { ctx, project, task, repo, origin, head, tree, earlier, journal, puts, now, runs: () => existsSync(ran) ? readFileSync(ran, 'utf8').length : 0, mainSha: () => git(origin, 'rev-parse', 'main') }
+  return { ctx, project, task, repo, origin, head, tree, previousRemote, earlier, journal, puts, now, runs: () => existsSync(ran) ? readFileSync(ran, 'utf8').length : 0, mainSha: () => git(origin, 'rev-parse', 'main') }
 }
 
 const caught = (journal: { mock: { calls: unknown[][] } }, event: string) => journal.mock.calls.filter(call => call[1] === event)
 const noRepairTry = (task: Task) => { expect(task.repair?.count ?? 0).toBe(0); expect(task.repair?.times ?? []).toEqual([]) }
+
+it.each(['perkos/feature-123', 'feature'])('ships a rebuilt approved branch only when PerkOS owns it (%s)', async branch => {
+  const { ctx: work, repo, origin, head: from, tree, previousRemote, now, journal, puts, task, project } = await approved({ rebuiltBranch: branch, viaReview: true })
+
+  await work.work.reviewTasks()
+  if (branch.startsWith('perkos/')) {
+    await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe(MERGED)
+    const to = git(origin, 'rev-parse', branch)
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(to)
+    expect(git(origin, 'rev-list', '--parents', '-1', branch)).toBe(`${to} ${from} ${previousRemote}`)
+    expect(git(origin, 'rev-parse', `${branch}^{tree}`)).toBe(tree)
+    expect(git(repo, 'log', '-1', '--format=%an|%cn')).toBe('Test|Test')
+    expect(caught(journal, 'task.push_repaired')[0]?.[2]).toMatchObject({ taskId: task.id, data: { from, to } })
+    expect(now().approvedHead).toBe(to)
+    expect(puts[0]).toContain(`sha=${to}`)
+    expect(work.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id)).toHaveLength(1)
+  } else {
+    await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe('Waiting for you: GitHub refused the push: the branch on GitHub has commits this one does not have')
+    expect(git(origin, 'rev-parse', branch)).toBe(previousRemote)
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(from)
+    expect(caught(journal, 'task.push_repaired')).toHaveLength(0)
+    expect(puts).toHaveLength(0)
+  }
+  expect(git(repo, 'status', '--porcelain')).toBe('')
+  expect(readFileSync(join(repo, 'feature.txt'), 'utf8')).toBe('Rebuilt feature\n')
+}, 60_000)
 
 it('catches up a conflicting reviewer-approved pull request by itself and merges it with no new review', async () => {
   const fixture = await approved({ viaReview: true })
