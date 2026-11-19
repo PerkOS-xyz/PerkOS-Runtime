@@ -9,6 +9,9 @@ it.each([
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
   { view: 'nodes-map', density: undefined, chat: 'open' },
+  { view: 'project-settings', density: undefined, chat: 'closed' },
+  { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
+  { view: 'project-settings-limits', density: undefined, chat: 'closed' },
   { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
 ])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
@@ -17,9 +20,13 @@ it.each([
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn()
   const image = { isEmpty: () => false, getSize: () => ({ width: 1280, height: 800 }), toPNG: () => Buffer.from('png') }
+  const capturePage = vi.fn(async () => image)
+  let paint: (() => void) | undefined
+  const once = vi.fn((_event, listener) => { paint = () => listener({}, {}, image) })
+  const invalidate = vi.fn(() => paint?.())
   class BrowserWindow {
     loadFile = loadFile
-    webContents = { on: vi.fn(), executeJavaScript, capturePage: async () => image }
+    webContents = { on: vi.fn(), once, invalidate, executeJavaScript, capturePage }
   }
   const modules = {
     electron: { app: { exit, commandLine: { appendSwitch: vi.fn() }, whenReady: () => ({ then: (fn: () => Promise<void>) => ready.push(fn) }) }, BrowserWindow },
@@ -34,9 +41,16 @@ it.each([
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
   const maximized = view === 'board-maximized'
-  expect(query).toEqual({ shot: maximized ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
+  const settings = view.startsWith('project-settings')
+  const painted = settings || view === 'nodes-map'
+  expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'nodes-map' ? 3 : 1)
+  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'project-settings-limits' ? 4 : painted ? 3 : 1)
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
+  if (painted) {
+    expect(once).toHaveBeenCalledWith('paint', expect.any(Function))
+    expect(invalidate).toHaveBeenCalledOnce()
+  }
+  expect(capturePage).toHaveBeenCalledTimes(painted ? 0 : 1)
   expect(exit).toHaveBeenCalledWith(0)
 })
