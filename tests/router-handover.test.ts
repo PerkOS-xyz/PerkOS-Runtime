@@ -42,7 +42,7 @@ beforeEach(async () => {
   await ctx.plugin(Brakes)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-  await ctx.plugin(router)
+  await ctx.plugin(router, { dataDir })
   ctx.work.setBuilderLimit(1)
   const orgId = ctx.orgs.active()
   builderId = ctx.bots.create({ name: 'Local builder', role: 'developer', runtime: 'fake', model: '', instructions: '', orgId }).id

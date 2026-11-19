@@ -1,8 +1,6 @@
 [
-  {"size":"1280x800","view":"board","chat":"closed","density":"full"},
-  {"size":"1024x800","view":"board","chat":"closed","density":"compact"},
-  {"size":"721x800","view":"board","chat":"closed","density":"compact"},
-  {"size":"720x800","view":"board","chat":"closed","density":"compact"},
-  {"size":"390x844","view":"board","chat":"closed","density":"compact"},
-  {"size":"1280x800","view":"board","chat":"open"}
+  {"size":"1280x800","view":"project-settings","chat":"closed"},
+  {"size":"1280x800","view":"project-settings-bottom","chat":"closed"},
+  {"size":"1280x800","view":"project-settings-limits","chat":"closed"},
+  {"size":"390x844","view":"project-settings","chat":"closed"}
 ]

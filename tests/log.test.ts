@@ -50,13 +50,13 @@ it('writes both task.finished lines for the same task', async () => {
 it('redacts nested secrets, short prompt and diff bodies, and long strings', async () => {
   const { ctx, dir } = await setup()
   const secret = 'sk-' + 'a'.repeat(30)
-  ctx.log.write('info', 'task.finished', { attemptId: 'attempt-1', msg: secret, data: { apiKey: 'hidden-value', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
+  ctx.log.write('info', 'task.finished', { attemptId: 'attempt-1', msg: secret, data: { apiKey: 'hidden-value', inputTokens: 1200, token: 'hidden-token', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
   const entry = (await ctx.log.query({ eventPrefix: 'task.finished' })).entries[0]!
   expect(entry.msg).toBe('[redacted]')
   expect(entry.attemptId).toBe('attempt-1')
   const raw = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8')
-  for (const text of [secret, 'hidden-value', 'short prompt', 'short diff', 'private', 'z'.repeat(1001)]) expect(raw).not.toContain(text)
-  expect(entry.data).toMatchObject({ prompt: '[omitted: 12 characters]', diff: '[omitted: 10 characters]' })
+  for (const text of [secret, 'hidden-value', 'hidden-token', 'short prompt', 'short diff', 'private', 'z'.repeat(1001)]) expect(raw).not.toContain(text)
+  expect(entry.data).toMatchObject({ inputTokens: 1200, prompt: '[omitted: 12 characters]', diff: '[omitted: 10 characters]' })
 })
 it('flushes within a second', async () => {
   vi.useFakeTimers()
@@ -106,7 +106,7 @@ it('records task and merge transitions with searchable task identifiers', async 
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'ready', reason: '' })
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'blocked', reason: 'Checks pending' })
   const entries = (await ctx.log.query({ taskCode: task.code })).entries.reverse()
-  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.finished', 'task.sent_back', 'task.finished', 'task.approved', 'merge.prepared', 'merge.ready', 'merge.blocked'])
+  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.needs_person', 'task.finished', 'task.person_decided', 'task.sent_back', 'task.needs_person', 'task.finished', 'task.approved', 'task.person_decided', 'task.needs_person', 'merge.prepared', 'merge.ready', 'merge.blocked'])
   expect(entries.at(-1)?.data).toEqual({ reason: 'Checks pending' })
   expect(entries.every(entry => entry.taskId === task.id && entry.nodeId === ctx.nodes.self().id)).toBe(true)
 })

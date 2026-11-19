@@ -56,3 +56,10 @@ it('keeps the applied effort beside the reported model on task records', async (
   expect(resolveRuntimeIdentity({ model: 'plain', status, effort: 'high' })).toMatchObject({ effortUnavailable: true })
   expect(identityLabel({ model: 'plain', effortUnavailable: true })).toContain('Effort unavailable')
 })
+
+it('reads native Codex and Claude run counts, including cached input', () => {
+  expect(CODEX.read({ type: 'turn.completed', usage: { input_tokens: 1200, output_tokens: 30, cached_input_tokens: 100 } }, { streamed: true }))
+    .toContainEqual({ type: 'usage', prompt: 1200, output: 30, cached: 100, turns: 1 })
+  expect(CLAUDE_CODE.read({ type: 'result', num_turns: 3, usage: { input_tokens: 1000, output_tokens: 30, cache_read_input_tokens: 100, cache_creation_input_tokens: 200 } }, { streamed: true }))
+    .toContainEqual({ type: 'usage', prompt: 1300, output: 30, cached: 100, turns: 3 })
+})

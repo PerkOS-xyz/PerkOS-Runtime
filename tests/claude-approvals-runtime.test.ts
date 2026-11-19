@@ -16,6 +16,9 @@ import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { CLAUDE_CODE, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
+// A live turn has its own ten-second abort budget. Give it time to abort and dispose its context.
+vi.setConfig({ testTimeout: 20_000 })
+
 let dir: string
 let bin: string
 const PATH = process.env['PATH']

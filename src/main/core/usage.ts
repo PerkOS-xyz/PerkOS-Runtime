@@ -22,6 +22,11 @@ export interface UsageConfig {
 /** One turn's tokens. */
 export interface UsageEntry {
   at: number
+  taskId?: string | null
+  runId?: string | null
+  attemptId?: string | null
+  projectId?: string | null
+  chatId?: string
   botId: string
   runtime: string
   /** The provider route that answered, such as `free-groq`, or the runtime itself. */

@@ -13,9 +13,10 @@ export function field(value: unknown, key: string): unknown {
  * @param event - one parsed event.
  * @returns prompt and output tokens, or undefined.
  */
-export function usageOf(event: unknown): { prompt: number; output: number } | undefined {
+export function usageOf(event: unknown): { prompt: number; output: number; cached?: number } | undefined {
   const usage = field(event, 'usage') ?? field(field(event, 'x_groq'), 'usage')
   const prompt = field(usage, 'prompt_tokens')
   const output = field(usage, 'completion_tokens')
-  return typeof prompt === 'number' && typeof output === 'number' ? { prompt, output } : undefined
+  const cached = field(field(usage, 'prompt_tokens_details'), 'cached_tokens')
+  return typeof prompt === 'number' && typeof output === 'number' ? { prompt, output, ...(typeof cached === 'number' ? { cached } : {}) } : undefined
 }

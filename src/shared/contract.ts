@@ -6,6 +6,7 @@ import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
 import type { Digest } from './reports'
 import type { StatFacts } from './stats'
+import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 
@@ -62,6 +63,13 @@ export interface Org {
 /** A project inside a business. Its tasks live on the project's board. */
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
+export interface RouterSettings {
+  excluded?: readonly string[]
+  /** Computer and agent IDs joined by a colon. Omit to allow every builder. */
+  builders?: readonly string[]
+  mergerBuilds?: 'last' | 'never' | 'any'
+}
+
 export interface Project {
   /** Business name retained in the shared project log. */
   sharedBusiness?: string
@@ -93,8 +101,14 @@ export interface Project {
   mergeMaxLines?: number
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
+  checkMinutes?: number
   merger?: { nodeId: string; agentId: string; name: string }
-  router?: { nodeId: string; name: string; moves?: boolean }
+  router?: {
+    nodeId: string
+    name: string
+    moves?: boolean
+    settings?: RouterSettings
+  }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -110,8 +124,8 @@ export interface Project {
 
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
-/** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
-export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
+/** A review as a task carries it to windows and other computers: without the review evidence. */
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims'>
 
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
@@ -122,6 +136,8 @@ export interface TaskAttempt {
   runNumber: number
   agentId: string
 }
+
+export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export interface ReviewRecord {
   attempt?: TaskAttempt
@@ -143,7 +159,7 @@ export interface ReviewRecord {
   firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed' | 'cancelled' | 'not started'
   /** Feedback, or the actual failure reason for the person. */
   note: string
   /** On a send-back: reason categories, main reason first. Absent on older records. */
@@ -166,6 +182,8 @@ export interface ReviewRecord {
   deadlineMs?: number
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
+  /** Reductions made to the queued review evidence before delivery. */
+  promptTrims?: ContextTrim[]
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
   /** Owner-selected reader budget, kept only for review records without covers. */
@@ -198,6 +216,7 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  timedOut?: true
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -313,6 +332,7 @@ export interface Task {
   ownerName?: string
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
+  placement?: { at: number }
   route?: {
     moves: number
     at: number
@@ -669,6 +689,7 @@ export interface CoordinationMessage {
   ok?: boolean
   /** What was decided, in one sentence. */
   answer?: string
+  settledBy?: string
   /** One action Sparky can take when the person presses it. */
   action?: CoordinationAction
   /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */
@@ -995,6 +1016,8 @@ export interface HealthDay {
   sentBack: number
   /** Reviews that could not finish, and merges that stopped. */
   reviewsFailed: number
+  reviewsNotStarted?: number
+  reviewsCancelled?: number
   mergesStopped: number
   /** Times Sparky moved stuck work by itself, and times it asked the person. */
   moved: number
@@ -1442,10 +1465,10 @@ export interface PerkosApi {
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
     adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
-    /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
-    pickFolder(id: string): Promise<string | undefined>
-    /** Set the project's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
-    setFolderPath(id: string, path: string): Promise<string>
+    /** Choose a project folder on this computer. With preview, return the path without saving it. */
+    pickFolder(id: string, preview?: boolean): Promise<string | undefined>
+    /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
+    setFolderPath(id: string, path: string, picked?: boolean): Promise<string>
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
@@ -1454,14 +1477,14 @@ export interface PerkosApi {
     setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
-    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Promise<Project>
+    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number, checkMinutes?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
-    setRouter(id: string, router: true | { moves: boolean } | null): Promise<Project>
+    setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
@@ -1709,6 +1732,11 @@ export interface PerkosApi {
     send(nodeId: string, botId: string, text: string): Promise<QueuedMessage>
     /** Drop a message that has not gone yet, or one the computer refused. */
     cancel(nodeId: string, messageId: string): Promise<void>
+  }
+  router: {
+    overview(): Promise<RouterOverview>
+    takes(): Promise<boolean>
+    setTakes(takes: boolean): Promise<boolean>
   }
   /**
    * What the system knows, as Markdown notes in this node's knowledge folder: a

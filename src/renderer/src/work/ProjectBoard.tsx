@@ -35,7 +35,7 @@ import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLe
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
-import { ProjectSettings } from './ProjectSettings'
+import { ProjectSettings, type ProjectSettingsHandle } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { checksOf, pullNumber } from '../../../shared/proof'
@@ -251,18 +251,61 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const settingsId = useId()
   const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsRef = useRef<HTMLElement>(null)
-  const openReviewLimit = (): void => {
+  const settings = useRef<ProjectSettingsHandle>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [discardSettings, setDiscardSettings] = useState<{ after?: () => void }>()
+  const showSettings = (): void => {
     const panel = settingsRef.current
     if (!panel) return
+    moreRef.current?.hidePopover?.()
     if (panel.showPopover) panel.showPopover()
     else panel.dataset.reviewLimitFallback = 'true'
-    panel.querySelector<HTMLInputElement>('[data-review-limit]')?.focus()
+    setSettingsOpen(true)
   }
-  const closeSettings = (): void => {
+  const openReviewLimit = (): void => {
+    showSettings()
+    settingsRef.current?.querySelector<HTMLInputElement>('[data-review-limit]')?.focus()
+  }
+  const hideSettings = (): void => {
+    settings.current?.cancel()
     settingsRef.current?.removeAttribute('data-review-limit-fallback')
     settingsRef.current?.hidePopover?.()
     moreRef.current?.hidePopover?.()
+    setSettingsOpen(false)
   }
+  const closeSettings = (after?: () => void): void => {
+    if (settings.current?.busy) return
+    if (settings.current?.dirty) {
+      setDiscardSettings(previous => previous ?? (after ? { after } : {}))
+      return
+    }
+    hideSettings()
+    after?.()
+  }
+
+  useEffect(() => {
+    if (!settingsOpen || discardSettings) return
+    const outside = (event: MouseEvent): void => {
+      if (!(event.target instanceof Element) || settingsRef.current?.contains(event.target) || event.target.closest('[data-project-settings-action]')) return
+      if (settings.current?.dirty || settings.current?.busy) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+      closeSettings()
+    }
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      event.preventDefault()
+      closeSettings()
+    }
+    document.addEventListener('click', outside, true)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('click', outside, true)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [settingsOpen, discardSettings])
+
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
   const moves = useMemo(() => {
@@ -460,12 +503,12 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
     chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={desk === undefined ? onToggleChat : () => setLayout(showChat ? { left: 'files' } : { files: true, left: 'chat' })}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
-    settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
-    changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
+    settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId} data-project-settings-action aria-expanded={settingsOpen} onClick={event => { event.preventDefault(); if (settingsOpen) closeSettings(); else showSettings() }}>Project settings</button>,
+    changes: <button type="button" data-project-settings-action className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => closeSettings(() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) })} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
     checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
-    terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => { closeSettings(); setTerminal(open => !open) }} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
-    knowledge: <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { closeSettings(); setGitOpen(false); onToggleKnowledge?.() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>,
-    edit: <button type="button" className="ghost" onClick={() => { closeSettings(); onEdit() }}>Edit name and goal</button>,
+    terminal: <button type="button" data-project-settings-action className="ghost icon-label" aria-pressed={terminal} onClick={() => closeSettings(() => setTerminal(open => !open))} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
+    knowledge: <button type="button" data-project-settings-action className="ghost icon-label" aria-pressed={knowledge} onClick={() => closeSettings(() => { setGitOpen(false); onToggleKnowledge?.() })} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>,
+    edit: <button type="button" data-project-settings-action className="ghost" onClick={() => closeSettings(onEdit)}>Edit name and goal</button>,
     startReady: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>,
     lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
   }
@@ -482,14 +525,14 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
         <section ref={moreRef} id={moreId} popover="auto" className="project-settings project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">
           {maximized ? renderControls(panelControls) : <>
             <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => { moreRef.current?.hidePopover(); setPlanning(true) }}><Sparkles aria-hidden="true" />Plan with Sparky</button>
-            <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
+            <button type="button" className="ghost" onClick={showSettings}>Project settings</button>
           </>}
         </section>
-        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings"
-          onKeyDown={event => { if (event.key === 'Escape' && event.currentTarget.dataset.reviewLimitFallback) closeSettings() }}>
-          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" onClick={() => settingsRef.current?.removeAttribute('data-review-limit-fallback')} aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
-          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
-          <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
+        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="manual" className="project-settings" aria-label="Project settings">
+          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" onClick={() => closeSettings()} aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
+          <ProjectSettings key={project.id} ref={settings} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly}
+            onCloseCycle={() => closeSettings(() => setClosingCycle(true))}
+            about={<section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>} />
         </section>
       </header>
       <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': !maximized && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
@@ -647,6 +690,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
           tasks={tasks}
           projectId={project.id}
           sparky={project.selfRepair !== false}
+          router={project.router}
           crews={crews}
           {...(typical?.Review === undefined ? {} : { reviewTypical: typical.Review })}
           {...(dialog.task === undefined ? {} : { run: suppliedRun(dialog.task.id) })}
@@ -655,6 +699,19 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
         />
       )}
       {stoppers !== undefined && <AutoRunCheck problems={stoppers} onCancel={() => setStoppers(undefined)} onConfirm={() => { setStoppers(undefined); setAutoRun(true) }} />}
+      {discardSettings && <dialog className="dialog" aria-labelledby={settingsId + '-discard'}
+        ref={element => { if (element && !element.open) element.showModal() }}
+        onCancel={event => { event.preventDefault(); setDiscardSettings(undefined) }}>
+        <h2 id={settingsId + '-discard'}>Discard your changes?</h2>
+        <div className="dialog-actions">
+          <button type="button" className="ghost" autoFocus onClick={() => setDiscardSettings(undefined)}>Keep editing</button>
+          <button type="button" className="primary" onClick={() => {
+            setDiscardSettings(undefined)
+            hideSettings()
+            discardSettings.after?.()
+          }}>Discard</button>
+        </div>
+      </dialog>}
       {closingCycle && <CloseCycleConfirm number={cycle?.number ?? 1}
         onCancel={() => setClosingCycle(false)}
         onConfirm={() => {
@@ -717,9 +774,11 @@ const TaskCard = memo(function TaskCard({
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
   const linkedPr = run === undefined ? task.pr : undefined
-  const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
+  const checks = checksOf(task.proof).filter(line => line.status !== 'skipped' || line.timedOut)
   const blockers = task.status === 'Backlog' ? waiting ?? [] : []
   const failed = checks.filter(line => line.status === 'failed').length
+  const stopped = checks.find(line => line.timedOut)
+  const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
@@ -765,7 +824,7 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
-      : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+      : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
     return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
@@ -814,7 +873,7 @@ const TaskCard = memo(function TaskCard({
         {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
-          <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+          <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
         )}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}

@@ -75,18 +75,30 @@ it('sets the router only at the computer’s own window and uses its identity', 
   ctx.projects.setRouter(project.id, { ...claimed, moves: false })
   await expect(call(handlers, 'projects.setRouter', project.id, { moves: true }))
     .resolves.toMatchObject({ router: { ...claimed, moves: true } })
+  const settings = { excluded: ['other'], builders: ['other:builder'], mergerBuilds: 'any' }
+  await expect(call(handlers, 'projects.setRouter', project.id, { settings })).resolves.toMatchObject({
+    router: { ...claimed, moves: true, settings },
+  })
+  for (const invalid of [{ excluded: [1] }, { builders: ['builder'] }, { mergerBuilds: 'always' }]) {
+    await expect(call(handlers, 'projects.setRouter', project.id, { settings: invalid })).rejects.toThrow('Choose')
+  }
+  await call(handlers, 'projects.setRouter', project.id, { settings: { mergerBuilds: 'never' } })
+  await call(handlers, 'projects.setRouter', project.id, { moves: false })
+  expect(ctx.projects.router(project.id)).toMatchObject({ moves: false, settings: { ...settings, mergerBuilds: 'never' } })
   await call(handlers, 'projects.setRouter', project.id, null)
   expect(ctx.projects.router(project.id)).toBeUndefined()
 })
 
-it('saves the automatic merge diff limit only from the computer’s own window', async () => {
+it('saves the diff and check time limits only from the computer’s own window', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
   for (const host of [device, linkedComputer]) {
-    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args, 25)).rejects.toThrow(NOT_FROM_A_DEVICE)
   }
   expect(ctx.projects.project(project.id)?.mergeMaxDiff).toBe(60_000)
   await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...args)).resolves.toMatchObject({ mergeMaxDiff: 80_000 })
+  const timeArgs = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, null, 25]
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...timeArgs)).resolves.toMatchObject({ mergeMaxDiff: 80_000, checkMinutes: 25 })
 })
 
 describe('folders by their path', () => {
@@ -132,8 +144,21 @@ describe('folders by their path', () => {
   it('keeps the native picker in the computer\'s own window', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.pickFolder', project.id, true)).toBe(site)
+    expect(ctx.projects.project(project.id)?.folder).toBeUndefined()
     expect(await call(handlers, 'projects.pickFolder', project.id)).toBe(site)
     expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+
+  it('saves an exact picker path even when the folder name ends in a space', async () => {
+    const folder = site + ' '
+    mkdirSync(folder)
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, windowHost(folder))
+    const picked = await call(handlers, 'projects.pickFolder', project.id, true)
+    expect(picked).toBe(folder)
+    expect(await call(handlers, 'projects.setFolderPath', project.id, picked, true)).toBe(folder)
+    expect(ctx.projects.project(project.id)?.folder).toBe(folder)
   })
 })
 

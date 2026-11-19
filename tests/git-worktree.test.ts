@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { gitDefaultComparisonBase, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 
+let seed: string
 let dir: string
 let origin: string
 let repo: string
@@ -18,16 +19,30 @@ function commit(cwd: string, file: string): void {
   sh(cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', file)
 }
 
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'perkos-wt-seed-'))
+  const bare = join(seed, 'origin.git')
+  const clone = join(seed, 'site')
+  sh(seed, 'init', '-q', '--bare', '-b', 'trunk', bare)
+  sh(seed, 'clone', '-q', bare, clone)
+  sh(clone, 'switch', '-q', '-c', 'trunk')
+  commit(clone, 'a.md')
+  sh(clone, 'remote', 'set-url', 'origin', '../origin.git')
+  sh(clone, 'push', '-q', '-u', 'origin', 'trunk')
+})
+
+afterAll(() => {
+  if (seed) rmSync(seed, { recursive: true, force: true })
+})
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-wt-'))
   origin = join(dir, 'origin.git')
   repo = join(dir, 'site')
   data = join(dir, 'data')
-  execFileSync('git', ['init', '-q', '--bare', '-b', 'trunk', origin])
-  execFileSync('git', ['clone', '-q', origin, repo], { stdio: 'ignore' })
-  sh(repo, 'switch', '-q', '-c', 'trunk')
-  commit(repo, 'a.md')
-  sh(repo, 'push', '-q', '-u', 'origin', 'trunk')
+  // Each test can move the remote and its refs without changing the seed.
+  cpSync(seed, dir, { recursive: true })
+  sh(repo, 'remote', 'set-url', 'origin', origin)
 })
 
 afterEach(() => {

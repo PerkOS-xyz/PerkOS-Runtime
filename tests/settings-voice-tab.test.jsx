@@ -35,6 +35,7 @@ beforeEach(() => {
   vi.stubGlobal('perkos', {
     reports: { dailyHour: async () => 18, setDailyHour },
     nodes: { builderLimit: async () => 'auto', setBuilderLimit },
+    router: { takes: async () => true },
     runtimes: { refresh: vi.fn(async () => {}) },
   })
   window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }

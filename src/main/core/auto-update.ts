@@ -63,6 +63,9 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     busy: () => boolean
+    blockingRuns?: () => string[]
+    waitingSince?: Record<string, number>
+    saveWaitingSince?: (waits: Record<string, number>) => void
     changed: () => void
     relaunch: () => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
@@ -70,6 +73,7 @@ export class AutoUpdate {
     run?: typeof runUpdateCommand
   }) {
     this.lastTurnAt = options.lastTurnAt ?? -Infinity
+    for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
   }
   /**
@@ -93,6 +97,12 @@ export class AutoUpdate {
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
+  private readonly waitSince = new Map<string, number>()
+  private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
+
+  noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
+    if (this.updating) this.held[kind].add(taskId)
+  }
 
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
@@ -117,10 +127,11 @@ export class AutoUpdate {
   }
 
   private deferUpdate(): void {
-    if (this.drainingAt === undefined || this.installing || this.manual) return
+    if (this.drainingAt === undefined || this.installing) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
     this.drainingAt = undefined
     this.forcedAt = undefined
+    this.manual = false
     delete this.status.updateDraining
     this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
@@ -160,11 +171,15 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
+    if (this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+      this.deferUpdate()
+      return
+    }
     if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
-      this.drainingAt = now
+      this.drainingAt ??= now
       delete this.status.updatePending
       this.options.drainForUpdate?.(false)
       this.options.changed()
@@ -172,11 +187,6 @@ export class AutoUpdate {
     if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
-    }
-    // Forced turns hold through active reviews, merges and checks until the computer is free.
-    if (this.forcedAt === undefined && this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
-      this.deferUpdate()
-      return
     }
     const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
@@ -195,6 +205,7 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let waiting = false
+    let waitedMs = 0
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
@@ -235,6 +246,8 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.status.keepLatest) return
       if (this.target !== target) {
+        this.held.starts.clear()
+        this.held.reviews.clear()
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
@@ -264,7 +277,15 @@ export class AutoUpdate {
         this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
-      if (this.drainingAt === undefined || this.options.busy()) return
+      const busy = this.options.busy()
+      if (busy && !this.waitSince.has(target)) {
+        this.waitSince.set(target, now)
+        this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
+        try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
+        catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
+      }
+      if (this.drainingAt === undefined || busy) return
+      waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
       if (this.forcedAt !== undefined) {
         this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
       }
@@ -351,7 +372,7 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
-        this.options.log?.('update.relaunched', { target })
+        this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
         await this.options.relaunch()
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))

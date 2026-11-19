@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join, resolve } from 'node:path'
 import { runShell } from './shell'
+import { loadavg } from 'node:os'
 import type { CheckFinished } from './proof'
 import { gitExclude } from './git'
 
@@ -105,7 +106,8 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   if (command === undefined) return 'none'
 
   const started = performance.now()
-  const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => onFinished?.({ label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }, Math.round(performance.now() - started), output)
+  const startLoad = onFinished && loadavg()
+  const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => onFinished?.({ label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }, Math.round(performance.now() - started), output, undefined, startLoad)
   await mkdir(markers, { recursive: true })
   await rm(join(markers, 'setup-failed'), { force: true })
   await writeFile(join(markers, 'setup-running'), command + '\n')

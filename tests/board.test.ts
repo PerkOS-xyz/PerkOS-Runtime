@@ -20,6 +20,8 @@ let dataDir: string
 it('reads proof tree identity and failed file lists together', () => {
   const proof = { label: 'Tests', status: 'failed', at: 1, tree: 'a'.repeat(40), ownFailedFiles: [], untouchedFailedFiles: ['tests/existing.test.ts'] }
   expect(readTask('p', 't', { name: 'Task', proof: [proof] })?.proof).toEqual([proof])
+  const stopped = { label: 'Tests', status: 'skipped', timedOut: true, note: 'Stopped after 20 minutes', at: 1 }
+  expect(readTask('p', 't', { name: 'Task', proof: [stopped] })?.proof).toEqual([stopped])
   expect(readTask('p', 't', { name: 'Task', proof: [{ ...proof, tree: 'invalid', ownFailedFiles: [1], untouchedFailedFiles: null }] })?.proof).toEqual([{ label: 'Tests', status: 'failed', at: 1 }])
 })
 
