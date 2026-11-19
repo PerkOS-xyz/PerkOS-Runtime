@@ -120,11 +120,13 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
+  focusSetting?: 'reviewLimit'
+  onFocused?: () => void
   onOpened?: (version: number) => void
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
@@ -264,7 +266,9 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   }
   const openReviewLimit = (): void => {
     showSettings()
-    settingsRef.current?.querySelector<HTMLInputElement>('[data-review-limit]')?.focus()
+    const limit = settingsRef.current?.querySelector<HTMLInputElement>('[data-review-limit]')
+    limit?.scrollIntoView?.({ block: 'nearest' })
+    limit?.focus({ preventScroll: true })
   }
   const hideSettings = (): void => {
     settings.current?.cancel()
@@ -273,6 +277,12 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
     moreRef.current?.hidePopover?.()
     setSettingsOpen(false)
   }
+  useEffect(() => {
+    if (focusSetting !== 'reviewLimit') return
+    openReviewLimit()
+    onFocused?.()
+  }, [focusSetting, onFocused])
+
   const closeSettings = (after?: () => void): void => {
     if (settings.current?.busy) return
     if (settings.current?.dirty) {

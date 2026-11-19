@@ -108,7 +108,8 @@ function useUpdatedAt(local: AgentActivity | undefined, linked: Record<string, A
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, loads, activity, local, projects, onChat, onEditLocal, onSignIn, onTask }: {
+export function NodesView({ nodes, teams, loads, activity, local, projects, focus, onChat, onEditLocal, onSignIn, onTask }: {
+  focus?: { nodeId: string }
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
@@ -154,7 +155,13 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   }
   const model = networkModel({ local: here, nodes, teams: shownTeams, activity, projects: projects ?? [], slots: { ...slots.linked, ...(slots.here === undefined ? {} : { [here.id]: slots.here }) } })
   const [localComputer, ...linkedComputers] = model.computers
-  const [selected, setSelected] = useState<{ id: string; botId?: string }>()
+  const [selected, setSelected] = useState<{ id: string; botId?: string } | undefined>(() => focus && { id: focus.nodeId })
+  useEffect(() => {
+    if (focus === undefined || mode !== 'list') return
+    const computer = document.getElementById('node-' + focus.nodeId)
+    computer?.scrollIntoView?.({ block: 'start' })
+    computer?.focus({ preventScroll: true })
+  }, [focus, mode, nodes, here.id])
   const selectedComputer = model.computers.find(item => item.id === selected?.id) ?? model.computers[0]!
   const updatedAt = useUpdatedAt(local?.activity, activity)
   // Keep the returned agent visible until its computer's event stream catches up.
@@ -243,7 +250,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
       ) : (
       <div className="overview-scroll">
         {overview !== undefined && <RouterSummary overview={overview} />}
-        <section className="computer" aria-label="This computer">
+        <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
             <div>
               <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
@@ -267,7 +274,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
-          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name}>
+          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
               <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
               <div>

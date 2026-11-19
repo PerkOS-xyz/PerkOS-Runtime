@@ -31,6 +31,7 @@ import type {} from './core/plan'
 import type {} from './core/sparky-desk'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
+import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
@@ -144,7 +145,7 @@ export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A p
 /** Journal reads are reserved for people and their coordinating devices. */
 const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll'])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
-const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read'])
+const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
@@ -162,7 +163,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'reports.digest', 'reports.dailyHour',
+  'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
@@ -928,6 +929,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'knowledge.open': async scopeId => {
       if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
       await host.openFolder(ctx.knowledge.path(text(scopeId, 'scope')))
+    },
+    'recap.seen': () => {
+      const seenAt = ctx.oplog.get('global', RECAP_ENTITY, RECAP_ID, RECAP_FIELD)?.[RECAP_FIELD]
+      return typeof seenAt === 'number' && Number.isFinite(seenAt) ? seenAt : undefined
+    },
+    'recap.markSeen': () => {
+      const seenAt = Date.now()
+      ctx.oplog.write('global', RECAP_ENTITY, RECAP_ID, { [RECAP_FIELD]: seenAt })
+      return seenAt
     },
     // How this client chooses folders: the native picker on the computer itself, a typed path elsewhere.
     'folders.info': () => ({ picker: host.local, home: homedir(), example: folderExample() }),

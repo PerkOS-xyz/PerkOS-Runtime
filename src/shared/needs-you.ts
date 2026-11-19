@@ -13,6 +13,7 @@ export interface NeedsYouItem {
   reason: string
   ownerNode?: string
   since: number
+  pr?: string
   action: 'open' | 'open-pull-request'
 }
 
@@ -77,6 +78,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
     if (reason === undefined) continue
     const latestReview = task.reviews?.reduce<TaskReview | undefined>((latest, review) => latest === undefined || review.round >= latest.round ? review : latest, undefined)
     const since = Math.max(task.statusAt ?? -Infinity, latestReview?.finishedAt ?? -Infinity, question?.ts ?? -Infinity)
+    const pr = task.pr ?? task.mergeRequest?.pr
+    const manual = Boolean(pr) && boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined
     items.push({
       taskId: task.id, name: task.name, projectId: project.id,
       ...(task.code === undefined ? {} : { code: task.code }),
@@ -84,7 +87,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
       ...(question === undefined ? {} : { questionId: question.id }),
       reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
       since: Number.isFinite(since) ? since : task.updatedAt,
-      action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? 'open-pull-request' : 'open',
+      action: manual ? 'open-pull-request' : 'open',
+      ...(manual && pr && !publicReasons ? { pr } : {}),
     })
   }
   return items.sort((a, b) => a.since - b.since)

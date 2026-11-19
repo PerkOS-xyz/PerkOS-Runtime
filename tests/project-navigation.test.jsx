@@ -22,11 +22,11 @@ vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky }) => <button data-open-sparky onClick={onSparky}>Sparky</button> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, onOpenProjectSettings, firstDay, lacksModel }) => <><button data-recap-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button data-recap-limit onClick={() => onOpenProjectSettings('p', 'perkos')}>Change the limit</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden, desk }) => {
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden, desk, focusSetting }) => {
   boardRenders++
-  return <div data-board={project.id} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{!chatHidden && chat}{desk?.ask?.open === 'sparky' && desk.sparky(() => {})}</div>
+  return <div data-board={project.id} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{!chatHidden && chat}{desk?.ask?.open === 'sparky' && desk.sparky(() => {})}</div>
 }, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
   <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
@@ -35,7 +35,7 @@ vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history
 </> }))
 // The Projects page, as the app hands it its business and the projects that live only on other computers.
 vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
-vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null }))
+vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: ({ focus }) => <div data-node-focus={focus?.nodeId} /> }))
 vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: ({ bot }) => <div data-node-chat={bot.id} /> }))
 vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: linked.nodes, teams: linked.teams }) }))
 vi.mock('../src/renderer/src/work/RemoteProjectChat', async importOriginal => {
@@ -691,4 +691,16 @@ it('seeds untouched chats without reviving a turn that ended before the snapshot
   expect(liveText()).toBeUndefined()
   await act(async () => { container.querySelector('.rail-thread').click() })
   expect(liveText()).toBe('Restored reply')
+})
+
+it('passes the recap’s computer to Nodes', async () => {
+  await start()
+  await act(async () => { container.querySelector('[data-recap-node]').click() })
+  expect(container.querySelector('[data-node-focus]').dataset.nodeFocus).toBe('studio')
+})
+
+it('passes the recap’s Review limit target to the selected project', async () => {
+  await start()
+  await act(async () => { container.querySelector('[data-recap-limit]').click() })
+  expect(container.querySelector('[data-board="p"]').dataset.setting).toBe('reviewLimit')
 })
