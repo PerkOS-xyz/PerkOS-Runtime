@@ -42,7 +42,9 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
   const fullAccessProjects = Array.isArray(fields['fullAccessProjects'])
     ? fields['fullAccessProjects'].filter((id): id is string => typeof id === 'string')
     : undefined
-  return { nodeId, name: fields['name'], agents, reachable, fullAccessProjects, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  const computer = fields[COMPUTER] as Announcement | undefined
+  const version = typeof computer?.version === 'string' ? computer.version : undefined
+  return { nodeId, ...(version === undefined ? {} : { version }), name: fields['name'], agents, reachable, fullAccessProjects, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {

@@ -9,8 +9,8 @@ import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../s
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', version: '0.0.1', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
-  { id: 'mini', name: 'Mac mini', version: '0.0.1', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
+  { id: 'studio', name: 'Mac Studio', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
+  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
 ]
 const now = Date.now()
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
@@ -62,7 +62,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
     router: { overview: async () => routerOverview() },
     stats: { get: async () => shotActivity(10) },
     nodes: {
-      self: async () => ({ name: 'MacBook Pro', version: '21843bd', updatingTo: 'abcdef0' }),
+      self: async () => ({ name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236, updatingTo: 'abcdef0' }),
       call: async () => shotActivity(13, true),
     },
     onEvent: () => noop,

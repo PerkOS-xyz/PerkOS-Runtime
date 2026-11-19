@@ -1,4 +1,4 @@
-import type { Bot, NodeView, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, ComputerVersion, NodeView, RuntimeStatus } from '../../../shared/contract'
 
 /** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
 export interface NodeTeam {
@@ -19,11 +19,17 @@ export function ago(at: number | undefined): string {
   return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
 }
 
+export function computerUpdateLine(computer: ComputerVersion): string | undefined {
+  if (!computer.updatingTo) return undefined
+  return computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs'
+}
+
 /** What a linked computer is doing, in one line. */
 export function nodeLine(node: NodeView): string {
   const waiting = node.queued.filter(item => item.state === 'waiting').length
   const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
-  if (node.updatingTo) return node.updatePending ? `Update to ${node.updatingTo} waits for merges to settle` : `Updating to ${node.updatingTo} after the current runs`
+  const update = computerUpdateLine(node)
+  if (update !== undefined) return update
   if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem
   return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`

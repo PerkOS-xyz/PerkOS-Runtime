@@ -74,7 +74,7 @@ export interface CoreOptions {
   knowledgeDir?: string
   remote: Omit<RemoteOptions, 'dataDir'>
   /** The build that runs, said in the start line. */
-  build?: { version: string; commit: string }
+  build?: { version: string; commit: string; date?: string }
   /** The clock, for tests. */
   now?: () => number
 }
@@ -130,6 +130,10 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
   await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  if (options.build !== undefined) {
+    const { version, commit, date } = options.build
+    ctx.nodes.version = { version, versionCommit: commit, ...(date === undefined ? {} : { versionDate: date }) }
+  }
   // The host's own git folders go in the app's data, not in the temporary folder every program of the person shares.
   setHostFolder(join(options.dataDir, 'host-git'))
   ctx.log.write('info', 'node.online')

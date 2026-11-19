@@ -117,7 +117,8 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
         case 'status': return ''
         case 'fetch': return ''
         case 'ls-remote': return 'ref: refs/heads/main\tHEAD'
-        case 'rev-parse': return args[1] === 'HEAD' ? current : target
+        case 'rev-parse': return args[1] === 'HEAD' ? current : args[1] === '--is-shallow-repository' ? 'false' : target
+        case 'rev-list': return '1234'
         case 'log': return ''
         case 'merge-base': return ''
         case 'diff': return ''
@@ -157,6 +158,13 @@ it('records the two blocking runs once for an update target', async () => {
 })
 
 describe('idle source updates', () => {
+  it('publishes the fetched build with automatic updates turned off', async () => {
+    const f = await policySetup('old', false, undefined, undefined, { enabled: false })
+    await f.updater.check()
+    expect(f.published).toHaveBeenLastCalledWith(expect.objectContaining({ latestBuild: 1234, keepLatest: false }))
+    expect(f.run).toHaveBeenCalledWith(expect.any(String), 'git', ['rev-list', '--first-parent', '--count', 'target-commit'])
+    expect(f.relaunch).not.toHaveBeenCalled()
+  })
   it.each(['not on main', 'uncommitted changes'] as const)('publishes and journals %s only once, then clears it', async reason => {
     const f = await policySetup('target-commit')
     const run = f.run.getMockImplementation()!
@@ -357,15 +365,14 @@ describe('idle source updates', () => {
     expect(f.updater.status.updateError).toContain('failed at back up database')
     expect(f.relaunch).not.toHaveBeenCalled()
   })
-  it('is off by default and waits two minutes after startup', async () => {
+  it('waits two minutes before checking upstream after startup', async () => {
     const f = await setup()
     vi.mocked(Date.now).mockRestore()
     await f.updater.check()
     expect(f.run).not.toHaveBeenCalled()
-    f.updater.status.keepLatest = false
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_000)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000)
     await f.updater.check()
-    expect(f.run).not.toHaveBeenCalled()
+    expect(f.run).toHaveBeenCalledWith(f.root, 'git', ['fetch', 'origin'])
   })
 })
 

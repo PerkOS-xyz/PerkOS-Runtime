@@ -1,3 +1,4 @@
+import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, Code, Laptop, MessageSquare, Monitor, Server, Sparkles, SquareTerminal, type LucideIcon } from 'lucide-react'
 import type { ActivityStats } from '../../../shared/activity-stats'
@@ -536,11 +537,12 @@ function PanelRange({ computer, merger, numbers, counts }: {
 }
 
 /** The selected computer: its facts, its counts and each agent with what it does now. */
-export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat, onEdit, today, stats, numbers }: {
+export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat, onEdit, today, stats, numbers, latestBuild }: {
   computer: NetworkComputer
   today?: ReactNode
   stats?: ActivityStats | undefined
   numbers?: MapNumbers
+  latestBuild: number
   merger: boolean
   /** The agent chosen on the map, shown first in view. */
   picked?: string | undefined
@@ -564,7 +566,6 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat,
     facts.memoryGb === undefined ? undefined : `${facts.memoryGb} GB`,
     facts.cores === undefined ? undefined : `${facts.cores} cores`,
     facts.checkSlots === undefined ? undefined : `${facts.checkSlots} check ${facts.checkSlots === 1 ? 'slot' : 'slots'}`,
-    facts.versionCommit !== undefined ? `main @ ${facts.versionCommit.slice(0, 7)}` : facts.version === undefined ? undefined : `main @ ${facts.version}`,
   ].filter((chip): chip is string => chip !== undefined)
   return (
     <aside className="netmap-panel" aria-label={computer.name} data-merger={merger}>
@@ -576,6 +577,9 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat,
         </div>
       </header>
       {chips.length > 0 && <ul className="netmap-facts" aria-label="Facts">{chips.map(chip => <li key={chip}>{chip}</li>)}</ul>}
+      <p className="netmap-note" title={facts.versionCommit}>
+        {formatBuildVersion(facts.version)} · {buildStatus(facts.version, latestBuild)}
+      </p>
       {today}
       <h3>Right now</h3>
       {computer.online && !computer.agents.some(agent => agent.state === undefined) && <StateBar agents={computer.agents} />}
