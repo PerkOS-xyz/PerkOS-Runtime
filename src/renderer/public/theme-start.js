@@ -1,6 +1,7 @@
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
   const themes = {
+    perkos: { label: 'PerkOS', scheme: 'dark' },
     'ember-night': { label: 'Ember night', scheme: 'dark' },
     'ember-day': { label: 'Ember day', scheme: 'light' },
     'high-contrast': { label: 'High contrast', scheme: 'dark' },
@@ -8,7 +9,7 @@
     rosewood: { label: 'Rosewood', scheme: 'dark' },
     'golden-hour': { label: 'Golden hour', scheme: 'light' },
   }
-  const defaultTheme = 'ember-night'
+  const defaultTheme = 'perkos'
   const storageKey = 'perkos.theme'
   const customKey = `${storageKey}.custom`
   const maxBytes = 32 * 1024
@@ -16,6 +17,7 @@
   const colorTokens = `
     --bg-rgb --bg-raised-rgb --surface-rgb --surface-hover-rgb --text --text-muted --text-faint
     --ember-rgb --ember-soft-rgb --ok-rgb --warn-rgb --off --danger-rgb --priority-high
+    --logo-start-rgb --logo-end-rgb
     --black-rgb --white-rgb --line-ink-rgb --sparky-rgb --info-rgb --waiting-rgb --terminal-bg
     --popover-bg --primary-ink --team-picker-ink --stop-ink --changes-selection --waiting-text
     --blue-rgb --diff-add-text --info-soft --dictation-error --ember-light-rgb --sparky-light
@@ -107,7 +109,8 @@
 
   const appearance = window.matchMedia('(prefers-color-scheme: dark)')
   const normalize = value => value === 'system' || Object.hasOwn(themes, value) ? value : defaultTheme
-  const systemDefaults = { dark: defaultTheme, light: 'ember-day' }
+  // Preserve the original appearance of saved system preferences without a palette pair.
+  const systemDefaults = { dark: 'ember-night', light: 'ember-day' }
   const systemThemes = {}
   const systemKey = scheme => `${storageKey}.${scheme}`
   const matchesScheme = (scheme, id) => Object.hasOwn(themes, id) && themes[id].scheme === scheme

@@ -17,6 +17,9 @@
   --ember: rgb(var(--ember-rgb));
   --ember-soft-rgb: 255, 178, 122;
   --ember-soft: rgb(var(--ember-soft-rgb));
+  --logo-start-rgb: var(--ember-rgb);
+  --logo-end-rgb: var(--ember-rgb);
+  --logo-gradient: linear-gradient(90deg, rgb(var(--logo-start-rgb)), rgb(var(--logo-end-rgb)));
   --ok-rgb: 127, 214, 163;
   --ok: rgb(var(--ok-rgb));
   --warn-rgb: 242, 192, 99;
@@ -289,6 +292,35 @@
   color-scheme: dark;
 }
 
+[data-theme='perkos'] {
+  color-scheme: dark;
+  --bg-rgb: 14, 7, 22;
+  --bg-raised-rgb: 27, 24, 51;
+  --surface-rgb: 29, 16, 41;
+  --surface-hover-rgb: 49, 27, 60;
+  --text: #ffffff;
+  --text-muted: #cdbed6;
+  --text-faint: #ad9ab9;
+  --text-strong: #ffffff;
+  --ember-rgb: 253, 143, 80;
+  --ember-soft-rgb: 250, 180, 108;
+  --ember-light-rgb: 250, 180, 108;
+  --logo-start-rgb: 235, 27, 105;
+  --logo-end-rgb: 239, 91, 87;
+  --line-ink-rgb: 69, 25, 60;
+  --line: #45193c;
+  --line-strong: #76437b;
+  --changes-selection: #76437b;
+  --welcome-glow-rgb: 142, 32, 81;
+  --sparky-rgb: 255, 84, 139;
+  --off: #aa96af;
+  --terminal-bg: var(--bg);
+  --popover-bg: var(--bg-raised);
+  --primary-ink: #0e0716;
+  --team-picker-ink: var(--primary-ink);
+  --stop-ink: var(--primary-ink);
+}
+
 [data-theme='ember-day'], [data-theme-scheme='light'] {
   color-scheme: light;
   --bg-rgb: 255, 248, 239;
@@ -441,7 +473,7 @@
 .theme-card-label svg { color: var(--ember); }
 .theme-preview { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; padding: 9px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; }
 .theme-preview-title { width: 42%; height: 4px; background: var(--text); border-radius: 5px; }
-.theme-preview-action { width: 20px; height: 7px; background: var(--ember); border-radius: 3px; }
+.theme-preview-action { width: 20px; height: 7px; background: var(--logo-gradient); border-radius: 3px; }
 .theme-preview-columns { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
 .theme-preview-column { display: grid; align-content: start; gap: 3px; min-height: 37px; padding: 3px; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 4px; }
 .theme-preview-heading { width: 60%; height: 2px; background: var(--text-muted); }
