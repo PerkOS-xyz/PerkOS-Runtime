@@ -2,13 +2,14 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Knowledge, syncPath } from '../src/main/core/knowledge'
 import { KnowledgeSync } from '../src/main/core/knowledge-sync'
 import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
+import { Log } from '../src/main/core/log'
 import { Nodes } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -60,6 +61,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  await ctx.plugin(Log, { dataDir })
   await ctx.plugin(KnowledgeSync)
   const made: Machine = { ctx, dataDir, port: await freePort() }
   if (serve) {
@@ -101,6 +103,31 @@ afterEach(async () => {
 })
 
 describe('knowledge between two nodes', () => {
+  it('journals movement and failures, and skips idle sync', async () => {
+    const { laptop, home, homeId } = await pair()
+    const sync = () => laptop.ctx.knowledgeSync.sync(homeId)
+    const entries = async () => (await laptop.ctx.log.query({ eventPrefix: 'sync.finished' })).entries
+    const before = await entries()
+    await sync()
+    expect(await entries()).toEqual(before)
+
+    home.ctx.knowledge.write('global', { title: 'New note', body: 'Shared from home.' })
+    await sync()
+    expect(await entries()).toContainEqual(expect.objectContaining({
+      level: 'info', data: expect.objectContaining({ kind: 'knowledge', peerNodeId: homeId, pulled: 1, failed: false }),
+    }))
+
+    const call = vi.spyOn(laptop.ctx.nodes, 'call').mockRejectedValueOnce(new Error('link dropped'))
+    try {
+      await expect(sync()).rejects.toThrow('link dropped')
+      expect(await entries()).toContainEqual(expect.objectContaining({
+        level: 'warn', data: expect.objectContaining({ kind: 'knowledge', peerNodeId: homeId, failed: true }),
+      }))
+    } finally {
+      call.mockRestore()
+    }
+  })
+
   it('brings global notes both ways, and a shared project\'s notes only where the project is', async () => {
     const { laptop, home, homeId } = await pair()
     laptop.ctx.knowledge.write('global', { title: 'Ana', category: 'People', body: 'Runs the kitchen.' })
@@ -141,6 +168,9 @@ describe('knowledge between two nodes', () => {
     home.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Four dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
     const conflicted = await laptop.ctx.knowledgeSync.sync(homeId)
     expect(conflicted.find(report => report.scopeId === 'global')?.conflicts).toBe(1)
+    expect((await laptop.ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toContainEqual(expect.objectContaining({
+      level: 'warn', data: expect.objectContaining({ kind: 'knowledge', peerNodeId: homeId, conflicts: 1, failed: false }),
+    }))
     for (const each of [laptop, home]) {
       expect(bodyOf(each, 'global', 'Menu')).toContain('Six dishes.')
       const copy = each.ctx.knowledge.notes('global').find(item => item.title.startsWith('Menu (conflicted copy'))
