@@ -255,7 +255,7 @@ export class NodeLoadSampler extends Service {
   read(since?: number): NodeLoad {
     this.trim(Date.now())
     const latest = this.series.at(-1) ?? null
-    return { latest, series: since === undefined || (latest !== null && latest.at < since)
+    return { latest, ...(latest === null ? {} : { memoryPressure: this.pressure }), series: since === undefined || (latest !== null && latest.at < since)
       ? this.series.slice()
       : this.series.filter(sample => sample.at > since) }
   }

@@ -778,6 +778,17 @@ export interface RecentChat {
   fromAgent: boolean
 }
 
+export interface ProjectHome {
+  components: import('./desks').HomeComponent[]
+  /** Board task names by column, supplied for the development flow. */
+  flow?: Record<TaskStatus, Pick<Task, 'id' | 'name'>[]>
+  repository: boolean
+  load: { name: string; open: number }[]
+  problems: { failed: number; sentBack: number; mergeBlocked: number }
+  pullRequests: number
+  merges: number
+}
+
 /** A project to pick up, from any business. */
 export interface ProjectProgress {
   projectId: string
@@ -788,6 +799,7 @@ export interface ProjectProgress {
   doneToday: number
   review: number
   working: number
+  home?: ProjectHome
   /** The agents with tasks on the board. */
   agentIds: string[]
   at: number
@@ -1376,6 +1388,7 @@ export interface NodeLoadSample {
 }
 
 export interface NodeLoad {
+  memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
 }

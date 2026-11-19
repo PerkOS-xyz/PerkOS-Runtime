@@ -20,6 +20,16 @@ afterEach(() => {
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+function plainFolder(): string {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-desk-plain-')))
+  folders.push(parent)
+  // A bare parent stops Git discovery when the sandbox puts its temp directory inside a worktree.
+  execFileSync('git', ['init', '--bare', '--quiet', parent])
+  const plain = join(parent, 'project')
+  mkdirSync(plain)
+  return plain
+}
+
 const fake: BotRuntime = {
   id: 'fake',
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
@@ -129,8 +139,7 @@ describe('looking at a folder before anything is made', () => {
 
   it('reads a plain folder too, and refuses a path that is not a folder with a sentence', async () => {
     const ctx = await core()
-    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-desk-plain-')))
-    folders.push(plain)
+    const plain = plainFolder()
     expect(await ctx.desks.look(plain)).toMatchObject({ folder: plain, repo: false, changed: 0, checks: [] })
     await expect(ctx.desks.look(join(plain, 'missing'))).rejects.toThrow(/There is no folder at/)
     await expect(ctx.desks.look('relative/path')).rejects.toThrow(/Type the full path from the top/)
@@ -296,9 +305,8 @@ describe('making a project from the Development desk', () => {
 
   it('works in a folder that is not a repository, with one builder and the person reviewing', async () => {
     const ctx = await core()
-    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-desk-plain-')))
+    const plain = plainFolder()
     mkdirSync(join(plain, 'notes'))
-    folders.push(plain)
     const { project, agents } = await make(ctx, { values: { folder: plain, name: 'Notes', goal: 'Tidy notes.' }, seats: { builder: { create: { name: 'Builder', runtime: 'fake', model: 'm', instructions: 'Small steps.', dailyTokens: 5000 } } }, power: { 'project.review': 'person' } })
     expect(project).toMatchObject({ folder: plain, review: 'person' })
     expect(agents).toHaveLength(1)
