@@ -31,7 +31,7 @@ export function ComputerUpdateSetting() {
       <label>
         <input type="checkbox" checked={computer.keepLatest === true} onChange={event => {
           void window.perkos.nodes.keepLatest(event.target.checked).catch(failure => setError(String(failure)))
-        }} /> Keep this computer on the latest main
+        }} /> Keep this computer on the latest main · {computer.keepLatest === true ? 'On' : 'Off'}
       </label>
       <label>
         <input type="checkbox" checked={computer.updateEvenWhenBusy !== false} onChange={event => {

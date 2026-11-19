@@ -3,9 +3,18 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 import { CheckLine } from '../src/main/core/check-line'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
+
+it('defaults to keeping the local merger updated only when no choice was saved', () => {
+  const project = { merger: { nodeId: 'merger', agentId: 'agent', name: 'Merger' } }
+  expect(updateEnabled(undefined, 'merger', [{}, project])).toBe(true)
+  expect(updateEnabled(undefined, 'builder', [project])).toBe(false)
+  expect(updateEnabled(undefined, 'merger', [{}])).toBe(false)
+  expect(updateEnabled(false, 'merger', [project])).toBe(false)
+  expect(updateEnabled(true, 'builder', [project])).toBe(true)
+})
 
 // Real Git subprocesses and repository copies need scheduling headroom on busy
 // check hosts, including during fixture setup and cleanup.

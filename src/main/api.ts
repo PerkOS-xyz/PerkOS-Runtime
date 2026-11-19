@@ -578,8 +578,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
-    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project')),
-    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message')),
+    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
+    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message'), host.local),
+    'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
+      if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
+      if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
+      return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
+        (method, ...args) => handlers[method]!(...args))
+    },
     'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project')),
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
       const projectId = text(id, 'project')

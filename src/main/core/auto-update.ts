@@ -7,7 +7,11 @@ import { promisify } from 'node:util'
 import { projectEnvironment } from './project-env'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
-import type { ComputerVersion } from '../../shared/contract'
+import type { ComputerVersion, Project } from '../../shared/contract'
+
+export function updateEnabled(saved: boolean | undefined, nodeId: string, projects: readonly Pick<Project, 'merger'>[]): boolean {
+  return saved ?? projects.some(project => project.merger?.nodeId === nodeId)
+}
 
 /**
  * What an update's commands start with. Not the build mode of the app that runs them: an install that takes it
