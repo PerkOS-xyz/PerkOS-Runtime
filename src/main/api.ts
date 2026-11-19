@@ -590,6 +590,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
         (method, ...args) => handlers[method]!(...args))
     },
+    'projects.sparky.overview': id => {
+      if (!host.local && (!coordinate || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.sparkyDesk.latestStatus(text(id, 'project'), through(), AbortSignal.timeout(25_000), true)
+    },
     'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project'), host.peer === undefined ? through() : null),
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
       const projectId = text(id, 'project')

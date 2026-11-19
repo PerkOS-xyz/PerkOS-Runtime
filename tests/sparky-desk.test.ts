@@ -500,6 +500,30 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('returns the same failure evidence to a coordinator without posting to chat', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      await ctx.plugin(Log, { dataDir })
+      ctx.log.write('warn', 'merge.blocked', { projectId: project.id, taskId: task.id, msg: 'Default branch advanced' })
+      const host: ApiHost = { openExternal: async () => {}, pickFolder: async () => undefined, scope: 'coordinate', local: false }
+      const api = createApi(ctx, host).handlers
+      const overview = await api['projects.sparky.overview']!(project.id)
+      const chat = await ctx.sparkyDesk.latestStatus(project.id, null)
+      expect(overview).toMatchObject({
+        failures: chat.failures,
+        groups: [{ decision: 'checks', items: [{
+          code: task.code, reason: chat.groups[0]?.items[0]?.reason, causeCode: 'checks-failed',
+          since: expect.any(Number), repairing: false, personAction: expect.any(String),
+        }] }],
+      })
+      expect(chat.failures).toContain('Default branch advanced (1 occurrence')
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([])
+      const act = createApi(ctx, { ...host, scope: 'act' }).handlers
+      expect(() => act['projects.sparky.overview']!(project.id)).toThrow()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
     const ctx = await core()
     let projectId: string

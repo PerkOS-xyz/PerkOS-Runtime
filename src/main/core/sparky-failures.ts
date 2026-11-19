@@ -21,7 +21,8 @@ export async function sparkyFailures(ctx: Context, project: Project, asking: Ask
     signal?.throwIfAborted()
     const page = await queryAll(ctx, {
       projectId: project.id, from: new Date(from).toISOString(), eventPrefixes: EVENTS, cursor, limit: 2000,
-    }, targets, asking ?? undefined)
+    }, targets, asking ?? undefined, signal)
+    signal?.throwIfAborted()
     entries.push(...page.entries)
     for (const computer of page.computers) if (!computer.answered) missing.add(computer.name)
     cursor = page.cursor

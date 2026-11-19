@@ -17,7 +17,7 @@ function errorText(reason: unknown): string {
   return (reason instanceof Error ? reason.message : String(reason)).slice(0, 300)
 }
 
-async function readComputer(client: Coordinator, computer: Computer, local: boolean) {
+async function readComputer(client: Coordinator, computer: Computer, local: boolean, withActivity: boolean) {
   const errors: Record<string, string> = {}
   const read = async <T>(method: string, args: unknown[] = []): Promise<T | undefined> => {
     try {
@@ -28,16 +28,16 @@ async function readComputer(client: Coordinator, computer: Computer, local: bool
   }
 
   const [load, slots, routing, bots, work] = computer.state === 'offline'
-    ? [undefined, undefined, undefined, await read<Agent[]>('bots.list'), undefined] as const
+    ? [undefined, undefined, undefined, withActivity ? await read<Agent[]>('bots.list') : undefined, undefined] as const
     : await Promise.all([
         // The sampler includes the latest sample even when the history is empty.
         read<NodeLoad>('nodes.load', [Date.now()]),
         read<BuilderStatus>('nodes.builderStatus'),
         read<RouterStatus>('router.status'),
-        read<Agent[]>('bots.list'),
-        read<WorkState[]>('tasks.work'),
+        withActivity ? read<Agent[]>('bots.list') : undefined,
+        withActivity ? read<WorkState[]>('tasks.work') : undefined,
       ])
-  const online = load != null || slots != null || routing != null || work != null
+  const online = local || load != null || slots != null || routing != null || work != null
   const latest = load?.latest
   const cores = latest?.cores ?? slots?.cores
   const loadPerCore = latest && cores ? latest.loadAverage.map(value => rounded(100 * value / cores)) : null
@@ -46,7 +46,7 @@ async function readComputer(client: Coordinator, computer: Computer, local: bool
     id: computer.id,
     name: computer.name,
     online,
-    lastSeenAt: online ? Date.now() : computer.lastSeenAt ?? null,
+    lastSeenAt: local ? Date.now() : computer.lastSeenAt ?? (online ? Date.now() : null),
     ...(!online && { reason: computer.problem ?? errors['nodes.load'] ?? 'This computer is offline.' }),
     ...(online && Object.keys(errors).length > 0 && { errors }),
     version: computer.version ?? null,
@@ -86,19 +86,21 @@ function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self
   return [...totals.values()].map(({ agents, ...computer }) => ({ ...computer, agents: [...agents.values()] }))
 }
 
+export async function readComputers(client: Coordinator, withActivity: boolean) {
+  const [self, linked] = await Promise.all([
+    client.call<Pick<Computer, 'id' | 'name' | 'version'>>('nodes.self'),
+    client.call<Computer[]>('nodes.list'),
+  ])
+  const nodes: Computer[] = [{ ...self, state: 'online' }, ...linked.filter(node => node.id !== self.id)]
+  return { nodes, readings: await Promise.all(nodes.map(node => readComputer(client, node, node.id === self.id, withActivity))) }
+}
+
 export async function workload(client: Coordinator, project?: string) {
   const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
   const projectIds = project === undefined
     ? client.call<Pick<Project, 'id'>[]>('projects.list').then(projects => projects.map(p => p.id))
     : Promise.resolve([project])
-  const nodesAndReadings = Promise.all([
-    client.call<Pick<Computer, 'id' | 'name' | 'version'>>('nodes.self'),
-    client.call<Computer[]>('nodes.list'),
-  ]).then(async ([self, linked]) => {
-    const nodes: Computer[] = [{ ...self, state: 'online' }, ...linked.filter(node => node.id !== self.id)]
-    return { nodes, readings: await Promise.all(nodes.map(node => readComputer(client, node, node.id === self.id))) }
-  })
-  const [ids, { nodes, readings }] = await Promise.all([projectIds, nodesAndReadings])
+  const [ids, { nodes, readings }] = await Promise.all([projectIds, readComputers(client, true)])
   const liveProjects = new Set(readings.flatMap(({ work }) =>
     (work ?? []).filter(run => run.state === 'working').map(run => run.projectId)))
   for (const id of ids) liveProjects.delete(id)

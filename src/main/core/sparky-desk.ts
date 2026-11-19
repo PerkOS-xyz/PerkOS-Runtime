@@ -24,6 +24,7 @@ import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
+import { projectScope, TASK } from './board'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { readJson, writeJson } from './store'
@@ -161,7 +162,7 @@ type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?
 type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string }
 
 export class SparkyDesk extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
 
   private readonly readFile: string
   private readonly proposalsFile: string
@@ -236,7 +237,7 @@ export class SparkyDesk extends Service {
       readOnly: true,
       finish: (message, id) => this.propose(projectId, message, id, canPropose),
       brief: async (_botId, _runtime, signal) => {
-        const status = await this.latestStatus(project, asking, signal)
+        const status = await this.latestStatus(project.id, asking, signal)
         signal?.throwIfAborted()
         const current = this.projectOf(projectId)
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
@@ -249,7 +250,7 @@ export class SparkyDesk extends Service {
       },
     }, text)
     this.saveProposal(projectId)
-    this.postChanged(projectId, this.snapshot(project), 'status-' + turnId)
+    this.postChanged(projectId, this.snapshot(project, { complete: false }), 'status-' + turnId)
     return { turnId }
   }
 
@@ -324,13 +325,17 @@ export class SparkyDesk extends Service {
 
   /** Show where the project stands without waiting for Sparky's model. */
   async status(projectId: string, asking: Asking | null = AT_THE_WINDOW): Promise<void> {
-    const status = await this.latestStatus(this.projectOf(projectId), asking)
+    const status = await this.latestStatus(projectId, asking)
     this.post(projectId, status, `status-${randomUUID()}`)
   }
 
-  private async latestStatus(project: Project, asking: Asking | null, signal?: AbortSignal): Promise<SparkyStatus> {
-    const failures = await sparkyFailures(this.ctx, project, asking, signal)
-    return { ...this.snapshot(this.projectOf(project.id)), failures }
+  async latestStatus(projectId: string, asking: Asking | null, signal?: AbortSignal, overview = false): Promise<SparkyStatus> {
+    const project = this.projectOf(projectId)
+    const failures = await sparkyFailures(this.ctx, project, asking, signal).catch(error => {
+      if (!overview || !signal?.aborted) throw error
+      return 'Recent failure evidence could not be read in time.'
+    })
+    return { ...this.snapshot(this.projectOf(projectId), { complete: overview }), failures }
   }
 
   /**
@@ -440,7 +445,7 @@ export class SparkyDesk extends Service {
   }
 
   /** Where the project stands now, with the groups its desk shows. */
-  snapshot(project: Project): SparkyStatus {
+  snapshot(project: Project, details?: { complete: boolean }): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
     const local = this.ctx.nodes.self()
     type Computer = NonNullable<SparkyStatus['computers']>[number]
@@ -473,7 +478,20 @@ export class SparkyDesk extends Service {
       agentName: id => this.ctx.bots.get(id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now: Date.now(),
-      ...(groups === undefined ? {} : { groups }),
+      ...(details?.complete || groups === undefined ? {} : { groups }),
+      ...(details && {
+        details: {
+          complete: details.complete,
+          changedAt: (field: string, id: string) => {
+            const dates = field === 'mergeRequest'
+              ? this.ctx.oplog.changedAt(projectScope(project.id), 'merge-request', 'reason')
+              : this.ctx.oplog.changedAt(projectScope(project.id), TASK, field)
+            return Date.parse(dates.get(id) ?? '') || undefined
+          },
+          computers: new Map([...byId].map(([id, node]) => [id, node.name])),
+          offline: new Map([...byId].filter(([, node]) => node.state === 'offline')),
+        },
+      }),
     }), computers: [...byId.values()] }
   }
 
