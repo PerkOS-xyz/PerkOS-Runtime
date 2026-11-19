@@ -15,7 +15,7 @@ type WindowCall =
   | ['projects.update', string, { goal: string }]
 
 export type ProposalRow = { label: string; details: string[] }
-export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string }
+export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; creates?: string }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -35,8 +35,16 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
 
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
-export function checkActions(project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[]): CheckedAction[] {
-  const board: Board = tasks.map(task => ({ ...task }))
+export function checkActions(
+  project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
+  created: ReadonlyMap<string, string> = new Map(),
+): CheckedAction[] {
+  // Recheck the live board in the same reference space used for the preview.
+  const aliases = new Map([...created].map(([ref, id]) => [id, ref]))
+  const board: Board = tasks.map(task => {
+    const ref = aliases.get(task.id)
+    return { ...task, ...(ref === undefined ? {} : { id: ref, code: undefined }), parents: task.parents?.map(id => aliases.get(id) ?? id) }
+  })
   const get = (ref: string) => {
     const task = board.find(each => each.id === ref || each.code?.toUpperCase() === ref.toUpperCase())
     if (task === undefined) throw new Error('Task ' + ref + ' is not in this project.')
@@ -89,9 +97,17 @@ export function checkActions(project: Project, tasks: readonly Task[], computers
             group = 'with the router'
             details.push('Assignment: router (' + project.router.name + ')')
           }
-          if (action.kind === 'create') return {
-            label: 'Create ' + action.name, details, ...(group === undefined ? {} : { group }),
-            call: ['tasks.create', { ...patch, name: action.name, projectId: project.id }],
+          if (action.kind === 'create') {
+            const draft = { ...patch, name: action.name, projectId: project.id }
+            const creates = action.key === undefined ? undefined : '@' + action.key
+            if (creates !== undefined) {
+              if (board.some(each => each.id === creates)) throw new Error('Duplicate task key ' + action.key + '.')
+              board.push({ ...draft, id: creates, status: 'Backlog' })
+            }
+            return {
+              label: 'Create ' + action.name, details, ...(group === undefined ? {} : { group }),
+              call: ['tasks.create', draft], ...(creates === undefined ? {} : { creates }),
+            }
           }
           Object.assign(task!, patch)
           return { label: 'Change ' + label, details, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
@@ -151,12 +167,35 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
   return rows
 }
 
+function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): WindowCall {
+  const id = (ref: string): string => {
+    if (!ref.startsWith('@')) return ref
+    const result = created.get(ref)
+    if (result === undefined) throw new Error('Task ' + ref + ' was not created.')
+    return result
+  }
+  const parents = <T extends Patch>(patch: T): T => patch.parents === undefined
+    ? patch
+    : { ...patch, parents: patch.parents.map(id) }
+  switch (call[0]) {
+    case 'tasks.create': return [call[0], parents(call[1])]
+    case 'tasks.update': return [call[0], id(call[1]), parents(call[2]), call[3]]
+    case 'tasks.start':
+    case 'tasks.stop':
+    case 'tasks.reviewAgain': return [call[0], id(call[1])]
+    case 'tasks.note':
+    case 'tasks.sendBack': return [call[0], id(call[1]), call[2]]
+    default: return call
+  }
+}
+
 export async function runProposal(
   ctx: Context, projectId: string, proposalId: string, by: Initiator, via: 'button' | 'voice',
-  actions: readonly CheckedAction[], preflight: () => void, check: (index: number) => void,
+  actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => void,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
   const results: string[] = []
+  const created = new Map<string, string>()
   let skipped = 0
   let stopped = false
   try {
@@ -166,13 +205,17 @@ export async function runProposal(
     results.push('The proposal could not run. ' + errorText(error))
   }
   for (const [index, action] of actions.entries()) {
-    let taskId = action.taskId
+    let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
     let outcome = 'skipped'
     if (!stopped) {
       try {
-        check(index)
-        const result = await invoke(...action.call)
-        if (action.call[0] === 'tasks.create') taskId = (result as Task).id
+        check(index, created)
+        const result = await invoke(...resolveCall(action.call, created))
+        if (action.call[0] === 'tasks.create') {
+          taskId = (result as Task | undefined)?.id
+          if (taskId === undefined) throw new Error('The window did not return the created task.')
+          if (action.creates !== undefined) created.set(action.creates, taskId)
+        }
         results.push('Done: ' + action.label + '.')
         outcome = 'done'
       } catch (error) {

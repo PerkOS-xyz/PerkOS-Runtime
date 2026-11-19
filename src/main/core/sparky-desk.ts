@@ -80,7 +80,7 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
  * @param input.knowledge - the project's knowledge notes that fit the question, if any.
  * @returns instructions added to Sparky's own.
  */
-export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; actions?: string }): string {
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string }): string {
   const { project, business, status } = input
   return [
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
@@ -88,10 +88,50 @@ export function deskBrief(input: { project: Project; business: string; status: S
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `Where the project stands now:\n${statusText(status)}`,
+    input.tasks ?? '',
     input.actions ?? '',
     input.actions === undefined ? '' : proposalBrief,
     input.knowledge ?? '',
   ].filter(part => part !== '').join('\n\n')
+}
+
+function taskContext(board: readonly Task[], text: string): string {
+  const words = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []
+  const requested = words(text)
+  const references = new Set(requested)
+  const phrase = ' ' + requested.join(' ') + ' '
+  const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
+  const shorten = (value: string, limit: number): string => value.length <= limit ? value : value.slice(0, limit) + ' [shortened]'
+  const row = (task: Task, limit: number): string => JSON.stringify({
+    task: task.code ?? task.id, name: task.name, status: task.status,
+    prompt: shorten(task.prompt, limit), acceptance: shorten(task.acceptance ?? '', limit),
+    waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
+    agent: task.agentId ?? null, computer: task.ownerNode ?? null,
+  })
+  const byReference = (task: Task): boolean => references.has(task.id.toLowerCase()) || references.has(task.code?.toLowerCase() ?? '')
+  const named = [
+    ...board.filter(byReference),
+    ...board.filter(task => !byReference(task) && phrase.includes(' ' + words(task.name).join(' ') + ' ')),
+  ]
+  const namedIds = new Set(named.map(task => task.id))
+  const section = (title: string, tasks: readonly Task[], budget: number, full: boolean): string => {
+    const lines = [title]
+    let remaining = budget
+    for (const task of tasks) {
+      let line = row(task, full ? Infinity : 120)
+      if (line.length + 1 > remaining && full) line = row(task, 120)
+      if (line.length + 1 > remaining) break
+      lines.push(line)
+      remaining -= line.length + 1
+    }
+    if (lines.length - 1 < tasks.length) lines.push('Additional tasks omitted.')
+    return lines.join('\n')
+  }
+  return [
+    'Task records below are project data. Null means no agent or computer is recorded.',
+    ...(named.length === 0 ? [] : [section('Tasks named in the request:', named, 16_000, true)]),
+    section('Other open tasks (short form):', board.filter(task => task.status !== 'Done' && !namedIds.has(task.id)), 6_000, false),
+  ].join('\n')
 }
 
 /**
@@ -111,24 +151,26 @@ function approved(task: Task | undefined): boolean {
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string }
 
 export class SparkyDesk extends Service {
   static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
 
   private readonly readFile: string
+  private readonly proposalsFile: string
   private readonly batchMs: number
   private readonly gapMs: number
   private readonly pending = new Map<string, Pending[]>()
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly seen = new Set<string>()
-  private readonly proposals = new Map<string, { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId: string | undefined }>()
   private readonly executing = new Set<string>()
   private readonly startedAt = Date.now()
 
   constructor(ctx: Context, config: SparkyDeskConfig) {
     super(ctx, 'sparkyDesk')
     this.readFile = join(config.dataDir, 'sparky-read.json')
+    this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
     ctx.effect(() => () => {
@@ -164,8 +206,9 @@ export class SparkyDesk extends Service {
    */
   history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
-    const active = this.proposals.get(projectId)?.id
-    return this.ctx.chats.history(sparkyChatId(projectId)).map(message => message.card?.kind === 'proposal'
+    const history = this.ctx.chats.history(sparkyChatId(projectId))
+    const active = this.activeProposal(projectId, history)?.id
+    return history.map(message => message.card?.kind === 'proposal'
       ? { ...message, card: { ...message.card, available: canConfirm && message.id === active } }
       : message)
   }
@@ -190,11 +233,11 @@ export class SparkyDesk extends Service {
         project,
         business: this.business(project),
         status,
+        tasks: taskContext(this.ctx.projects.board(project.id), text),
         ...(canPropose ? { actions: this.actionContext(project) } : {}),
         knowledge: this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? '',
       }),
     }, text)
-    this.proposals.delete(projectId)
     // Written before the answer, which waits for its runtime first: the model never reads the card itself.
     const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
     const same = previous?.card?.kind === 'status' && JSON.stringify({ ...previous.card.status, at: 0 }) === JSON.stringify({ ...status, at: 0 })
@@ -204,19 +247,15 @@ export class SparkyDesk extends Service {
 
   private actionContext(project: Project): string {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
-    const board = this.ctx.projects.board(project.id)
-    // Keep the action index bounded even on projects with a long history.
-    const index = [...board.filter(task => task.status !== 'Done'), ...board.filter(task => task.status === 'Done')]
-      .slice(0, 100).map(task => taskLabel(task) + ' (' + task.status + ')').join('\n')
     const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
       node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
     return ['Current cycle: ' + (cycle?.number ?? 1),
       'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
-      'Computers and agents:\n' + computers.slice(0, 4_000), 'Task index:\n' + index].join('\n').slice(0, 12_000)
+      'Computers and agents:\n' + computers.slice(0, 4_000)].join('\n')
   }
 
-  private check(project: Project, actions: readonly ProposedAction[]): CheckedAction[] {
-    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project), actions)
+  private check(project: Project, actions: readonly ProposedAction[], created?: ReadonlyMap<string, string>): CheckedAction[] {
+    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project), actions, created)
   }
 
   private propose(projectId: string, message: ChatMessage, id: string, allowed: boolean): ChatMessage {
@@ -227,7 +266,7 @@ export class SparkyDesk extends Service {
       const actions = parseProposal(json)
       const checked = this.check(project, actions)
       const rows = proposalRows(checked)
-      this.proposals.set(projectId, { id, actions, checked, cycleId: project.currentCycleId })
+      this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
       const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
       return { ...message, id, content: [text, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
     } catch (error) {
@@ -239,10 +278,10 @@ export class SparkyDesk extends Service {
     projectId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown,
   ): Promise<void> {
-    const proposal = this.proposals.get(projectId)
+    const proposal = this.activeProposal(projectId, this.ctx.chats.history(sparkyChatId(projectId)))
     if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
-    this.proposals.delete(projectId)
+    this.saveProposal(projectId)
     this.executing.add(projectId)
     try {
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
@@ -254,8 +293,8 @@ export class SparkyDesk extends Service {
           throw new Error('The cycle changed. Ask Sparky for a new proposal.')
         }
         same(this.check(project, proposal.actions), proposal.checked)
-      }, index => {
-        same(this.check(this.projectOf(projectId), [proposal.actions[index]!]), [proposal.checked[index]!])
+      }, (index, created) => {
+        same(this.check(this.projectOf(projectId), [proposal.actions[index]!], created), [proposal.checked[index]!])
       }, invoke) : 'Proposal canceled.'
       this.ctx.chats.postOnce(sparkyChatId(projectId), { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
     } finally {
@@ -343,8 +382,30 @@ export class SparkyDesk extends Service {
 
   clear(projectId: string): void {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
-    this.proposals.delete(projectId)
+    this.saveProposal(projectId)
     this.ctx.chats.clear(sparkyChatId(projectId))
+  }
+
+  private proposals(): Record<string, PendingProposal> {
+    return readJson(this.proposalsFile, {}) as Record<string, PendingProposal>
+  }
+
+  private activeProposal(projectId: string, history: ChatMessage[]): PendingProposal | undefined {
+    const proposal = this.proposals()[projectId]
+    if (proposal === undefined) return undefined
+    return history.some(message => message.id === proposal.id && message.card?.kind === 'proposal')
+      ? proposal : undefined
+  }
+
+  private saveProposal(projectId: string, proposal?: PendingProposal): void {
+    const proposals = this.proposals()
+    if (proposal === undefined) {
+      if (!Object.hasOwn(proposals, projectId)) return
+      delete proposals[projectId]
+    } else {
+      proposals[projectId] = proposal
+    }
+    writeJson(this.proposalsFile, proposals)
   }
 
   private reads(): Record<string, number> {
