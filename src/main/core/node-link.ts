@@ -8,6 +8,8 @@ import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
+import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
+import { timed } from './perf'
 import { readJson, writeJson } from './store'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
@@ -21,6 +23,8 @@ const CALL_MS = 60_000
 export interface LinkEvents {
   /** The link opened or closed. */
   state(open: boolean): void
+  connected?(handshake?: LinkHandshake): void
+  disconnected?(reason: LinkEnd): void
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
@@ -44,11 +48,13 @@ export interface LinkOptions {
   retryMaxMs?: number
   silenceMs?: number
   positionFile?: string
+  version?: () => string | undefined
 }
 
 interface Message {
   seq?: number
   event?: CoreEvent
+  peerLink?: { version?: string; at?: number }
   hello?: { seq: number; boot?: string }
   reset?: boolean
   boot?: string
@@ -72,6 +78,7 @@ export class NodeLink {
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
   private stopped = false
   private round = 0
+  private closeLink?: (reason: LinkEnd) => void
 
   /**
    * @param url - the other computer's address, such as http://100.64.0.2:3170.
@@ -115,7 +122,7 @@ export class NodeLink {
   start(): void {
     this.stopped = false
     this.watchdog = setInterval(() => {
-      if (this.socket !== undefined && Date.now() - this.heard > (this.options.silenceMs ?? SILENCE_MS)) this.socket.terminate()
+      if (this.open && Date.now() - this.heard > (this.options.silenceMs ?? SILENCE_MS)) this.closeLink?.('silence')
     }, 5_000)
     this.watchdog.unref()
     this.connect()
@@ -138,9 +145,7 @@ export class NodeLink {
     if (this.watchdog !== undefined) clearInterval(this.watchdog)
     this.retry = undefined
     this.watchdog = undefined
-    const socket = this.socket
-    this.socket = undefined
-    socket?.terminate()
+    this.closeLink?.('stopped')
     this.failPending('The link to that computer was closed.')
   }
 
@@ -154,17 +159,27 @@ export class NodeLink {
    * @returns what it returned; rejects with its error, or when the link is down.
    */
   async call<T>(method: string, args: unknown[], asking: Asking | undefined): Promise<T> {
+    return timed('NodeLink.call', async () => this.callSocket<T>(method, args, asking))
+  }
+
+  private async callSocket<T>(method: string, args: unknown[], asking: Asking | undefined): Promise<T> {
     const socket = this.socket
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) throw new Error('Not connected.')
     return new Promise<T>((resolve, reject) => {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error('That computer took too long to answer.'))
+        reject(Object.assign(new Error('That computer took too long to answer.'), { name: 'TimeoutError' }))
       }, CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
-      socket.send(JSON.stringify({ id, method, args, ...(asking === undefined ? {} : { as: asking }) }))
+      try {
+        socket.send(JSON.stringify({ id, method, args, ...(asking === undefined ? {} : { as: asking }) }))
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
@@ -240,22 +255,45 @@ export class NodeLink {
    *   refused ticket only means it was too late, and the next try asks for another.
    */
   private dial(target: string, byToken: boolean): void {
-    const socket = new WebSocket(target, { handshakeTimeout: 15_000 })
+    const startedAt = Date.now()
+    const started = performance.now()
+    const socket = new WebSocket(target, { handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
+    this.socket = socket
+    let reason: LinkEnd | undefined
+    let reported = false
+    const connected = (handshake?: LinkHandshake): void => {
+      if (reported) return
+      reported = true
+      clearTimeout(handshakeTimer)
+      this.on.connected?.(handshake)
+    }
+    let handshakeTimer: NodeJS.Timeout | undefined
     let opened = false
     let ended = false
     const end = (): void => {
       if (ended) return
       ended = true
-      if (this.socket === socket) this.socket = undefined
+      clearTimeout(handshakeTimer)
+      if (this.socket === socket) {
+        this.socket = undefined
+        this.closeLink = undefined
+      }
       if (opened) {
-        this.failPending('Lost the connection to that computer.')
+        connected()
+        this.on.disconnected?.(reason ?? 'closed')
+        this.failPending(reason === 'stopped' ? 'The link to that computer was closed.' : 'Lost the connection to that computer.')
         this.on.state(false)
       }
       this.schedule()
     }
+    this.closeLink = why => {
+      reason ??= why
+      socket.terminate()
+      end()
+    }
     socket.on('open', () => {
       opened = true
-      this.socket = socket
+      handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = Date.now()
       this.attempt = 0
       this.on.state(true)
@@ -263,7 +301,15 @@ export class NodeLink {
     socket.on('message', raw => {
       if (this.socket !== socket) return
       this.heard = Date.now()
-      this.receive(String(raw))
+      this.receive(String(raw), data => {
+        if (reported) return
+        const peer = data.peerLink
+        if (peer != null && typeof peer === 'object') {
+          const at = Date.now()
+          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.() } }))
+          connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
+        } else if (data.hello !== undefined || data.reset === true) connected()
+      })
     })
     socket.on('ping', () => {
       this.heard = Date.now()
@@ -271,7 +317,6 @@ export class NodeLink {
     socket.on('unexpected-response', (request, response) => {
       request.destroy()
       if (response.statusCode === 401 && byToken) {
-        ended = true
         this.stop()
         this.on.unpaired()
         return
@@ -280,17 +325,26 @@ export class NodeLink {
     })
     // A failed connection also closes; the close decides what comes next.
     // The close that follows ends the attempt and schedules the next; the error is only journalled.
-    socket.on('error', error => { try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ } })
-    socket.on('close', end)
+    socket.on('error', error => {
+      if (ended) return
+      reason ??= 'socket-error'
+      try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ }
+    })
+    socket.on('close', code => {
+      if (code === 4401) reason ??= 'revoked'
+      end()
+    })
   }
 
-  private receive(raw: string): void {
+  private receive(raw: string, handshake: (data: Message) => void): void {
     let data: Message
     try {
       data = JSON.parse(raw) as Message
     } catch {
       return
     }
+    if (typeof data !== 'object' || data === null) return
+    handshake(data)
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot

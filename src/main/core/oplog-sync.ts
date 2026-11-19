@@ -16,6 +16,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
+import { journalSync } from './sync-journal'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -129,8 +130,8 @@ export class OplogSync extends Service {
       this.timers.delete(nodeId)
       const scopes = this.pending.get(nodeId)
       this.pending.delete(nodeId)
-      // A node that dropped is an expected failure: warn, not error.
-      void this.sync(nodeId, scopes === 'all' || scopes === undefined ? undefined : [...scopes]).catch((error: unknown) => { this.ctx.get('log')?.error('sync.oplog', 'oplog-sync.ts sync', error, { expected: true }) })
+      // Silent: the sync journals its own failure.
+      void this.sync(nodeId, scopes === 'all' || scopes === undefined ? undefined : [...scopes]).catch(() => undefined)
     }, delay)
     timer.unref()
     this.timers.set(nodeId, timer)
@@ -146,32 +147,44 @@ export class OplogSync extends Service {
     // One sync per node at a time; a sync asked for during one runs right after it, so it sees every change.
     const before = this.running.get(nodeId) ?? Promise.resolve([])
     // Silent: the earlier sync says its own error; this one only waits for it to end.
-    const run = before.catch(() => []).then(async () => this.syncNode(nodeId, only))
+    const reports: OplogSyncReport[] = []
+    const run = before.catch(() => []).then(async () => journalSync(this.ctx.get('log'), 'oplog', nodeId, () => reports.reduce((total, { pulled, pushed }) => ({
+      pulled: total.pulled + pulled.applied,
+      pushed: total.pushed + pushed.applied,
+      merged: 0,
+      refused: total.refused + pulled.refused + pushed.refused,
+      conflicts: total.conflicts + pulled.conflicts + pushed.conflicts,
+    }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports, only)))
     this.running.set(nodeId, run)
-    // Silent: the caller of `sync` gets this error and journals it.
+    // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {
       if (this.running.get(nodeId) === run) this.running.delete(nodeId)
     })
     return run
   }
 
-  private async syncNode(nodeId: string, only?: string[]): Promise<OplogSyncReport[]> {
+  private async syncNode(nodeId: string, reports: OplogSyncReport[], only?: string[]): Promise<OplogSyncReport[]> {
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
-    const reports: OplogSyncReport[] = []
     for (const scope of scopes) {
       if (only !== undefined && !only.includes(scope)) continue
-      reports.push(await this.syncScope(nodeId, scope))
+      const report = { scope, pulled: none(), pushed: none() }
+      reports.push(report)
+      await this.syncScope(nodeId, report)
     }
     return reports
   }
 
-  private async syncScope(nodeId: string, scope: string): Promise<OplogSyncReport> {
+  private async syncScope(nodeId: string, report: OplogSyncReport): Promise<void> {
+    const { scope } = report
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    const pulled = await pullOps(scope, call, () => this.ctx.oplog.vector(scope), ops => this.ctx.oplog.apply(scope, ops))
-    const report: OplogSyncReport = { scope, pulled, pushed: none() }
+    await pullOps(scope, call, () => this.ctx.oplog.vector(scope), ops => {
+      const taken = this.ctx.oplog.apply(scope, ops)
+      add(report.pulled, taken)
+      return taken
+    })
     let vector = cleanVector(await call('oplog.vector', [scope]))
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)
@@ -183,6 +196,5 @@ export class OplogSync extends Service {
       vector = next
       if (ops.length < MAX_BATCH || !moved) break
     }
-    return report
   }
 }

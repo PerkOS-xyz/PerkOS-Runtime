@@ -39,7 +39,7 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
@@ -1162,7 +1162,7 @@ export class Work extends Service {
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000), task.id).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
-    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current)
+    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current, repair => this.journalPushRepair(task, repair))
     if (this.gone()) throw new Error('Work stopped.')
     if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
@@ -1667,12 +1667,16 @@ export class Work extends Service {
     this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? 'A task'} ${task.name}: ${text}`)
   }
 
+  private journalPushRepair(task: Task, repair: TaskPushRepair): void {
+    this.ctx.get('log')?.write('info', 'task.push_repaired', { ...taskJournal(task), data: repair })
+  }
+
   /** Bring main into the branch, trying a fetch or a push that failed once more. */
-  private async updateFromMain(taskId: string, keep: boolean): Promise<MergeBaseResult | { kind: 'unavailable' } | { kind: 'failed'; reason: string }> {
+  private async updateFromMain(taskId: string, keep: boolean, repaired: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' } | { kind: 'failed'; reason: string }> {
     let reason = ''
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const result = await this.bringUpToDate(taskId, keep)
+        const result = await this.bringUpToDate(taskId, keep, repaired)
         if (attempt === 0 || result.kind !== 'current') return result
         // The first try may have merged but not pushed. Only a folder head the remote branch lacks is such a merge;
         // otherwise the branch already held main and is current.
@@ -1681,7 +1685,10 @@ export class Work extends Service {
         const local = (await git(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
         const remote = await git(task.worktree, ['ls-remote', 'origin', `refs/heads/${task.branch}`])
         if (remote.code === 0 && remote.stdout.split(/\s/)[0] === local) return result
-        await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+        await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
+          this.journalPushRepair(task, repair)
+          repaired(repair)
+        })
         return { kind: 'merged' }
       } catch (error) {
         if (this.gone()) return { kind: 'unavailable' }
@@ -1695,16 +1702,19 @@ export class Work extends Service {
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
    * checks and nothing else in it: only then the reviewer's approval still covers it.
    */
-  private async ownMerge(task: Task, folder: string): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
+  private async ownMerge(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
     const read = async (args: string[]): Promise<string | undefined> => {
       const result = await git(folder, args)
       return result.code === 0 ? result.stdout.trim() : undefined
     }
     const base = (await baseBranch(folder)) ?? 'main'
-    const [head, first, second, main, tree] = await Promise.all([
-      read(['rev-parse', 'HEAD']), read(['rev-parse', 'HEAD^1']), read(['rev-parse', 'HEAD^2']), read(['rev-parse', `refs/remotes/origin/${base}`]), read(['rev-parse', 'HEAD^{tree}']),
+    const head = await read(['rev-parse', 'HEAD'])
+    if (head === undefined) return undefined
+    const merged = repair?.to === head ? repair.from : head
+    const [first, second, main, tree] = await Promise.all([
+      read(['rev-parse', `${merged}^1`]), read(['rev-parse', `${merged}^2`]), read(['rev-parse', `refs/remotes/origin/${base}`]), read(['rev-parse', `${head}^{tree}`]),
     ])
-    if (head === undefined || first === undefined || second === undefined || main === undefined || tree === undefined) return undefined
+    if (first === undefined || second === undefined || main === undefined || tree === undefined) return undefined
     if (task.approvedHead === undefined || first !== task.approvedHead || second !== main) return undefined
     const merge = await git(folder, ['merge-tree', '--write-tree', first, second])
     if (merge.code !== 0 || merge.stdout.split('\n')[0]?.trim() !== tree) return undefined
@@ -1734,7 +1744,10 @@ export class Work extends Service {
         this.ctx.projects.record(taskId, { reviewNotice: `Waiting for you: the latest main could not be brought in: ${reason.replace(/[.\s]+$/, '')}.` })
       }
       const capped = (task.catchUps ?? 0) >= CATCH_UP_LIMIT
-      const result = await this.updateFromMain(taskId, !capped)
+      let repair: TaskPushRepair | undefined
+      const result = await this.updateFromMain(taskId, !capped, next => {
+        repair = { from: repair?.from ?? next.from, to: next.to }
+      })
       if (this.gone()) return
       if (result.kind === 'unavailable') return waiting('the task is not ready to be updated here')
       if (result.kind === 'failed') return waiting(result.reason.split('\n')[0] ?? 'git failed')
@@ -1768,7 +1781,7 @@ export class Work extends Service {
         // GitHub may not have read the push yet: look again once.
         await new Promise<void>(resolve => { setTimeout(resolve, CATCH_UP_WAIT_MS).unref?.() })
       } else {
-        const own = await this.ownMerge(task, task.worktree)
+        const own = await this.ownMerge(task, task.worktree, repair)
         if (this.gone()) return
         if (own === undefined) { reviewAgain = true; return }
         this.ctx.projects.record(taskId, { approvedHead: own.to, reviewTree: own.tree })
@@ -2981,13 +2994,16 @@ export class Work extends Service {
    * the builder. Conflicts are left for the builder, with the files named.
    * @returns what happened, or `unavailable` when the task has no branch here.
    */
-  async bringUpToDate(taskId: string, keepConflicts = false): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+  async bringUpToDate(taskId: string, keepConflicts = false, repaired?: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' }> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId) || this.editingTask(taskId)) return { kind: 'unavailable' }
     // A merge is left open only when the builder can be started on it right away: the folder never waits half merged.
     const result = await gitMergeBase(task.worktree, keepConflicts && !this.braked() && this.ctx.nodes.updater?.updating !== true)
     if (this.gone()) return result
-    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
+      this.journalPushRepair(task, repair)
+      repaired?.(repair)
+    })
     if (this.gone()) return result
     this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, msg: mergeBaseMessage(result), data: result })
     return result
@@ -3065,7 +3081,7 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'task.merge_finished', { taskId, taskCode: task?.code, projectId: task?.projectId, data: done })
       if (done.kind === 'markers') return finish({ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }, done.files)
       // The pull request stops reporting conflicts once the merge is on GitHub.
-      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(this.caught('work.push', 'work.ts gitPush', undefined, { taskId: task.id }))
+      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }, repair => this.journalPushRepair(task, repair)).catch(this.caught('work.push', 'work.ts gitPush', undefined, { taskId: task.id }))
       if (this.gone()) return []
       return finish({ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() })
     } catch (error) {

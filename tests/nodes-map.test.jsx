@@ -397,3 +397,11 @@ it('shows a current command denial in the map panel and clears it when the mark 
   await render()
   expect(panel().textContent).not.toContain('Cannot run commands')
 })
+
+it('selects the requested computer on the map and focuses it in the list', async () => {
+  await render({ focus: { nodeId: 'mini' } })
+  expect(panel().textContent).toContain('Mac mini')
+  localStorage.setItem('perkos.nodes.mode', 'list')
+  await act(async () => radio('List').click())
+  expect(document.activeElement).toBe(container.querySelector('#node-mini'))
+})
