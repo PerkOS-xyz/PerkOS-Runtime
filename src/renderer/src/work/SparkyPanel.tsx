@@ -12,6 +12,7 @@ import { needsYou } from '../../../shared/needs-you'
 import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
 import { type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { taskLabel } from '../../../shared/tasks'
+import sparkyHead from '../avatars/sparky-head.webp'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
 import { useSparkyThread } from './useSparkyDesk'
@@ -27,9 +28,9 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
 /**
- * The orb: an ember core drawn with CSS, a slow ring of marks, and a ring that fills while a job runs. It breathes
- * while Sparky listens, pulses faster while it thinks or acts, and ripples once when news arrives. With reduced
- * motion it is a still glow.
+ * Sparky's head sits inside a slow ring of marks and a ring that fills while a job runs. The glow breathes
+ * while Sparky listens, pulses faster while it thinks or acts, and brightens while it speaks.
+ * News triggers a ripple. With reduced motion the glow stays still.
  * @param progress - how far a job is, from 0 to 1; undefined when none runs, and an open arc for one of no known length.
  */
 export function SparkyOrb({ phase, progress, ripple, size = 80 }: { phase: SparkyPhase; progress?: number | 'open'; ripple: number; size?: number }) {
@@ -43,7 +44,7 @@ export function SparkyOrb({ phase, progress, ripple, size = 80 }: { phase: Spark
         <circle className="sparky-orb-track" cx="50" cy="50" r="46" />
         {progress !== undefined && <circle className="sparky-orb-job" cx="50" cy="50" r="46" strokeDasharray={`${circumference * filled} ${circumference}`} />}
       </svg>
-      <span className="sparky-orb-core"><span className="sparky-orb-swirl" /><span className="sparky-orb-iris" /></span>
+      <img className="sparky-orb-head" src={sparkyHead} alt="" draggable={false} />
       {ripple > 0 && <span key={ripple} className="sparky-orb-ripple" />}
     </div>
   )
