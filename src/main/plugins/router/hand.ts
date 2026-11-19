@@ -1,15 +1,43 @@
 import { cannotRunCommands } from '../../../shared/command-status'
 import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
-import { buildersFor } from '../../core/work'
+import { waitingFor } from '../../../shared/tasks'
+import { readJson, writeJson } from '../../core/store'
+import { buildersFor } from '../../../shared/setup'
+import type { RouterLook } from './look'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     router: RouterHand
   }
+}
+
+interface HandoverTarget {
+  ownerNode: string
+  ownerName: string
+  agentId?: string
+  agentName?: string
+}
+
+interface HandoverWhy {
+  rule: string
+  text: string
+  expectedAgentId?: string | null
+  expectedPlacementAt?: number | undefined
+  deadline?: number
+}
+
+type HandoverResult = { moved: true } | { moved: false; reason: string }
+
+export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
+  ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
+    taskId, taskCode: task?.code, projectId: task?.projectId,
+    data: { task: taskId, from: task?.ownerNode ?? ctx.nodes.self().id, to, rule, reason },
+  })
 }
 
 function hasFolder(folder: string | undefined): boolean {
@@ -24,8 +52,17 @@ function hasFolder(folder: string | undefined): boolean {
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
 
-  constructor(ctx: Context) {
+  private readonly look: RouterLook
+
+  private readonly settingsFile: string
+  private acceptingTasks: boolean
+
+  constructor(ctx: Context, dataDir: string, startLook: (status: () => RouterStatus) => RouterLook) {
     super(ctx, 'router')
+    this.settingsFile = join(dataDir, 'router-settings.json')
+    const saved = readJson(this.settingsFile, {}) as { takes?: boolean } | null
+    this.acceptingTasks = saved?.takes !== false
+    this.look = startLook(() => this.status())
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
       const current = new Map(work.filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
@@ -49,6 +86,74 @@ export class RouterHand extends Service {
     return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
 
+  handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult {
+    const { brakes, bots, nodes, projects, work } = this.ctx
+    const self = nodes.self()
+    const task = projects.task(taskId)
+    const project = task === undefined ? undefined : projects.project(task.projectId)
+    const refuse = (reason: string): HandoverResult => {
+      journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, reason, false)
+      return { moved: false, reason }
+    }
+    if (brakes.stopped) return refuse('emergency stop')
+    if (task === undefined) return refuse('task missing')
+    if (task.ownerNode !== self.id) return refuse('not the owner')
+    if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
+    if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
+    if (why.rule === 'placed') {
+      if (project?.router?.moves !== true) return refuse('router moves are off')
+      if (task.placement === undefined) return refuse('placement cleared')
+      if (why.expectedPlacementAt !== undefined && task.placement.at !== why.expectedPlacementAt) return refuse('placement changed')
+      if (task.agentId !== undefined || to.agentId !== undefined) return refuse('placement must have no agent')
+      if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+      if (!work.canRebalance(task)) return refuse('task cannot be placed')
+      projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName, placement: null })
+      return { moved: true }
+    }
+    if (project?.autoRun !== true) return refuse('board does not run on its own')
+    if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
+    if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+    if ((waitingFor(projects.board(project.id)).get(taskId)?.length ?? 0) > 0) return refuse('waiting for a parent')
+    if (task.pin !== undefined) return refuse('pinned')
+    if (task.placement !== undefined) return refuse('awaiting placement')
+    if (!work.canRebalance(task)) return refuse('started before')
+    const at = Date.now()
+    const route = task.route
+    if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
+    if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    if (to.ownerNode === self.id) return refuse('same computer')
+
+    const runtime = route === undefined
+      ? (task.agentId === undefined ? undefined : bots.get(task.agentId)?.runtime)
+      : route.runtime
+    const agentName = to.agentId === undefined ? undefined : to.agentName
+    const move = {
+      at, from: self.id, fromName: self.name, to: to.ownerNode, toName: to.ownerName,
+      ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
+    }
+    projects.reassign(taskId, {
+      ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
+      rebalanceNotice: `Moved from ${self.name} to ${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}: ${why.text}`,
+      route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
+    })
+    journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
+    return { moved: true }
+  }
+
+  overview() {
+    return this.look.overview()
+  }
+
+  get takes(): boolean {
+    return this.acceptingTasks
+  }
+
+  setTakes(takes: boolean): boolean {
+    writeJson(this.settingsFile, { takes })
+    this.acceptingTasks = takes
+    return takes
+  }
+
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
@@ -66,7 +171,7 @@ export class RouterHand extends Service {
       stopped: brakes.stopped,
       updating: nodes.updater?.updating === true || nodes.updater?.applying === true,
       updatePending: self.updatePending === true,
-      takes: true,
+      takes: this.takes,
       limit,
       working: running,
       queued: work.load().queued,

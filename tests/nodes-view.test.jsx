@@ -40,9 +40,123 @@ beforeEach(() => {
     onEvent: () => () => {},
   }
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
+afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+
+function routerOverview() {
+  const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
+    id, { name, limit: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
+  ]))
+  return {
+    computer: { id: 'here', name: 'Here' },
+    statuses,
+    projects: [{
+      id: 'runtime', name: 'Runtime', moves: false,
+      whyNot: { here: null, studio: null, laptop: null },
+      reviewHold: { held: [], open: ['here', 'studio'] },
+    }],
+    lastLook: { at: Date.now() - 12_000, durationMs: 40, ready: 6, unanswered: [] },
+    decisionsLastHour: 8,
+  }
+}
+
+it('shows builders and routing on every computer and summarizes the last look', async () => {
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(routerOverview()) }
+  await render()
+  const computers = [...container.querySelectorAll('.computer')]
+  expect(computers).toHaveLength(3)
+  for (const computer of computers) {
+    expect(computer.textContent).toContain('2 of 3 builders working, 4 agents free')
+    expect(computer.textContent).toContain('Takes moved tasks')
+  }
+  const summary = container.querySelector('[aria-label="Router"]')
+  expect(summary.textContent).toContain('Router: this computer, for Runtime')
+  expect(summary.textContent).toContain('Here')
+  expect(summary.textContent).toContain('only writes what it would move')
+  expect(summary.textContent).toContain('12 s ago, took 40 ms · 6 tasks ready · 8 decisions in the last hour')
+  expect(summary.querySelector('.router-hold')).toBeNull()
+})
+
+it.each([
+  ['not answering', 'not answering'],
+  ['old status', 'not answering'],
+  ['other version', 'another version of the app'],
+  ['stopped', 'everything is stopped'],
+  ['updating', 'it is updating'],
+  ['takes none', 'switched off on that computer'],
+  ['excluded', 'excluded from Runtime'],
+  ['merger never builds', 'it merges Runtime and never builds'],
+  ['no folder', 'Runtime has no folder there'],
+  ['held there', 'Runtime holds new tasks there'],
+  ['no builder', 'no builder for Runtime there'],
+  ['on trial', 'on trial, one moved task at a time until one is Done'],
+  ['no free slot', null],
+  ['no free builder', null],
+])('explains the %s routing code', async (code, reason) => {
+  const overview = routerOverview()
+  overview.projects[0].whyNot.studio = code
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(overview) }
+  await render()
+  expect(container.querySelector('[aria-label="Studio Mac"] .computer-routing').textContent)
+    .toContain(reason === null ? 'Takes moved tasks, none free now' : `Takes no moved task: ${reason}`)
+})
+
+it('warns about a Review hold only while two computers disagree', async () => {
+  vi.useFakeTimers()
+  const overview = routerOverview()
+  overview.projects[0].moves = true
+  overview.projects[0].reviewHold = { held: ['here'], open: ['studio'] }
+  const read = vi.fn().mockResolvedValueOnce(overview).mockResolvedValue({
+    ...overview, projects: [{ ...overview.projects[0], reviewHold: { held: ['here', 'studio'], open: [] } }],
+  })
+  window.perkos.router = { overview: read }
+  await render()
+  expect(container.querySelector('.router-summary').textContent).toContain('moves tasks')
+  expect(container.querySelector('.router-hold').textContent)
+    .toBe('Here holds new tasks for Review and Studio Mac does not. Their boards differ until the next sync.')
+  await act(async () => vi.advanceTimersByTimeAsync(15_000))
+  expect(container.querySelector('.router-hold')).toBeNull()
+})
+
+it('reads the overview on open and every 15 seconds until Nodes closes', async () => {
+  vi.useFakeTimers()
+  const overview = vi.fn().mockResolvedValue(routerOverview())
+  window.perkos.router = { overview }
+  const tick = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  await tick(30_000)
+  expect(overview).not.toHaveBeenCalled()
+  await render()
+  expect(overview).toHaveBeenCalledTimes(1)
+  await tick(14_999)
+  expect(overview).toHaveBeenCalledTimes(1)
+  await tick(15_001)
+  expect(overview).toHaveBeenCalledTimes(3)
+  await act(async () => root.render(null))
+  await tick(30_000)
+  expect(overview).toHaveBeenCalledTimes(3)
+  await render()
+  expect(overview).toHaveBeenCalledTimes(4)
+})
+
+it('keeps Nodes unchanged when the router plugin is off', async () => {
+  await render()
+  const original = container.innerHTML
+  await act(async () => root.render(null))
+  window.perkos.router = { overview: vi.fn().mockResolvedValue({ projects: [], statuses: {}, decisionsLastHour: 0 }) }
+  await render()
+  expect(container.innerHTML).toBe(original)
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
+it('shows routing details in the selected map panel', async () => {
+  localStorage.setItem('perkos.nodes.mode', 'map')
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(routerOverview()) }
+  await render()
+  expect(container.querySelector('.netmap-panel .computer-routing').textContent).toContain('2 of 3 builders working, 4 agents free')
+  expect(container.querySelector('.router-summary').textContent).toContain('Router: this computer, for Runtime')
+})
 it('renders all load levels and dates the last sample of an offline computer', async () => {
   const at = Date.UTC(2026, 10, 17, 12)
   const makeLoad = (cpuBusy, memoryFreePercent) => {

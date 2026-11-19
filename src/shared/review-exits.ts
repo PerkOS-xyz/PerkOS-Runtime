@@ -59,10 +59,16 @@ export function mergeMainNote(files: readonly string[] = []): string {
 }
 
 export const REPAIR_PER_TASK = 2
+export const REPAIR_PER_DAY = 20
+
+/** Repairs made across the project board in the last 24 hours. */
+export function repairsToday(tasks: readonly Pick<Task, 'repair'>[], now: number): number {
+  return tasks.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < 24 * 60 * 60_000).length ?? 0), 0)
+}
 
 /** Whether automatic repair has tries left for this task. */
-export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>): boolean {
-  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK
+export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>, today = 0): boolean {
+  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK && today < REPAIR_PER_DAY
 }
 
 /** The most times one approval is merged again by itself. */
@@ -73,6 +79,7 @@ const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
 export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
 export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
+export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
@@ -84,6 +91,7 @@ const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) 
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
   if (tries >= MERGE_AGAIN_TRIES) return undefined
   if (notice === undefined || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
@@ -108,6 +116,7 @@ export function resolveConflictsNote(files: readonly string[], approved = false)
 
 export const REVIEW_AGAIN = 'Edited. A new review follows.'
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
+export const LARGE_REVIEW_STORAGE_NOTICE = /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/
 
 const TEST_COMMIT_SECRET = 'Commit secret check refused changes in tests at'
 const WAIT_COMMIT_SECRET = 'Waiting for you: Commit secret check refused changes at'
@@ -132,6 +141,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
   { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: MERGE_CHECK_TIMEOUT, kind: 'none', reason: 'merge checks timed out' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
@@ -156,7 +166,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   { match: /diff too large for every reviewer/i, kind: 'person', reason: 'diff too large for every reviewer' },
-  { match: /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
+  { match: LARGE_REVIEW_STORAGE_NOTICE, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
@@ -174,10 +184,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
   { match: /\d+ changed lines, over the \d+-line limit/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
+  { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
   { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
-  { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
   { match: /over the \d+-character limit for automatic merge/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /no project checks configured|dependency setup needs permission/, kind: 'person', reason: 'the checks need the person' },
@@ -242,13 +252,15 @@ function sentenceCase(text: string): string {
  * @param notice - the task's review notice.
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
-export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number): string {
-  if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) return 'The merge runs again by itself.'
+export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
+  if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
+    return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
+  }
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
-  sparky = canRepairTask(sparky, repair)
+  sparky = canRepairTask(sparky, repair, today)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
   const personAction = PERSON_ACTIONS[exit.reason] ?? PERSON_FALLBACK

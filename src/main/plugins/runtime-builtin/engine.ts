@@ -13,6 +13,7 @@
  * a time: asking for another stops the one that runs first.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { launchCli } from '../../core/perf'
 import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -226,7 +227,7 @@ export class BuiltinEngine {
     const log = openSync(logFile, 'w')
     let child: ChildProcess
     try {
-      child = spawn(binary, [
+      child = launchCli('builtin', 'serve', () => spawn(binary, [
         '-m', this.modelPath(model),
         '--alias', model.id,
         '--host', '127.0.0.1',
@@ -239,7 +240,7 @@ export class BuiltinEngine {
         '-ngl', '99',
         '--jinja',
         '--no-ui',
-      ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true })
+      ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true }))
     } finally {
       closeSync(log)
     }

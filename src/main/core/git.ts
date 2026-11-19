@@ -6,6 +6,7 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -15,6 +16,7 @@ import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
+import { timed } from './perf'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -29,8 +31,41 @@ interface Run {
   stderr: string
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024): Promise<Run> {
-  return new Promise(resolve => {
+type GitFields = { projectId: string; taskCode?: string }
+const gitFields = new AsyncLocalStorage<GitFields>()
+
+export function withGitTiming<T>({ projectId, taskCode }: GitFields, run: () => T): T {
+  return gitFields.run({ projectId, taskCode }, run)
+}
+
+const gitCommands = new Set([
+  'add', 'branch', 'cat-file', 'check-ref-format', 'checkout', 'commit', 'config', 'diff',
+  'fetch', 'init', 'log', 'ls-files', 'ls-remote', 'merge', 'merge-base', 'pull', 'push',
+  'remote', 'reset', 'rev-list', 'rev-parse', 'show', 'status', 'switch', 'symbolic-ref', 'worktree',
+])
+
+function operation(binary: string, args: readonly string[]): string {
+  if (/^gh(?:\.(?:cmd|exe))?$/i.test(basename(binary))) {
+    const [group, command] = args
+    if (group === 'api') return 'gh.api'
+    if (group === 'repo' && command === 'view') return 'gh.repo.view'
+    if (group === 'pr' && ['view', 'list', 'create'].includes(command ?? '')) return `gh.pr.${command}`
+    return 'gh.other'
+  }
+
+  // Skip the fixed Git option forms the host prepends to subprocess commands.
+  let index = 0
+  while (args[index] === '-c' || args[index]?.startsWith('--git-dir=')) index += args[index] === '-c' ? 2 : 1
+  const command = args[index] ?? ''
+  if (command === 'config' && args[index + 1] === '-z' && args[index + 2] === '--get-regexp') return 'git.config.lookup'
+  return gitCommands.has(command) ? `git.${command}` : 'git.other'
+}
+
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+  const op = operation(binary, args)
+  const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
+  let timeout = false
+  return timed(op, () => new Promise<Run>(resolve => {
     execFile(binary, args, {
       cwd,
       signal,
@@ -39,9 +74,14 @@ function run(binary: string, args: readonly string[], cwd: string, timeoutMs = L
       // Never stop to ask for a password in a terminal nobody sees. Nothing git or gh starts sees the app's build mode.
       env: { ...projectEnvironment(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
-      const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
+      const code = typeof error?.code === 'number' ? error.code : error === null ? 0 : null
+      timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
     })
+  }), {
+    ...gitFields.getStore(), thresholdMs: overNetwork ? 15_000 : 2_000,
+    // A config pattern with no matches exits 1.
+    outcome: result => ({ failed: result.code !== 0 && !(op === 'git.config.lookup' && result.code === 1), timeout }),
   })
 }
 
@@ -372,7 +412,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
     const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
       `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
-    ], clean, timeoutMs, env)
+    ], clean, timeoutMs, env, undefined, undefined, !isAbsolute(url) && !url.startsWith('file://'))
     if (!address.github) return await bring(address.url, [])
 
     // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
@@ -725,6 +765,26 @@ export async function gitMergeBase(folder: string, keepConflicts = false): Promi
   return { kind: 'conflicts', files }
 }
 
+/** Compare a clean merge with the current base tree without changing the index or working copy. */
+export async function gitChangesNothing(folder: string, base: string, head = 'HEAD'): Promise<boolean> {
+  if ((await git(folder, ['check-ref-format', `refs/heads/${base}`])).code !== 0) return false
+  const origin = await git(folder, ['config', '--get', 'remote.origin.url'])
+  let ref = `refs/heads/${base}`
+  if (origin.code === 0) {
+    ref = `refs/remotes/origin/${base}`
+    const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:${ref}`], NETWORK_MS)
+    if (fetched.code !== 0) return false
+  } else if (origin.code !== 1) return false
+  const commit = await git(folder, ['rev-parse', '--verify', ref])
+  if (commit.code !== 0) return false
+  const sha = commit.stdout.trim()
+  const tree = await git(folder, ['rev-parse', '--verify', `${sha}^{tree}`])
+  if (tree.code !== 0) return false
+  const baseTree = tree.stdout.trim()
+  const merged = await git(folder, ['merge-tree', '--write-tree', '--', sha, head])
+  return merged.code === 0 && baseTree !== '' && merged.stdout.trim() === baseTree
+}
+
 /** What finishing a merge left open for the builder did. */
 export type MergeFinish = { kind: 'none' | 'merged' } | { kind: 'markers'; files: string[] }
 
@@ -825,13 +885,27 @@ export async function gitFindPullRequest(_folder: string, destination: { github:
   if (base.code !== 0) throw failure(base, 'GitHub could not read the default branch.')
   const branch = (JSON.parse(base.stdout) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name
   if (!branch) throw new Error('GitHub did not return a default branch.')
-  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
+  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub could not look up the task pull request.')
   const values = JSON.parse(result.stdout) as Array<{ state: string; headRefName: string; baseRefName: string; isCrossRepository: boolean; headRepository?: { name: string }; headRepositoryOwner?: { login: string } }>
   const found = values.find(pr => pr.state === 'OPEN' && pr.headRefName === destination.branch && pr.baseRefName === branch
     && pr.isCrossRepository === false
     && `${pr.headRepositoryOwner?.login}/${pr.headRepository?.name}`.toLowerCase() === destination.github.toLowerCase())
   return found === undefined ? undefined : readPullRequest(JSON.stringify(found))
+}
+
+/** Close an empty pull request and keep its branch. */
+export async function gitClosePullRequest(repo: string, number: number, head: string, base: string, comment: string): Promise<boolean> {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request destination.')
+  const binary = ghBinary()
+  const target = [String(number), '--repo', repo]
+  const latest = await run(binary, ['pr', 'view', ...target, '--json', 'number,state,headRefOid,baseRefName'], tmpdir(), NETWORK_MS)
+  if (latest.code !== 0) throw failure(latest, 'GitHub could not check the empty pull request.')
+  const pr = JSON.parse(latest.stdout) as { number: number; state: string; headRefOid: string; baseRefName: string }
+  if (pr.state !== 'OPEN' || pr.number !== number || pr.headRefOid !== head || pr.baseRefName !== base) return false
+  const result = await run(binary, ['pr', 'close', ...target, '--comment', comment], tmpdir(), NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'GitHub could not close the empty pull request.')
+  return true
 }
 
 /**
@@ -1346,7 +1420,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
   const task = safeId(options.taskId)
   const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
-  return serialized(repoPath, async () => {
+  return serialized(repoPath, () => withGitTiming(options, async () => {
     const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
@@ -1384,7 +1458,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
     }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
-  })
+  }))
 }
 
 /**

@@ -7,7 +7,7 @@
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou } from '../shared/needs-you'
-import { noticeLine, reviewExit } from '../shared/review-exits'
+import { noticeLine, repairsToday, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 import { latestSendBackReason } from '../shared/review-reasons'
@@ -101,6 +101,7 @@ export class Told {
  */
 export function reviewNotices(input: { projectId: string; projectName: string; tasks: readonly Task[]; self: string; hub: boolean; told: Told; seeding: boolean; review?: Project['review']; sparky?: boolean }): Notice[] {
   const { projectId, projectName, tasks, self, hub, told, seeding, review, sparky = true } = input
+  const today = repairsToday(tasks, Date.now())
   const notices: Notice[] = []
   for (const task of tasks) {
     const notice = task.reviewNotice
@@ -116,7 +117,7 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
       const automaticKey = `merge:${task.id}:${notice}`
       if ((exit.kind === 'person' || (exit.kind !== 'none' && !sparky)) && (hub || task.ownerNode === self) && told.first(automaticKey, seeding)) {
         const reason = sendBackReason(task)
-        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240), ...(reason === undefined ? {} : { reason }) })
+        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair, undefined, today).slice(0, 240), ...(reason === undefined ? {} : { reason }) })
       }
       continue
     }

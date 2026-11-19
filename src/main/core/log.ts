@@ -26,10 +26,24 @@ function recorded(path: string, event: string, day?: string): boolean {
   })
 }
 
+function secretText(value: string): boolean {
+  return looksSecret(value) || /(?:bearer\s+\S+|(?:password|token|secret|api[_-]?key)\s*[:=]\s*\S+)/i.test(value)
+}
+
+export function journalSummary(value: string): string {
+  const summary = value.replace(/^\[omitted(?:: \d+ characters)?\]$/, '').slice(0, 300)
+  return secretText(summary) || secretText(value.slice(0, 450)) ? '[redacted]' : summary
+}
+
+function numericTokenCounts(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.entries(value).every(([key, count]) => ['input', 'output', 'cached'].includes(key) && Number.isFinite(count))
+}
+
 /** Sanitize recursively, including metadata. Never retain prompt or diff bodies. */
 export function redact(value: unknown, key = '', seen = new Set<object>(), depth = 0): unknown {
   if (typeof value === 'string') {
-    if (looksSecret(value) || /(?:bearer\s+\S+|(?:password|token|secret|api[_-]?key)\s*[:=]\s*\S+)/i.test(value)) return '[redacted]'
+    if (secretText(value)) return '[redacted]'
     if (/^\[omitted: \d+ characters\]$/.test(value)) return value
     if (/prompt|diff|patch/i.test(key) || value.length > 1000 || /^(@@|diff --git|\+\+\+)/m.test(value)) return `[omitted: ${value.length} characters]`
     return value
@@ -42,7 +56,8 @@ export function redact(value: unknown, key = '', seen = new Set<object>(), depth
   if (Array.isArray(value)) return value.slice(0, 100).map(item => redact(item, key, seen, depth + 1))
   const result: Record<string, unknown> = {}
   for (const [name, item] of Object.entries(value).slice(0, 100)) {
-    if (/key|token|authorization|password|secret|credential/i.test(name) || looksSecret(name)) continue
+    if (!Number.isFinite(item) && (name !== 'tokens' || !numericTokenCounts(item))
+      && (/key|token|authorization|password|secret|credential/i.test(name) || looksSecret(name))) continue
     result[name] = redact(item, name, seen, depth + 1)
   }
   return result
@@ -74,6 +89,10 @@ interface Run { level: LogLevel; msg: string; text: string; ids: LogFields; even
 
 function redactEntry(entry: LogEntry | Record<string, unknown>): LogEntry {
   const clean = redact(entry) as LogEntry
+  if (entry.event === 'review.verdict' || entry.event === 'review.failed' || entry.event === 'review.cancelled') {
+    const summary = (entry.data as { summary?: unknown } | null)?.summary
+    if (typeof summary === 'string' && clean.data && typeof clean.data === 'object') Object.assign(clean.data, { summary: journalSummary(summary) })
+  }
   // This event's key is a hash of a diagnostic, with a fixed format.
   if (entry.event === 'merge.checks_without' && clean.data && typeof clean.data === 'object') {
     const key = (entry.data as { key?: unknown } | null)?.key
@@ -134,7 +153,8 @@ export class Log extends Service {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
       try { if (event !== ERROR_EVENT) fields = logTaskFields(this.ctx, fields) } catch { /* Keep the event if the board is unavailable. */ }
-      const folded = FOLD_EVENTS.has(event) && this.fold(now, level, event, fields)
+      const reviewOutcome = event === 'review.failed' && typeof (fields.data as { round?: unknown } | undefined)?.round === 'number'
+      const folded = !reviewOutcome && FOLD_EVENTS.has(event) && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }

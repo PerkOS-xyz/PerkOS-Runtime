@@ -48,7 +48,7 @@ describe('the database', () => {
     expect((old.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
     old.close()
     const upgraded = openDatabase(file, MIGRATIONS)
-    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
+    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(MIGRATIONS.at(-1)!.version)
     expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ops_entity'").all()).toHaveLength(1)
     expect(new OpLog(upgraded, 'node-a', transactor(upgraded)).get('global', 'setting', 'theme')).toEqual({ value: 'dark' })
     upgraded.close()

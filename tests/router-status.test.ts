@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createApi, NOT_FOR_AN_AGENT, VIEW_ONLY, type ApiHost } from '../src/main/api'
+import { createApi, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_ONLY, type ApiHost } from '../src/main/api'
 import { startCore } from '../src/main/core/app'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { Bots } from '../src/main/core/bots'
@@ -46,7 +46,7 @@ async function core(): Promise<void> {
   await ctx.plugin(Brakes)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-  await ctx.plugin(router)
+  await ctx.plugin(router, { dataDir })
 }
 
 it('reports the builder slots, queue, availability and last finish across businesses', async () => {
@@ -161,4 +161,28 @@ it('leaves the router out when disabled', async () => {
     dataDir, defaultName: 'Test', box: fileBox(dataDir), remote: { webRoot: dataDir }, router: false, nodeLoad: false,
   }))
   expect(createApi(ctx, peer).handlers['router.status']).toThrow('The router is off on this computer.')
+})
+
+it('saves taking tasks only from the local window and keeps the choice across a core restart', async () => {
+  const start = async () => {
+    await core()
+    return createApi(ctx, { ...device, local: true }).handlers
+  }
+  let local = await start()
+  expect(local['router.takes']!()).toBe(true)
+  for (const host of [device, peer]) {
+    const { handlers } = createApi(ctx, host)
+    expect(() => handlers['router.setTakes']!(false)).toThrow(NOT_FROM_A_DEVICE)
+    expect(handlers['router.takes']).toThrow(NOT_FROM_A_DEVICE)
+  }
+  expect(() => local['router.setTakes']!('false')).toThrow('Choose whether')
+  expect(local['router.setTakes']!(false)).toBe(false)
+  expect(createApi(ctx, peer).handlers['router.status']!()).toMatchObject({ takes: false })
+  await ctx.fiber.dispose()
+  ctx = new Context()
+
+  local = await start()
+  expect(local['router.takes']!()).toBe(false)
+  expect(local['router.status']!()).toMatchObject({ takes: false })
+  expect(local['router.setTakes']!(true)).toBe(true)
 })

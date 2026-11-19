@@ -1,0 +1,73 @@
+import { Context } from '@deepseek-ai/cordis'
+import { expect, it, vi } from 'vitest'
+import { Db } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
+import { MINUTE_MS } from '../src/main/core/perf'
+import * as nodeLoad from '../src/main/plugins/node-load'
+
+vi.mock('node:os', async importOriginal => {
+  const os = await importOriginal<typeof import('node:os')>()
+  let ticks = 0
+  return {
+    ...os,
+    cpus: () => [{ times: { user: ++ticks, nice: 0, sys: 0, idle: ticks * 3, irq: 0 } }],
+    totalmem: () => 100,
+    freemem: () => 50,
+    loadavg: () => [1, 2, 3],
+  }
+})
+
+it('journals one load sample each minute and attaches indexed database counts only on the hour', async () => {
+  vi.useFakeTimers({ now: new Date('2026-11-18T12:00:00Z'), toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
+  const ctx = new Context()
+  const write = vi.fn()
+  const metrics = { window: { cpuPct: 3, memoryMb: 4 }, gpu: { cpuPct: 5, memoryMb: 6 } }
+  try {
+    ctx.provide('nodes')
+    ctx.set('nodes', { self: () => ({ id: 'self' }) })
+    ctx.provide('log')
+    ctx.set('log', { write })
+    ctx.provide('work')
+    ctx.set('work', { load: () => ({ agents: 2, reviews: 1, checks: 0, merges: 0, queued: 1 }) })
+    ctx.provide('projects')
+    ctx.set('projects', {
+      list: () => [{ id: 'project' }],
+      board: () => [
+        { id: 'held', ownerNode: 'self', status: 'Backlog', dispatchState: 'held' },
+        { id: 'merge', ownerNode: 'self', status: 'Review', dispatchState: 'awaiting_merge' },
+        { id: 'remote-merge', ownerNode: 'remote', status: 'Review', dispatchState: 'awaiting_merge' },
+      ],
+      reviewSummaries: () => [{ nodeId: 'self', state: 'queued' }, { nodeId: 'remote', state: 'queued' }],
+    })
+    await ctx.plugin(Db, { dataDir: '.', file: ':memory:' })
+    await ctx.plugin(nodeLoad, { appLoad: undefined, electronMetrics: () => metrics })
+    const samples = () => write.mock.calls.filter(([, event]) => event === 'node.load').map(([, , fields]) => fields.data)
+    const oplog = new OpLog(ctx.db.database, 'self', ctx.db.transaction)
+    oplog.write('global', 'node', 'self', { agents: [] })
+
+    vi.advanceTimersByTime(MINUTE_MS - 1)
+    expect(samples()).toEqual([])
+    vi.advanceTimersByTime(1)
+    expect(samples()).toEqual([{
+      load1: 1, cores: 1, cpuIdlePct: 75, memFreePct: 50,
+      main: { cpuPct: expect.any(Number), rssMb: expect.any(Number), heapUsedMb: expect.any(Number) },
+      ...metrics, eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,
+      reviewsQueued: 1, readyHeld: 1, awaitingMerge: 1,
+    }])
+    const peer = new OpLog(ctx.db.database, 'peer', ctx.db.transaction)
+    const previous = peer.write('global', 'node', 'peer', { agents: [] })[0]!
+    oplog.apply('global', [{ ...previous, id: 'delayed', node: 'delayed-peer', at: '2026-11-16T12:00:00Z' }])
+    vi.advanceTimersByTime(59 * MINUTE_MS - 1)
+    expect(samples()).toHaveLength(59)
+    expect(samples().every(sample => sample.db === undefined)).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(samples()).toHaveLength(60)
+    expect(samples().at(-1).db).toEqual({ bytes: 0, walBytes: 0, opsRows: 3, opsWrittenLastHour: { 'node/agents': 2 } })
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(samples()).toHaveLength(61)
+    expect(samples().at(-1).db).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})

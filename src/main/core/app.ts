@@ -50,6 +50,7 @@ import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
+import { journalPerformance } from './perf'
 import { Scheduler } from './scheduler'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
@@ -58,6 +59,7 @@ export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
   appLoad?: () => nodeLoad.AppLoad
+  electronMetrics?: () => nodeLoad.ElectronMetrics
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
   /** Enable the built-in router. Defaults to true. */
@@ -119,6 +121,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Capture link replay and milestone changes even while the services are starting.
   const remote = new RemoteAccess(ctx, { ...options.remote, dataDir: options.dataDir })
   await ctx.plugin(Log, { dataDir: options.dataDir })
+  ctx.effect(() => journalPerformance(ctx.log))
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
@@ -173,8 +176,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
-  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
-  if (options.router !== false) await ctx.plugin(router)
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad, electronMetrics: options.electronMetrics })
+  if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

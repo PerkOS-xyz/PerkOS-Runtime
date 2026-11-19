@@ -1,0 +1,121 @@
+import type { ChildProcess } from 'node:child_process'
+import { errorMonitor } from 'node:events'
+import type { Log } from './log'
+
+export const MINUTE_MS = 60_000
+
+type Outcome = { failed?: boolean; timeout?: boolean }
+type Fields = { projectId?: string; taskCode?: string; thresholdMs?: number }
+type Samples = { durations: number[]; failures: number; timeouts: number }
+
+export class PerfJournal {
+  private readonly samples = new Map<string, Samples>()
+
+  constructor(private readonly log: Pick<Log, 'write'>) {}
+
+  start(op: string, fields: Fields = {}): (outcome?: Outcome) => void {
+    const since = performance.now()
+    return ({ failed, timeout } = {}) => {
+      const durationMs = performance.now() - since
+      const samples = this.samples.get(op) ?? { durations: [], failures: 0, timeouts: 0 }
+      this.samples.set(op, samples)
+      samples.durations.push(durationMs)
+      if (failed || timeout) samples.failures += 1
+      if (timeout) samples.timeouts += 1
+      const { thresholdMs = Infinity, projectId, taskCode } = fields
+      if (timeout || durationMs > thresholdMs) {
+        this.log.write('warn', 'perf.slow', { projectId, taskCode, data: { op, durationMs, timeout: timeout === true } })
+      }
+    }
+  }
+
+  flush(): void {
+    if (this.samples.size === 0) return
+    const data = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts }]) => {
+      durations.sort((a, b) => a - b)
+      const count = durations.length
+      return [op, {
+        count, p50Ms: durations[Math.ceil(count * 0.50) - 1], p95Ms: durations[Math.ceil(count * 0.95) - 1],
+        maxMs: durations.at(-1), failures, timeouts,
+      }]
+    }))
+    this.samples.clear()
+    this.log.write('info', 'perf.counters', { data })
+  }
+}
+
+// The process owns the subprocess helpers, so they share the active core's journal.
+const journals: PerfJournal[] = []
+
+export function journalPerformance(log: Pick<Log, 'write'>): () => void {
+  const journal = new PerfJournal(log)
+  journals.push(journal)
+  const timer = setInterval(() => journal.flush(), MINUTE_MS).unref()
+  return () => {
+    clearInterval(timer)
+    const index = journals.indexOf(journal)
+    if (index !== -1) journals.splice(index, 1)
+  }
+}
+
+const ignore = (): void => {}
+function start(op: string, fields?: Fields): (outcome?: Outcome) => void {
+  return journals.at(-1)?.start(op, fields) ?? ignore
+}
+
+/** Keep synchronous returns synchronous. Returned failures can be classified without changing the result. */
+export function timed<T>(op: string, fn: () => Promise<T>, fields?: Fields & { outcome?: (value: T) => Outcome }): Promise<T>
+export function timed<T>(op: string, fn: () => T, fields?: Fields & { outcome?: (value: T) => Outcome }): T
+export function timed<T>(op: string, fn: () => T | Promise<T>, fields?: Fields & { outcome?: (value: T) => Outcome }): T | Promise<T> {
+  const finish = start(op, fields)
+  const ok = (value: T): T => { finish(fields?.outcome?.(value)); return value }
+  const fail = (error: unknown): never => {
+    finish({ failed: true, timeout: error instanceof Error && error.name === 'TimeoutError' })
+    throw error
+  }
+  let value: T | Promise<T>
+  try { value = fn() } catch (error) { return fail(error) }
+  return value instanceof Promise ? value.then(ok, fail) : ok(value)
+}
+
+const cliRunning = new Map<string, number>()
+
+export function cliProcessCounts(): Record<string, number> {
+  return Object.fromEntries(cliRunning)
+}
+
+/**
+ * Measure a launch and keep a count until the process closes. For finite commands,
+ * pass their timeout signal to measure the completed command and classify timeouts.
+ */
+export function launchCli<T extends ChildProcess>(runtime: string, command: string, launch: () => T, completionSignal?: AbortSignal): T {
+  const finish = start(`cli.${runtime}.${command}`)
+  const failed = (): void => finish({ failed: true, timeout: completionSignal?.reason?.name === 'TimeoutError' })
+  let child: T
+  try { child = launch() } catch (error) {
+    failed()
+    throw error
+  }
+  child.once(errorMonitor, failed)
+  child.once('spawn', () => {
+    if (completionSignal === undefined) {
+      finish()
+      child.removeListener(errorMonitor, failed)
+    }
+    cliRunning.set(runtime, (cliRunning.get(runtime) ?? 0) + 1)
+    child.once('close', () => {
+      const remaining = cliRunning.get(runtime)! - 1
+      if (remaining === 0) cliRunning.delete(runtime)
+      else cliRunning.set(runtime, remaining)
+    })
+  })
+  if (completionSignal !== undefined) {
+    child.once('close', code => {
+      // A spawn or abort error may already have ended the measurement.
+      if (!child.listeners(errorMonitor).includes(failed)) return
+      child.removeListener(errorMonitor, failed)
+      finish({ failed: code !== 0, timeout: completionSignal.reason?.name === 'TimeoutError' })
+    })
+  }
+  return child
+}

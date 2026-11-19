@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalView, RuntimeAction, RuntimeModel, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
+import { launchCli } from '../../core/perf'
 import { computerName } from '../../core/computer'
 import { projectEnvironment } from '../../core/project-env'
 import { describeTool } from '../../engine/tools'
@@ -657,7 +658,8 @@ class SubscriptionRuntime implements BotRuntime {
     this.loginError = undefined
     this.prompt = {}
     // The vendor's own login runs the sign-in; the app shows the page and code it prints, and waits for it to finish.
-    const child = spawn(binary, this.vendor.loginArgs, { env: { ...projectEnvironment(), ...this.env() }, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS) })
+    const signal = AbortSignal.timeout(LOGIN_TIMEOUT_MS)
+    const child = launchCli(this.vendor.id, 'login', () => spawn(binary, this.vendor.loginArgs, { env: { ...projectEnvironment(), ...this.env() }, stdio: ['ignore', 'pipe', 'pipe'], signal }), signal)
     this.login = child
     // Fast checks belong only to a login the person started, and stop with it.
     this.loginTimer = setInterval(() => {

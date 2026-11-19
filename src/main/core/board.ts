@@ -65,7 +65,7 @@ function readProof(value: unknown): TaskProof[] | undefined {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
-    return [{ ...failedFiles, ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -103,6 +103,17 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'rebalanceNotice', 'waitNotice', 'reviewRoundsResetAfter', 'reviewRoundLimitNote', 'reviewNotice', 'conflictCardRepair', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
+  }
+  const placement = fields['placement'] as Task['placement'] | null
+  if (placement && Number.isFinite(placement.at)) optional.placement = { at: placement.at }
+  const route = fields['route'] as Task['route'] | null
+  if (route && Number.isInteger(route.moves) && route.moves >= 0 && Number.isFinite(route.at) && Array.isArray(route.last)) {
+    optional.route = {
+      moves: route.moves, at: route.at, last: route.last.filter(move => move && Number.isFinite(move.at)
+        && [move.from, move.fromName, move.to, move.toName, move.rule, move.text].every(value => typeof value === 'string')
+        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3),
+      ...(typeof route.runtime === 'string' ? { runtime: route.runtime } : {}),
+    }
   }
   const changeSummary = text(fields['changeSummary'])
   if (changeSummary !== undefined) optional.changeSummary = changeSummary.slice(0, 600)

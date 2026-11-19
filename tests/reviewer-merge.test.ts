@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { checkLine } from '../src/main/core/check-line'
+import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
@@ -68,19 +69,23 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
   const write = vi.fn()
   const install = vi.spyOn(setup, 'runWorktreeSetup')
   task.reviewTree = tree
+  task.attempt = { attemptId: 't:2', runId: 'new-run', runNumber: 2, agentId: 'author' }
+  task.mergeApproval = { at: 100, attempt: { ...task.attempt, attemptId: 't:1', runNumber: 1, runId: 'approved-run' } }
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
-  const data = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
-  expect(data).toHaveLength(1)
-  expect(data[0]).toMatchObject({ kind: 'merge', status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
+  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
+  expect(finished).toHaveLength(1)
+  expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
+  const data = finished[0]![2].data
+  expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
   if (moved) {
     expect(install).toHaveBeenCalledOnce()
-    expect(data[0].tree).not.toBe(tree)
-    expect(data[0].reused).toBeUndefined()
+    expect(data.tree).not.toBe(tree)
+    expect(data.reused).toBeUndefined()
   } else {
     expect(install).not.toHaveBeenCalled()
-    expect(data[0]).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
+    expect(data).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
   }
 })
 
@@ -90,6 +95,26 @@ it('reports when the default branch started failing after the task pulled it', a
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
+})
+it.each([false, true])('retries on an idle check line after a timeout (baseline: %s)', async baseline => {
+  project.checkMinutes = 20
+  const command = 'node -e "process.exit(0)"'
+  const runShell = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const timedOut = !baseline || cwd.includes('perkos-merge-base-')
+    return { code: timedOut ? null : 1, signal: null, timedOut, output: timedOut ? '' : 'Check failed' }
+  })
+  const slots = vi.spyOn(checkLine, 'run')
+  const failedWithout = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, failedWithout })
+  expect(notice).toBe(`Merge checks${baseline ? ' without this change' : ''}: Stopped after 20 minutes (${command})`)
+  expect(notice).not.toContain('Checks fail without this change')
+  expect(failedWithout).not.toHaveBeenCalled()
+  expect(pauses).toEqual([10 * 60_000])
+  expect(slots.mock.calls.map(([turn]) => turn.whenIdle)).toEqual([false, true])
+  expect(runShell).toHaveBeenCalledTimes(baseline ? 4 : 2)
+  for (const [check] of runShell.mock.calls) expect(check.timeoutMs).toBe(20 * 60_000)
+  expect(merged).toBe(false)
 })
 it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toBe(CATCH_UP_NOTICE); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })

@@ -54,6 +54,50 @@ async function mount(task, tasks = board) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={[]} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+it.each([
+  [undefined, 'Nobody yet', 'Sparky picks'],
+  [{ nodeId: 'here', name: 'Here', moves: false }, 'Nobody yet', 'Sparky picks'],
+  [{ nodeId: 'here', name: 'Here', moves: true }, 'Router decides', 'Picked on Here when it starts'],
+])('defaults the new-task picker to %j with %s first', async (router, first, second) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
+  window.perkos = { tasks: { create } }
+  const crews = [{ nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false, agents: [] }]
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog router={router} tasks={[]} projectId="project" crews={crews} onClose={() => {}} />))
+  const select = node.querySelector('#task-agent')
+  expect([...select.options].map(option => option.textContent)).toEqual([first, second])
+  expect(select.selectedIndex).toBe(0)
+  const input = node.querySelector('input')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'New task')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => node.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(create).toHaveBeenCalledOnce()
+  const [draft] = create.mock.calls[0]
+  expect(draft).not.toHaveProperty('ownerNode')
+  if (router?.moves) {
+    expect(draft).not.toHaveProperty('agentId')
+    expect(node.textContent).toContain('The router gives it to a free agent when it is ready. Choose an agent to pin it to that agent.')
+  } else {
+    expect(draft.agentId).toBe('')
+  }
+})
+
+it('lists the latest route moves under the agent, newest first', async () => {
+  const { node } = await mount({ ...board[0], route: { last: [
+    { at: 1, fromName: 'Office', toName: 'Studio', agentName: 'Builder A', text: 'Office was full.' },
+    { at: 2, fromName: 'Studio', toName: 'Laptop', agentName: 'Builder B', text: 'Studio was updating.' },
+  ] } })
+  const agent = node.querySelector('#task-agent').closest('.field')
+  expect([...agent.querySelectorAll('p')].map(line => line.textContent)).toEqual([
+    'Moved from Studio to Laptop, Builder B: Studio was updating.',
+    'Moved from Office to Studio, Builder A: Office was full.',
+  ])
+})
+
 async function type(node, selector, text) {
   const input = node.querySelector(selector)
   await act(async () => {

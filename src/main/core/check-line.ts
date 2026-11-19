@@ -6,10 +6,13 @@ import { readJson, writeJson } from './store'
 
 export const CHECK_SLOT_SETTINGS: readonly CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
 
+export type CheckPhase = 'setup' | 'work' | 'proof' | 'merge'
+
 export interface CheckTurn {
   code: string
   /** Merge checks of approved work finish work, so they take the next free slot before build checks. */
   kind?: 'build' | 'merge'
+  phase?: CheckPhase
   /** Deferred retries wait for all running and ordinary queued checks to finish. */
   whenIdle?: boolean
   signal?: AbortSignal
@@ -77,6 +80,7 @@ export class CheckLine {
   private pending: Entry[] = []
 
   get running(): number { return this.active.length }
+  get depth(): number { return this.pending.length }
 
   constructor(private readonly machine: CheckMachine = thisComputer) {}
 
@@ -87,10 +91,15 @@ export class CheckLine {
     return autoSlots(cores, this.machine.load() / cores)
   }
 
+  private workers(cores: number): number {
+    // When Auto closes a slot under load, leave that slot's CPU budget free.
+    return testWorkers(cores, this.setting === 'auto' ? autoSlots(cores, 0) : this.setting)
+  }
+
   /** What Settings shows: the chosen setting and what it means here now. */
   status(): CheckSlots {
     const slots = this.slots(), cores = Math.max(1, this.machine.cores())
-    return { setting: this.setting, slots, cores, workers: testWorkers(cores, slots) }
+    return { setting: this.setting, slots, cores, workers: this.workers(cores) }
   }
 
   /** Change how many checks run at once: waiting checks take a slot this opens at once. */
@@ -103,7 +112,14 @@ export class CheckLine {
   async run<T>(turn: CheckTurn, checks: (slot: CheckSlot) => Promise<T>): Promise<T> {
     turn.signal?.throwIfAborted()
     const since = performance.now()
+    let tasksAhead = 0
     let waited = false
+    const queueFields = () => ({
+      phase: turn.phase ?? (turn.kind === 'merge' ? 'merge' : 'work'),
+      kind: turn.kind ?? 'build', tasksAhead,
+    })
+    const waitMs = () => waited ? Math.round(performance.now() - since) : 0
+    const abandoned = () => notice(() => turn.log?.write('info', 'check.abandoned', { ...turn.fields, data: { ...queueFields(), waitMs: waitMs() } }))
     const slot = await new Promise<CheckSlot>((resolve, reject) => {
       const settle = () => {
         entry.settled = true
@@ -118,6 +134,7 @@ export class CheckLine {
           settle()
           const index = this.pending.indexOf(entry)
           if (index !== -1) this.pending.splice(index, 1)
+          if (waited) abandoned()
           reject(reason)
         },
       }
@@ -127,14 +144,18 @@ export class CheckLine {
       this.pump()
       if (!entry.settled) {
         waited = true
+        const priority = (item: CheckTurn): number => item.whenIdle ? 2 : item.kind === 'merge' ? 0 : 1
+        tasksAhead = this.active.length + this.pending.filter(other => other !== entry && priority(other.turn) <= priority(turn)).length
         const holder = this.holder()
-        notice(() => turn.log?.write('info', 'check.waiting', { ...turn.fields, data: { runningTaskCode: holder, durationMs: 0 } }))
+        notice(() => turn.log?.write('info', 'check.waiting', { ...turn.fields, data: { ...queueFields(), runningTaskCode: holder } }))
         this.tellWaiting(entry, holder)
       }
     })
     try {
+      if (turn.signal?.aborted && waited) abandoned()
       turn.signal?.throwIfAborted()
-      if (waited) notice(() => turn.log?.write('info', 'check.started', { ...turn.fields, data: { durationMs: Math.round(performance.now() - since) } }))
+      const durationMs = waitMs()
+      notice(() => turn.log?.write('info', 'check.started', { ...turn.fields, data: { ...queueFields(), waitMs: durationMs, durationMs, waited, startLoad: this.machine.load() } }))
       turn.signal?.throwIfAborted()
       notice(() => turn.ready?.())
       turn.signal?.throwIfAborted()
@@ -174,8 +195,11 @@ export class CheckLine {
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
       if (index === -1) {
-        if (this.active.length > 0 || this.holdBuilders) break
-        index = 0
+        if (this.active.length > 0) break
+        // A held builder cannot make progress. Let queued merge retries finish
+        // so their merge operations can release the update drain.
+        index = this.pending.findIndex(entry => !this.holdBuilders || entry.turn.kind === 'merge')
+        if (index === -1) break
       }
       const entry = this.pending.splice(index, 1)[0]!
       if (entry.settled) continue
@@ -184,7 +208,7 @@ export class CheckLine {
         continue
       }
       this.active.push(entry.turn)
-      entry.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
+      entry.start({ workers: this.workers(Math.max(1, this.machine.cores())) })
     }
   }
 }

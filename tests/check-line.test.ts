@@ -148,9 +148,10 @@ it('reads the load each time a slot is handed out', async () => {
   let load = 0
   const line = new CheckLine({ cores: () => 12, load: () => load })
   const first = latch(), order: string[] = []
-  const a = line.run({ code: 'A' }, async () => { order.push('A'); await first.promise })
+  const a = line.run({ code: 'A' }, async ({ workers }) => { expect(workers).toBe(6); order.push('A'); await first.promise })
   load = 12
-  const b = line.run({ code: 'B' }, async () => { order.push('B') })
+  expect(line.status()).toMatchObject({ slots: 1, workers: 6 })
+  const b = line.run({ code: 'B' }, async ({ workers }) => { expect(workers).toBe(6); order.push('B') })
   await Promise.resolve()
   expect(order).toEqual(['A'])
   first.release(); await Promise.all([a, b])
@@ -213,7 +214,7 @@ it('journals one wait and one admission with milliseconds waited, naming the tas
   const b = line.run({ code: 'B', waiting, log: { write } as any, fields: { taskCode: 'B' } }, async () => {})
   hold.release(); await Promise.all([a, b])
   expect(write.mock.calls.map(call => call[1])).toEqual(['check.waiting', 'check.started'])
-  expect(write.mock.calls[0]![2]).toMatchObject({ taskCode: 'B', data: { runningTaskCode: 'A', durationMs: 0 } })
+  expect(write.mock.calls[0]![2]).toMatchObject({ taskCode: 'B', data: { runningTaskCode: 'A', tasksAhead: 1 } })
   expect(write.mock.calls[1]![2]).toMatchObject({ taskCode: 'B', data: { durationMs: expect.any(Number) } })
   expect(waiting).toHaveBeenCalledWith('A')
 })
@@ -251,7 +252,8 @@ it('does not journal a wait when a slot is free', async () => {
   const line = lineOf(2), hold = latch(), write = vi.fn()
   const a = line.run({ code: 'A' }, () => hold.promise)
   await line.run({ code: 'B', log: { write } as any }, async () => {})
-  expect(write).not.toHaveBeenCalled()
+  expect(write.mock.calls.map(call => call[1])).toEqual(['check.started'])
+  expect(write.mock.calls[0]?.[2]).toMatchObject({ data: { waited: false, tasksAhead: 0, durationMs: 0 } })
   hold.release(); await a
 })
 

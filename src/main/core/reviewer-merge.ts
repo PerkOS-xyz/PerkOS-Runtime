@@ -1,5 +1,7 @@
+import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
@@ -88,7 +90,7 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
       const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
       const setup = await runWorktreeSetup({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
       if (setup === 'skipped') return false
-      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, workers, signal, onFinished })
+      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, signal, onFinished })
       signal?.throwIfAborted()
       return results.every(check => check.status === 'passed')
     } finally {
@@ -137,7 +139,12 @@ function errorLine(output: string): string | undefined {
     .find(line => !line.startsWith('>') && /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line))
 }
 
-class UntouchedMergeFailures extends Error {}
+class MergeChecksNeedIdleRetry extends Error {}
+
+function retryTimedOutCheck(checks: TaskProof[], phase: string): void {
+  const stopped = checks.find(check => check.timedOut)
+  if (stopped) throw new MergeChecksNeedIdleRetry(`${phase}: ${stopped.note} (${stopped.label})`)
+}
 
 /**
  * Reasons a merge stops that pass by themselves, so the merge is tried again here instead of handed to the person:
@@ -170,7 +177,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   }))
   const limit = options.attempts ?? 3
   let checksTried = false
-  let untouchedRetried = options.idle === true
+  let idleRetry = options.idle === true
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
   for (let attempt = 1; ; attempt++) {
@@ -179,7 +186,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
       options.attemptFinished?.({
         attempt, head, durationMs: Math.round(performance.now() - startedAt), outcome, reason,
-        permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE,
+        permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE && !MERGE_CHECK_TIMEOUT.test(reason ?? ''),
         retryAt: retryMs === undefined ? null : Date.now() + retryMs,
       })
     }
@@ -187,7 +194,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     try {
       const run = () => {
         startedAt = performance.now()
-        return mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, untouchedRetried, compared, observed => { head = observed })
+        return mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, idleRetry, compared, observed => { head = observed })
       }
       notice = await (options.runAttempt ? options.runAttempt(run) : run())
     } catch (error) {
@@ -196,16 +203,16 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
-      if (error instanceof UntouchedMergeFailures) {
+      if (error instanceof MergeChecksNeedIdleRetry) {
         if (!stillApproved()) {
           finished('blocked', 'task or project changed during checks')
           return 'Waiting for you: task or project changed during checks'
         }
-        if (untouchedRetried || attempt >= limit) {
+        if (idleRetry || attempt >= limit) {
           finished('blocked', reason)
           return reason
         }
-        untouchedRetried = true
+        idleRetry = true
         checksTried = true
         finished('blocked', reason, 10 * 60_000)
         options.waitingToRetry?.(`${reason}. Retrying in 10 minutes.`)
@@ -315,7 +322,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       return result.code === 0 ? result.stdout : undefined
     })
     if (checksToRun.length === 0) wait('checks: no project checks configured')
-    const { log, fields = { taskId: task.id, taskCode: task.code, projectId: task.projectId } } = options.checkTurn ?? {}
+    const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
     // When the base is an ancestor, a merge commit has exactly the head's tree.
     const proof = ancestor === base ? (task.proof ?? []).filter(check => check.tree === headTree) : []
@@ -341,26 +348,27 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       const tree = await command(['write-tree'], temporary)
       const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
       const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3] }>()
-      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge', whenIdle }, async ({ workers }) => {
+      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
         if (!stillApproved()) wait('task or project changed during checks')
-        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
         if (setup === 'skipped') wait('checks: dependency setup needs permission')
         const checks = await runChecks({
-          folder: temporary!, base, checks: checksToRun, full, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
+          folder: temporary!, base, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
           ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
-          onFinished: (check, duration, output, files) => {
-            onFinished(check, duration, output, files)
+          onFinished: (check, duration, output, files, startLoad) => {
+            onFinished(check, duration, output, files, startLoad)
             if (check.status === 'failed') failures.set(check, { output, files })
           },
         })
         signal?.throwIfAborted()
+        retryTimedOutCheck(checks, 'Merge checks')
         const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
         if (failed.length === 0) return undefined
         options.failed?.(failed.map(({ index: _index, ...failure }) => failure))
         const labels = failed.map(({ check }) => check.label)
         if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
           const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))
-          throw new UntouchedMergeFailures(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
+          throw new MergeChecksNeedIdleRetry(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
         }
         const failedCommands = failed.map(({ index }) => checksToRun[index]!)
         const comparison = JSON.stringify([base, failedCommands])
@@ -374,7 +382,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             let firstError: string | undefined
             let firstOutput: string | undefined
             const baseline = await runChecks({
-              folder: baseWorktree, base, checks: failedCommands, full,
+              folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
               retryUntouchedInPlace: false, workers, signal,
               onLine: line => { currentError ??= errorLine(line) },
               onFinished: (check, _duration, raw) => {
@@ -387,6 +395,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             })
             signal?.throwIfAborted()
             if (!stillApproved()) wait('task or project changed during checks')
+            retryTimedOutCheck(baseline, 'Merge checks without this change')
             compared.add(comparison)
             if (baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
               const line = firstError ?? firstOutput ?? 'No check output'

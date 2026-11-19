@@ -70,17 +70,30 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
+  let electronMetrics = {
+    window: { cpuPct: 0, memoryMb: 0 },
+    gpu: { cpuPct: 0, memoryMb: 0 },
+  }
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     appLoad: () => {
       let cpuPercent = 0
       let memoryBytes = 0
+      const window = { cpuPct: 0, memoryMb: 0 }
+      const gpu = { cpuPct: 0, memoryMb: 0 }
       for (const metric of app.getAppMetrics()) {
         cpuPercent += metric.cpu.percentCPUUsage
         memoryBytes += metric.memory.workingSetSize * 1024
+        const target = metric.type === 'Tab' ? window : metric.type === 'GPU' ? gpu : undefined
+        if (target !== undefined) {
+          target.cpuPct += metric.cpu.percentCPUUsage
+          target.memoryMb += metric.memory.workingSetSize / 1024
+        }
       }
+      electronMetrics = { window, gpu }
       return { cpuPercent, memoryBytes }
     },
+    electronMetrics: () => electronMetrics,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })
@@ -192,20 +205,26 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }
+        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
           backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,
           version: __PERKOS_VERSION__,
-          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
+          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched' || event === 'update.waiting') ctx.log.flush() },
           enabled: saved.enabled === true,
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,
+          waitingSince: saved.waitingSince,
+          saveWaitingSince: waitingSince => ctx.nodes.saveUpdateSettings({ waitingSince }),
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
+          blockingRuns: () => ctx.work.states().filter(run => run.state === 'working').map(run => {
+            const task = ctx.projects.task(run.taskId)
+            return task?.code ?? run.taskLabel ?? run.taskId
+          }),
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {

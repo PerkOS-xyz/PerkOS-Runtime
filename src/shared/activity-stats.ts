@@ -82,7 +82,7 @@ export function activityStats(
     if (step.step === 'task.run_finished') {
       busyMs += Math.min(step.ms ?? 0, step.at - todayFrom)
     }
-    if (step.step === 'check.started') checkWaitMs += Math.min(step.ms ?? 0, step.at - todayFrom)
+    if (step.step === 'check.started' || step.step === 'check.abandoned') checkWaitMs += Math.min(step.ms ?? 0, step.at - todayFrom)
   }
 
   const verdict = (review: ActivityReview): boolean => review.state === 'approved' || review.state === 'sent back' || review.state === 'asked the person'

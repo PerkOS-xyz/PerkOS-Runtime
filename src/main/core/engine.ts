@@ -49,7 +49,7 @@ export interface EngineTurn {
   onCommand?(outcome: CommandOutcome): void
   onApproval(approval: ApprovalView): void
   /** Tokens one model call took, on the route that answered. */
-  onUsage(route: EngineRoute, prompt: number, output: number): void
+  onUsage(route: EngineRoute, prompt: number, output: number, cached?: number): void
 }
 
 /** A provider error that another provider may not have. */
@@ -179,7 +179,7 @@ export class Engine extends Service {
               return
             }
             case 'usage':
-              turn.onUsage(answering, event.prompt, event.output)
+              turn.onUsage(answering, event.prompt, event.output, event.cached)
               return
           }
         },

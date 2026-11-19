@@ -1,3 +1,4 @@
+import { RunJournal } from './run-journal'
 /**
  * The `chats` service: conversations in `<dataDir>/chats/<chatId>.json`, and
  * the turn runner that sends a message to the answering agent's runtime and
@@ -404,16 +405,23 @@ export class Chats extends Service {
     }
     // In a shared conversation the error says whose it is.
     const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
-    const picked = await this.pick(bot)
-    if (this.disposed) return ''
+    const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
+    const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
+    journalRun.runtime = bot.runtime
+    journalRun.watch(controller.signal)
+    const picked = await this.pick(bot).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+    if (this.disposed) { journalRun.finish(controller.signal); return '' }
     if ('error' in picked) {
+      journalRun.finish(controller.signal, true)
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(picked.error) })
       return ''
     }
     const { runtime, status, model } = picked
-    const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
+    journalRun.runtime = runtime.id
+    journalRun.identity = resolveRuntimeIdentity({ model, status, effort: bot.effort })
     const limit = this.ctx.get('usage')?.check(bot) ?? {}
     if (limit.stop !== undefined) {
+      journalRun.finish(controller.signal, true)
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(limit.stop) })
       return ''
     }
@@ -425,12 +433,13 @@ export class Chats extends Service {
     const access = this.folder(chatId) === undefined && thread.access !== undefined ? thread.access() : this.access(chatId)
     const engine = this.ctx.get('engine')
     if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+      journalRun.finish(controller.signal, true)
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(`The folder ${folder.split(/[\\/]/).pop() ?? folder} is gone (it was moved or deleted). Choose it again with Change, above the chat.`) })
       return ''
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
       const brief = thread.brief?.(botId, runtime.id) ?? ''
-      return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields })
+      return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields, journalRun })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
     const allow = this.folder(chatId) === undefined ? thread.allow?.() : undefined
@@ -478,15 +487,17 @@ export class Chats extends Service {
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
       const selection = { model, status, effort: bot.effort }
-      let identity = resolveRuntimeIdentity(selection)
+      let identity = journalRun.identity
       this.ctx.bots.observe(botId, identity)
       const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
+          journalRun.chunk(chunk)
           if (this.disposed) return ''
           if (chunk.type === 'identity') {
             identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
+            journalRun.identity = identity
             this.ctx.bots.observe(botId, identity)
             continue
           }
@@ -505,8 +516,6 @@ export class Chats extends Service {
             const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
             tools = tools.some(each => each.id === tool.id) ? tools.map(each => (each.id === tool.id ? tool : each)) : [...tools, tool]
             emit({ type: 'turn/tool', botId, chatId, turnId, tool: chunk.tool })
-          } else if (chunk.type === 'usage') {
-            this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: runtime.id, route: chunk.route ?? runtime.id, model, prompt: chunk.prompt, output: chunk.output })
           } else if (chunk.type === 'approval') {
             // The runtime's own coding agent asks the person; the closure comes on the asking chunk only.
             if (chunk.answer !== undefined) {
@@ -517,7 +526,7 @@ export class Chats extends Service {
               this.pendingApprovals.delete(chunk.approval.id)
             }
             emit({ type: 'turn/approval', botId, chatId, turnId, approval: chunk.approval })
-          } else {
+          } else if (chunk.type === 'status') {
             emit({ type: 'turn/status', botId, chatId, turnId, text: chunk.text })
           }
         }
@@ -527,7 +536,7 @@ export class Chats extends Service {
       }
     } catch (error) {
       failure = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
-    }
+    } finally { journalRun.finish(controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
     const partial = controller.signal.aborted || failure !== undefined
@@ -556,8 +565,9 @@ export class Chats extends Service {
     controller: AbortController
     emit: (event: CoreEvent) => void
     journalFields: { agentId: string; runId: string; projectId?: string }
+    journalRun: RunJournal
   }): Promise<string> {
-    const { chatId, bot, turnId, emit, journalFields } = turn
+    const { chatId, bot, turnId, emit, journalFields, journalRun } = turn
     const botId = bot.id
     const history = this.history(chatId).filter(message => message.card === undefined)
     const latest = history.at(-1)
@@ -610,6 +620,7 @@ export class Chats extends Service {
         signal: turn.controller.signal,
         onStatus: text => emit({ type: 'turn/status', botId, chatId, turnId, text }),
         onText: delta => {
+          journalRun.text(delta)
           // Text after a tool call starts a new paragraph.
           const fresh = afterTool && answer !== ''
           const trimmed = fresh ? delta.trimStart() : delta
@@ -622,6 +633,7 @@ export class Chats extends Service {
         },
         onCommand: outcome => { if (!this.disposed && outcome === 'ran') this.ctx.bots.observeCommand(botId, outcome, undefined, bot.runtime) },
         onTool: tool => {
+          journalRun.tool(tool)
           afterTool = true
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
@@ -630,9 +642,12 @@ export class Chats extends Service {
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: (model, effort) => { if (!this.disposed) this.ctx.bots.observe(botId, { ...resolveRuntimeIdentity({ model: turn.model }, undefined, { model }), ...(effort ? { effort } : bot.effort ? { effortUnavailable: true } : {}) }) },
-        onUsage: (route, prompt, output) => {
-          if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
+        onIdentity: (model, effort) => {
+          journalRun.identity = resolveRuntimeIdentity({ model: turn.model }, journalRun.identity, { model, effort, effortUnavailable: Boolean(bot.effort && !effort) })
+          if (!this.disposed) this.ctx.bots.observe(botId, journalRun.identity)
+        },
+        onUsage: (route, prompt, output, cached) => {
+          journalRun.count({ type: 'usage', route: route.id, prompt, output, cached, turns: 1 }, route.model)
         },
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
@@ -641,7 +656,7 @@ export class Chats extends Service {
     } catch (error) {
       failure = turn.controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
       stopped = turn.controller.signal.aborted
-    }
+    } finally { journalRun.finish(turn.controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
     const partial = stopped || failure !== undefined

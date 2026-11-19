@@ -184,7 +184,7 @@ export class Nodes extends Service {
   }
   updateOrigin = ''
 
-  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }): void {
+  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
     const file = join(this.config.dataDir, 'auto-update.json')
     writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
   }
@@ -739,13 +739,15 @@ export class Nodes extends Service {
     link.start()
   }
 
-  /** Ask a direct peer live; relayed reviews use the running roster's announcements. */
+  /** Use a direct peer's live answer, then fall back to this run's roster announcements. */
   async supportsLargeReviewDiffs(nodeId: string): Promise<boolean> {
     const link = this.links.get(nodeId)
-    if (link?.open !== true) return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
-    // Silent: a computer that cannot say its version is treated as an older one, the safe answer.
-    const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
-    return computer?.largeReviewDiffs === true
+    if (link?.open === true) {
+      // Silent: an unavailable answer can use an announcement received through the shared log.
+      const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
+      if (computer !== undefined) return computer?.largeReviewDiffs === true
+    }
+    return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
   }
 
   /** Save what a computer that just came back has now, for when it drops again. */
