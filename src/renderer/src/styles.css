@@ -2953,7 +2953,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .review-select select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
 
-/* Project tools stay in the header. Settings use a native light-dismiss popover. */
+/* Project tools stay in the header. Settings use a popover with a discard confirmation. */
 .stage-head.project-head { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 16px; }
 .project-head-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
 .project-head .project-control { flex: none; min-width: 0; white-space: nowrap; }
@@ -3023,8 +3023,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-settings-heading { margin-bottom: 14px; }
 .project-settings-section h2 { margin: 0 0 16px; font-size: 14px; font-weight: 600; }
 .project-setting { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
-.project-setting > label, .project-merge-limits > summary { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
-.project-setting > label { padding-top: 9px; }
+.project-setting-label, .project-merge-limits > summary { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.project-setting-label { padding-top: 9px; }
 .project-setting-control { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
 .routing-choices { display: grid; gap: 6px; }
 .routing-choices label { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
@@ -3040,6 +3040,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-settings .allowed { display: flex; flex-wrap: wrap; gap: 6px; }
 .project-settings .allowed-form { min-width: 0; max-width: 100%; }
 .project-settings .allowed-chip code { overflow-wrap: anywhere; }
+.project-settings-actions { display: flex; align-items: center; gap: 8px; padding-bottom: 12px; }
+.project-settings-actions .primary { padding: 5px 8px; font-size: 12px; }
+.project-setting-label small, .merge-limits-changed { margin-left: 8px; font: inherit; color: var(--text); }
 .setting-saved { display: inline-block; align-self: center; margin-left: 8px; color: var(--ok); font-size: 11px; }
 .project-merge-summary { margin: 18px 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .project-merge-limits > summary { cursor: pointer; padding: 6px 0; }
@@ -3053,7 +3056,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-head-secondary { flex-wrap: wrap; }
 @media (max-width: 600px) {
   .project-setting { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .project-setting > label { padding-top: 0; }
+  .project-setting-label { padding-top: 0; }
   .project-settings { max-height: calc(100dvh - 100px); padding: 14px; }
   .project-head-primary { flex-wrap: wrap; }
   .project-head .project-control-description { flex-basis: 100%; }

@@ -13,6 +13,11 @@ it('gives the wait before an approved task is merged again by itself', () => {
   }
   const untouched = 'Merge checks failed in tests this task did not change: tests/a.test.ts'
   expect([0, 1, 2, 3, 4].map(tries => mergeAgainAfter(untouched, tries))).toEqual([15 * minute, 30 * minute, 60 * minute, undefined, undefined])
+  const timeout = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
+  expect([0, 1, 2, 3].map(tries => mergeAgainAfter(timeout, tries))).toEqual([15, 30, 60, 60].map(wait => wait * minute))
+  expect(reviewExit(timeout).kind).toBe('none')
+  expect(noticeLine(timeout, true, undefined, 0)).toBe(`${timeout}. The merge runs again by itself.`)
+  expect(taskSummary({ status: 'Review', proof: [{ command: 'npm test', label: 'Tests', status: 'skipped', timedOut: true, note: 'Stopped after 20 minutes', at: 1 }] })).toMatchObject({ checks: 'Stopped after 20 minutes', failed: false })
   expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
   expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
   expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()

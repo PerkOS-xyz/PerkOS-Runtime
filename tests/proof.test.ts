@@ -3,12 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { isSafeCheck, readChecks, runChecks } from '../src/main/core/proof'
+import * as shell from '../src/main/core/shell'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
@@ -27,6 +28,24 @@ afterEach(() => {
 const write = (path: string, value: unknown): void => writeFileSync(join(dir, path), typeof value === 'string' ? value : JSON.stringify(value))
 
 describe('the checks a task goes through', () => {
+  it.each([undefined, 20])('reports a timed-out test suite separately from test failures (%s minutes configured)', async checkMinutes => {
+    const runShell = vi.spyOn(shell, 'runShell').mockResolvedValue({
+      code: null, signal: 'SIGKILL', timedOut: true, output: 'FAIL tests/example.test.ts',
+    })
+    const onFinished = vi.fn()
+    try {
+      const minutes = checkMinutes ?? 10
+      const check = { label: 'Tests', command: 'npm test' }
+      const [proof] = await runChecks({ folder: dir, checks: [check], full: true, checkMinutes, onFinished })
+      expect(runShell).toHaveBeenCalledOnce()
+      expect(runShell).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: minutes * 60_000 }))
+      expect(proof).toEqual({ ...check, status: 'skipped', timedOut: true, note: `Stopped after ${minutes} minutes`, at: expect.any(Number) })
+      expect(onFinished).toHaveBeenCalledWith(proof, expect.any(Number), proof?.note, undefined, expect.any(Array))
+    } finally {
+      runShell.mockRestore()
+    }
+  })
+
   it('reads them from perkos.json, or from the typecheck and test scripts with the package manager of the lockfile', async () => {
     expect(await readChecks(dir)).toEqual([])
     write('package.json', { scripts: { typecheck: 'tsc', test: 'vitest run', build: 'vite build' } })
@@ -104,11 +123,13 @@ describe('the checks a task goes through', () => {
     await ctx.plugin(Projects, { dataDir })
     await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
     ctx.effect(() => ctx.runtimes.add(fake))
+    const runShell = vi.spyOn(shell, 'runShell')
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
       ctx.projects.setFolder(project.id, repo)
       ctx.projects.setAccess(project.id, 'full')
+      ctx.projects.setMergePolicy(project.id, [], 600, undefined, 25)
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
       const activity: string[] = []
       ctx.on('work/changed', states => {
@@ -117,6 +138,7 @@ describe('the checks a task goes through', () => {
       ctx.work.start(task.id)
       await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 20_000 }).toBe('Review')
       expect(ctx.projects.task(task.id)?.proof?.map(each => [each.label, each.status])).toEqual([['Tests', 'failed']])
+      expect(runShell).toHaveBeenCalledWith(expect.objectContaining({ cwd: ctx.projects.task(task.id)?.worktree, timeoutMs: 25 * 60_000 }))
       expect(activity).toContain('Checking: node -e "require(\'fs\').existsSync(\'menu.txt\') || process.exit(1)"')
 
       // Sent back, the agent fixes it, and the new run's checks replace the old ones.
@@ -125,6 +147,7 @@ describe('the checks a task goes through', () => {
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', result: 'Wrote the menu.' })
       expect(ctx.projects.task(task.id)?.proof).toHaveLength(1)
     } finally {
+      runShell.mockRestore()
       await ctx.fiber.dispose()
     }
   }, 40_000)

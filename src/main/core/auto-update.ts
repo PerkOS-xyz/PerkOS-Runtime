@@ -127,10 +127,11 @@ export class AutoUpdate {
   }
 
   private deferUpdate(): void {
-    if (this.drainingAt === undefined || this.installing || this.manual) return
+    if (this.drainingAt === undefined || this.installing) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
     this.drainingAt = undefined
     this.forcedAt = undefined
+    this.manual = false
     delete this.status.updateDraining
     this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
@@ -170,11 +171,15 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
+    if (this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+      this.deferUpdate()
+      return
+    }
     if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
-      this.drainingAt = now
+      this.drainingAt ??= now
       delete this.status.updatePending
       this.options.drainForUpdate?.(false)
       this.options.changed()
@@ -182,11 +187,6 @@ export class AutoUpdate {
     if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
-    }
-    // Forced turns hold through active reviews, merges and checks until the computer is free.
-    if (this.forcedAt === undefined && this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
-      this.deferUpdate()
-      return
     }
     const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return

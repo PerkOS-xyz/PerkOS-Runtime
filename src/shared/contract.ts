@@ -101,6 +101,7 @@ export interface Project {
   mergeMaxLines?: number
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
+  checkMinutes?: number
   merger?: { nodeId: string; agentId: string; name: string }
   router?: {
     nodeId: string
@@ -215,6 +216,7 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  timedOut?: true
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -1455,10 +1457,10 @@ export interface PerkosApi {
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
     adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
-    /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
-    pickFolder(id: string): Promise<string | undefined>
-    /** Set the project's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
-    setFolderPath(id: string, path: string): Promise<string>
+    /** Choose a project folder on this computer. With preview, return the path without saving it. */
+    pickFolder(id: string, preview?: boolean): Promise<string | undefined>
+    /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
+    setFolderPath(id: string, path: string, picked?: boolean): Promise<string>
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
@@ -1467,7 +1469,7 @@ export interface PerkosApi {
     setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
-    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Promise<Project>
+    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number, checkMinutes?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
