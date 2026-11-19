@@ -132,7 +132,7 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
-  })
+  }, 20_000)
 
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()

@@ -77,7 +77,7 @@ it('returns compact project counts, live work, rounded load, and chart series', 
         ],
       },
       {
-        id: remote.id, online: true, cpuBusyPercent: 22.3, loadAverage: null, swapUsedPercent: null,
+        id: remote.id, online: true, lastSeenAt: expect.any(Number), cpuBusyPercent: 22.3, loadAverage: null, swapUsedPercent: null,
         builderSlots: { used: 0, allowed: 2 },
         agents: [{ ...reviewer, model: 'default', activity: 'reviewing', task: { code: 'TASK-2', name: 'Review it', column: 'Review' } }],
       },
@@ -111,6 +111,7 @@ it('returns compact project counts, live work, rounded load, and chart series', 
     ],
   })
   expect(JSON.stringify(answer)).not.toMatch(/older sample|private run output/)
+  expect((answer as { computers: { lastSeenAt: number }[] }).computers[1]?.lastSeenAt).toBeGreaterThan(remote.lastSeenAt)
   expect(call).not.toHaveBeenCalledWith('projects.list')
   expect(call).toHaveBeenCalledWith('nodes.call', ['remote', 'nodes.load', [expect.any(Number)]])
 })

@@ -37,7 +37,8 @@ async function readComputer(client: Coordinator, computer: Computer, local: bool
         withActivity ? read<Agent[]>('bots.list') : undefined,
         withActivity ? read<WorkState[]>('tasks.work') : undefined,
       ])
-  const online = local || load != null || slots != null || routing != null || work != null
+  const online = (!withActivity && local) || load != null || slots != null || routing != null || work != null
+  const lastSeenAt = online && (withActivity || local) ? Date.now() : computer.lastSeenAt ?? (online ? Date.now() : null)
   const latest = load?.latest
   const cores = latest?.cores ?? slots?.cores
   const loadPerCore = latest && cores ? latest.loadAverage.map(value => rounded(100 * value / cores)) : null
@@ -46,7 +47,7 @@ async function readComputer(client: Coordinator, computer: Computer, local: bool
     id: computer.id,
     name: computer.name,
     online,
-    lastSeenAt: local ? Date.now() : computer.lastSeenAt ?? (online ? Date.now() : null),
+    lastSeenAt,
     ...(!online && { reason: computer.problem ?? errors['nodes.load'] ?? 'This computer is offline.' }),
     ...(online && Object.keys(errors).length > 0 && { errors }),
     version: computer.version ?? null,
