@@ -15,15 +15,18 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
 import type { ChatMessage, CoordinationMessage, CoreEvent, Project, Task } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
+import type { Initiator } from '../../shared/initiator'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
+import { parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { readJson, writeJson } from './store'
+import { assignments, type CheckedAction, checkActions, proposalRows, runProposal } from './sparky-proposals'
 import type {} from './bots'
 import type {} from './chats'
 import type {} from './coordinator'
@@ -77,14 +80,16 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
  * @param input.knowledge - the project's knowledge notes that fit the question, if any.
  * @returns instructions added to Sparky's own.
  */
-export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string }): string {
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; actions?: string }): string {
   const { project, business, status } = input
   return [
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
-    'The app already showed the person where the project stands, below, as cards with buttons: Approve, Review again, Drop the wait, Start and Send back. Answer what they asked, point to the one or two decisions that matter most and to the button that does it. You cannot press buttons, approve or merge: the person does.',
+    'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `Where the project stands now:\n${statusText(status)}`,
+    input.actions ?? '',
+    input.actions === undefined ? '' : proposalBrief,
     input.knowledge ?? '',
   ].filter(part => part !== '').join('\n\n')
 }
@@ -108,7 +113,7 @@ function approved(task: Task | undefined): boolean {
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
 
 export class SparkyDesk extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs']
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
 
   private readonly readFile: string
   private readonly batchMs: number
@@ -117,6 +122,8 @@ export class SparkyDesk extends Service {
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly seen = new Set<string>()
+  private readonly proposals = new Map<string, { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId: string | undefined }>()
+  private readonly executing = new Set<string>()
   private readonly startedAt = Date.now()
 
   constructor(ctx: Context, config: SparkyDeskConfig) {
@@ -155,9 +162,12 @@ export class SparkyDesk extends Service {
    * @param projectId - the project.
    * @returns the conversation, oldest first.
    */
-  history(projectId: string): ChatMessage[] {
+  history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
-    return this.ctx.chats.history(sparkyChatId(projectId))
+    const active = this.proposals.get(projectId)?.id
+    return this.ctx.chats.history(sparkyChatId(projectId)).map(message => message.card?.kind === 'proposal'
+      ? { ...message, card: { ...message.card, available: canConfirm && message.id === active } }
+      : message)
   }
 
   /**
@@ -165,7 +175,8 @@ export class SparkyDesk extends Service {
    * answer reads it.
    * @returns the answer's turn id.
    */
-  send(projectId: string, text: string): { turnId: string } {
+  send(projectId: string, text: string, canPropose = true): { turnId: string } {
+    if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
@@ -173,18 +184,83 @@ export class SparkyDesk extends Service {
     const { turnId } = this.ctx.chats.converse({
       id: sparkyChatId(projectId),
       botId: sparky.id,
+      readOnly: true,
+      finish: (message, id) => this.propose(projectId, message, id, canPropose),
       brief: () => deskBrief({
         project,
         business: this.business(project),
         status,
+        ...(canPropose ? { actions: this.actionContext(project) } : {}),
         knowledge: this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? '',
       }),
     }, text)
+    this.proposals.delete(projectId)
     // Written before the answer, which waits for its runtime first: the model never reads the card itself.
     const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
     const same = previous?.card?.kind === 'status' && JSON.stringify({ ...previous.card.status, at: 0 }) === JSON.stringify({ ...status, at: 0 })
     if (!same) this.post(projectId, status, `status-${turnId}`)
     return { turnId }
+  }
+
+  private actionContext(project: Project): string {
+    const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
+    const board = this.ctx.projects.board(project.id)
+    // Keep the action index bounded even on projects with a long history.
+    const index = [...board.filter(task => task.status !== 'Done'), ...board.filter(task => task.status === 'Done')]
+      .slice(0, 100).map(task => taskLabel(task) + ' (' + task.status + ')').join('\n')
+    const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
+      node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
+    return ['Current cycle: ' + (cycle?.number ?? 1),
+      'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
+      'Computers and agents:\n' + computers.slice(0, 4_000), 'Task index:\n' + index].join('\n').slice(0, 12_000)
+  }
+
+  private check(project: Project, actions: readonly ProposedAction[]): CheckedAction[] {
+    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project), actions)
+  }
+
+  private propose(projectId: string, message: ChatMessage, id: string, allowed: boolean): ChatMessage {
+    const { text, json } = splitProposal(message.content)
+    if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
+    try {
+      const project = this.projectOf(projectId)
+      const actions = parseProposal(json)
+      const checked = this.check(project, actions)
+      const rows = proposalRows(checked)
+      this.proposals.set(projectId, { id, actions, checked, cycleId: project.currentCycleId })
+      const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
+      return { ...message, id, content: [text, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
+    } catch (error) {
+      return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
+    }
+  }
+
+  async decideProposal(
+    projectId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
+    invoke: (...call: CheckedAction['call']) => unknown,
+  ): Promise<void> {
+    const proposal = this.proposals.get(projectId)
+    if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
+    this.proposals.delete(projectId)
+    this.executing.add(projectId)
+    try {
+      const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
+        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
+      }
+      const content = accept ? await runProposal(this.ctx, projectId, id, by, via, proposal.checked, () => {
+        const project = this.projectOf(projectId)
+        if (project.currentCycleId !== proposal.cycleId && proposal.actions.some(action => action.kind === 'create' || action.kind === 'close-cycle')) {
+          throw new Error('The cycle changed. Ask Sparky for a new proposal.')
+        }
+        same(this.check(project, proposal.actions), proposal.checked)
+      }, index => {
+        same(this.check(this.projectOf(projectId), [proposal.actions[index]!]), [proposal.checked[index]!])
+      }, invoke) : 'Proposal canceled.'
+      this.ctx.chats.postOnce(sparkyChatId(projectId), { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
+    } finally {
+      this.executing.delete(projectId)
+    }
   }
 
   /** Show where the project stands now. No model answers, so it is instant and works while Sparky's model is away. */
@@ -266,6 +342,8 @@ export class SparkyDesk extends Service {
   }
 
   clear(projectId: string): void {
+    if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
+    this.proposals.delete(projectId)
     this.ctx.chats.clear(sparkyChatId(projectId))
   }
 

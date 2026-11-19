@@ -218,3 +218,33 @@ it('shows only the groups of the project\'s desk, and its greeting', async () =>
   await mount({ shown: { ...project, desk: { id: 'research', version: 1, name: 'Research' } } })
   expect(container.querySelector('.sparky-empty').textContent).toBe('I keep track of the research for you.')
 })
+
+
+it('shows one proposal card and sends only the person’s decision to the window', async () => {
+  const proposal = {
+    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2.',
+    card: { kind: 'proposal', available: true, intro: 'Here is the plan.', rows: [
+      { label: 'Create 7 tasks on the Mac Studio', details: ['Create Menu\nWhat to do: Show prices'] },
+      { label: 'Close Cycle 2', details: [] },
+    ] },
+  }
+  const listeners = new Set()
+  api.onEvent = callback => { listeners.add(callback); return () => listeners.delete(callback) }
+  api.projects.sparky.history.mockResolvedValue([proposal])
+  api.projects.sparky.decideProposal = vi.fn().mockResolvedValue()
+  await mount()
+  const card = container.querySelector('section[aria-label="Proposed actions"]')
+  expect(card.textContent).toContain('Create 7 tasks on the Mac Studio')
+  expect(card.textContent).toContain('Close Cycle 2')
+  expect(card.textContent).toContain('Show prices')
+  expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
+  expect(button('Cancel', card)).toBeDefined()
+  await click(button('Do it', card))
+  expect(api.projects.sparky.decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal-1', true, 'button')
+  expect(api.tasks.update).not.toHaveBeenCalled()
+  await act(async () => listeners.forEach(event => event({
+    type: 'turn/done', chatId: 'sparky-p', message: { id: 'result-proposal-1', role: 'assistant', at: NOW + 1, content: 'Done: Close Cycle 2.' },
+  })))
+  expect(button('Do it')).toBeUndefined()
+  expect(container.textContent).toContain('Done: Close Cycle 2.')
+})

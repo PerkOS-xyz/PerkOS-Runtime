@@ -9,6 +9,7 @@ export const journalEvents = {
   'account.session_ended': [],
   'agent.created': ['computer', 'computerId', 'agent', 'fields'],
   'agent.updated': ['computer', 'computerId', 'agent', 'fields'],
+  'sparky.action': ['proposalId', 'action', 'label', 'outcome', 'via'],
   'agents.environment': ['names'],
   'app.started': ['version', 'commit', 'pid', 'bootId', 'previousExit', 'previousUptimeMs'],
   'app.stopping': ['reason', 'bootId', 'uptimeMs'],
