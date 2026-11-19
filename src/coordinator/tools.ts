@@ -4,6 +4,7 @@ import { Coordinator } from './client'
 import type { LogPage, LogQuery } from '../shared/logs'
 import { selfRepairScore } from '../shared/self-repair'
 import type { StatFacts } from '../shared/stats'
+import { workload } from './workload'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -13,6 +14,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
 export const tools = [
+  tool('workload', 'Read every computer’s load, builder slots, agent activity, and task counts with chart data. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
@@ -47,6 +49,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'workload') return workload(client, input.project as string | undefined)
   if (name === 'logs_query') {
     const self = await client.call<{ id: string; name: string }>('nodes.self')
     const nodes = input.computer === 'all' ? [self, ...await client.call<Array<{ id: string; name: string }>>('nodes.list')] : [{ id: input.computer as string ?? self.id, name: input.computer as string ?? self.name }]
