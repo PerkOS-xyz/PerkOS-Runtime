@@ -592,7 +592,9 @@ describe('Sparky proposals', () => {
     try {
       const { project } = stuck(ctx)
       const full = ctx.projects.setAccess(project.id, 'full')
-      const peer = { ...ctx.nodes.self(), id: 'peer', name: 'Peer' }
+      const peer = {
+        id: 'peer', name: 'Peer', url: 'http://peer', state: 'online' as const, linkedAt: 0, queued: [],
+      }
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
       vi.spyOn(ctx.roster, 'list').mockReturnValue([{
         nodeId: peer.id, name: peer.name, busy: 0, agents: [
