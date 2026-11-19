@@ -48,7 +48,13 @@ export function useSparkyThread(projectId: string): [ChatMessage[], Dispatch<Set
   useEffect(() => {
     setHistory([])
     let alive = true
-    window.perkos.projects.sparky.history(projectId).then(messages => { if (alive) setHistory(messages) }, () => undefined)
+    window.perkos.projects.sparky.history(projectId).then(messages => {
+      if (!alive) return
+      const loadedIds = new Set(messages.flatMap(message => message.id === undefined ? [] : [message.id]))
+      setHistory(current => [...messages, ...current.filter(message => message.id === undefined
+        ? !messages.some(saved => saved.role === message.role && saved.at === message.at && saved.content === message.content)
+        : !loadedIds.has(message.id))])
+    }, () => undefined)
     const chatId = sparkyChatId(projectId)
     const off = window.perkos.onEvent((event: CoreEvent) => {
       if (event.type !== 'turn/done' || event.chatId !== chatId) return

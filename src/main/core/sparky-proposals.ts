@@ -6,9 +6,13 @@ import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
 import type { SettingAction } from '../../shared/sparky-settings'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
 import { taskLabel, waitersOf } from '../../shared/tasks'
+import { projectBuilders } from './runtime'
 
-type Assignment = { id: string; name: string; agents: Array<{ id: string; name: string }> }
+type Agent = { id: string; name: string }
+type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
   | ['tasks.create', TaskDraft]
@@ -25,7 +29,7 @@ type WindowCall =
   | ['projects.setMergePolicy', string, string[], number, number?, number?]
 
 type ProposalRow = Extract<SparkyCard, { kind: 'proposal' }>['rows'][number]
-export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; before?: unknown }
+export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; before?: unknown; creates?: string; assignmentReason?: string }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -34,11 +38,19 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
   const roster = ctx.get('roster')?.list() ?? []
   const business = ctx.orgs.list().find(org => org.id === project.orgId)?.name
   return [
-    { ...nodes.self(), agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) },
-    ...nodes.list().map(node => ({
-      ...node,
-      agents: roster.find(entry => entry.nodeId === node.id)?.agents.filter(agent => agent.business === undefined || agent.business === business) ?? [],
-    })),
+    {
+      ...nodes.self(),
+      agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
+      candidates: projectBuilders(ctx, project).candidates,
+    },
+    ...nodes.list().map(node => {
+      const peer = roster.find(entry => entry.nodeId === node.id)
+      const agents = peer?.agents.filter(agent => agent.business === undefined || agent.business === business) ?? []
+      const { candidates } = buildersFor(agents.map(agent => ({
+        ...agent, avatar: agent.sparky === true ? SPARKY_AVATAR : undefined,
+      })), project.orgId)
+      return { ...node, agents, candidates: candidates.filter(agent => supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) }
+    }),
   ]
 }
 
@@ -119,10 +131,18 @@ function checkSetting(project: Project, computers: readonly Assignment[], action
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
 
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
-export function checkActions(project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[]): CheckedAction[] {
+export function checkActions(
+  project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
+  created: ReadonlyMap<string, string> = new Map(),
+): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
-  const board: Board = tasks.map(task => ({ ...task }))
+  // Recheck the live board in the same reference space used for the preview.
+  const aliases = new Map([...created].map(([ref, id]) => [id, ref]))
+  const board: Board = tasks.map(task => {
+    const ref = aliases.get(task.id)
+    return { ...task, ...(ref === undefined ? {} : { id: ref, code: undefined }), parents: task.parents?.map(id => aliases.get(id) ?? id) }
+  })
   const get = (ref: string) => {
     const task = board.find(each => each.id === ref || each.code?.toUpperCase() === ref.toUpperCase())
     if (task === undefined) throw new Error('Task ' + ref + ' is not in this project.')
@@ -155,6 +175,7 @@ export function checkActions(project: Project, tasks: readonly Task[], computers
             details.push('Waits: ' + (parents.map(taskLabel).join(', ') || 'None'))
           }
           let group: string | undefined
+          let assignmentReason: string | undefined
           if (action.kind === 'create' && action.router === true) {
             if (project.router?.moves !== true) throw new Error('Task routing is off for this project.')
             group = 'with the router'
@@ -167,20 +188,42 @@ export function checkActions(project: Project, tasks: readonly Task[], computers
             if (choices.length !== 1 || chosen === undefined) throw new Error('Choose one known computer for the assignment.')
             const bot = agent === undefined ? undefined : chosen.agents.find(each => each.id === agent)
             if (agent !== undefined && bot === undefined) throw new Error('That agent is unavailable on the chosen computer.')
-            patch.ownerNode = chosen.id
-            patch.agentId = bot?.id ?? ''
-            group = 'on ' + chosen.name
-            details.push('Assignment: ' + (bot?.name ?? 'Agent chosen when started') + ' on ' + chosen.name)
+            const eligible = bot === undefined ? undefined : chosen.candidates.find(each => each.id === bot.id)
+            const replacement = bot === undefined ? undefined : eligible ?? chosen.candidates[0]
+            const router = bot !== undefined && replacement === undefined && action.kind === 'create' ? project.router : undefined
+            if (router?.moves === true) {
+              group = 'with the router'
+              details.push('Assignment: router (' + router.name + ')')
+            } else {
+              patch.ownerNode = chosen.id
+              patch.agentId = replacement?.id ?? ''
+              group = 'on ' + chosen.name
+              details.push('Assignment: ' + (replacement?.name ?? 'Agent chosen when started') + ' on ' + chosen.name)
+            }
+            if (bot !== undefined && eligible === undefined) {
+              const choice = replacement?.name ?? (router?.moves === true ? 'the router' : 'automatic assignment on ' + chosen.name)
+              assignmentReason = bot.name + ' cannot build this task at the project’s access level, so Sparky chose ' + choice + '.'
+              details.push(assignmentReason)
+            }
           } else if (action.kind === 'create' && project.router?.moves === true) {
             group = 'with the router'
             details.push('Assignment: router (' + project.router.name + ')')
           }
-          if (action.kind === 'create') return {
-            label: 'Create ' + action.name, details, ...(group === undefined ? {} : { group }),
-            call: ['tasks.create', { ...patch, name: action.name, projectId: project.id }],
+          const explanation = assignmentReason === undefined ? {} : { assignmentReason }
+          if (action.kind === 'create') {
+            const draft = { ...patch, name: action.name, projectId: project.id }
+            const creates = action.key === undefined ? undefined : '@' + action.key
+            if (creates !== undefined) {
+              if (board.some(each => each.id === creates)) throw new Error('Duplicate task key ' + action.key + '.')
+              board.push({ ...draft, id: creates, status: 'Backlog' })
+            }
+            return {
+              label: 'Create ' + action.name, details, ...explanation, ...(group === undefined ? {} : { group }),
+              call: ['tasks.create', draft], ...(creates === undefined ? {} : { creates }),
+            }
           }
           Object.assign(task!, patch)
-          return { label: 'Change ' + label, details, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
+          return { label: 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }
         case 'close-cycle': {
           const cycle = project.cycles?.find(each => each.id === project.currentCycleId && each.number === action.cycle && each.closedAt === undefined)
@@ -241,12 +284,35 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
   return rows
 }
 
+function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): WindowCall {
+  const id = (ref: string): string => {
+    if (!ref.startsWith('@')) return ref
+    const result = created.get(ref)
+    if (result === undefined) throw new Error('Task ' + ref + ' was not created.')
+    return result
+  }
+  const parents = <T extends Patch>(patch: T): T => patch.parents === undefined
+    ? patch
+    : { ...patch, parents: patch.parents.map(id) }
+  switch (call[0]) {
+    case 'tasks.create': return [call[0], parents(call[1])]
+    case 'tasks.update': return [call[0], id(call[1]), parents(call[2]), call[3]]
+    case 'tasks.start':
+    case 'tasks.stop':
+    case 'tasks.reviewAgain': return [call[0], id(call[1])]
+    case 'tasks.note':
+    case 'tasks.sendBack': return [call[0], id(call[1]), call[2]]
+    default: return call
+  }
+}
+
 export async function runProposal(
   ctx: Context, projectId: string, proposalId: string, by: Initiator, via: 'button' | 'voice',
-  actions: readonly CheckedAction[], preflight: () => void, check: (index: number) => void,
+  actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
   const results: string[] = []
+  const created = new Map<string, string>()
   let skipped = 0
   let stopped = false
   try {
@@ -256,13 +322,17 @@ export async function runProposal(
     results.push('The proposal could not run. ' + errorText(error))
   }
   for (const [index, action] of actions.entries()) {
-    let taskId = action.taskId
+    let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
     let outcome = 'skipped'
     if (!stopped) {
       try {
-        check(index)
-        const result = await invoke(...action.call)
-        if (action.call[0] === 'tasks.create') taskId = (result as Task).id
+        const call = check(index, created)
+        const result = await invoke(...resolveCall(call, created))
+        if (action.call[0] === 'tasks.create') {
+          taskId = (result as Task | undefined)?.id
+          if (taskId === undefined) throw new Error('The window did not return the created task.')
+          if (action.creates !== undefined) created.set(action.creates, taskId)
+        }
         results.push('Done: ' + action.label + '.')
         outcome = 'done'
       } catch (error) {
