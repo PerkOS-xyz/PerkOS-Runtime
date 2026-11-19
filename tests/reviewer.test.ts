@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -35,6 +35,15 @@ import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
+// Real Git and loopback I/O still need time when the full suite shares the host.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000, expect: { poll: { interval: 10, timeout: 10_000 } } })
+
+beforeEach(() => {
+  // Keep reconciliation backoff independent of host load. The cooldown test
+  // advances this clock explicitly. Date and timers still drive review deadlines.
+  vi.spyOn(performance, 'now').mockReturnValue(0)
+})
+
 const machines: Array<{ ctx: Context; dir: string }> = []
 it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
   const ctx = await machine()
@@ -60,10 +69,13 @@ it('waits for an indirectly reached reviewer to stop draining before retrying', 
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
-  vi.restoreAllMocks()
-  for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
-  asked = []
-  answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  try {
+    for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  } finally {
+    vi.restoreAllMocks()
+    asked = []
+    answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  }
 })
 async function machine(existing = false): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-review-'))
@@ -120,11 +132,10 @@ it('applies a completed local review during the background reconciliation cooldo
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
   await ctx.work.reviewTasks()
-  const now = performance.now.bind(performance)
   const clock = vi.spyOn(performance, 'now')
   const summaries = ctx.projects.reviewSummaries.bind(ctx.projects)
   vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(projectId => {
-    clock.mockImplementation(() => now() + 4_000)
+    clock.mockReturnValue(4_000)
     return summaries(projectId)
   })
   await ctx.work.reviewTasks()
@@ -466,8 +477,7 @@ it('third reviewer round stays for the person', async () => {
   let calls = 0
   answer = async () => { if (++calls > 4) throw new Error('Author run cap'); return 'Still missing.\nVERDICT: send back' }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  // Three reviews and two builder reruns can span several reconciliation cooldowns.
-  await expect.poll(() => ctx.projects.task(t.id), { timeout: 20_000 }).toMatchObject({
+  await expect.poll(() => ctx.projects.task(t.id)).toMatchObject({
     status: 'Review',
     reviewRounds: 3,
     reviewNotice: expect.stringContaining('3 reviewer rounds'),
@@ -476,7 +486,7 @@ it('third reviewer round stays for the person', async () => {
   expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
     expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
   ])
-}, 30_000)
+})
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const before = Date.now()
