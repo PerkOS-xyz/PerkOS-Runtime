@@ -1063,6 +1063,14 @@ export interface HealthError {
 }
 
 /** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowLongTaskReport {
+  code: 'window.long_tasks'
+  view: string
+  count: number
+  totalMs: number
+  maxMs: number
+}
+
 export interface WindowErrorReport {
   code: 'window.render' | 'window.uncaught' | 'window.rejection'
   /** The main view it happened in, such as `board`. */
@@ -1674,9 +1682,9 @@ export interface PerkosApi {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
-  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  /** Renderer errors and long-task samples, journalled on the computer hosting the window. */
   diagnostics: {
-    report(report: WindowErrorReport): Promise<void>
+    report(report: WindowErrorReport | WindowLongTaskReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

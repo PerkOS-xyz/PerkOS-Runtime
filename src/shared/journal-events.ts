@@ -174,6 +174,7 @@ export const journalEvents = {
   'watchdog.failed': ['message', 'version', 'commit'],
   'watchdog.gave_up': ['kind', 'at', 'silentMs', 'version', 'commit'],
   'watchdog.restarted': ['kind', 'at', 'silentMs', 'version', 'commit'],
+  'window.long_tasks': ['view', 'count', 'totalMs', 'maxMs'],
   'window.responsive': ['version', 'commit'],
   'window.unresponsive': ['version', 'commit'],
   'work.dispatch_failed': [],
