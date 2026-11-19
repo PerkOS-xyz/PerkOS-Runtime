@@ -12,6 +12,7 @@ import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMon
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { timed } from './core/perf'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
 import { pathToFileURL } from 'node:url'
@@ -167,11 +168,11 @@ async function main(): Promise<void> {
   // A window whose process went comes back by itself, three times a minute at most.
   guardWindow(crashes, window, appUrl)
   // In system mode Electron follows macOS and updates the renderer's media query.
-  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => {
+  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => timed('window.call.appearance', () => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
       || !ownUrl(event.senderFrame.url)) return
     if (source === 'system' || source === 'dark' || source === 'light') nativeTheme.themeSource = source
-  }
+  })
   ipcMain.on('perkos:appearance', setAppearance)
   window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {

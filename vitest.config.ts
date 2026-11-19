@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os'
 import { defineConfig } from 'vitest/config'
 
 // The desktop app may launch checks with NODE_ENV=production. React's test
@@ -8,7 +9,7 @@ export default defineConfig({
   test: {
     // A worker can also spawn Git and Node processes or run a TypeScript compiler.
     // Leave capacity for those children and checks running in other worktrees.
-    maxWorkers: 2,
+    maxWorkers: Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))),
     env: { NODE_ENV: 'test' },
     setupFiles: ['./tests/browser-storage.setup.js'],
   },
