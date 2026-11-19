@@ -774,9 +774,11 @@ const TaskCard = memo(function TaskCard({
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
   const linkedPr = run === undefined ? task.pr : undefined
-  const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
+  const checks = checksOf(task.proof).filter(line => line.status !== 'skipped' || line.timedOut)
   const blockers = task.status === 'Backlog' ? waiting ?? [] : []
   const failed = checks.filter(line => line.status === 'failed').length
+  const stopped = checks.find(line => line.timedOut)
+  const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
@@ -822,7 +824,7 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
-      : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+      : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
     return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
@@ -871,7 +873,7 @@ const TaskCard = memo(function TaskCard({
         {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
-          <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+          <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
         )}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}

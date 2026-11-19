@@ -517,11 +517,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff, checkMinutes) => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       const projectId = text(id, 'project')
       const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
       const lines = typeof maxLines === 'number' ? maxLines : 600
+      if (checkMinutes !== undefined) return ctx.projects.setMergePolicy(projectId, globs, lines,
+        maxDiff == null || typeof maxDiff === 'number' ? maxDiff ?? undefined : Number.NaN,
+        typeof checkMinutes === 'number' ? checkMinutes : Number.NaN)
       return maxDiff === undefined
         ? ctx.projects.setMergePolicy(projectId, globs, lines)
         : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)

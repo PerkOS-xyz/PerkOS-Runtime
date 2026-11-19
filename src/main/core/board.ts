@@ -65,7 +65,7 @@ function readProof(value: unknown): TaskProof[] | undefined {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
-    return [{ ...failedFiles, ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }

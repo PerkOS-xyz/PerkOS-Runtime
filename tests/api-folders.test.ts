@@ -89,14 +89,16 @@ it('sets the router only at the computer’s own window and uses its identity', 
   expect(ctx.projects.router(project.id)).toBeUndefined()
 })
 
-it('saves the automatic merge diff limit only from the computer’s own window', async () => {
+it('saves the diff and check time limits only from the computer’s own window', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
   for (const host of [device, linkedComputer]) {
-    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args, 25)).rejects.toThrow(NOT_FROM_A_DEVICE)
   }
   expect(ctx.projects.project(project.id)?.mergeMaxDiff).toBe(60_000)
   await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...args)).resolves.toMatchObject({ mergeMaxDiff: 80_000 })
+  const timeArgs = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, null, 25]
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...timeArgs)).resolves.toMatchObject({ mergeMaxDiff: 80_000, checkMinutes: 25 })
 })
 
 describe('folders by their path', () => {

@@ -1,7 +1,7 @@
 import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
-import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
+import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { buildersFor } from '../../../shared/setup'
@@ -20,7 +20,8 @@ const labels = {
   router: 'Who routes', moves: 'Move tasks', excluded: 'Computers that take moved tasks',
   builders: 'Builders the router may use', mergerBuilds: 'The merging computer builds',
   automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
-  lines: 'Maximum changed lines', diff: 'Maximum diff size', rebalance: 'Move waiting tasks to free agents',
+  lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
+  rebalance: 'Move waiting tasks to free agents',
   limit: 'Review limit', key: 'Task code prefix',
 } as const
 
@@ -41,6 +42,7 @@ function readSettings(project: Project, localId: string) {
     paths: (project.mergeSensitivePaths ?? ['.github/**']).join('\n'),
     lines: String(project.mergeMaxLines ?? 600),
     diff: String(project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
+    checkMinutes: String(project.checkMinutes ?? DEFAULT_CHECK_MINUTES),
     rebalance: project.rebalanceWaiting !== false,
     limit: String(project.reviewLimit ?? REVIEW_LIMIT),
     key: project.key ?? '',
@@ -51,7 +53,7 @@ type Values = ReturnType<typeof readSettings>
 type Field = keyof Values
 type Errors = Partial<Record<Field, string>>
 const fields = Object.keys(labels) as Field[]
-const mergeFields = ['paths', 'lines', 'diff'] as const
+const mergeFields = ['paths', 'lines', 'diff', 'checkMinutes'] as const
 const routerOptions = ['moves', 'excluded', 'builders', 'mergerBuilds'] as const
 
 function equal(a: Values[Field], b: Values[Field]): boolean {
@@ -170,7 +172,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const save = async (): Promise<void> => {
     if (!dirty || disabled) return
     const problems: Errors = {}
-    const number = (field: 'lines' | 'diff' | 'limit', min: number, max: number, message: string): number => {
+    const number = (field: 'lines' | 'diff' | 'checkMinutes' | 'limit', min: number, max: number, message: string): number => {
       const value = Number(values[field])
       if (values[field] === '' || !Number.isInteger(value) || value < min || value > max) problems[field] = message
       return value
@@ -179,6 +181,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     const lines = mergeChanged ? number('lines', 0, MAX_MERGE_MAX_LINES, 'Changed lines must be a whole number from 0 to 5,000.') : 0
     const diff = mergeChanged ? number('diff', MIN_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF,
       `Diff size must be a whole number from ${MIN_MERGE_MAX_DIFF.toLocaleString('en-US')} to ${MAX_MERGE_MAX_DIFF.toLocaleString('en-US')} characters.`) : 0
+    const checkMinutes = mergeChanged ? number('checkMinutes', MIN_CHECK_MINUTES, MAX_CHECK_MINUTES,
+      'Check time must be a whole number from 5 to 60 minutes.') : 0
     const limit = changed('limit') ? number('limit', 0, REVIEW_LIMIT_MAX,
       `The Review limit is a whole number from 0 to ${REVIEW_LIMIT_MAX}. Use 0 for no limit.`) : 0
     const key = values.key.trim().toUpperCase()
@@ -235,8 +239,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     queue(['automatic'], () => api.setMergeAfterApproval(id, values.automatic))
     queue(['selfRepair'], () => api.setSelfRepair(id, values.selfRepair))
     const paths = values.paths.split('\n').map(path => path.trim()).filter(Boolean)
-    queue(mergeFields, () => api.setMergePolicy(id, paths, lines, diff))
-    if (mergeChanged) Object.assign(applied, { paths: paths.join('\n'), lines: String(lines), diff: String(diff) })
+    queue(mergeFields, () => api.setMergePolicy(id, paths, lines, diff, checkMinutes))
+    if (mergeChanged) Object.assign(applied, { paths: paths.join('\n'), lines: String(lines), diff: String(diff), checkMinutes: String(checkMinutes) })
     queue(['rebalance'], () => api.setRebalanceWaiting(id, values.rebalance))
     queue(['limit'], () => api.setReviewLimit(id, limit))
     if (changed('limit')) applied.limit = String(limit)
@@ -391,6 +395,9 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <Setting {...feedback('lines')} hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id => <input id={id} type="number" min={0} max={MAX_MERGE_MAX_LINES} disabled={disabled} value={values.lines} onChange={event => edit('lines', event.target.value)} />}</Setting>
         <Setting {...feedback('diff')} hint="In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id =>
           <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} disabled={disabled} value={values.diff} onChange={event => edit('diff', event.target.value)} />
+        }</Setting>
+        <Setting {...feedback('checkMinutes')} hint="In minutes. Merge checks that hit this limit retry when the computer is less busy.">{id =>
+          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_CHECK_MINUTES} max={MAX_CHECK_MINUTES} step={1} disabled={disabled} value={values.checkMinutes} onChange={event => edit('checkMinutes', event.target.value)} />
         }</Setting>
       </details>
     </section>

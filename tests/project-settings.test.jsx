@@ -72,8 +72,18 @@ it('sends edited settings once through their existing APIs and confirms before c
   await change(field('Who merges'), 'mac:codex')
   await change(field('After you approve'), 'auto')
   await change(field('Sensitive paths'), 'private/**\n.env', true)
-  await change(field('Maximum changed lines'), '900', true)
-  await change(field('Maximum diff size'), '80000', true)
+  const maxLines = field('Maximum changed lines')
+  expect(maxLines.max).toBe('5000')
+  expect(maxLines.parentElement.textContent).toContain('Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
+  await change(maxLines, '900', true)
+  const maxDiff = field('Maximum diff size')
+  expect(maxDiff.value).toBe('60000')
+  expect(maxDiff.parentElement.textContent).toContain('In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
+  await change(maxDiff, '80000', true)
+  const checkMinutes = field('Longest time for one check')
+  expect([checkMinutes.value, checkMinutes.min, checkMinutes.max]).toEqual(['10', '5', '60'])
+  await change(checkMinutes, '25', true)
+  expect(field('Review limit').value).toBe('5')
   await change(field('Review limit'), '3', true)
   await change(field('Task code prefix'), 'work', true)
   expectNoWrites()
@@ -87,7 +97,7 @@ it('sends edited settings once through their existing APIs and confirms before c
     setReview: ['p', 'reviewer'],
     setMerger: ['p', { nodeId: 'mac', agentId: 'codex', name: 'Codex on Mac Studio' }],
     setMergeAfterApproval: ['p', true],
-    setMergePolicy: ['p', ['private/**', '.env'], 900, 80_000],
+    setMergePolicy: ['p', ['private/**', '.env'], 900, 80_000, 25],
     setReviewLimit: ['p', 3],
     update: ['p', { key: 'WORK' }],
   }
@@ -147,6 +157,7 @@ it.each([
   ['Maximum changed lines', '5001', 'Changed lines must be a whole number from 0 to 5,000.'],
   ['Maximum diff size', '999', 'Diff size must be a whole number from 1,000 to 200,000 characters.'],
   ['Maximum diff size', '200001', 'Diff size must be a whole number from 1,000 to 200,000 characters.'],
+  ['Longest time for one check', '61', 'Check time must be a whole number from 5 to 60 minutes.'],
   ['Review limit', '-1', 'The Review limit is a whole number'],
   ['Task code prefix', 'PR', 'PR looks like a pull request. Pick another key.'],
 ])('rejects an invalid %s before saving any settings', async (label, value, message) => {
@@ -241,6 +252,7 @@ it('shows the selected remote router on a paired device with the control disable
   </OnDevice.Provider>))
   expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
   expect(field('Who routes').disabled).toBe(true)
+  expect(field('Longest time for one check').disabled).toBe(true)
   expect(buttons('Save')).toHaveLength(0)
   expect(buttons('Cancel')).toHaveLength(0)
   const controls = [...container.querySelectorAll('input, select, textarea')]

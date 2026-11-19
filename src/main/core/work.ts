@@ -41,7 +41,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, type PullRequests, shipTask } from './ship'
@@ -1309,7 +1309,8 @@ export class Work extends Service {
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           if (this.gone()) return false
           const fresh = this.ctx.projects.task(taskId)
-          return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
+          const settings = this.ctx.projects.project(project.id)
+          return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && settings?.checkMinutes === project.checkMinutes && JSON.stringify(settings?.merger) === JSON.stringify(project.merger)
         }, request.head, {
           ...options,
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
@@ -1359,7 +1360,7 @@ export class Work extends Service {
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       let tries = sameHead ? old.tries : undefined
       let retrying = false
-      if (sameHead && old.state === 'blocked' && task.approvalBy === 'person' && task.approvedHead === old.head && UNTOUCHED_FAILURES.test(old.reason)) {
+      if (sameHead && old.state === 'blocked' && task.approvalBy === 'person' && task.approvedHead === old.head && (UNTOUCHED_FAILURES.test(old.reason) || MERGE_CHECK_TIMEOUT.test(old.reason))) {
         const wait = mergeAgainAfter(old.reason, tries ?? 0)
         const since = old.blockedAt ?? this.mergeCardReasonSince(task)
         if (wait === undefined || !Number.isFinite(since) || Date.now() - since < wait) return
@@ -1443,7 +1444,7 @@ export class Work extends Service {
         && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
         && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
         && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
-        && settings.mergeMaxDiff === project.mergeMaxDiff
+        && settings.mergeMaxDiff === project.mergeMaxDiff && settings.checkMinutes === project.checkMinutes
     }, undefined, { ...options, attemptFinished: history.attemptFinished, ...(idle ? { idle } : {}) }), undefined, fields)
     if (this.gone()) return undefined
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
@@ -1630,7 +1631,7 @@ export class Work extends Service {
     const reason = notice === undefined ? 'approved and never shipped' : MERGE_RUNNING.test(notice) ? 'the merge was cut short' : reviewExit(notice).reason
     this.ctx.projects.record(taskId, { mergeAgain: { tries, at: Date.now() } })
     this.ctx.get('log')?.write('info', 'merge.again', { ...mergeJournal(task), msg: reason, data: { reason, attempt: tries, stuckMs: Math.max(0, Date.now() - (stoodSince ?? Date.now())) } })
-    await this.shipAndMerge(project, task, record, true, notice !== undefined && UNTOUCHED_FAILURES.test(notice))
+    await this.shipAndMerge(project, task, record, true, notice !== undefined && (UNTOUCHED_FAILURES.test(notice) || MERGE_CHECK_TIMEOUT.test(notice)))
     if (this.gone()) return true
     const after = this.ctx.projects.task(taskId)
     // The tries are spent: the person is told which tests keep failing.
@@ -3507,6 +3508,7 @@ export class Work extends Service {
         try {
           proof = await runChecks({
             folder: worktree,
+            checkMinutes: project.checkMinutes,
             workers,
             onFinished: (check, duration, output, files, startLoad) => {
               // A failed suite can still produce passing work proof after an isolated retry.
