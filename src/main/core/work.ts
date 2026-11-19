@@ -2662,10 +2662,12 @@ export class Work extends Service {
       if (largeDiff) {
         const currentSource = reviewSource({ ...task, reviewTree: tree })
         const refused = records.filter(record => record.taskId === task.id && record.source === currentSource && this.refusedLargeReview(record))
-        for (const record of refused) refusedComputers.add(record.nodeId)
-        triedReviewers = new Set(refused.map(record => `${record.nodeId}:${record.agentId}`)).size
-        const remoteIds = new Set(eligible.filter(candidate => candidate.node.nodeId !== self.id && !refusedComputers.has(candidate.node.nodeId)).map(candidate => candidate.node.nodeId))
+        const remoteIds = new Set(eligible.map(candidate => candidate.node.nodeId).filter(id => id !== self.id))
+        for (const record of refused) remoteIds.add(record.nodeId)
         const compatible = new Set(await Promise.all([...remoteIds].map(async id => await this.ctx.nodes.supportsLargeReviewDiffs(id) ? id : undefined)))
+        const stillRefused = refused.filter(record => !compatible.has(record.nodeId))
+        for (const record of stillRefused) refusedComputers.add(record.nodeId)
+        triedReviewers = new Set(stillRefused.map(record => `${record.nodeId}:${record.agentId}`)).size
         eligible = eligible.filter(candidate => candidate.node.nodeId === self.id || compatible.has(candidate.node.nodeId))
         if (eligible.length === 0) throw storageNotice()
       }
