@@ -252,7 +252,7 @@ it('always shows Needs you and project rings, and switches cards with the select
     { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
   ]
   await home([], undefined, { summary: { ...summary, projects } })
-  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label'))
+  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label') ?? card.querySelector('h2').textContent)
   const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
   const always = () => {
     expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
@@ -274,4 +274,63 @@ it('always shows Needs you and project rings, and switches cards with the select
   await home([], undefined, { summary: undefined })
   always()
   expect(rings()).toHaveLength(0)
+})
+
+it('charts a week of project problems and lists the task and date for each in Maximize', async () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  const step = (event, taskId, at, patch = {}) => ({ event, taskId, at, projectId: 'p1', ...patch })
+  const baseFacts = { agents: [], steps: [], reviews: [], tasks: [] }
+  window.perkos.stats = { get: vi.fn(async ({ from, to }) => ({
+    ...baseFacts,
+    from, to, nodeId: 'local', nodeName: 'Local',
+    projects: [{ id: 'p1', review: 'reviewer' }],
+    repairs: [
+      step('repair.retried', 'fixed', from, { taskCode: 'TASK-1', reason: 'Check timed out' }),
+      step('repair.retried', 'old', from - 1),
+      step('repair.asked', 'future', to + 1),
+      step('repair.asked', 'asked', to, { taskCode: 'TASK-2', reason: 'Needs a decision' }),
+      step('repair.asked', 'reminder', to, { asked: false }),
+      step('repair.retried', 'other', to, { projectId: 'p2' }),
+    ],
+  })) }
+  window.perkos.nodes = {
+    self: async () => ({ id: 'local', name: 'Local' }),
+    list: async () => [{ id: 'linked', name: 'Linked' }],
+    call: async (_id, _method, [{ from, to }]) => ({
+      ...baseFacts,
+      from, to, nodeId: 'linked', nodeName: 'Linked',
+      projects: [],
+      repairs: [
+        step('repair.retried', 'fixed', from + 1, { taskCode: 'TASK-1', reason: 'Check timed out' }),
+        step('task.approved', 'manual-task', to, { by: 'person:window' }),
+      ],
+    }),
+  }
+  const projects = [{ ...summary.projects[0], home: { components: ['problems'], repository: true } }]
+  await home([], undefined, { summary: { ...summary, projects } })
+
+  const card = container.querySelector('.home-chart-grid > section')
+  expect([...card.querySelectorAll('.home-chart-legend li')].map(row => row.textContent))
+    .toEqual(['Fixed alone1', 'Handed to the person1', 'Moved by hand1'])
+  expect(card.querySelector('.home-circle').textContent).toBe('3')
+  expect(card.textContent).not.toContain('Check timed out')
+  const [[{ from, to }]] = window.perkos.stats.get.mock.calls
+  const sixDaysAgo = new Date(to)
+  sixDaysAgo.setDate(sixDaysAgo.getDate() - 6)
+  sixDaysAgo.setHours(0, 0, 0, 0)
+  expect(from).toBe(sixDaysAgo.getTime())
+
+  await act(async () => { card.querySelector('[aria-label="Maximize Problems"]').click() })
+  const groups = [...card.querySelectorAll('dialog[open] section')]
+  expect(groups.map(group => [
+    group.querySelector('h3').textContent,
+    group.querySelector('strong').textContent,
+    group.querySelector('time').dateTime,
+    group.querySelectorAll('li').length,
+  ])).toEqual([
+    ['Fixed alone', 'TASK-1', sixDaysAgo.toLocaleDateString('sv-SE'), 1],
+    ['Handed to the person', 'TASK-2', new Date(to).toLocaleDateString('sv-SE'), 1],
+    ['Moved by hand', 'manual-task', new Date(to).toLocaleDateString('sv-SE'), 1],
+  ])
+  expect(groups[0].textContent).toContain('Check timed out')
 })

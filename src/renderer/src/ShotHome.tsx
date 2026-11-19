@@ -26,6 +26,12 @@ const waiting: HomeSummary['review'] = [
 const facts = ({ from, to }: { from: number; to: number }): StatFacts => ({
   nodeId: 'here', nodeName: 'PerkOS', from, to,
   projects: [{ id: project.projectId, name: project.name }], agents: [], steps: [], reviews: [], tasks: [],
+  repairs: [
+    { at: to - hour, event: 'repair.retried', projectId: project.projectId, taskId: 'task-20', taskCode: 'TASK-20', reason: 'A check timed out' },
+    { at: to - 2 * hour, event: 'repair.reviewer', projectId: project.projectId, taskId: 'task-21', taskCode: 'TASK-21', reason: 'The reviewer was busy' },
+    { at: to - 3 * hour, event: 'repair.asked', projectId: project.projectId, taskId: 'task-22', taskCode: 'TASK-22', reason: 'A decision is needed' },
+    { at: to - 4 * hour, event: 'task.sent_back', projectId: project.projectId, taskId: 'task-23', taskCode: 'TASK-23', by: 'person:window' },
+  ],
   done: Array.from({ length: 21 }, (_, index) => ({
     taskId: String(index), projectId: project.projectId, name: 'Finish a runtime task',
     at: to - 1000 * index, ownerNode: computers[index < 9 ? 0 : index < 15 ? 1 : 2]!.id,

@@ -12,7 +12,7 @@ import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { HomeCharts } from './HomeCharts'
 import { NeedsYouCard, RecapCard } from './RecapCard'
 import { KnowledgeGraph } from './KnowledgeGraph'
-import { SelfRepair } from './SelfRepair'
+import { SelfRepairCard, useRepairFacts } from './SelfRepair'
 import { HomeCard } from './HomeCard'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
@@ -112,6 +112,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
   const review = summary?.review ?? []
+  const repair = useRepairFacts(summary !== undefined)
   const projects = known
   const recentProjects = projects.slice(0, PICK)
   const chats = (summary?.chats ?? []).flatMap(item => {
@@ -127,7 +128,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
       <NeedsYouCard waiting={review} onOpenProject={onOpenProject} />
-      <HomeCharts projects={projects} onOpenProject={onOpenProject} />
+      <HomeCharts repair={repair} projects={projects} onOpenProject={onOpenProject} />
       {summary !== undefined && <RecapCard waiting={review} projects={projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
       {latestProject !== undefined && (
         <HomeCard kind="projects" count={recentProjects.length} action={{ label: 'Open latest project', run: () => onOpenProject(latestProject.projectId, latestProject.orgId) }}>
@@ -158,7 +159,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           ))}
         </HomeCard>
       )}
-      {summary !== undefined && <SelfRepair />}
+      {summary !== undefined && repair.read !== undefined && <SelfRepairCard {...repair.read} refreshing={repair.refreshing} onRefresh={repair.refresh} />}
     </section>
   )
 

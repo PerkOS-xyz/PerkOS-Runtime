@@ -1,6 +1,9 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import type { ProjectProgress } from '../../../shared/contract'
 import { repositoryComponent, type HomeComponent } from '../../../shared/desks'
+import { dayOf, selfRepairKey, selfRepairKind, type RepairStep, type SelfRepairKind } from '../../../shared/self-repair'
+import { HomeCard } from './HomeCard'
+import { repairWeek, type useRepairFacts } from './SelfRepair'
 
 type Part = { label: string; count: number; color: string }
 const backlog = 'var(--chart-3)'
@@ -38,7 +41,66 @@ function Legend({ parts }: { parts: Part[] }) {
   ))}</ul>
 }
 
-function ProjectChart({ component, project }: { component: HomeComponent; project: ProjectProgress }) {
+const problemGroups = [
+  { kind: 'repaired', label: 'Fixed alone', color: done },
+  { kind: 'handed', label: 'Handed to the person', color: review },
+  { kind: 'byHand', label: 'Moved by hand', color: backlog },
+] as const
+
+type RepairRead = ReturnType<typeof useRepairFacts>
+
+function ProblemsChart({ projectId, repair }: { projectId: string; repair: RepairRead }) {
+  const { read, refreshing, refresh } = repair
+  const problems = new Map<string, { step: RepairStep; kind: SelfRepairKind }>()
+  if (read !== undefined) {
+    const { from, to } = repairWeek(read.now)
+    const project = read.facts.flatMap(fact => fact.projects).find(item => item.id === projectId)
+    for (const { repairs = [] } of read.facts) {
+      for (const step of repairs) {
+        if (step.projectId !== projectId || step.taskId === '' || step.at < from || step.at > to) continue
+        const kind = selfRepairKind(step, project?.review === 'reviewer')
+        if (kind === undefined) continue
+        const key = selfRepairKey(step, kind)
+        const previous = problems.get(key)
+        if (previous === undefined || step.at < previous.step.at) problems.set(key, { step, kind })
+      }
+    }
+  }
+  const rows = [...problems].sort((a, b) => b[1].step.at - a[1].step.at)
+  const groups = problemGroups.map(group => {
+    const entries = rows.filter(([, row]) => row.kind === group.kind)
+    return { ...group, entries, count: entries.length }
+  })
+  const status = read === undefined ? (refreshing ? 'Loading problems…' : 'Problem history is unavailable.')
+    : read.missing.length > 0 ? `Problem history unavailable from ${read.missing.join(', ')}.` : undefined
+  return (
+    <HomeCard kind="problems" count={rows.length} action={{ label: 'Refresh', run: refresh, disabled: refreshing }} overview={
+      <>
+        {read !== undefined && <div className="home-chart-body"><Circle parts={groups} ring>{rows.length}</Circle><Legend parts={groups} /></div>}
+        {status !== undefined && <p role="status">{status}</p>}
+      </>
+    }>
+      {status !== undefined && <p>{status}</p>}
+      {read !== undefined && rows.length === 0 && <p>No problems reported in the last 7 days.</p>}
+      {groups.map(group => group.count === 0 ? null : (
+        <section key={group.kind}>
+          <h3>{group.label}</h3>
+          <ul>
+            {group.entries.map(([key, { step }]) => (
+              <li key={key}>
+                <strong>{step.taskCode ?? step.taskId}</strong>{' · '}
+                <time dateTime={dayOf(step.at)}>{dayOf(step.at)}</time>{' · '}
+                {step.reason?.trim() || step.event.replace(/[._]/g, ' ')}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </HomeCard>
+  )
+}
+
+function ProjectChart({ component, project, repair }: { component: HomeComponent; project: ProjectProgress; repair: RepairRead }) {
   const home = project.home
   if (home === undefined) return null
   switch (component) {
@@ -52,18 +114,8 @@ function ProjectChart({ component, project }: { component: HomeComponent; projec
         <Legend parts={parts} />
       </section>
     }
-    case 'problems': {
-      const parts = [
-        { label: 'Failed', count: home.problems.failed, color: 'var(--danger)' },
-        { label: 'Sent back', count: home.problems.sentBack, color: review },
-        ...(home.repository ? [{ label: 'Merge blocked', count: home.problems.mergeBlocked, color: backlog }] : []),
-      ]
-      const count = parts.reduce((sum, part) => sum + part.count, 0)
-      return <section className="home-card" aria-label="Problems">
-        <h3>Problems</h3>
-        <div className="home-chart-body"><Circle parts={parts} ring>{count}</Circle><Legend parts={parts} /></div>
-      </section>
-    }
+    case 'problems':
+      return <ProblemsChart key={project.projectId} projectId={project.projectId} repair={repair} />
     case 'load': {
       const peak = Math.max(1, ...home.load.map(agent => agent.open))
       return <section className="home-card" aria-label="Load">
@@ -87,8 +139,9 @@ function ProjectChart({ component, project }: { component: HomeComponent; projec
   }
 }
 
-export function HomeCharts({ projects, onOpenProject }: {
+export function HomeCharts({ projects, onOpenProject, repair }: {
   projects: readonly ProjectProgress[]
+  repair: RepairRead
   onOpenProject: (projectId: string, orgId: string) => void
 }) {
   const [selected, setSelected] = useState<string>()
@@ -109,7 +162,7 @@ export function HomeCharts({ projects, onOpenProject }: {
     </section>
     {project !== undefined && <section className="home-project-charts" aria-label={project.name}>
       <header><h2>{project.name}</h2><button type="button" className="link-button" onClick={() => onOpenProject(project.projectId, project.orgId)}>Open project</button></header>
-      {components.length > 0 && <div className="home-chart-grid">{components.map(component => <ProjectChart key={component} component={component} project={project} />)}</div>}
+      {components.length > 0 && <div className="home-chart-grid">{components.map(component => <ProjectChart key={component} component={component} project={project} repair={repair} />)}</div>}
     </section>}
   </>
 }

@@ -6,13 +6,15 @@ const headlines = {
   recap: { title: 'Recap', summary: (n: number) => n === 0 ? 'Nothing waiting for you' : `${n} waiting for you` },
   projects: { title: 'Projects', summary: (n: number) => `${n} recent ${n === 1 ? 'project' : 'projects'}` },
   conversations: { title: 'Conversations', summary: (n: number) => `${n} recent ${n === 1 ? 'conversation' : 'conversations'}` },
+  problems: { title: 'Problems', summary: (n: number) => `${n} ${n === 1 ? 'problem' : 'problems'} in the last 7 days` },
   repair: { title: 'Self-repair', summary: (n: number) => n === 0 ? 'No repair or size activity reported' : `Activity in ${n} ${n === 1 ? 'project' : 'projects'} this week` },
 }
 
-export function HomeCard({ kind, count, action, children }: {
+export function HomeCard({ kind, count, action, overview, children }: {
   kind: keyof typeof headlines
   count: number
   action: { label: string; run: () => void; disabled?: boolean }
+  overview?: ReactNode
   children: ReactNode
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -24,6 +26,7 @@ export function HomeCard({ kind, count, action, children }: {
         <h2 id={id}>{title}</h2>
         <p>{summary(Number.isSafeInteger(count) && count >= 0 ? count : 0)}</p>
       </div>
+      {overview}
       <div className="home-card-actions">
         <button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>
         <button type="button" className="ghost" aria-haspopup="dialog" aria-label={`Maximize ${title}`} onClick={() => setExpanded(true)}>

@@ -15,6 +15,10 @@ function dayStart(now: number, back: number): number {
   return date.getTime()
 }
 
+export function repairWeek(now: number): { from: number; to: number } {
+  return { from: dayStart(now, DAYS - 1), to: now }
+}
+
 /** "4 min", "2 h", "3 d". */
 function span(ms: number): string {
   const minutes = Math.round(ms / 60_000)
@@ -35,7 +39,7 @@ export function SelfRepairCard({ facts, missing, onRefresh, refreshing = false, 
     for (const project of fact.projects) if (!projects.has(project.id)) projects.set(project.id, project)
     steps.push(...(fact.repairs ?? []))
   }
-  const range = { from: dayStart(now, DAYS - 1), to: now }
+  const range = repairWeek(now)
   const week = selfRepairScore(steps, [...projects.values()], range)
   const today = new Map(selfRepairScore(steps, [...projects.values()], { from: dayStart(now, 0), to: now }).map(each => [each.projectId, each.total]))
   const sizes = sizeScore(steps, range)
@@ -85,15 +89,16 @@ export function SelfRepairCard({ facts, missing, onRefresh, refreshing = false, 
   )
 }
 
-/** Reads the facts of this computer and of each linked one, then shows the card. */
-export function SelfRepair() {
-  const [read, setRead] = useState<{ facts: StatFacts[]; missing: string[] } | undefined>(undefined)
+/** Home shares one weekly read across the problems and self-repair cards. */
+export function useRepairFacts(enabled: boolean) {
+  const [read, setRead] = useState<{ facts: StatFacts[]; missing: string[]; now: number } | undefined>(undefined)
   const [requested, setRequested] = useState(0)
-  const [loaded, setLoaded] = useState(0)
+  const [loaded, setLoaded] = useState(-1)
   useEffect(() => {
+    if (!enabled) return
     let listening = true
     const now = Date.now()
-    const range = { from: dayStart(now, DAYS - 1), to: now }
+    const range = repairWeek(now)
     void (async () => {
       const [own, nodes, self] = await Promise.all([
         window.perkos.stats.get(range).catch(() => undefined),
@@ -105,10 +110,11 @@ export function SelfRepair() {
       const answers = await Promise.all(linked.map(node => window.perkos.nodes.call<StatFacts>(node.id, 'stats.get', [range]).then(facts => ({ node, facts }), () => ({ node, facts: undefined }))))
       if (!listening) return
       const facts = [...(own === undefined ? [] : [own]), ...answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))]
-      setRead({ facts, missing: answers.filter(each => each.facts === undefined).map(each => each.node.name) })
+      const missing = answers.filter(each => each.facts?.repairs === undefined).map(each => each.node.name)
+      if (own?.repairs === undefined) missing.unshift(self?.name ?? 'this computer')
+      setRead({ facts, missing, now })
     })().catch(() => undefined).finally(() => { if (listening) setLoaded(requested) })
     return () => { listening = false }
-  }, [requested])
-  if (read === undefined) return null
-  return <SelfRepairCard facts={read.facts} missing={read.missing} refreshing={loaded !== requested} onRefresh={() => setRequested(request => request + 1)} />
+  }, [enabled, requested])
+  return { read, refreshing: enabled && loaded !== requested, refresh: () => setRequested(request => request + 1) }
 }
