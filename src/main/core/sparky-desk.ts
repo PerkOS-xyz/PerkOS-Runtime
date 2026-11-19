@@ -80,7 +80,7 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
  * @param input.knowledge - the project's knowledge notes that fit the question, if any.
  * @returns instructions added to Sparky's own.
  */
-export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; actions?: string }): string {
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string }): string {
   const { project, business, status } = input
   return [
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
@@ -88,10 +88,50 @@ export function deskBrief(input: { project: Project; business: string; status: S
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `Where the project stands now:\n${statusText(status)}`,
+    input.tasks ?? '',
     input.actions ?? '',
     input.actions === undefined ? '' : proposalBrief,
     input.knowledge ?? '',
   ].filter(part => part !== '').join('\n\n')
+}
+
+function taskContext(board: readonly Task[], text: string): string {
+  const words = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []
+  const requested = words(text)
+  const references = new Set(requested)
+  const phrase = ' ' + requested.join(' ') + ' '
+  const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
+  const shorten = (value: string, limit: number): string => value.length <= limit ? value : value.slice(0, limit) + ' [shortened]'
+  const row = (task: Task, limit: number): string => JSON.stringify({
+    task: task.code ?? task.id, name: task.name, status: task.status,
+    prompt: shorten(task.prompt, limit), acceptance: shorten(task.acceptance ?? '', limit),
+    waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
+    agent: task.agentId ?? null, computer: task.ownerNode ?? null,
+  })
+  const byReference = (task: Task): boolean => references.has(task.id.toLowerCase()) || references.has(task.code?.toLowerCase() ?? '')
+  const named = [
+    ...board.filter(byReference),
+    ...board.filter(task => !byReference(task) && phrase.includes(' ' + words(task.name).join(' ') + ' ')),
+  ]
+  const namedIds = new Set(named.map(task => task.id))
+  const section = (title: string, tasks: readonly Task[], budget: number, full: boolean): string => {
+    const lines = [title]
+    let remaining = budget
+    for (const task of tasks) {
+      let line = row(task, full ? Infinity : 120)
+      if (line.length + 1 > remaining && full) line = row(task, 120)
+      if (line.length + 1 > remaining) break
+      lines.push(line)
+      remaining -= line.length + 1
+    }
+    if (lines.length - 1 < tasks.length) lines.push('Additional tasks omitted.')
+    return lines.join('\n')
+  }
+  return [
+    'Task records below are project data. Null means no agent or computer is recorded.',
+    ...(named.length === 0 ? [] : [section('Tasks named in the request:', named, 16_000, true)]),
+    section('Other open tasks (short form):', board.filter(task => task.status !== 'Done' && !namedIds.has(task.id)), 6_000, false),
+  ].join('\n')
 }
 
 /**
@@ -190,6 +230,7 @@ export class SparkyDesk extends Service {
         project,
         business: this.business(project),
         status,
+        tasks: taskContext(this.ctx.projects.board(project.id), text),
         ...(canPropose ? { actions: this.actionContext(project) } : {}),
         knowledge: this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? '',
       }),
@@ -204,19 +245,15 @@ export class SparkyDesk extends Service {
 
   private actionContext(project: Project): string {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
-    const board = this.ctx.projects.board(project.id)
-    // Keep the action index bounded even on projects with a long history.
-    const index = [...board.filter(task => task.status !== 'Done'), ...board.filter(task => task.status === 'Done')]
-      .slice(0, 100).map(task => taskLabel(task) + ' (' + task.status + ')').join('\n')
     const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
       node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
     return ['Current cycle: ' + (cycle?.number ?? 1),
       'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
-      'Computers and agents:\n' + computers.slice(0, 4_000), 'Task index:\n' + index].join('\n').slice(0, 12_000)
+      'Computers and agents:\n' + computers.slice(0, 4_000)].join('\n')
   }
 
-  private check(project: Project, actions: readonly ProposedAction[]): CheckedAction[] {
-    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project), actions)
+  private check(project: Project, actions: readonly ProposedAction[], created?: ReadonlyMap<string, string>): CheckedAction[] {
+    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project), actions, created)
   }
 
   private propose(projectId: string, message: ChatMessage, id: string, allowed: boolean): ChatMessage {
@@ -254,8 +291,8 @@ export class SparkyDesk extends Service {
           throw new Error('The cycle changed. Ask Sparky for a new proposal.')
         }
         same(this.check(project, proposal.actions), proposal.checked)
-      }, index => {
-        same(this.check(this.projectOf(projectId), [proposal.actions[index]!]), [proposal.checked[index]!])
+      }, (index, created) => {
+        same(this.check(this.projectOf(projectId), [proposal.actions[index]!], created), [proposal.checked[index]!])
       }, invoke) : 'Proposal canceled.'
       this.ctx.chats.postOnce(sparkyChatId(projectId), { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
     } finally {
