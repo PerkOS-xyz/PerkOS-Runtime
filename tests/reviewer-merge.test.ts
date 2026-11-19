@@ -191,13 +191,42 @@ it('requires GitHub merged flag', async () => {
 })
 it('rechecks person decision after checks', async () => {
   approved = () => false
-  expect(await run()).toContain('task or project changed'); expect(merged).toBe(false)
+  expect(await run()).toContain('task changed during checks'); expect(merged).toBe(false)
+})
+it('restarts a timed-out check under the new time limit without waiting for an idle retry', async () => {
+  project.checkMinutes = 10
+  let current = project
+  const runShell = vi.spyOn(shell, 'runShell').mockImplementation(async ({ timeoutMs }) => {
+    if (timeoutMs === 10 * 60_000) {
+      current = { ...project, checkMinutes: 20 }
+      return { code: null, signal: null, timedOut: true, output: '' }
+    }
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, attempts: 1, currentProject: () => current,
+  })
+  expect(notice).toContain('Merged by PerkOS Runtime')
+  expect(runShell.mock.calls.map(([check]) => check.timeoutMs)).toEqual([10 * 60_000, 20 * 60_000])
+  expect(pauses).toEqual([])
 })
 it('rechecks the default branch after checks', async () => {
   response = (route, value) => route.includes('/git/ref/') ? { object: { sha: 'moved' } } : value
   expect(await run()).toContain('default branch changed'); expect(merged).toBe(false)
   // It keeps moving: three tries in all, then the person hears about it.
   expect(retries).toEqual(['default branch changed during checks', 'default branch changed during checks'])
+})
+it('leaves a remote branch update during checks to the person', async () => {
+  let checked = false
+  response = (route, value) => {
+    if (route.includes('/git/ref/')) checked = true
+    if (checked && route.endsWith('/pulls/1')) value.head.sha = base
+    return value
+  }
+  expect(await run()).toBe('Waiting for you: task branch changed during checks')
+  expect(merged).toBe(false)
+  expect(retries).toEqual([])
 })
 it('tries again by itself when another merge moved the default branch during the checks', async () => {
   let moved = true
