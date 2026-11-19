@@ -69,13 +69,19 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     const self = await client.call<{ id: string; name: string }>('nodes.self')
     const nodes = (await client.call<Array<{ id: string; name: string }>>('nodes.list')).filter(node => node.id !== self.id)
     const answers = await Promise.all([self, ...nodes].map(async node => {
-      try { return { node, facts: await client.call<StatFacts>(node.id === self.id ? 'stats.get' : 'nodes.call', node.id === self.id ? [range] : [node.id, 'stats.get', [range]]) } } catch { return { node, facts: undefined } }
+      try {
+        const facts = await client.call<StatFacts>(node.id === self.id ? 'stats.get' : 'nodes.call', node.id === self.id ? [range] : [node.id, 'stats.get', [range]])
+        if (!Array.isArray(facts?.projects)) throw new Error('The computer returned no statistics.')
+        return { node, facts }
+      } catch (error) {
+        return { node, error: error instanceof Error ? error.message : String(error) }
+      }
     }))
     const facts = answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))
     const project = facts.flatMap(each => each.projects).find(each => each.id === range.projectId) ?? { id: range.projectId, name: range.projectId }
     const [score] = selfRepairScore(facts.flatMap(each => each.repairs ?? []), [project], range)
     const empty = { repaired: 0, handed: 0, byHand: 0, share: 0, stuck: null, settledMs: null, topHanded: [] }
-    return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.filter(each => each.facts === undefined).map(each => ({ id: each.node.id, name: each.node.name })) }
+    return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.flatMap(({ node, error }) => error === undefined ? [] : [{ id: node.id, name: node.name, error }]) }
   }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
   if (name === 'digest') {
