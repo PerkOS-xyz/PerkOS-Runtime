@@ -157,6 +157,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
   const [showing, setShowing] = useState(false)
+  const [welcomeVersion, setWelcomeVersion] = useState<string>()
+  const [splashActive, setSplashActive] = useState(false)
   const selectedRef = useRef<string | undefined>(undefined)
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
@@ -182,14 +184,19 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // The welcome's line and timer start once the window is on screen: the window opens hidden until its first paint.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
+    let mounted = true
     const begin = (): void => {
       if (timer !== undefined || document.visibilityState !== 'visible') return
       setShowing(true)
+      void window.perkos.nodes.self().then(computer => {
+        if (mounted) setWelcomeVersion(computer.version)
+      }).catch(() => undefined)
       timer = setTimeout(() => setWelcomed(true), WELCOME_MS)
     }
     begin()
     document.addEventListener('visibilitychange', begin)
     return () => {
+      mounted = false
       document.removeEventListener('visibilitychange', begin)
       if (timer !== undefined) clearTimeout(timer)
     }
@@ -343,10 +350,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // anything else. A paired phone or browser does not sit at the computer: it is never asked.
   const unnamed = loaded && profile.introduced === false && !onDevice
   useEffect(() => {
-    if (screen !== 'welcome' || !loaded || !welcomed) return
+    if (screen !== 'welcome' || !loaded || !welcomed || splashActive) return
     // With no model yet the app still opens: Home says what Sparky lacks, and the setup is one press from there.
     setScreen(unnamed ? 'names' : 'app')
-  }, [screen, loaded, welcomed, unnamed])
+  }, [screen, loaded, welcomed, splashActive, unnamed])
 
   useEffect(() => {
     setNotice(undefined)
@@ -661,7 +668,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       <div className="first-run">
         <Embers />
         {screen === 'welcome'
-          ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} />
+          ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} version={welcomeVersion} onSplashActive={setSplashActive} />
           : screen === 'names'
           ? <NamesStep profile={profile} start={namesStart} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setEveryWay(false); setFirstRun(true); setScreen('setup') }} />
           : everyWay
