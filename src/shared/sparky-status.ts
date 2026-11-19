@@ -10,7 +10,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
+import { MERGE_CHECK_TIMEOUT, noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -152,6 +152,9 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
   if (task.conflicts !== undefined) return { decision: 'decide', reason: 'Changed on two computers. Open it and pick the value to keep.' }
   if (task.dispatchState === 'failed') return { decision: 'decide', reason: `Stopped trying: ${task.error ?? 'its runs failed twice in a row'}.` }
   const merge = mergeCardState(project, task)
+  if (task.mergeRequest !== undefined && (merge === 'blocked' || merge === 'retry') && MERGE_CHECK_TIMEOUT.test(task.mergeRequest.reason)) {
+    return { decision: 'running', reason: noticeLine(task.mergeRequest.reason, sparky, task.repair, task.mergeRequest.tries ?? 0, today) }
+  }
   if (task.mergeRequest !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging') {
     const pr = pullLabel(task.mergeRequest.pr)
     return { decision: 'decide', reason: merge === 'ready' ? `Ready to merge${pr === '' ? '' : ` ${pr}`}. Accept it on its card on the board.` : `Its merge waits${task.mergeRequest.reason === '' ? '' : `: ${task.mergeRequest.reason}`}. Look at it on its card on the board.` }

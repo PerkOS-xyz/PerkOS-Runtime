@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { checkLine } from '../src/main/core/check-line'
+import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
@@ -94,6 +95,26 @@ it('reports when the default branch started failing after the task pulled it', a
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
+})
+it.each([false, true])('retries on an idle check line after a timeout (baseline: %s)', async baseline => {
+  project.checkMinutes = 20
+  const command = 'node -e "process.exit(0)"'
+  const runShell = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const timedOut = !baseline || cwd.includes('perkos-merge-base-')
+    return { code: timedOut ? null : 1, signal: null, timedOut, output: timedOut ? '' : 'Check failed' }
+  })
+  const slots = vi.spyOn(checkLine, 'run')
+  const failedWithout = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, failedWithout })
+  expect(notice).toBe(`Merge checks${baseline ? ' without this change' : ''}: Stopped after 20 minutes (${command})`)
+  expect(notice).not.toContain('Checks fail without this change')
+  expect(failedWithout).not.toHaveBeenCalled()
+  expect(pauses).toEqual([10 * 60_000])
+  expect(slots.mock.calls.map(([turn]) => turn.whenIdle)).toEqual([false, true])
+  expect(runShell).toHaveBeenCalledTimes(baseline ? 4 : 2)
+  for (const [check] of runShell.mock.calls) expect(check.timeoutMs).toBe(20 * 60_000)
+  expect(merged).toBe(false)
 })
 it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toBe(CATCH_UP_NOTICE); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })

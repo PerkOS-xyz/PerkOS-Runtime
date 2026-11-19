@@ -23,7 +23,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
-import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
+import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { isReviewDecision } from '../../shared/review-exits'
@@ -373,10 +373,11 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
-  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'mergeAfterApproval'> {
+  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
     const maxLines = saved?.['mergeMaxLines']
+    const checkMinutes = saved?.['checkMinutes']
     const savedMaxDiff = saved?.['mergeMaxDiff']
     const maxDiff = typeof savedMaxDiff === 'number' && Number.isInteger(savedMaxDiff)
       ? Math.min(savedMaxDiff, MAX_MERGE_MAX_DIFF) : savedMaxDiff
@@ -385,6 +386,7 @@ export class Projects extends Service {
       mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults,
       mergeMaxLines: typeof maxLines === 'number' && Number.isInteger(maxLines) && maxLines >= 0 && maxLines <= MAX_MERGE_MAX_LINES ? maxLines : DEFAULT_MERGE_MAX_LINES,
       mergeMaxDiff: isMergeMaxDiff(maxDiff) ? maxDiff : DEFAULT_MERGE_MAX_DIFF,
+      checkMinutes: isCheckMinutes(checkMinutes) ? checkMinutes : DEFAULT_CHECK_MINUTES,
     }
   }
 
@@ -396,11 +398,13 @@ export class Projects extends Service {
     }
   }
 
-  setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Project {
+  setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number, checkMinutes?: number): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (!Number.isInteger(maxLines) || maxLines < 0 || maxLines > MAX_MERGE_MAX_LINES) throw new Error('Changed lines must be a whole number from 0 to 5,000.')
     if (maxDiff !== undefined && !isMergeMaxDiff(maxDiff)) throw new Error(`Diff size must be a whole number from ${MIN_MERGE_MAX_DIFF.toLocaleString('en-US')} to ${MAX_MERGE_MAX_DIFF.toLocaleString('en-US')} characters.`)
+    if (checkMinutes !== undefined && !isCheckMinutes(checkMinutes)) throw new Error(`Check time must be a whole number from ${MIN_CHECK_MINUTES} to ${MAX_CHECK_MINUTES} minutes.`)
     this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+      ...(checkMinutes === undefined ? {} : { checkMinutes }),
       mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean),
       mergeMaxLines: maxLines,
       ...(maxDiff === undefined ? {} : { mergeMaxDiff: maxDiff }),

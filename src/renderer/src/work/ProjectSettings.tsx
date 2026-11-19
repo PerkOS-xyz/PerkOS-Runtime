@@ -1,7 +1,7 @@
 import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
-import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
+import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { buildersFor } from '../../../shared/setup'
@@ -74,6 +74,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   }))
   const saveRouting = (save: Save, settings: RouterSettings) => save(() => window.perkos.projects.setRouter(project.id, { settings }))
   const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
+  const checkMinutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
   const maxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
   return <>
@@ -167,6 +168,12 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           <input id={id} aria-describedby={`${id}-hint`} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} step={1} key={maxDiff} defaultValue={maxDiff} disabled={onDevice} onBlur={event => {
             const value = Number(event.target.value)
             if (value !== maxDiff) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], project.mergeMaxLines ?? 600, value))
+          }} />}
+        </Setting>
+        <Setting label="Longest time for one check" hint="In minutes. Merge checks that hit this limit retry when the computer is less busy.">{(save, id) =>
+          <input id={id} aria-describedby={`${id}-hint`} type="number" min={MIN_CHECK_MINUTES} max={MAX_CHECK_MINUTES} step={1} key={checkMinutes} defaultValue={checkMinutes} disabled={onDevice} onBlur={event => {
+            const value = Number(event.target.value)
+            if (value !== checkMinutes) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], project.mergeMaxLines ?? 600, undefined, value))
           }} />}
         </Setting>
       </details>

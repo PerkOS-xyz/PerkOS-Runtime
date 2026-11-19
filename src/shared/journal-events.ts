@@ -15,7 +15,7 @@ export const journalEvents = {
   'brakes.resumed': ['resumed'],
   'brakes.stopped': ['stopped'],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
-  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'durationMs', 'loadavg', 'processors', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles'],
+  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles'],
   'check.started': [...checkWaitFields, 'waitMs', 'durationMs', 'waited', 'startLoad'],
   'check.waiting': [...checkWaitFields, 'runningTaskCode'],
   'context.trimmed': ['window', 'budget', 'cut', 'chatId'],

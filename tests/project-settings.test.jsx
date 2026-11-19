@@ -87,6 +87,10 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   expect(maxDiff.parentElement.textContent).toContain('In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
   await change(maxDiff, '80000', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 600, 80_000)
+  const checkMinutes = field('Longest time for one check')
+  expect([checkMinutes.value, checkMinutes.min, checkMinutes.max]).toEqual(['10', '5', '60'])
+  await change(checkMinutes, '25', true)
+  expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 600, undefined, 25)
   expect(field('Review limit').value).toBe('5')
   await change(field('Review limit'), '3', true)
   expect(api.setReviewLimit).toHaveBeenCalledWith('p', 3)
@@ -168,7 +172,7 @@ it('shows the selected remote router on a paired device with the control disable
   </OnDevice.Provider>))
   expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
   expect(field('Who routes').disabled).toBe(true)
-  for (const label of ['Sensitive paths', 'Maximum changed lines', 'Maximum diff size']) {
+  for (const label of ['Sensitive paths', 'Maximum changed lines', 'Maximum diff size', 'Longest time for one check']) {
     expect(field(label).disabled).toBe(true)
   }
 })

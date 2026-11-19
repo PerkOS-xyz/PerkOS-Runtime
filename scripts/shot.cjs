@@ -7,8 +7,9 @@ const option = name => { const i = args.indexOf(name); return i < 0 ? undefined 
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const maximized = view === 'board-maximized'
-if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'nodes-map', 'agents', 'themes', 'logs'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|nodes|nodes-map|agents|themes|logs [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+const projectSettings = view === 'project-settings'
+if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'nodes', 'nodes-map', 'agents', 'themes', 'logs'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|nodes|nodes-map|agents|themes|logs [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -25,9 +26,19 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'nodes-m
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+      if (projectSettings) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const settings = document.querySelector('[aria-label="Project settings"]')
+          settings.showPopover()
+          const limits = settings.querySelector('.project-merge-limits')
+          limits.open = true
+          limits.scrollIntoView({ block: 'center' })
+          await new Promise(resolve => requestAnimationFrame(resolve))
+        })()`)
+      }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')

@@ -19,6 +19,14 @@ export const MAX_MERGE_MAX_LINES = 5_000
 /** Character length of the raw Git patch used for the automatic merge limit. */
 export const diffCharacters = (diff: string): number => diff.length
 
+export const DEFAULT_CHECK_MINUTES = 10
+export const MIN_CHECK_MINUTES = 5
+export const MAX_CHECK_MINUTES = 60
+
+export function isCheckMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_CHECK_MINUTES && value <= MAX_CHECK_MINUTES
+}
+
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
 /** The most characters the app merges by itself after a reviewer's approval. This ceiling is never a setting. */
@@ -187,7 +195,8 @@ export interface TaskSummaryView {
 export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 'reviewNotice' | 'reviewedBy' | 'reviewedOn' | 'repair' | 'proof' | 'dispatchState'>, sparky = true, today?: number): TaskSummaryView | undefined {
   if (task.status !== 'Review' && task.status !== 'Done') return undefined
   const checks = (task.proof ?? []).filter(line => line.command !== undefined)
-  const failed = checks.filter(line => line.status !== 'passed').length
+  const stopped = checks.find(line => line.timedOut)
+  const failed = checks.filter(line => line.status !== 'passed' && !line.timedOut).length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
     : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
@@ -195,7 +204,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
     : 'Waiting for its review.'
   return {
     line, failed: failed > 0,
-    ...(checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
+    ...(stopped && failed === 0 ? { checks: stopped.note } : checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
   }
 }
 
