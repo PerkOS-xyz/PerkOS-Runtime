@@ -115,6 +115,19 @@ export function resolveConflictsNote(files: readonly string[], approved = false)
 }
 
 export const REVIEW_AGAIN = 'Edited. A new review follows.'
+export const REVIEW_UPDATE_DRAINING = 'Computer is draining for an app update.'
+export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
+export const BUILD_SIZE_RETRY_STOPPED = 'Waiting for you: the builder still declined after a size retry'
+const BUILD_SIZE_MATCH = /^Waiting for you: change size before review(?:\.|$)/
+
+export function isBuildSizeNotice(notice: string | undefined): boolean {
+  return notice !== undefined && BUILD_SIZE_MATCH.test(notice)
+}
+
+/** These retries run in Work, independently of the stuck-work repair budget. */
+export function isWorkRetryNotice(notice: string | undefined): boolean {
+  return notice === REVIEW_UPDATE_DRAINING || isBuildSizeNotice(notice)
+}
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 export const LARGE_REVIEW_STORAGE_NOTICE = /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/
 
@@ -131,6 +144,9 @@ export function commitSecretDetails(notice: string | undefined): string | undefi
 }
 
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Computer is draining for an app update\.$/, kind: 'retry', reason: 'the computer is updating' },
+  { match: BUILD_SIZE_MATCH, kind: 'retry', reason: 'the change needs sizing before review' },
+  { match: /^Waiting for you: the builder still declined after a size retry\./, kind: 'person', reason: 'the builder still declined after a size retry' },
   { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time. Unchanged lines are not checked.' },
   { match: /^Waiting for you: Commit secret check refused changes at\n/, kind: 'person', reason: 'it may add a secret', waitMs: 0 },
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
@@ -221,6 +237,7 @@ const PERSON_FALLBACK = 'Needs you: review it yourself or send it back.'
 
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
   'the reviewer round limit was reached': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
@@ -260,6 +277,8 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  if (notice === REVIEW_UPDATE_DRAINING) return 'The computer is updating. The review retries after the update.'
+  if (isBuildSizeNotice(notice)) return 'The change needs sizing before review. Sparky checks its size and retries it.'
   sparky = canRepairTask(sparky, repair, today)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice

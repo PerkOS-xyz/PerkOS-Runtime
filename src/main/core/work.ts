@@ -7,7 +7,7 @@ import { isReviewReason, REVIEW_REASON_LABELS } from '../../shared/review-reason
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { postReviewEscalation, readRethink } from './coordinator'
-import { BUILD_SIZE_NOTICE, recordSizeRepair } from './repair'
+import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
@@ -31,17 +31,17 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { buildersFor, sparkyOf } from '../../shared/setup'
+import { NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { resolveRuntimeIdentity } from './runtime'
+import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, type PullRequests, shipTask } from './ship'
@@ -79,6 +79,7 @@ const CATCH_UP_EXHAUSTED = `Main conflicted with it again after ${CATCH_UP_LIMIT
 const CATCH_UP_WAIT_MS = 4_000
 const MERGE_FIRST_MS = 10_000
 const MERGE_RETRY_MS = 5_000
+const MERGEABLE_RETRY_MS = 3_000
 type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
@@ -121,8 +122,6 @@ interface Run {
 }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
-
-const NO_BUILDER = 'No agent on this computer can build it: add a builder here or choose another computer.'
 
 /**
  * The prompt an agent works a task from: the project's goal, the task, and the person's last note.
@@ -296,7 +295,6 @@ export interface WorkConfig {
 export const REVIEW_RESUMED = 'Resumed after a restart.'
 /** A review older than this is not resumed: its owner gives up on it at 30 minutes anyway. */
 const REVIEW_RESUME_MS = 20 * 60_000
-const REVIEW_UPDATE_DRAINING = 'Computer is draining for an app update.'
 const MAX_REVIEW_ATTEMPTS = 3
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
@@ -342,6 +340,7 @@ export class Work extends Service {
   private mergeLine: Promise<unknown> = Promise.resolve()
   readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
+  private readonly sizeRetryStop = new AbortController()
   private readonly reviewEdits = new Map<string, { source: string; until: number; timer: NodeJS.Timeout }>()
   /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
   private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()
@@ -359,6 +358,7 @@ export class Work extends Service {
     ctx.effect(() => () => {
       this.disposed = true
       this.activity.dispose()
+      this.sizeRetryStop.abort()
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
@@ -390,6 +390,13 @@ export class Work extends Service {
       reviewersChanged()
       this.next()
     })
+    ctx.on('runtimes/changed', reviewersChanged)
+    ctx.on('projects/changed', () => {
+      for (const id of this.reviewerWait.keys()) {
+        if (this.ctx.projects.task(id)?.reviewNotice === NO_ACCESS_REVIEWER) this.reviewerWait.delete(id)
+      }
+      retryReviews()
+    })
     ctx.on('nodes/changed', reviewersChanged)
     ctx.on('roster/reviewCapability', () => {
       this.reviewerWait.clear()
@@ -400,6 +407,7 @@ export class Work extends Service {
       this.deferQueued()
       this.resumeDeferred()
       this.next()
+      retryReviews()
     })
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
@@ -727,9 +735,9 @@ export class Work extends Service {
       const self = this.ctx.nodes.self()
       const reviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}`)
+      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}:${localRuntimeAccess(this.ctx, bot.runtime)}`)
       const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))
-        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}`))
+        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}:${agent.accessLevels ?? ''}:${node.fullAccessProjects ?? ''}`))
       return [...here, ...there].sort().join(',')
     } catch { return '' }
   }
@@ -996,6 +1004,10 @@ export class Work extends Service {
     if (agent === undefined) throw new Error('That agent no longer exists.')
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
+    if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) {
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
+      throw new Error(NO_ACCESS_BUILDER)
+    }
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
     const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(taskId) ?? []
     if (waits.length > 0) {
@@ -1141,7 +1153,7 @@ export class Work extends Service {
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000), task.id).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
-    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current)
+    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current, repair => this.journalPushRepair(task, repair))
     if (this.gone()) throw new Error('Work stopped.')
     if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
@@ -1348,14 +1360,20 @@ export class Work extends Service {
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
     this.mergeBusy.add(task.id)
     try {
-      const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
+      const pullRequest = ['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]
+      let pr = JSON.parse(await this.github(pullRequest))
+      for (let retry = 0; retry < 3 && pr.state === 'open' && pr.mergeable === null && !this.gone(); retry++) {
+        await new Promise<void>(resolve => { setTimeout(resolve, MERGEABLE_RETRY_MS) })
+        if (this.gone()) return
+        pr = JSON.parse(await this.github(pullRequest))
+      }
       if (this.gone()) return
       if (pr.state === 'closed' && pr.merged === true) {
         if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt, mergeAttemptRecorded: task.mergeRequest.mergeAttemptRecorded } : {}) }, LOOKING, null)
         return
       }
       // A waiting update lets merges go on; only one being put in place holds a new merge card.
-      if (this.ctx.nodes.updater?.applying) return
+      if (this.ctx.nodes.updater?.applying || (pr.mergeable !== true && pr.mergeable !== false)) return
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       let tries = sameHead ? old.tries : undefined
@@ -1391,7 +1409,6 @@ export class Work extends Service {
         const repo = JSON.parse(await this.github(['api', `repos/${task.pushRepo}`]))
         if (pr.base.ref !== repo.default_branch) throw new Error('The pull request does not target the default branch')
         if (pr.mergeable === false) throw new Error(MERGE_CARD_CONFLICT)
-        if (pr.mergeable !== true) throw new Error('The pull request cannot be merged yet')
         if (pr.additions + pr.deletions > (project.mergeMaxLines ?? 600)) throw new Error(`Needs a manual merge on GitHub: ${pr.additions + pr.deletions} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
         await requireGithubChecks(task.pushRepo!, pr.head.sha, this.github)
         const files = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${pr.number ?? task.pr!.split('/').pop()}/files?per_page=100`])) as { filename: string; previous_filename?: string; patch?: string }[]
@@ -1646,12 +1663,16 @@ export class Work extends Service {
     this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? 'A task'} ${task.name}: ${text}`)
   }
 
+  private journalPushRepair(task: Task, repair: TaskPushRepair): void {
+    this.ctx.get('log')?.write('info', 'task.push_repaired', { ...taskJournal(task), data: repair })
+  }
+
   /** Bring main into the branch, trying a fetch or a push that failed once more. */
-  private async updateFromMain(taskId: string, keep: boolean): Promise<MergeBaseResult | { kind: 'unavailable' } | { kind: 'failed'; reason: string }> {
+  private async updateFromMain(taskId: string, keep: boolean, repaired: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' } | { kind: 'failed'; reason: string }> {
     let reason = ''
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const result = await this.bringUpToDate(taskId, keep)
+        const result = await this.bringUpToDate(taskId, keep, repaired)
         if (attempt === 0 || result.kind !== 'current') return result
         // The first try may have merged but not pushed. Only a folder head the remote branch lacks is such a merge;
         // otherwise the branch already held main and is current.
@@ -1660,7 +1681,10 @@ export class Work extends Service {
         const local = (await git(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
         const remote = await git(task.worktree, ['ls-remote', 'origin', `refs/heads/${task.branch}`])
         if (remote.code === 0 && remote.stdout.split(/\s/)[0] === local) return result
-        await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+        await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
+          this.journalPushRepair(task, repair)
+          repaired(repair)
+        })
         return { kind: 'merged' }
       } catch (error) {
         if (this.gone()) return { kind: 'unavailable' }
@@ -1674,16 +1698,19 @@ export class Work extends Service {
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
    * checks and nothing else in it: only then the reviewer's approval still covers it.
    */
-  private async ownMerge(task: Task, folder: string): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
+  private async ownMerge(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
     const read = async (args: string[]): Promise<string | undefined> => {
       const result = await git(folder, args)
       return result.code === 0 ? result.stdout.trim() : undefined
     }
     const base = (await baseBranch(folder)) ?? 'main'
-    const [head, first, second, main, tree] = await Promise.all([
-      read(['rev-parse', 'HEAD']), read(['rev-parse', 'HEAD^1']), read(['rev-parse', 'HEAD^2']), read(['rev-parse', `refs/remotes/origin/${base}`]), read(['rev-parse', 'HEAD^{tree}']),
+    const head = await read(['rev-parse', 'HEAD'])
+    if (head === undefined) return undefined
+    const merged = repair?.to === head ? repair.from : head
+    const [first, second, main, tree] = await Promise.all([
+      read(['rev-parse', `${merged}^1`]), read(['rev-parse', `${merged}^2`]), read(['rev-parse', `refs/remotes/origin/${base}`]), read(['rev-parse', `${head}^{tree}`]),
     ])
-    if (head === undefined || first === undefined || second === undefined || main === undefined || tree === undefined) return undefined
+    if (first === undefined || second === undefined || main === undefined || tree === undefined) return undefined
     if (task.approvedHead === undefined || first !== task.approvedHead || second !== main) return undefined
     const merge = await git(folder, ['merge-tree', '--write-tree', first, second])
     if (merge.code !== 0 || merge.stdout.split('\n')[0]?.trim() !== tree) return undefined
@@ -1713,7 +1740,10 @@ export class Work extends Service {
         this.ctx.projects.record(taskId, { reviewNotice: `Waiting for you: the latest main could not be brought in: ${reason.replace(/[.\s]+$/, '')}.` })
       }
       const capped = (task.catchUps ?? 0) >= CATCH_UP_LIMIT
-      const result = await this.updateFromMain(taskId, !capped)
+      let repair: TaskPushRepair | undefined
+      const result = await this.updateFromMain(taskId, !capped, next => {
+        repair = { from: repair?.from ?? next.from, to: next.to }
+      })
       if (this.gone()) return
       if (result.kind === 'unavailable') return waiting('the task is not ready to be updated here')
       if (result.kind === 'failed') return waiting(result.reason.split('\n')[0] ?? 'git failed')
@@ -1747,7 +1777,7 @@ export class Work extends Service {
         // GitHub may not have read the push yet: look again once.
         await new Promise<void>(resolve => { setTimeout(resolve, CATCH_UP_WAIT_MS).unref?.() })
       } else {
-        const own = await this.ownMerge(task, task.worktree)
+        const own = await this.ownMerge(task, task.worktree, repair)
         if (this.gone()) return
         if (own === undefined) { reviewAgain = true; return }
         this.ctx.projects.record(taskId, { approvedHead: own.to, reviewTree: own.tree })
@@ -1945,9 +1975,17 @@ export class Work extends Service {
 
   assignedAgent(task: Task): string | undefined {
     const { agentId } = task
-    if (agentId !== undefined && task.pin?.agentId === undefined && this.ctx.projects.owns(task)
-      && this.ctx.bots.get(agentId) === undefined) return undefined
+    if (agentId === undefined || !this.ctx.projects.owns(task)) return agentId
+    const agent = this.ctx.bots.get(agentId)
+    if (agent === undefined) return task.pin?.agentId === undefined ? undefined : agentId
+    const project = this.ctx.projects.project(task.projectId)
+    if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) return undefined
     return agentId
+  }
+
+  private waitForBuilder(task: Task, waitNotice: string): Task {
+    if (task.waitNotice === waitNotice && task.agentId === undefined && task.dispatchState === undefined) return task
+    return this.ctx.projects.record(task.id, { status: 'Backlog', agentId: null, agentName: null, dispatchState: null, error: null, waitNotice })
   }
 
   /**
@@ -1964,19 +2002,26 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const noBuilder = (current = task, notice = NO_BUILDER): Task => {
+      const waiting = this.waitForBuilder(current, notice)
+      if (!freeOnly) throw new Error(notice)
+      return waiting
+    }
     const router = this.ctx.get('router')
     if (router !== undefined) {
       const picked = router.pick(task)
-      if (freeOnly && picked?.builder.free !== true) return { ...task, agentId: undefined, agentName: undefined }
-      if (picked === undefined) throw new Error(NO_BUILDER)
+      if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
+      if (freeOnly && !picked.builder.free) {
+        return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
+      }
       const { builder, rule } = picked
-      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name })
+      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null })
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }
-    const { sparky, candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
+    const { sparky, candidates, waitNotice } = projectBuilders(this.ctx, project)
     const first = candidates[0]
-    if (first === undefined) throw new Error(NO_BUILDER)
+    if (first === undefined) return noBuilder(task, waitNotice)
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
       const prompt = [
@@ -1989,7 +2034,15 @@ export class Work extends Service {
       const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000), undefined, undefined, undefined, undefined, undefined, task.id).catch(this.caught('work.step', 'work.ts pick builder', '', { taskId: task.id }))
       chosen = pickByName(reply, candidates) ?? first
     }
-    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
+    const current = this.ctx.projects.task(taskId)
+    const settings = this.ctx.projects.project(project.id)
+    const agent = this.ctx.bots.get(chosen.id)
+    if (current === undefined || !this.ctx.projects.owns(current) || this.assignedAgent(current) !== undefined) return current ?? task
+    if (settings === undefined || agent === undefined || agent.runtime !== chosen.runtime
+      || !localRuntimeAccess(this.ctx, agent.runtime).includes(settings.access ?? 'ask')) {
+      return noBuilder(current, settings === undefined ? undefined : projectBuilders(this.ctx, settings).waitNotice)
+    }
+    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name, waitNotice: null })
   }
 
   /**
@@ -2063,6 +2116,8 @@ export class Work extends Service {
       }
       if ('error' in picked) throw new Error(picked.error)
       if (this.gone()) throw new Error('Review stopped.')
+      const project = summaryOnly || typeof subject?.projectId !== "string" ? undefined : this.ctx.projects.project(subject.projectId)
+      if (project !== undefined && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       journalRun.runtime = picked.runtime.id
       const selection = { model: picked.model, status: picked.status, effort: agent.effort }
       let identity = resolveRuntimeIdentity(selection)
@@ -2347,9 +2402,19 @@ export class Work extends Service {
         }
       }
       const coordinator = this.ctx.get('coordinator')
-      if (project.review !== 'reviewer' && coordinator === undefined) continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
         if (snapshot.status !== 'Review' || this.editingTask(snapshot.id)) continue
+        if (isBuildSizeNotice(snapshot.reviewNotice)) {
+          if (snapshot.agentId !== undefined && this.ctx.bots.get(snapshot.agentId) !== undefined
+            && snapshot.reviewAttempt === undefined && snapshot.dispatchState !== 'awaiting_merge'
+            && this.ctx.projects.owns(snapshot) && !this.runs.has(snapshot.id)
+            && !this.reviewing.has(snapshot.id) && !this.ctx.nodes.updater?.updating) {
+            this.reviewing.add(snapshot.id)
+            void this.retryBuildSize(project, snapshot).catch(this.caught('work.step', 'work.ts retryBuildSize', undefined, { taskId: snapshot.id }))
+              .finally(() => this.reviewing.delete(snapshot.id))
+          }
+          continue
+        }
         if (snapshot.reviewNotice === roundTwoRethinking) {
           const review = snapshot.reviews?.findLast(each => each.state === 'sent back' && each.finishedAt !== undefined && each.note.trim() !== '')
           if (review?.finishedAt !== undefined) {
@@ -2391,6 +2456,40 @@ export class Work extends Service {
       if (task?.reviewNotice === REVIEW_AGAIN && task.reviewAttempt !== undefined && this.ctx.projects.owns(task)) continue
       clearTimeout(edit.timer)
       this.reviewEdits.delete(taskId)
+    }
+  }
+
+  private async retryBuildSize(project: Project, task: Task): Promise<void> {
+    const coordinator = this.ctx.get('coordinator')
+    const proposal = readRethink(task.reviewNotice ?? '')
+    const limits = limitSummary(buildLimits(project, await this.largestReviewBudget(task, project)))
+    const instruction = 'Build the assigned task as one change. If it comes out over the limit, the app reviews it and the person merges it.'
+    const signal = this.sizeRetryStop.signal
+    if (signal.aborted || this.braked()) return
+    const canSplit = coordinator !== undefined && !coordinator.isSplitPart(task)
+    const feedback = !canSplit
+      ? await this.consult([
+        'Size this task and tell its builder how to finish it as one change.',
+        `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
+        limits,
+        'Keep every requirement and test. Reply with concise guidance for the builder.',
+      ].join('\n\n'), AbortSignal.any([signal, AbortSignal.timeout(120_000)]), task.id, 'repair')
+        .catch(this.caught('work.step', 'work.ts size task', '', { taskId: task.id }))
+      : await coordinator.splitOversized(project, task, limits, proposal, signal)
+    const current = this.ctx.projects.task(task.id)
+    if (signal.aborted || current?.status !== 'Review' || current.reviewNotice !== task.reviewNotice
+      || current.agentId !== task.agentId || current.reviewAttempt !== undefined || current.dispatchState === 'awaiting_merge'
+      || !this.ctx.projects.owns(current) || this.braked() || this.editingTask(task.id)) return
+    this.startTask(task.id, undefined, true)
+    this.ctx.projects.record(task.id, {
+      sizeRepair: 'sized', feedbackBy: 'sparky',
+      feedback: feedback?.trim() ? feedback.trim() + '\n\n' + instruction : instruction,
+    })
+    for (const question of coordinator?.messages(project.id) ?? []) {
+      if (question.taskId === task.id && question.kind === 'question' && question.to === 'person'
+        && question.ok !== true && question.text === 'Review the change size') {
+        coordinator?.close(project.id, question.id, 'Sparky retried the change size.')
+      }
     }
   }
 
@@ -2468,21 +2567,24 @@ export class Work extends Service {
     return review === undefined ? task.feedback ?? 'Read the reviewer notes.' : withoutPublicationRequests(review.note, task) || review.note
   }
 
-  reviewCandidates(task: Task, project: Project) {
+  reviewCandidates(task: Task, project: Project, requireAccess = true) {
     const self = this.ctx.nodes.self()
     const orgs = this.ctx.orgs.list()
     const business = reviewBusiness(project, orgs)
-    const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
+    const local = { nodeId: self.id, name: self.name, fullAccessProjects: undefined, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
     const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && node.updateDraining !== true)]
-    return nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer'
+    return nodes.flatMap(node => node.agents.filter(agent => (!requireAccess || (node.nodeId === self.id
+      ? localRuntimeAccess(this.ctx, agent.runtime ?? '').includes(project.access ?? 'ask')
+      : supportsRemoteAccess(project, node, agent.runtime, 'accessLevels' in agent ? agent.accessLevels : undefined)))
+      && agent.role.trim().toLowerCase() === 'reviewer'
       && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
       && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
   }
 
-  private async reviewerRoute(candidate: ReturnType<Work['reviewCandidates']>[number]) {
+  private async reviewerRoute(candidate: ReturnType<Work['reviewCandidates']>[number], project: Project) {
     const picked = candidate.node.nodeId === this.ctx.nodes.self().id ? await this.ctx.chats.pick(candidate.agent as Bot) : undefined
-    if (picked && 'error' in picked) return undefined
+    if (picked && ('error' in picked || !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask'))) return undefined
     const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
       : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
     return !picked && window === undefined ? undefined : { picked, window }
@@ -2496,7 +2598,7 @@ export class Work extends Service {
     // Silent: a reviewer whose route cannot be read only drops out of the budget; picking one says its own error.
     const routes = await Promise.all(this.availableReviewCandidates(task, project)
       .filter(({ node, agent }) => !draining.has(node.nodeId) && supportsReview(agent.runtime ?? ''))
-      .map(candidate => this.reviewerRoute(candidate).catch(() => undefined)))
+      .map(candidate => this.reviewerRoute(candidate, project).catch(() => undefined)))
     const budgets = routes.flatMap(route => route === undefined ? [] : [diffBudget(route.window)])
     return budgets.length === 0 ? undefined : Math.max(...budgets)
   }
@@ -2615,6 +2717,8 @@ export class Work extends Service {
           if (size > MAX_VALUE) throw storageNotice()
         }
         this.waitForReviewer(task)
+        if (this.reviewCandidates(task, project, false).some(({ agent }) => supportsReview(agent.runtime ?? ''))
+          && !this.reviewCandidates(task, project).some(({ agent }) => supportsReview(agent.runtime ?? ''))) throw new Error(NO_ACCESS_REVIEWER)
         throw new Error(available.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       }
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
@@ -2675,7 +2779,7 @@ export class Work extends Service {
       if (!largeDiff) this.reviewerWait.delete(task.id)
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
-        const route = await this.reviewerRoute(candidate)
+        const route = await this.reviewerRoute(candidate, project)
         if (this.gone() || route === undefined) return undefined
         const { picked, window } = route
         const promptTrims: ContextTrim[] = []
@@ -2692,7 +2796,8 @@ export class Work extends Service {
           return
         }
         const fresh = this.ctx.projects.task(task.id)
-        if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
+        const settings = this.ctx.projects.project(project.id)
+        if (fresh === undefined || reviewSource(fresh) !== source || settings?.review !== 'reviewer' || settings.access !== project.access) return
         const round = Math.min(task.reviewRoundLimit ?? 3, (task.reviewRounds ?? 0) + 1)
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
@@ -2784,6 +2889,8 @@ export class Work extends Service {
     let firstLine = false
     let read: ReviewRecord['read']
     try {
+      const project = this.ctx.projects.project(record.projectId)
+      if (project !== undefined && !localRuntimeAccess(this.ctx, runtime ?? '').includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       let answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => {
         // Journal how long the reviewer took to its first line of output.
         if (!firstLine && began !== undefined && text.length > 0) {
@@ -2941,13 +3048,16 @@ export class Work extends Service {
    * the builder. Conflicts are left for the builder, with the files named.
    * @returns what happened, or `unavailable` when the task has no branch here.
    */
-  async bringUpToDate(taskId: string, keepConflicts = false): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+  async bringUpToDate(taskId: string, keepConflicts = false, repaired?: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' }> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId) || this.editingTask(taskId)) return { kind: 'unavailable' }
     // A merge is left open only when the builder can be started on it right away: the folder never waits half merged.
     const result = await gitMergeBase(task.worktree, keepConflicts && !this.braked() && this.ctx.nodes.updater?.updating !== true)
     if (this.gone()) return result
-    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
+      this.journalPushRepair(task, repair)
+      repaired?.(repair)
+    })
     if (this.gone()) return result
     this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, msg: mergeBaseMessage(result), data: result })
     return result
@@ -3023,7 +3133,7 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'task.merge_finished', { taskId, taskCode: task?.code, projectId: task?.projectId, data: done })
       if (done.kind === 'markers') return finish({ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }, done.files)
       // The pull request stops reporting conflicts once the merge is on GitHub.
-      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(this.caught('work.push', 'work.ts gitPush', undefined, { taskId: task.id }))
+      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }, repair => this.journalPushRepair(task, repair)).catch(this.caught('work.push', 'work.ts gitPush', undefined, { taskId: task.id }))
       if (this.gone()) return []
       return finish({ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() })
     } catch (error) {
@@ -3290,6 +3400,11 @@ export class Work extends Service {
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined) return
+    if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')
+      || (!('error' in picked) && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask'))) {
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
+      return
+    }
     const checkFields = taskJournal(task)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
@@ -3317,7 +3432,7 @@ export class Work extends Service {
         await gitExclude(folder, '.perkos/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
-        if (task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split') {
+        if (task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
           try {
             let current: MergeBaseResult | undefined
             try {
@@ -3419,7 +3534,7 @@ export class Work extends Service {
           return
         }
       } else if (proposal?.action === 'split' && empty && !canSplit) {
-        sizeNotice = `${BUILD_SIZE_NOTICE}. ${answer.trim()}`
+        sizeNotice = `${finished.sizeRepair === 'sized' ? BUILD_SIZE_RETRY_STOPPED : BUILD_SIZE_NOTICE}. ${answer.trim()}`
       }
       if (sizeNotice === undefined && changeSize !== undefined) {
         this.ctx.get('log')?.write('info', 'size.measured', {
@@ -3446,11 +3561,10 @@ export class Work extends Service {
       const reviewed = this.ctx.projects.record(taskId, {
         status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null,
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
-        ...(sizeNotice === undefined ? {} : { sizeRepair: 'handed' as const }),
         ...(sizeNotice === undefined ? {} : { reviewNotice: sizeNotice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
       }, { kind: 'agent', agentId: agent.id })
-      if (sizeNotice !== undefined && ready.sizeRepair !== 'handed') {
+      if (sizeNotice?.startsWith(BUILD_SIZE_RETRY_STOPPED)) {
         recordSizeRepair(this.ctx, reviewed, sizeNotice)
         const coordinator = this.ctx.get('coordinator')
         if (coordinator) coordinator.ask(reviewed, 'Review the change size', undefined, sizeNotice)

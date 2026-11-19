@@ -354,7 +354,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
-  sizeRepair?: 'retried' | 'split' | 'handed'
+  sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
@@ -708,7 +708,9 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[] }>
+  /** Projects configured for Full access on this computer. */
+  fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
   busy: number
 }
@@ -1527,6 +1529,7 @@ export interface PerkosApi {
       send(id: string, text: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
       did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>
       /** The person read the chat. */

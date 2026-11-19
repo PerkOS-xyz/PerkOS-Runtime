@@ -578,8 +578,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
-    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project')),
-    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message')),
+    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
+    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message'), host.local),
+    'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
+      if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
+      if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
+      return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
+        (method, ...args) => handlers[method]!(...args))
+    },
     'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project')),
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
       const projectId = text(id, 'project')
@@ -911,7 +917,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
-      return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+      try {
+        return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+      } catch (error) {
+        // The computer that requested a linked read journals its failure.
+        if (host.peer === undefined) ctx.get('log')?.error('stats.read', 'api.ts stats.get', error)
+        throw error
+      }
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
@@ -1106,7 +1118,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
-      return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [], through())
+      const computer = text(nodeId, 'computer')
+      const pending = ctx.nodes.call(computer, text(method, 'call'), Array.isArray(args) ? args : [], through())
+      if (method !== 'stats.get') return pending
+      return pending.catch((error: unknown) => {
+        ctx.get('log')?.error('stats.read', `api.ts nodes.call stats.get (${computer})`, error, { extra: { computer } })
+        throw error
+      })
     },
     'nodes.send': (nodeId, botId, message) => {
       // The message as the list shows it: who wrote it is kept on this computer, for when it goes.

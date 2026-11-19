@@ -102,7 +102,7 @@ it('finishes an interrupted run without accessing disposed services or starting 
   }
 })
 
-it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
+it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)
   const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -124,16 +124,18 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
     const item = task('Whole change')
     let answerSparky!: (answer: string) => void
     const answer = new Promise<string>(resolve => { answerSparky = resolve })
-    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValue(answer)
+    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValueOnce(answer)
+      .mockResolvedValue(outcome === 'second empty' ? proposal : 'Build it as one change.')
     ctx.projects.setFolder(item.projectId, repo)
     ctx.projects.setReview(item.projectId, 'person')
     ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
     const prompts: string[] = []
+    const retriesSize = outcome === 'second empty' || outcome === 'third empty'
     const check = vi.spyOn(ctx.work as any, 'check').mockResolvedValue([])
     if (outcome === 'measurement fails') vi.spyOn(ctx.work as any, 'measureChange').mockRejectedValue(new Error('git failed'))
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      if (((outcome === 'empty' || outcome === 'second empty') && prompts.length === 1) || outcome === 'second empty') {
+      if ((outcome === 'empty' && prompts.length === 1) || (retriesSize && prompts.length <= 2) || outcome === 'third empty') {
         yield proposal
         return
       }
@@ -141,7 +143,7 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
       yield outcome === 'changed proposal' ? proposal : 'Finished'
     }
     ctx.work.start(item.id)
-    if (outcome === 'empty' || outcome === 'second empty' || outcome === 'changed proposal') {
+    if (outcome === 'empty' || retriesSize || outcome === 'changed proposal') {
       await until(() => consult.mock.calls.length > 0)
       expect(ctx.projects.board(item.projectId)).toHaveLength(1)
       expect(ctx.projects.task(item.id)?.splitFrom).toBeUndefined()
@@ -150,18 +152,18 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
       expect(JSON.parse(proposalText!.split('\n\n')[0]!)).toEqual(JSON.parse(proposal))
       answerSparky('Build it as one change.')
     }
+    if (retriesSize) await until(() => prompts.length === 3)
     await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().every(run => run.taskId !== item.id))
     const ready = ctx.projects.task(item.id)!
     expect(ready.failures).toBeUndefined()
     const events = (await ctx.log.query({ eventPrefix: 'size.' })).entries.filter(entry => entry.taskId === item.id)
-    if (outcome === 'second empty') {
-      expect(ready.reviewNotice).toContain('Waiting for you: change size before review')
-      expect(ready.sizeRepair).toBe('handed')
-      expect(check).toHaveBeenCalledTimes(1)
+    if (outcome === 'third empty') {
+      expect(ready.reviewNotice).toContain('Waiting for you: the builder still declined after a size retry')
+      expect(check).toHaveBeenCalledTimes(2)
       expect((await ctx.log.query({ eventPrefix: 'repair.asked' })).entries.filter(entry => entry.taskId === item.id)).toHaveLength(1)
     } else {
       expect(ready.reviewNotice).toBeUndefined()
-      expect(check).toHaveBeenCalledOnce()
+      expect(check).toHaveBeenCalledTimes(retriesSize ? 2 : 1)
       if (outcome === 'measurement fails') expect(ready.changeSize).toBeUndefined()
       else {
         expect(ready.changeSize).toMatchObject({ lines: 1_200, files: 1 })
@@ -169,13 +171,25 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
         expect(events.find(entry => entry.event === 'size.measured')?.data).toMatchObject({ over: true, maxLines: 1_000 })
       }
     }
-    if (outcome === 'empty' || outcome === 'second empty') {
+    if (outcome === 'empty' || retriesSize) {
       expect(events.filter(entry => entry.event === 'size.declined')).toHaveLength(1)
-      expect(prompts).toHaveLength(2)
+      expect(prompts).toHaveLength(retriesSize ? 3 : 2)
       expect(prompts[1]).toContain('Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.')
       if (outcome === 'empty') expect(ready.sizeRepair).toBe('retried')
     }
-    expect(split).toHaveBeenCalledTimes(outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
+    if (retriesSize) {
+      expect(ready.sizeRepair).toBe('sized')
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(consult.mock.calls[1]?.[0]).toContain('Split this task into 2 or 3')
+      expect(prompts[2]).toContain('Build the assigned task as one change.')
+      if (outcome === 'second empty') {
+        expect(ready.name).toBe('First change')
+        expect(ctx.projects.board(item.projectId)).toContainEqual(expect.objectContaining({ name: 'Second change', parents: [item.id] }))
+      }
+      const questions = ctx.coordinator.messages(item.projectId).filter(message => message.taskId === item.id && message.kind === 'question' && message.to === 'person')
+      expect(questions).toHaveLength(outcome === 'third empty' ? 1 : 0)
+    }
+    expect(split).toHaveBeenCalledTimes(retriesSize ? 2 : outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
   } finally {
     await ctx.fiber.dispose()
   }
@@ -534,12 +548,12 @@ it('starts immediately after the person drops an unfinished wait', async () => {
 })
 
 describe('automatic agent selection', () => {
-  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
+  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'incompatible builder', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
     const ctx = await core()
     try {
       ctx.bots.update(ctx.bots.list().find(bot => bot.name === 'Sparky')!.id, { runtime: 'fake', model: '' })
       const reviewer = ctx.bots.create({ name: 'Grok Reviewer', role: '  ReViEwEr  ', runtime: 'fake', model: '', instructions: '' })
-      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: scenario === 'incompatible builder' ? 'grok' : 'fake', model: '', instructions: '' })
       if (scenario.endsWith('reply')) ctx.bots.create({ name: 'Other Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build', goal: '' })
       const item = ctx.projects.createTask({ projectId: project.id, name: 'Build it', prompt: '', ownerNode: ctx.nodes.self().id, ...(scenario === 'manual reviewer' ? { agentId: reviewer.id } : {}) })
@@ -548,9 +562,12 @@ describe('automatic agent selection', () => {
         prompts.push(request.messages.map(message => message.content).join('\n'))
         yield scenario === 'unknown reply' ? 'Unknown agent' : reviewer.name
       }
-      if (scenario === 'no builders') {
-        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No agent on this computer can build it: add a builder here or choose another computer.')
-        expect(ctx.projects.task(item.id)?.status).toBe('Backlog')
+      if (scenario === 'no builders' || scenario === 'incompatible builder') {
+        const notice = scenario === 'no builders'
+          ? 'No agent on this computer can build it: add a builder here or choose another computer.'
+          : 'No builder on this computer supports the project’s access level.'
+        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow(notice)
+        expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: notice })
         expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()
         expect(ctx.projects.task(item.id)?.agentName).toBeUndefined()
         expect(ctx.work.states()).toEqual([])

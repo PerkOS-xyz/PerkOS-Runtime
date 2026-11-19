@@ -1,3 +1,4 @@
+import { supportsRemoteAccess } from '../../shared/setup'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt, taskJournal } from './attempt-journal'
@@ -290,7 +291,11 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))) }))
+    const roster = this.ctx.roster.list().map(node => ({
+      ...node,
+      agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))
+        && supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)),
+    }))
     return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 
@@ -644,7 +649,8 @@ export class Coordinator extends Service {
     const apply = (decision: Rethink | undefined): string | undefined => {
       if (signal.aborted) return undefined
       const current = this.ctx.projects.task(task.id)
-      if (current?.status !== 'In progress' || !this.ctx.projects.owns(current) || isPart(current)
+      if (current?.status !== task.status || current.reviewNotice !== task.reviewNotice || !this.ctx.projects.owns(current) || isPart(current)
+        || current.reviewAttempt !== undefined || current.dispatchState === 'awaiting_merge'
         || current.agentId !== task.agentId || current.name !== task.name || current.prompt !== task.prompt || current.acceptance !== task.acceptance
         || decision?.action !== 'split') return undefined
       return this.splitReview(project, current, decision, note, undefined, true, started)?.note

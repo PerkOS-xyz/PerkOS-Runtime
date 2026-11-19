@@ -95,6 +95,18 @@ describe('reading git', () => {
 })
 
 describe('a branch, a commit and a push, each the person\'s click', () => {
+  it.each([
+    ['', 'Git could not push. Check that this computer can reach the repository.'],
+    ['error: failed to push some refs\n ! [remote rejected] HEAD -> topic (protected branch)', 'GitHub refused the push: protected branch'],
+  ])('reports a failed push without its destination header (%s)', async (output, message) => {
+    sh(repo, 'switch', '-qc', 'topic')
+    scratchPush(dir, origin)
+    const wrapper = join(dir, 'transport', 'git')
+    const refusal = `To https://github.com/test/cafe.git\n${output}\n`
+    writeFileSync(wrapper, readFileSync(wrapper, 'utf8').replace('try { process.stdout', `if (args.includes('push')) { process.stderr.write(${JSON.stringify(refusal)}); process.exit(1); }\ntry { process.stdout`))
+    await expect(gitPush(repo, { github: 'test/cafe', branch: 'topic' })).rejects.toThrow(message)
+  })
+
   it('shows the changes and their diff, and keeps main from being pushed', async () => {
     writeFileSync(join(repo, 'README.md'), '# Cafe site\n\nOpen on Friday.\n')
     writeFileSync(join(repo, 'menu.md'), '- Soup\n')

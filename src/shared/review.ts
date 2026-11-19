@@ -1,3 +1,4 @@
+import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
 import { APPROVE_AFTER_MAIN, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
@@ -53,7 +54,8 @@ export function localReviewerBusiness(business: string | undefined, orgs: readon
 
 /** Availability failures are temporary, including notices saved by older versions. */
 export function waitingForReviewer(notice: string | undefined): boolean {
-  return notice !== undefined && (notice.startsWith('No reachable reviewer other than the author.')
+  return notice !== undefined && (notice === NO_ACCESS_REVIEWER
+    || notice.startsWith('No reachable reviewer other than the author.')
     || notice.startsWith('Available reviewers cannot guarantee a review without commands or writes.'))
 }
 
@@ -68,6 +70,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
+  if (task.reviewNotice === NO_ACCESS_REVIEWER) return task.reviewNotice
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)

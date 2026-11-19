@@ -82,6 +82,8 @@ export function stepOf(line: string): StatStep | undefined {
 }
 
 export class Stats extends Service {
+  static readonly inject = ['projects', 'nodes', 'bots']
+
   private readonly dir: string
   private readonly kept = new Map<string, Kept>()
   /** The longest time a whole file took to read from its first byte, in milliseconds. */

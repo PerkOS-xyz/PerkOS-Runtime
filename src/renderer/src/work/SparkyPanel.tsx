@@ -3,16 +3,17 @@
  * and pulses while it thinks or acts, what it does now, what it runs on, its latest words) and, under it, the
  * person's own chat with Sparky about the project, where where-things-stand shows as cards with buttons.
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
-import type { Bot, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
 import { type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { taskLabel } from '../../../shared/tasks'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
-import { type Asked, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
+import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
 import { useSparkyThread } from './useSparkyDesk'
 
 /** What Sparky does now, as the chip under the orb says it. */
@@ -82,6 +83,12 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   const [asked, setAsked] = useState<Asked | undefined>()
   const [job, setJob] = useState<{ line: string; progress: number } | undefined>()
   const [ripple, setRipple] = useState(0)
+  const submitting = useRef<string | undefined>(undefined)
+  const lastUser = history.findLastIndex(message => message.role === 'user')
+  const latestProposal = history.slice(lastUser + 1).findLast(message => message.card?.kind === 'proposal')
+  const proposalId = atTheWindow() && latestProposal?.card?.kind === 'proposal' && latestProposal.card.available
+    && !history.some(message => message.id === 'result-' + latestProposal.id) ? latestProposal.id : undefined
+  const proposalBlocked = proposalId !== undefined && (job !== undefined || live !== undefined)
   useEffect(() => {
     window.perkos.coordination.get(project.id).then(result => setMessages(result.messages), () => undefined)
     return window.perkos.onEvent((event: CoreEvent) => {
@@ -110,7 +117,52 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   }, [latest])
 
   // News that arrives while the chat shows makes the orb ripple once.
-  const newsCount = history.filter(message => message.card?.kind === 'news').length
+  const { newsCount, news, lastAnswer } = useMemo(() => {
+    const items = history.filter(message => message.card?.kind === 'news')
+    const last = items.at(-1)?.card
+    return {
+      newsCount: items.length,
+      news: last?.kind === 'news' ? last.items.at(-1) : undefined,
+      lastAnswer: history.findLast(message => message.role === 'assistant' && message.card === undefined && message.content !== '')?.content,
+    }
+  }, [history])
+  const decide = useCallback((id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
+    if (proposalBlocked || id !== proposalId || submitting.current !== undefined) return false
+    submitting.current = id
+    onNotice(undefined)
+    setJob({ line: accept ? 'Carrying out your request…' : 'Canceling the proposal…', progress: 0 })
+    void window.perkos.projects.sparky.decideProposal(project.id, id, accept, via)
+      .catch((error: unknown) => {
+        onNotice(reason(error))
+        setHistory(current => current.map(message => message.id === id && message.card?.kind === 'proposal'
+          ? { ...message, card: { ...message.card, available: false } } : message))
+      })
+      .finally(() => { submitting.current = undefined; setJob(undefined) })
+    return true
+  }, [onNotice, project.id, proposalBlocked, proposalId, setHistory])
+  const drawCard = useCallback((message: ChatMessage) => {
+    if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })
+    const { intro, rows } = message.card
+    const id = message.id
+    return <>
+      {intro !== '' && <div className="sparky-proposal-text">{intro}</div>}
+      <section className="sparky-card" aria-label="Proposed actions">
+        <div className="sparky-card-head">Proposed actions</div>
+        <ul className="sparky-block">
+          {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
+            {row.details.length === 0 ? row.label : <details>
+              <summary>{row.label}</summary>
+              {row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)}
+            </details>}
+          </li>)}
+        </ul>
+        {id !== undefined && id === proposalId && <div className="sparky-proposal-buttons">
+          <button type="button" className="primary" disabled={proposalBlocked} onClick={() => decide(id, true, 'button')}>Do it</button>
+          <button type="button" className="ghost" disabled={proposalBlocked} onClick={() => decide(id, false, 'button')}>Cancel</button>
+        </div>}
+      </section>
+    </>
+  }, [tasks, desk.groups, proposalId, proposalBlocked, decide])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }
@@ -129,10 +181,9 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     : live === undefined ? 'listening'
     : live.tools?.some(each => each.state === 'running') === true ? 'acting'
     : live.text === '' ? 'thinking' : 'speaking'
-  const lastNews = history.findLast(message => message.card?.kind === 'news')
-  const news = lastNews?.card?.kind === 'news' ? lastNews.card.items.at(-1) : undefined
   const activity = activityLine(live, job?.line, news)
-  const said = live !== undefined && live.text !== '' ? live.text : history.findLast(message => message.role === 'assistant' && message.card === undefined && message.content !== '')?.content
+  const visibleLive = useMemo(() => live === undefined ? undefined : { ...live, text: splitProposal(live.text).text }, [live])
+  const said = visibleLive !== undefined && visibleLive.text !== '' ? visibleLive.text : lastAnswer
   const caption = said === undefined ? undefined : said.replace(/\s+/g, ' ').trim().slice(0, CAPTION) + (said.length > CAPTION ? '…' : '')
   // The model it last answered with, else the one it is set to, else what its runtime uses by default.
   const model = (sparky === undefined ? undefined : readRuntimeIdentity(sparky.observedRuntime)?.model) || sparky?.model || runtime?.defaultModel || ''
@@ -142,6 +193,10 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     onNotice(undefined)
     setHistory(current => [...current, { role: 'user', content: text, at: Date.now() }])
     window.perkos.projects.sparky.send(project.id, text).catch((error: unknown) => onNotice(reason(error)))
+  }
+  const spokenSend = (text: string, answerId: string | undefined): string | undefined => {
+    const answer = spokenProposalDecision(text)
+    return answer !== undefined && answerId !== undefined && decide(answerId, answer, 'voice') ? 'result-' + answerId : undefined
   }
   const status = (): void => {
     onNotice(undefined)
@@ -185,10 +240,11 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
               compact
               speaker={sparky}
               history={history}
-              live={live}
+              live={visibleLive}
+              liveTalk
               notice={notice}
               placeholder={`Ask ${name} about ${project.name}`}
-              card={message => sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })}
+              card={drawCard}
               above={(
                 <div className="sparky-starters">
                   <button type="button" className="room-starter sparky-status-button" onClick={status}>Status</button>
@@ -197,6 +253,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
               )}
               empty={<div className="empty sparky-empty"><p>{greeting}</p></div>}
               onSend={send}
+              onSpokenSend={spokenSend}
               onStop={() => void window.perkos.projects.sparky.stop(project.id)}
             />
           )}
