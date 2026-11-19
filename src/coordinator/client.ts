@@ -20,8 +20,8 @@ export class Coordinator {
   private events: Milestone[] = []
   private listeners = new Set<() => void>()
   private reset = 0
-  constructor(private readonly port = 3170, private readonly file = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'perkos', 'coordinator.json')) {}
-  async pair(code: string, name = 'Claude coordinator'): Promise<string> {
+  constructor(private readonly port = 3170, private readonly file = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'perkos', 'coordinator.json'), private readonly defaultName = 'Claude coordinator') {}
+  async pair(code: string, name = this.defaultName): Promise<string> {
     if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit code from Settings, Devices.')
     let response: Response
     try { response = await fetch(`http://127.0.0.1:${this.port}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, scope: 'coordinate' }), signal: AbortSignal.timeout(10000) }) }

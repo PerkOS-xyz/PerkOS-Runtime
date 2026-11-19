@@ -16,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION } from '../shared/board-events'
 import type { CoreEvent, DeviceScope, DeviceView, RemoteReach, RemoteStatus } from '../shared/contract'
+import type { AgentPairing } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
@@ -98,6 +99,7 @@ interface Device {
   name: string
   tokenHash: string
   pairedAt: number
+  mcp?: boolean
   lastSeenAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
@@ -155,6 +157,11 @@ export function nearby(address: string | undefined): boolean {
   return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
 }
 
+function loopback(address: string | undefined): boolean {
+  const ip = address?.replace(/^::ffff:/, '')
+  return ip === '::1' || /^127\./.test(ip ?? '')
+}
+
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -205,7 +212,8 @@ export class RemoteAccess {
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
-  private pairing: { code: string; expiresAt: number; tries: number } | undefined
+  private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
+  private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
   private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number }>()
   /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
@@ -470,9 +478,7 @@ export class RemoteAccess {
   }
 
   private allows(address: string | undefined): boolean {
-    if (this.reach() === 'network') return nearby(address)
-    const ip = address?.replace(/^::ffff:/, '')
-    return ip === '::1' || /^127\./.test(ip ?? '')
+    return this.reach() === 'network' ? nearby(address) : loopback(address)
   }
 
   /** Restart the listener so every connection follows the new reachability. */
@@ -496,11 +502,12 @@ export class RemoteAccess {
       reach: this.reach(),
       port: this.port,
       urls,
-      ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
+      ...(this.pairing !== undefined && this.pairing.agentId === undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
       devices: this.devices().map((device): DeviceView => ({
         id: device.id,
         name: device.name,
         pairedAt: device.pairedAt,
+        ...(device.mcp === true ? { mcp: true } : {}),
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
@@ -555,9 +562,30 @@ export class RemoteAccess {
 
   /** Open a new one-time pairing code. */
   pair(): RemoteStatus {
-    this.pairing = { code: String(randomInt(0, 1_000_000)).padStart(6, '0'), expiresAt: Date.now() + PAIR_TTL_MS, tries: 0 }
+    this.openPairing()
     this.changed()
     return this.status()
+  }
+
+  private openPairing(agentId?: string): { code: string; expiresAt: number } {
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+    const expiresAt = Date.now() + PAIR_TTL_MS
+    this.pairing = { code, expiresAt, tries: 0, ...(agentId === undefined ? {} : { agentId }) }
+    return { code, expiresAt }
+  }
+
+  pairAgent(): AgentPairing {
+    if (this.server === undefined) throw new Error('Turn on access in Settings, Devices first.')
+    const id = randomUUID()
+    const pairing = this.openPairing(id)
+    this.agentReceipt = undefined
+    this.changed()
+    return { id, ...pairing }
+  }
+
+  testAgent(id: unknown): boolean {
+    const receipt = this.agentReceipt
+    return receipt !== undefined && receipt.id === id && this.devices().some(device => device.id === receipt.deviceId)
   }
 
   /** Unpair a device and close its connection. */
@@ -588,6 +616,7 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (device.mcp === true && scope === 'act') throw new Error('An MCP agent can look or coordinate.')
     // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
     // the person turns it on again.
     writeJson(this.devicesFile, this.devices().map(each => {
@@ -1038,6 +1067,10 @@ export class RemoteAccess {
       json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
       return
     }
+    if (pairing.agentId !== undefined && (!coordinate || node !== undefined || !loopback(request.socket.remoteAddress))) {
+      json(403, { error: 'Use this code from an MCP client on the computer itself.' })
+      return
+    }
     if (code !== pairing.code) {
       pairing.tries += 1
       if (pairing.tries >= PAIR_TRIES) this.pairing = undefined
@@ -1046,7 +1079,9 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
-    json(200, this.letIn(node, name, undefined, undefined, coordinate))
+    const admitted = this.letIn(node, name, undefined, undefined, coordinate, pairing.agentId !== undefined)
+    if (pairing.agentId !== undefined) this.agentReceipt = { id: pairing.agentId, deviceId: admitted.deviceId }
+    json(200, admitted)
   }
 
   /**
@@ -1056,9 +1091,10 @@ export class RemoteAccess {
    * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false): Record<string, unknown> {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false, mcp = false): Record<string, unknown> & { deviceId: string } {
     const token = randomBytes(32).toString('base64url')
     const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(coordinate && node === undefined ? { scope: 'coordinate' as const } : {}), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
+    if (mcp) device.mcp = true
     // A computer that links again replaces its old link.
     // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
     const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)

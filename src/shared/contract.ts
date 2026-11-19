@@ -1140,6 +1140,8 @@ export type DeviceScope = 'view' | 'act' | 'coordinate'
 export interface DeviceView {
   id: string
   name: string
+  /** Paired from Connect your agent, with coordination as its highest scope. */
+  mcp?: boolean
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
   /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
