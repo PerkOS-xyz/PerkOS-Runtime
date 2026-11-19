@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Project, Task, TaskDraft } from '../../shared/contract'
+import type { Bot, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
 import type { ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
@@ -8,12 +8,27 @@ import type { SparkyCard } from '../../shared/sparky-status'
 import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
-import { isMergingComputer } from '../../shared/routing'
+import { cannotRunCommands } from '../../shared/command-status'
+import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 
-type Agent = { id: string; name: string; busyOn?: ReadonlySet<string> }
+type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
+
+export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
+  const announced = peer?.agents ?? []
+  const byId = new Map(announced.map(agent => [agent.id, agent]))
+  return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil }) => {
+    const agent = byId.get(id)
+    return {
+      id, name, role, runtime, commandDeniedUntil,
+      business: orgId === undefined ? undefined : businessOf(orgId) ?? agent?.business ?? orgId,
+      sparky: avatar === SPARKY_AVATAR,
+      accessLevels: agent?.runtime === undefined || agent.runtime === runtime ? agent?.accessLevels : undefined,
+    }
+  }) ?? announced
+}
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
   | ['tasks.create', TaskDraft]
@@ -34,31 +49,40 @@ export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; g
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
-export function assignments(ctx: Context, project: Project): Assignment[] {
-  const nodes = ctx.nodes
-  const roster = ctx.get('roster')?.list() ?? []
-  const business = ctx.orgs.list().find(org => org.id === project.orgId)?.name
-  const localId = nodes.self().id
-  const occupied = new Map<string, Set<string>>()
-  const keyOf = (nodeId: string, agentId: string) => JSON.stringify([nodeId, agentId])
-  const markBusy = (nodeId: string, agentId: string | undefined, taskId: string) => {
+export const agentKey = (nodeId: string, agentId: string): string => JSON.stringify([nodeId, agentId])
+
+export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonly WorkState[]> = new Map()): Map<string, Map<string, string>> {
+  const localId = ctx.nodes.self().id
+  const occupied = new Map<string, Map<string, string>>()
+  const markBusy = (nodeId: string, agentId: string | undefined, taskId: string, label: string) => {
     if (agentId === undefined) return
-    const key = keyOf(nodeId, agentId)
-    const tasks = occupied.get(key) ?? new Set<string>()
-    tasks.add(taskId)
+    const key = agentKey(nodeId, agentId)
+    const tasks = occupied.get(key) ?? new Map<string, string>()
+    tasks.set(taskId, label)
     occupied.set(key, tasks)
   }
-  for (const run of ctx.get('work')?.states() ?? []) markBusy(localId, run.agentId, run.taskId)
+  for (const [id, runs] of [...remote, [localId, ctx.get('work')?.states() ?? []] as const]) {
+    for (const run of runs) markBusy(id, run.agentId, run.taskId, run.taskLabel ?? run.taskId)
+  }
   for (const current of ctx.projects.list()) {
     for (const task of ctx.projects.board(current.id)) {
       if (task.status === 'Done') continue
       if (task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working') {
-        markBusy(task.ownerNode ?? localId, task.agentId, task.id)
+        markBusy(task.ownerNode ?? localId, task.agentId, task.id, task.code ?? task.id)
       }
       const review = task.reviews?.find(record => record.id === task.reviewAttempt)
-      if (review?.state === 'queued' || review?.state === 'reviewing') markBusy(review.nodeId, review.agentId, task.id)
+      if (review?.state === 'queued' || review?.state === 'reviewing') markBusy(review.nodeId, review.agentId, task.id, task.code ?? task.id)
     }
   }
+  return occupied
+}
+
+export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap<string, readonly WorkState[]>): Assignment[] {
+  const nodes = ctx.nodes
+  const roster = ctx.get('roster')?.list() ?? []
+  const orgs = new Map(ctx.orgs.list().map(org => [org.id, org.name]))
+  const business = orgs.get(project.orgId)
+  const occupied = assignmentWork(ctx, remote)
   const computers = [
     {
       ...nodes.self(),
@@ -67,20 +91,24 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
     },
     ...nodes.list().map(node => {
       const peer = roster.find(entry => entry.nodeId === node.id)
-      const agents = peer?.agents.filter(agent => agent.business === undefined || agent.business === business) ?? []
+      const agents = peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id))
+        .filter(agent => agent.business === undefined || agent.business === business || agent.business === project.orgId)
       const { candidates } = buildersFor(agents.map(agent => ({
         ...agent, avatar: agent.sparky === true ? SPARKY_AVATAR : undefined,
       })), project.orgId)
       return {
         ...node, agents,
         candidates: node.state === 'online'
-          ? candidates.filter(agent => supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+          ? candidates.filter(agent => !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
     }),
   ]
   return computers.map(node => ({
     ...node,
-    candidates: node.candidates.map(bot => ({ ...bot, busyOn: occupied.get(keyOf(node.id, bot.id)) })),
+    candidates: node.candidates.map(bot => {
+      const tasks = occupied.get(agentKey(node.id, bot.id))
+      return tasks === undefined ? bot : { ...bot, busyOn: new Set(tasks.keys()) }
+    }),
   }))
 }
 
@@ -214,6 +242,7 @@ export function checkActions(
           }
           let group: string | undefined
           let assignmentReason: string | undefined
+          let moveLabel: string | undefined
           if (agent !== undefined || computer !== undefined) {
             const choices = computers.filter(each => computer !== undefined
               ? each.id === computer
@@ -232,6 +261,13 @@ export function checkActions(
               ?? (destination === undefined ? undefined : available(destination)[0])
             const router = action.kind === 'create' && project.router?.moves === true ? project.router : undefined
             if (replacement !== undefined && destination !== undefined) {
+              if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
+                const original = tasks.find(each => each.id === (created.get(task.id) ?? task.id))
+                if (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original))) {
+                  throw new Error(label + ' has already started and cannot be moved to another computer.')
+                }
+                moveLabel = 'Move ' + label + ' to ' + replacement.name + ' on ' + destination.name
+              }
               patch.ownerNode = destination.id
               patch.agentId = replacement.id
               group = 'on ' + destination.name
@@ -275,7 +311,7 @@ export function checkActions(
             }
           }
           Object.assign(task!, patch)
-          return { label: 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
+          return { label: moveLabel ?? 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }
         case 'close-cycle': {
           const cycle = project.cycles?.find(each => each.id === project.currentCycleId && each.number === action.cycle && each.closedAt === undefined)
