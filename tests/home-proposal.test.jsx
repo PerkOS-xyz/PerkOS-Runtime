@@ -52,7 +52,7 @@ it('shows the dashboard beside Sparky and opens the talk with the first word', a
   expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
-  expect(container.querySelector('.home-card p').textContent).toBe('1 recent project')
+  expect(container.querySelector('.home-card:has([aria-label="Maximize Projects"]) p').textContent).toBe('1 recent project')
   await act(async () => { container.querySelector('.home-card [data-home-quick]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
 
@@ -250,12 +250,21 @@ it('always shows Needs you and project rings, and switches cards with the select
     { ...baseline, name: 'Development', home: development },
     { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, components: ['open-tasks'] } },
     { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
+    { ...baseline, projectId: 'p4', name: 'No desk' },
   ]
-  await home([], undefined, { summary: { ...summary, projects } })
+  const review = projects.map((project, index) => ({
+    projectId: project.projectId, orgId: project.orgId, name: project.name + ' task',
+    taskId: 't' + index, since: index, reason: 'Ready for your review', action: 'open',
+  }))
+  await home([], undefined, { summary: { ...summary, projects, review } })
   const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.getAttribute('aria-label'))
   const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
   const always = () => {
-    expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
+    const card = container.querySelector('.home-card:has([aria-label="Maximize Needs you"])')
+    expect(card.querySelector('h2').textContent).toBe('Needs you')
+    expect([...card.querySelectorAll('.needs-you-items p')].map(row => row.textContent)).toEqual(
+      rings().length === 0 ? [] : review.map(item => '“' + item.name + '” needs your attention.'),
+    )
     expect(container.querySelector('[aria-label="Project rings"]')).not.toBeNull()
   }
 
@@ -270,6 +279,10 @@ it('always shows Needs you and project rings, and switches cards with the select
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')
+
+  await act(async () => { rings()[3].click() })
+  always()
+  expect(cards()).toEqual([])
 
   await home([], undefined, { summary: undefined })
   always()

@@ -15,29 +15,47 @@ export function HomeCard({ kind, count, action, children }: {
   action: { label: string; run: () => void; disabled?: boolean }
   children: ReactNode
 }) {
+  const { title, summary } = headlines[kind]
+  return (
+    <HomeCardFrame
+      title={title}
+      summary={summary(Number.isSafeInteger(count) && count >= 0 ? count : 0)}
+      action={<button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>}
+      details={children}
+    />
+  )
+}
+
+export function HomeCardFrame({ title, summary, action, details, children }: {
+  title: string
+  summary?: string
+  action?: ReactNode
+  details: ReactNode
+  children?: ReactNode
+}) {
   const [expanded, setExpanded] = useState(false)
   const id = useId()
-  const { title, summary } = headlines[kind]
   return (
     <section className="home-card" aria-labelledby={id}>
       <div>
         <h2 id={id}>{title}</h2>
-        <p>{summary(Number.isSafeInteger(count) && count >= 0 ? count : 0)}</p>
+        {summary !== undefined && <p>{summary}</p>}
       </div>
       <div className="home-card-actions">
-        <button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>
+        {action}
         <button type="button" className="ghost" aria-haspopup="dialog" aria-label={`Maximize ${title}`} onClick={() => setExpanded(true)}>
           <Maximize2 size={14} aria-hidden="true" />Maximize
         </button>
       </div>
+      {children}
       {expanded && (
-        <HomeCardDetail title={title} onClose={() => setExpanded(false)}>{children}</HomeCardDetail>
+        <HomeCardDetail title={title} onClose={() => setExpanded(false)}>{details}</HomeCardDetail>
       )}
     </section>
   )
 }
 
-export function HomeCardDetail({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+function HomeCardDetail({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const id = useId()
   return (
     <dialog className="dialog home-card-detail" aria-labelledby={id}
