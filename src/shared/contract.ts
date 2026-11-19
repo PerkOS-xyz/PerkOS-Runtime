@@ -114,6 +114,8 @@ export interface Project {
   selfRepair?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
+  /** Default reviewer rounds per task before the project asks for help. */
+  reviewRoundLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
   /** Who sits in each seat of its desk; shared by every computer on the project. */
@@ -1477,6 +1479,7 @@ export interface PerkosApi {
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
+    setReviewRoundLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>

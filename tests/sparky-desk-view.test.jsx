@@ -222,10 +222,11 @@ it('shows only the groups of the project\'s desk, and its greeting', async () =>
 
 it('shows one proposal card and sends only the person’s decision to the window', async () => {
   const proposal = {
-    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2.',
+    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2. Change auto run.',
     card: { kind: 'proposal', available: true, intro: 'Here is the plan.', rows: [
       { label: 'Create 7 tasks on the Mac Studio', details: ['Create Menu\nWhat to do: Show prices'] },
       { label: 'Close Cycle 2', details: [] },
+      { label: 'Change auto run', details: ['Current: Off', 'Proposed: On'], setting: true },
     ] },
   }
   const listeners = new Set()
@@ -237,6 +238,10 @@ it('shows one proposal card and sends only the person’s decision to the window
   expect(card.textContent).toContain('Create 7 tasks on the Mac Studio')
   expect(card.textContent).toContain('Close Cycle 2')
   expect(card.textContent).toContain('Show prices')
+  const setting = [...card.querySelectorAll('li')].find(row => row.textContent.includes('Change auto run'))
+  expect(setting.querySelector('details').open).toBe(true)
+  expect(setting.textContent).toContain('Current: Off')
+  expect(setting.textContent).toContain('Proposed: On')
   expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
   expect(button('Cancel', card)).toBeDefined()
   await click(button('Do it', card))

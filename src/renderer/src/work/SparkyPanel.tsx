@@ -150,7 +150,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
         <div className="sparky-card-head">Proposed actions</div>
         <ul className="sparky-block">
           {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
-            {row.details.length === 0 ? row.label : <details>
+            {row.details.length === 0 ? row.label : <details open={row.setting}>
               <summary>{row.label}</summary>
               {row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)}
             </details>}

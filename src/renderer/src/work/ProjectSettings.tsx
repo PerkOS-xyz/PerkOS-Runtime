@@ -1,7 +1,7 @@
 import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
-import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
+import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { buildersFor } from '../../../shared/setup'
@@ -22,7 +22,7 @@ const labels = {
   automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
-  limit: 'Review limit', key: 'Task code prefix',
+  limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
 } as const
 
 function readSettings(project: Project, localId: string) {
@@ -45,6 +45,7 @@ function readSettings(project: Project, localId: string) {
     checkMinutes: String(project.checkMinutes ?? DEFAULT_CHECK_MINUTES),
     rebalance: project.rebalanceWaiting !== false,
     limit: String(project.reviewLimit ?? REVIEW_LIMIT),
+    rounds: String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP),
     key: project.key ?? '',
   }
 }
@@ -172,7 +173,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const save = async (): Promise<void> => {
     if (!dirty || disabled) return
     const problems: Errors = {}
-    const number = (field: 'lines' | 'diff' | 'checkMinutes' | 'limit', min: number, max: number, message: string): number => {
+    const number = (field: 'lines' | 'diff' | 'checkMinutes' | 'limit' | 'rounds', min: number, max: number, message: string): number => {
       const value = Number(values[field])
       if (values[field] === '' || !Number.isInteger(value) || value < min || value > max) problems[field] = message
       return value
@@ -185,6 +186,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       'Check time must be a whole number from 5 to 60 minutes.') : 0
     const limit = changed('limit') ? number('limit', 0, REVIEW_LIMIT_MAX,
       `The Review limit is a whole number from 0 to ${REVIEW_LIMIT_MAX}. Use 0 for no limit.`) : 0
+    const rounds = changed('rounds') ? number('rounds', 1, MAX_REVIEW_ROUND_LIMIT,
+      `The review round limit is a whole number from 1 to ${MAX_REVIEW_ROUND_LIMIT}.`) : 0
     const key = values.key.trim().toUpperCase()
     if (changed('key')) {
       if (!/^[A-Z]{1,4}$/.test(key)) problems.key = 'Use one to four letters for the task code prefix.'
@@ -243,6 +246,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     if (mergeChanged) Object.assign(applied, { paths: paths.join('\n'), lines: String(lines), diff: String(diff), checkMinutes: String(checkMinutes) })
     queue(['rebalance'], () => api.setRebalanceWaiting(id, values.rebalance))
     queue(['limit'], () => api.setReviewLimit(id, limit))
+    queue(['rounds'], () => api.setReviewRoundLimit(id, rounds))
     if (changed('limit')) applied.limit = String(limit)
     queue(['key'], () => api.update(id, { key }))
 
@@ -404,6 +408,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     <section className="project-settings-section"><h2>Board</h2>
       <Setting {...feedback('rebalance')} hint="Move ready tasks when their assigned agent is busy.">{id => <input id={id} type="checkbox" checked={values.rebalance} disabled={disabled} onChange={event => edit('rebalance', event.target.checked)} />}</Setting>
       <Setting {...feedback('limit')} hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{id => <input id={id} data-review-limit type="number" min={0} max={REVIEW_LIMIT_MAX} disabled={disabled} value={values.limit} onChange={event => edit('limit', event.target.value)} />}</Setting>
+      <Setting {...feedback('rounds')} hint="How many reviewer rounds a task gets before it needs help.">{id => <input id={id} type="number" min={1} max={MAX_REVIEW_ROUND_LIMIT} disabled={disabled} value={values.rounds} onChange={event => edit('rounds', event.target.value)} />}</Setting>
       <Setting {...feedback('key')} hint={`Cards show ${baseline.key || 'TASK'}-12`}>{id => <input id={id} value={values.key} maxLength={4} disabled={disabled} onChange={event => edit('key', event.target.value)} />}</Setting>
       <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={disabled || readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
     </section>

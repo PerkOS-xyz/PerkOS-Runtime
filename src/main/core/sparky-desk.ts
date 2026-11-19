@@ -20,6 +20,7 @@ import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
@@ -88,6 +89,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `Where the project stands now:\n${statusText(status)}`,
+    personOnlySettings,
     input.actions ?? '',
     input.actions === undefined ? '' : proposalBrief,
     input.knowledge ?? '',
@@ -210,8 +212,12 @@ export class SparkyDesk extends Service {
       .slice(0, 100).map(task => taskLabel(task) + ' (' + task.status + ')').join('\n')
     const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
       node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
+    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting } = project
+    const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
+      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
     return ['Current cycle: ' + (cycle?.number ?? 1),
-      'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
+      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
+      'Current project settings: ' + JSON.stringify(settings),
       'Computers and agents:\n' + computers.slice(0, 4_000), 'Task index:\n' + index].join('\n').slice(0, 12_000)
   }
 
@@ -228,7 +234,7 @@ export class SparkyDesk extends Service {
       const checked = this.check(project, actions)
       const rows = proposalRows(checked)
       this.proposals.set(projectId, { id, actions, checked, cycleId: project.currentCycleId })
-      const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
+      const summary = rows.flatMap(row => row.setting ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
       return { ...message, id, content: [text, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
     } catch (error) {
       return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
@@ -246,7 +252,7 @@ export class SparkyDesk extends Service {
     this.executing.add(projectId)
     try {
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
-        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
+        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The project changed. Ask Sparky for a new proposal.')
       }
       const content = accept ? await runProposal(this.ctx, projectId, id, by, via, proposal.checked, () => {
         const project = this.projectOf(projectId)

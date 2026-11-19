@@ -531,6 +531,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
     },
     'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
+    'projects.setReviewRoundLimit': (id, limit) => {
+      onThisComputer()
+      return ctx.projects.setReviewRoundLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN)
+    },
     'projects.setSelfRepair': (id, on) => {
       onThisComputer()
       return ctx.projects.setSelfRepair(text(id, 'project'), on === true)

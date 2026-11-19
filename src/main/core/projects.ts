@@ -23,7 +23,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
-import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
+import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { isReviewDecision } from '../../shared/review-exits'
@@ -248,7 +248,7 @@ export class Projects extends Service {
         if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.desk(projectId), this.project(projectId)?.rebalanceWaiting])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), this.project(projectId)?.rebalanceWaiting])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -338,7 +338,7 @@ export class Projects extends Service {
     const business = this.sharedBusiness(project.id)
     project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
     const router = this.router(project.id)
-    return { ...project, ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    return { ...project, ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
   private sharedBusiness(id: string): string | undefined {
@@ -541,6 +541,18 @@ export class Projects extends Service {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (!Number.isInteger(limit) || limit < 0 || limit > REVIEW_LIMIT_MAX) throw new Error(`The Review limit is a whole number from 0 to ${REVIEW_LIMIT_MAX}; 0 means no limit.`)
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { reviewLimit: limit })
+    return this.project(id)!
+  }
+
+  private reviewRoundLimit(id: string): number {
+    const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['reviewRoundLimit']
+    return isReviewRoundLimit(saved) ? saved : REVIEW_ROUND_CAP
+  }
+
+  setReviewRoundLimit(id: string, limit: number): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    if (!isReviewRoundLimit(limit)) throw new Error(`The review round limit is a whole number from 1 to ${MAX_REVIEW_ROUND_LIMIT}.`)
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { reviewRoundLimit: limit })
     return this.project(id)!
   }
 
@@ -955,7 +967,7 @@ export class Projects extends Service {
         ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
         ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
         ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
-          reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? 3, metadata)),
+          reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? this.reviewRoundLimit(record.projectId), metadata)),
         ...(cancellation && {
           reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown',
           node: record.nodeName ?? record.nodeId, reason: cancellation.reason, half: cancellation.half,

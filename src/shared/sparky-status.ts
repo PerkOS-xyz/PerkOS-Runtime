@@ -89,7 +89,7 @@ export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
-  | { kind: 'proposal'; intro: string; rows: Array<{ label: string; details: string[] }>; available: boolean }
+  | { kind: 'proposal'; intro: string; rows: Array<{ label: string; details: string[]; setting?: true }>; available: boolean }
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10
@@ -166,7 +166,7 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
     const decision = decisionOf(task.reviewNotice)
     return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, undefined, today) }
   }
-  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today) }
+  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today, project.reviewRoundLimit) }
   if (task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging') return { decision: 'running', reason: 'Approved. Waiting for its merge.' }
   if (task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined) {
     return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.' }
