@@ -5,12 +5,13 @@
 import { constants } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
-import { createApi, NOT_FROM_A_DEVICE } from './api'
+import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
+import { agentLaunch } from './agent-launch'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -73,10 +74,16 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
   }
   const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
-  const handlers = { ...api.handlers, 'nodes.watchLoad': load?.watch ?? (() => false) }
+  const handlers: Record<string, Handler> = {
+    ...api.handlers,
+    'nodes.watchLoad': load?.watch ?? (() => false),
+    'mcp.launch': () => remote && agentLaunch(process.execPath, app.getAppPath(), remote.port),
+    'mcp.pair': () => remote?.pairAgent(),
+    'mcp.test': (id: unknown) => remote?.testAgent(id) ?? false,
+  }
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => {
-      if (name === 'logs.export' && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
+      if ((name === 'logs.export' || name.startsWith('mcp.')) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
         throw new Error(NOT_FROM_A_DEVICE)
       }
       return handler(...args)

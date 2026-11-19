@@ -11,6 +11,7 @@ import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
 import { ShotLogs } from './ShotLogs'
+import { ShotDevices } from './ShotDevices'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
@@ -37,7 +38,7 @@ if (root !== null) {
           <CrashBoundary>
             {start === 'reloaded' && <ReloadedNotice />}
             {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-            {shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'themes' ? (
+            {shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>

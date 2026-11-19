@@ -150,6 +150,39 @@ describe('remote access', () => {
     socket.close()
   })
 
+  it('confirms the exact agent pairing and keeps its scope below approval', async () => {
+    expect(() => remote.pairAgent()).toThrow('Turn on access')
+    await remote.enable()
+    const pairing = remote.pairAgent()
+    expect(pairing.code).toMatch(/^\d{6}$/)
+    expect(remote.status().pairing).toBeUndefined()
+    expect(remote.testAgent(pairing.id)).toBe(false)
+    expect((await pairWith(pairing.code)).status).toBe(403)
+
+    const pair = () => fetch(`${base}/pair`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', connection: 'close' },
+      body: JSON.stringify({ code: pairing.code, name: 'Codex coordinator', scope: 'coordinate' }),
+    })
+    const listening = (remote as unknown as { server: Server }).server
+    listening.prependOnceListener('request', request => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    })
+    expect((await pair()).status).toBe(403)
+    const paired = await pair()
+    expect(paired.status).toBe(200)
+    const { deviceId } = await paired.json() as { deviceId: string }
+    expect((await pair()).status).toBe(410)
+    expect(remote.testAgent(pairing.id)).toBe(true)
+    expect(remote.testAgent('another pairing')).toBe(false)
+    expect(remote.status().devices).toMatchObject([{ id: deviceId, scope: 'coordinate', mcp: true }])
+    expect(() => remote.setScope(deviceId, 'act')).toThrow('look or coordinate')
+    remote.setScope(deviceId, 'view')
+    remote.setScope(deviceId, 'coordinate')
+    remote.revoke(deviceId)
+    expect(remote.testAgent(pairing.id)).toBe(false)
+  })
+
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
     const status = await remote.enable()
     expect(status.enabled).toBe(true)
