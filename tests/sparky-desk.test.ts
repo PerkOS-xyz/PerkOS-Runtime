@@ -28,11 +28,13 @@ import { sharedData } from './shared-data'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
-let answer: string
+let answer: string | ((request: RuntimeChatRequest) => string)
+let contextWindow: number | undefined
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-sparky-desk-'))
   requests = []
+  contextWindow = undefined
   answer = 'TASK-1 waits on its checks: press Send back with a note.'
 })
 
@@ -42,10 +44,11 @@ afterEach(() => {
 
 const echo: BotRuntime = {
   id: 'echo',
+  contextWindow: () => contextWindow,
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     requests.push(request)
-    yield { type: 'text', delta: answer }
+    yield { type: 'text', delta: typeof answer === 'string' ? answer : answer(request) }
   },
 }
 
@@ -92,6 +95,8 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
+      contextWindow = 9_000
+      ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
       const prompt = 'Keep the existing chart filters. ' + 'Show totals. '.repeat(25)
@@ -100,21 +105,30 @@ describe("a project's own chat with Sparky", () => {
         projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
       })
       const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
+      const active = Array.from({ length: 70 }, (_, index) => {
+        const status = index % 3 === 0 ? 'In progress' : 'Review'
+        const dispatch = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Board task ' + index, agentId: agent, ownerNode: computer })
+        ctx.projects.record(task.id, { status, dispatchState: dispatch })
+        return { task: task.code, name: task.name, status, agent, computer, dispatch }
+      })
       ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
       const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
       ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
       ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
+      expect(instructions).toContain('Briefs left out:')
       expect(instructions).toContain('Tasks named in the request:')
       expect(instructions).toContain(JSON.stringify({
-        task: named.code, name: named.name, status: 'Done', prompt: prompt.trim(), acceptance: acceptance.trim(),
-        waits: [task.code], agent, computer,
+        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance: acceptance.trim(),
+        waits: [task.code],
       }))
       expect(instructions).toContain(JSON.stringify({
-        task: open.code, name: open.name, status: 'Backlog', prompt: prompt.slice(0, 120) + ' [shortened]',
-        acceptance: acceptance.slice(0, 120) + ' [shortened]', waits: [named.code], agent: null, computer: null,
+        task: open.code, name: open.name, status: 'Backlog', agent: null, computer: null,
       }))
+      for (const row of active) expect(instructions).toContain(JSON.stringify(row))
+      expect(instructions).not.toContain('Additional tasks omitted')
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
@@ -157,7 +171,7 @@ describe("a project's own chat with Sparky", () => {
     ctx.sparkyDesk.send(project.id, 'And now?')
     await until(() => ctx.sparkyDesk.history(project.id).length === 5)
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(1)
-    ctx.sparkyDesk.status(project.id)
+    await ctx.sparkyDesk.status(project.id)
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(2)
     expect(requests).toHaveLength(2)
     await ctx.fiber.dispose()
@@ -420,13 +434,85 @@ describe("a project's own chat with Sparky", () => {
 
 describe('Sparky proposals', () => {
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
-  const offer = async (ctx: Context, projectId: string, actions: unknown[]) => {
-    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.') => {
+    answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
-    await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
+    await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
+    expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
+
+  it('reads the project journals and fresh board before proposing fixes for the observed failures', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      let now = Date.now() - 25 * 60 * 60_000
+      await ctx.plugin(Log, { dataDir, now: () => new Date(now) })
+      const fields = { projectId: project.id, taskId: task.id }
+      ctx.log.write('warn', 'merge.blocked', { ...fields, msg: 'Outside the window' })
+      now += 2 * 60 * 60_000
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'Default branch advanced' } })
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'Default branch advanced' } })
+      ctx.log.write('warn', 'merge.blocked', { ...fields, data: { reason: 'A different merge block' } })
+      ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
+      ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
+      ctx.log.write('info', 'repair.retried', { ...fields, data: { reason: 'The review stopped' } })
+      ctx.log.write('info', 'repair.asked', { ...fields, data: { reason: 'The merge needs attention' } })
+      ctx.log.write('warn', 'check.finished', {
+        ...fields, data: { status: 'failed', untouchedFailedFiles: ['tests/connection.test.ts', 'tests/owned.test.ts'], ownFailedFiles: ['tests/owned.test.ts'] },
+      })
+      const lastSeenAt = now
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'away', name: 'Build computer', url: 'http://away', state: 'offline', linkedAt: now, lastSeenAt, queued: [] },
+        { id: 'reviewer', name: 'Review computer', url: 'http://reviewer', state: 'online', linkedAt: now, lastSeenAt, queued: [] },
+      ])
+      vi.spyOn(ctx.nodes, 'call').mockResolvedValue({
+        entries: [{ ...fields, ts: new Date(now).toISOString(), event: 'review.failed', msg: 'The review process stopped unexpectedly' }],
+        positions: ['end'], start: 'start', cursor: null, truncated: false,
+      })
+      const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Sync inventory', ownerNode: 'away' })
+      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
+
+      answer = ({ bot }) => {
+        const blocks = /Default branch advanced \((\d+) occurrences/.exec(bot.instructions)?.[1]
+        const stops = /The review process stopped unexpectedly \((\d+) occurrences/.exec(bot.instructions)?.[1]
+        if (!blocks || !stops) return 'I need the journal counts.'
+        return 'The default branch keeps advancing during merges, and a review process repeatedly stops.'
+          + '\nPROPOSE: ' + JSON.stringify([
+            { kind: 'create', name: 'Handle default branch updates during merge', prompt: 'Investigate the ' + blocks + ' blocks when the default branch advanced.', acceptance: 'A merge can recover when the default branch advances.' },
+            { kind: 'create', name: 'Investigate repeated review stops', prompt: 'Investigate the ' + stops + ' review stops.', acceptance: 'Cover the failure and recovery in a test.' },
+          ])
+      }
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Fix what is failing, including ' + task.code + '.')
+      ctx.projects.record(task.id, { status: 'Done' })
+      await until(() => requests.length === 1)
+      const brief = requests[0]!.bot.instructions
+      expect(brief).toContain('Default branch advanced (2 occurrences')
+      expect(brief).toContain('A different merge block (1 occurrence')
+      expect(brief).toContain('The review process stopped unexpectedly (3 occurrences; 1 distinct task: ' + task.code)
+      expect(brief).toContain('tests/connection.test.ts (1 affected task')
+      expect(brief).toContain('1 repaired alone, 1 handed to you, 1 moved by hand (33%)')
+      expect(brief).toContain('The merge needs attention (1)')
+      expect(brief).toContain('Build computer (offline, last seen ' + new Date(lastSeenAt).toISOString() + ')')
+      expect(brief).toContain('Waiting on it: ' + waiting.code + ' Sync inventory')
+      expect(brief).toContain('Journal unavailable on: Build computer')
+      expect(brief).not.toMatch(/Outside the window|tests\/owned\.test\.ts|Waiting for its merge/)
+      expect(brief).toContain(JSON.stringify({ task: task.code, name: task.name, status: 'Done' }).slice(0, -1) + ',')
+      expect(brief).toContain('propose concrete create actions')
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)?.card).toMatchObject({
+        kind: 'proposal', available: true, rows: [
+          { label: 'Create 2 tasks', details: [
+            expect.stringContaining('What to do: Investigate the 2 blocks when the default branch advanced.'),
+            expect.stringContaining('What to do: Investigate the 3 review stops.'),
+          ] },
+        ],
+      })
+      expect(ctx.projects.board(project.id).map(each => each.id)).toEqual(expect.arrayContaining([task.id, waiting.id]))
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
     const ctx = await core()
@@ -493,8 +579,106 @@ describe('Sparky proposals', () => {
       '[{"kind":"note","task":"TASK-1","note":" "}]',
       '[{"kind":"goal","goal":"Ship","permissions":"full"}]',
     ]) expect(() => parseProposal(payload)).toThrow()
-    expect(['Yes.', 'Do it!', 'No', 'Cancel', 'Yes, but change the priority'].map(spokenProposalDecision))
-      .toEqual([true, true, false, false, undefined])
+    expect(['Yes.', 'Do it!', ' Go ahead ', '¡SÍ!', 'Hazlo.', 'Adelante'].map(spokenProposalDecision))
+      .toEqual([true, true, true, true, true, true])
+    expect(['No', 'Cancel', 'Yes, but change the priority', 'Sí, pero espera', ''].map(spokenProposalDecision))
+      .toEqual([false, false, false, false, undefined])
+  })
+
+  it('rejects permissions, unrelated settings and malformed setting values', () => {
+    const parse = (field: string, value: unknown) => parseProposal(JSON.stringify([{ kind: 'setting', field, value }]))
+    for (const field of ['access', 'allow', 'allowedCommands', 'folder', 'mergeSensitivePaths', 'routerSettings', '__proto__']) {
+      expect(() => parse(field, 'full')).toThrow('Only you can change access, allowed commands')
+    }
+    for (const [field, value] of [
+      ['autoRun', 'true'], ['router', { moves: true, settings: {} }],
+      ['merger', { nodeId: 'node', agentId: 'agent', name: 'Untrusted' }],
+      ['mergeMaxLines', 5_001], ['mergeMaxDiff', -1], ['checkMinutes', 4], ['reviewRoundLimit', 0],
+    ] as const) expect(() => parse(field, value)).toThrow('Invalid value')
+  })
+
+  it('directs permission changes to Project settings even if the model tries to propose one', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      answer = 'PROPOSE: [{"kind":"setting","field":"access","value":"full"}]'
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Give the agents full access.', true)
+      await until(() => replies.has(turnId))
+      const reply = replies.get(turnId)
+      expect(reply?.content).toContain('No proposal was made.')
+      expect(reply?.content).toContain('Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.')
+      expect(reply?.card).toBeUndefined()
+      expect(requests.at(-1)?.bot.instructions).toContain('Only you can change access')
+      expect(ctx.projects.project(project.id)?.access).toBe(project.access)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows both values for each setting and writes only after confirmation', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const { id: nodeId, name } = ctx.nodes.self()
+      const agent = sparkyOf(ctx.bots.list())!
+      ctx.projects.setReview(project.id, 'person')
+      const before = ctx.projects.setMergePolicy(project.id, ['private/**'], 700, 80_000, 12)
+      const changes = [
+        ['review', 'reviewer', 'Person', 'Reviewer agent'],
+        ['reviewLimit', 0, '5', '0 (no limit)'],
+        ['reviewRoundLimit', 4, '3', '4'],
+        ['router', 'here', 'Nobody', name + ' (task moves off)'],
+        ['routerMoves', true, name + ' (task moves off)', name + ' (task moves on)'],
+        ['merger', { nodeId, agentId: agent.id }, 'You, on GitHub', agent.name + ' on ' + name.split(' · ')[0]],
+        ['mergeAfterApproval', true, 'Ask me to merge', 'Merge on its own'],
+        ['mergeMaxLines', 900, '700 lines', '900 lines'],
+        ['mergeMaxDiff', 100_000, '80,000 characters', '100,000 characters'],
+        ['checkMinutes', 20, '12 minutes', '20 minutes'],
+        ['selfRepair', false, 'On', 'Off'],
+        ['rebalanceWaiting', false, 'On', 'Off'],
+        ['autoRun', true, 'Off', 'On'],
+      ] as const
+      const proposal = await offer(ctx, project.id, changes.map(([field, value]) => ({ kind: 'setting', field, value })))
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal').at(-1)?.card
+      expect(card?.kind === 'proposal' && card.rows.map(row => row.details)).toEqual(
+        changes.map(([, , current, next]) => ['Current: ' + current, 'Proposed: ' + next]),
+      )
+      expect(ctx.projects.project(project.id)).toEqual(before)
+      await proposal.decide(true)
+      expect(ctx.projects.project(project.id)).toMatchObject({
+        review: 'reviewer', reviewLimit: 0, reviewRoundLimit: 4, router: { nodeId, moves: true },
+        merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
+        checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+        mergeSensitivePaths: ['private/**'],
+      })
+      expect(ctx.projects.project(project.id)?.access).toBe(before.access)
+      const person = await offer(ctx, project.id, [
+        { kind: 'setting', field: 'merger', value: null }, { kind: 'setting', field: 'router', value: 'nobody' },
+      ])
+      await person.decide(true)
+      expect(ctx.projects.project(project.id)?.merger).toBeUndefined()
+      expect(ctx.projects.project(project.id)?.router).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('leaves canceled and stale settings proposals unapplied', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const action = { kind: 'setting', field: 'autoRun', value: true }
+      const canceled = await offer(ctx, project.id, [action])
+      await canceled.decide(false)
+      expect(ctx.projects.project(project.id)?.autoRun).toBeUndefined()
+
+      const stale = await offer(ctx, project.id, [action, { kind: 'setting', field: 'reviewRoundLimit', value: 4 }])
+      ctx.projects.setReviewRoundLimit(project.id, 2)
+      await stale.decide(true)
+      expect(ctx.projects.project(project.id)?.autoRun).toBeUndefined()
+      expect(ctx.projects.project(project.id)?.reviewRoundLimit).toBe(2)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('Ask Sparky for a new proposal')
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('checks task scope, assignment, cycle and the combined dependency edits', async () => {
@@ -512,6 +696,11 @@ describe('Sparky proposals', () => {
       expect(() => check([{ kind: 'create', name: 'Menu', computer: ctx.nodes.self().id, agent: 'fake' }])).toThrow('agent is unavailable')
       expect(() => check([{ kind: 'create', name: 'Menu', router: true }])).toThrow('routing is off')
       expect(() => check([{ kind: 'close-cycle', cycle: 2 }])).toThrow('current open cycle')
+      expect(() => check([{ kind: 'setting', field: 'merger', value: { nodeId: ctx.nodes.self().id, agentId: 'fake' } }])).toThrow('available merging agent')
+      expect(() => check([{ kind: 'setting', field: 'routerMoves', value: true }])).toThrow('routing computer first')
+      expect(() => check([
+        { kind: 'setting', field: 'autoRun', value: true }, { kind: 'setting', field: 'autoRun', value: false },
+      ])).toThrow('one change per setting')
       const create = { kind: 'create', name: 'Charts', key: 'charts' }
       const wait = { kind: 'update', task: task.code, waits: ['@charts'] }
       expect(() => check([wait, create])).toThrow('Task @charts is not in this project')
@@ -608,6 +797,56 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('keeps both agent and computer proposals off the merger and busy builders', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      const self = ctx.nodes.self()
+      const local = ctx.bots.create({ name: 'Laptop builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: local.id, name: self.name })
+      const peer = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [] }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{
+        nodeId: peer.id, name: peer.name, busy: 1, agents: [
+          { id: 'busy', name: 'Codex 2', role: 'builder', runtime: 'echo', accessLevels: ['ask'] },
+          { id: 'free', name: 'Free builder', role: 'builder', runtime: 'echo', accessLevels: ['ask'] },
+        ],
+      }])
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other project' })
+      ctx.projects.createTask({ projectId: other.id, name: 'Build', ownerNode: peer.id, agentId: 'busy', status: 'In progress' })
+      const check = (actions: unknown[]) => {
+        const current = ctx.projects.project(project.id)!
+        return checkActions(current, ctx.projects.board(project.id), assignments(ctx, current), parseProposal(JSON.stringify(actions)))
+      }
+      const actions = check([
+        { kind: 'create', name: 'From agent', agent: local.id },
+        { kind: 'create', name: 'From computer', computer: self.id },
+        { kind: 'update', task: task.id, agent: 'busy' },
+      ])
+      expect(actions.map(({ call }) => call[0] === 'tasks.create' ? call[1].agentId : call[0] === 'tasks.update' ? call[2].agentId : null))
+        .toEqual(['free', 'free', 'free'])
+      expect(actions[0]?.assignmentReason).toContain('reserved for merges and merge checks')
+      expect(actions[2]?.assignmentReason).toContain('Codex 2 is busy with another task')
+
+      const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
+      ctx.projects.createTask({ projectId: project.id, name: 'Second build', ownerNode: peer.id, agentId: 'free', status: 'In progress' })
+      await stale.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The board or assignment changed.')
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Stale assignment')).toBe(false)
+
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
+      const invalidIntro = 'Laptop builder will build Menu.'
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', agent: local.id }], invalidIntro)
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      expect(message?.content).toContain('is reserved for merges and merge checks, so Sparky chose the router.')
+      expect(message?.content).not.toContain(invalidIntro)
+      expect(check([{ kind: 'create', name: 'Menu', agent: 'busy' }])[0]?.call)
+        .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
+      expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
+        .toContain('The only free fitting builders are on ' + self.name)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows named waits on the confirmation card and saves the actual IDs of tasks created in the proposal', async () => {
     const ctx = await core()
     try {
@@ -637,6 +876,7 @@ describe('Sparky proposals', () => {
       await ctx.plugin(Log, { dataDir })
       const { project, task } = stuck(ctx)
       const { id: computer, name } = ctx.nodes.self()
+      ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const proposal = await offer(ctx, project.id, [
         { kind: 'close-cycle', cycle: 1 },
         { kind: 'create', name: 'Menu', prompt: 'Show prices', acceptance: 'All prices shown', waits: [task.code], computer },

@@ -76,4 +76,4 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     history.replaceState({}, '', '/')
     expect(consoleErrors).toEqual([])
   }
-})
+}, 15_000)

@@ -76,6 +76,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
+      setReviewRoundLimit: (id, limit) => call('projects.setReviewRoundLimit', id, limit),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
       setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),

@@ -1051,8 +1051,14 @@ button { cursor: pointer; }
   -webkit-mask-composite: source-in;
   mask-image: linear-gradient(to right, var(--transparent), var(--black) 10%, var(--black) 90%, var(--transparent)), linear-gradient(to bottom, var(--transparent), var(--black) 12%, var(--black) 78%, var(--transparent));
   mask-composite: intersect;
+}
+.hero-team[data-splash="still"] {
   animation: hero-float 7s ease-in-out infinite;
 }
+.hero-team img { position: relative; display: block; width: 100%; height: auto; }
+.hero-team img[data-visible="false"] { opacity: 0; }
+.hero-team[data-splash="fading"] img { transition: opacity 800ms ease; }
+.hero-team video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
 @keyframes hero-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
@@ -1105,7 +1111,9 @@ button { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .hero-copy > *, .wz-card { animation: none; opacity: 1; }
-  .hero-glow, .hero-team { animation: none; }
+  .hero-glow, .hero-team[data-splash="still"] { animation: none; }
+  .hero-team video { display: none; }
+  .hero-team img[data-visible] { opacity: 1; transition: none; }
   .hero-loading i { animation: none; width: 100%; }
 }
 
@@ -3658,7 +3666,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .desk-file:disabled { opacity: 0.5; cursor: default; }
 .desk-files-empty { margin: 12px; font-size: 12.5px; line-height: 1.5; color: var(--text-faint); }
 .desk-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 12px 16px 16px; }
-.desk-editor > .code-frame { flex: 1; min-height: 0; overflow: auto; margin: 0; }
+.desk-editor > .code-frame { flex: 1; min-height: 0; min-width: 0; margin: 0; display: flex; flex-direction: column; overflow: hidden; }
+.desk-editor .code-view { flex: 1; min-height: 0; max-height: none; }
+.desk-editor .code-view .cm-editor { flex: 1; min-height: 0; max-height: none; }
+.desk-editor .code-view .cm-scroller { overflow: auto; }
 .desk-editor-head { display: flex; align-items: center; gap: 8px; padding-bottom: 8px; font-size: 12px; }
 .desk-editor-head code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); color: var(--text); }
 .desk-editor-empty { align-items: center; justify-content: center; gap: 8px; font-size: 13px; color: var(--text-faint); }

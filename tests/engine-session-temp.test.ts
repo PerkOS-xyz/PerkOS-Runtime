@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { DshKernel } from '../src/main/engine/dsh'
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
@@ -55,6 +55,26 @@ it('registers provider effort levels with the engine adapter', async () => {
   try {
     const route = { id: 'free-openrouter', label: 'OpenRouter', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'thinking', contextWindow: 32768, maxTokens: 4096, effortLevels: ['none', 'low', 'high'] }
     await expect(kernel.open(undefined, dir, route)).resolves.toBeDefined()
+  } finally {
+    await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
+
+it('reports execution from a process exit even when the sandbox flags its stderr', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-command-result-')))
+  const kernel = await DshKernel.start(dir)
+  try {
+    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const agent = await kernel.open(undefined, dir, route)
+    vi.spyOn(agent, 'followup').mockImplementation(() => {
+      kernel.ctx.emit('tools/result', { agent, name: 'bash', signal: new AbortController().signal } as never, {
+        value: { exitCode: 1, stderr: 'Operation not permitted', sandbox: { denied: true } },
+      } as never)
+    })
+    const onEvent = vi.fn()
+    await kernel.turn(agent, { route, persona: '', text: 'Run checks', access: 'ask', signal: new AbortController().signal, onEvent, ask: async () => false })
+    expect(onEvent.mock.calls.map(([event]) => event).filter(event => event.type === 'command')).toEqual([{ type: 'command', outcome: 'ran' }])
   } finally {
     await kernel.dispose()
     rmSync(dir, { recursive: true, force: true })

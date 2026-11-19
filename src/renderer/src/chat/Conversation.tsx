@@ -111,13 +111,15 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, card, compact = false, startAtTop = false, liveTalk = false, voiceFirst = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, completed, notice, placeholder, empty, lead, above, foot, dock, card, compact = false, startAtTop = false, liveTalk = false, voiceFirst = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
   team?: Bot[]
   history: ChatMessage[]
   live: LiveTurn | undefined
+  /** The last turn confirmed by the live store, including turns that finish between renders. */
+  completed?: ChatMessage | undefined
   notice: string | undefined
   placeholder: string
   /** What shows before the first message. */
@@ -146,7 +148,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   onTalk?: (phase: LivePhase) => void
   onSend: (text: string) => void
   /** Handle a spoken reply to an app card and return the id of the result to wait for. */
-  onSpokenSend?: (text: string, answerId: string | undefined) => string | undefined
+  onSpokenSend?: (text: string, proposalId: string) => string | undefined
   onStop: () => void
 }) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -256,7 +258,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
 
       {dock}
       <Composer
-        {...{ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, voiceFirst, onStop }}
+        {...{ speaker, history, live, completed, notice, placeholder, above, foot, compact, liveTalk, voiceFirst, onStop }}
         {...(onTalk === undefined ? {} : { onTalk })}
         {...(onSpokenSend === undefined ? {} : { onSpokenSend })}
         onSend={onSend}
@@ -266,16 +268,16 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   )
 }
 
-function Composer({ speaker, history, live, notice, placeholder, above, foot, compact, liveTalk, voiceFirst, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
+function Composer({ speaker, history, live, completed, notice, placeholder, above, foot, compact, liveTalk, voiceFirst, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
   Parameters<typeof Conversation>[0],
-  'speaker' | 'history' | 'live' | 'notice' | 'placeholder' | 'above' | 'foot' | 'compact' | 'liveTalk' | 'voiceFirst' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
+  'speaker' | 'history' | 'live' | 'completed' | 'notice' | 'placeholder' | 'above' | 'foot' | 'compact' | 'liveTalk' | 'voiceFirst' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
 > & { onTypedSend: (text: string) => void }) {
   const [draft, setDraft] = useState('')
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
-  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onSpokenSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
+  const talk = useLiveTalk({ name: speaker.name, history, live, completed, notice, onSend, onSpokenSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
   const talking = liveTalk && talk.supported
   const line = talking ? liveLine(talk.state, speaker.name, !talk.voice ? 'no-voice' : talk.muted ? 'muted' : undefined) : ''
-  useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
+  useEffect(() => { onTalk?.(talk.state.phase) }, [onTalk, talk.state.phase])
 
   const send = (): void => {
     const text = draft.trim()
@@ -313,7 +315,7 @@ function Composer({ speaker, history, live, notice, placeholder, above, foot, co
             }}
           />
           {/* A live conversation that stopped says why on its own line: the reason is not written twice. */}
-          <DictationControl dictation={talk.dictation} quiet={talk.state.failed === true && line === talk.dictation.error} />
+          <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={talk.state.failed === true && line === talk.dictation.error} />
           {!voiceFirst && voiceControl}
           {/* His voice matters only while the conversation is on: the button comes with it and the choice is kept. */}
           {talking && talk.voice && talk.on && (

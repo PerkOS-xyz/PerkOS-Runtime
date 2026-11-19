@@ -48,6 +48,15 @@ it('shows nothing when there is nothing to count and every computer answered', (
   expect(page.textContent).toBe('')
 })
 
+
+it('counts successive command-denial moves and the handoff to the person', () => {
+  const first = line('repair.build_commands_moved', 'build', { runId: 'one' })
+  const second = line('repair.build_commands_moved', 'build', { runId: 'two' })
+  const handed = line('repair.build_commands_asked', 'build', { runId: 'three' })
+  const page = render(<SelfRepairCard facts={[facts('here', [first, first, second, handed])]} missing={[]} now={now} />)
+  expect(page.textContent).toContain('Today: 2 repaired alone, 1 handed to you, 0 moved by hand (67%)')
+})
+
 it('shows seven-day size counts only for projects with measurements', () => {
   const own = facts('here', [
     line('size.measured', 'task-1', { at: at - 86_400_000, over: false }),

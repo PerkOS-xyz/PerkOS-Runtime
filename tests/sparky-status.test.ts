@@ -80,6 +80,11 @@ describe("a project's status for its Sparky chat", () => {
     expect(group(status, 'running')!.items[0]!.reason).toBe('Reviewer is reviewing, round 1 of 3')
   })
 
+  it('shows the project round limit on reviews in progress', () => {
+    const status = snapshot({ project: { ...project, reviewRoundLimit: 4 } })
+    expect(group(status, 'running')?.items[0]?.reason).toBe('Reviewer is reviewing, round 1 of 4')
+  })
+
   it('joins Sparky\'s questions to their task, so a task shows once', () => {
     const status = snapshot()
     const rounds = group(status, 'rounds')!.items

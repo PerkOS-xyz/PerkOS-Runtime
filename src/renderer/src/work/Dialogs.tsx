@@ -316,10 +316,11 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, router }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router }: {
   router?: Project['router']
   sparky?: boolean
   reviewTypical?: number
+  reviewRoundLimit?: number | undefined
   onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
@@ -425,7 +426,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
-  const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now()) : undefined
+  const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now(), reviewRoundLimit) : undefined
   const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview

@@ -2,6 +2,7 @@ import type { RunAssignment } from '../../../shared/work-assignments'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Activity, Users } from 'lucide-react'
+import { REVIEW_ROUND_CAP } from '../../../shared/review'
 import { isActivity } from '../../../shared/chats'
 import type { Bot, ChatMessage, Project, Task } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -145,7 +146,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               compact
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}
-              lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? 3}</p>)}
+              lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP}</p>)}
               history={shown}
               live={live}
               notice={notice}

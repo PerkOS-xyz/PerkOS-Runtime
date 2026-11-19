@@ -63,7 +63,7 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
@@ -72,6 +72,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   /** The computers that work on the project, online now: this one and the linked ones. */
   computers: number
   live: LiveTurn | undefined
+  completed?: ChatMessage | undefined
   notice: string | undefined
   onNotice: (text: string | undefined) => void
   /** The person saw the latest messages. */
@@ -152,7 +153,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
         <div className="sparky-card-head">Proposed actions</div>
         <ul className="sparky-block">
           {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
-            {row.details.length === 0 ? row.label : <details>
+            {row.details.length === 0 ? row.label : <details open={row.setting}>
               <summary>{row.label}</summary>
               {row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)}
             </details>}
@@ -197,9 +198,9 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     setHistory(current => [...current, { role: 'user', content: text, at: Date.now() }])
     window.perkos.projects.sparky.send(project.id, text).catch((error: unknown) => onNotice(reason(error)))
   }
-  const spokenSend = (text: string, answerId: string | undefined): string | undefined => {
+  const spokenSend = (text: string, answerId: string): string | undefined => {
     const answer = spokenProposalDecision(text)
-    return answer !== undefined && answerId !== undefined && decide(answerId, answer, 'voice') ? 'result-' + answerId : undefined
+    return answer !== undefined && decide(answerId, answer, 'voice') ? 'result-' + answerId : undefined
   }
   const status = (): void => {
     onNotice(undefined)
@@ -244,6 +245,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
               speaker={sparky}
               history={history}
               live={visibleLive}
+              completed={completed}
               liveTalk
               notice={notice}
               placeholder={`Ask ${name} about ${project.name}`}
