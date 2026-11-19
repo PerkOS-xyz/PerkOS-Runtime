@@ -337,7 +337,12 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     }
     const dev = add('Development', development, repository)
     const notes = add('Research', research, repository)
-    const noRepo = add('No repository', development)
+    // Keep the plain folder outside a Git worktree even when the test temp directory is inside one.
+    const bare = join(dataDir, 'bare')
+    execFileSync('git', ['init', '--bare', '--quiet', bare])
+    const plain = join(bare, 'notes')
+    mkdirSync(plain)
+    const noRepo = add('No repository', development, plain)
     const task = ctx.projects.createTask({ projectId: noRepo, name: 'Collect notes', status: 'Backlog' })
     ctx.projects.record(task.id, { dispatchState: 'failed', error: 'raw tool output', pr: 'https://github.com/example/repo/pull/1' })
     const blocked = ctx.projects.createTask({ projectId: noRepo, name: 'Read notes', status: 'Review' })

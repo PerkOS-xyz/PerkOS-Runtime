@@ -224,6 +224,7 @@ export class Home extends Service {
     const boards = new Map(projects.map(project => [project.id, this.ctx.projects.board(project.id)]))
     const folders = [...new Set(projects.flatMap(project => project.folder === undefined ? [] : [project.folder]))]
     const repositories = new Set((await Promise.all(folders.map(async folder => {
+      // Silent: a folder that Git cannot inspect provides no repository data for Home's cards.
       const inside = await git(folder, ['rev-parse', '--is-inside-work-tree']).catch(() => undefined)
       return inside?.code === 0 && inside.stdout.trim() === 'true' ? folder : undefined
     }))).filter(folder => folder !== undefined))

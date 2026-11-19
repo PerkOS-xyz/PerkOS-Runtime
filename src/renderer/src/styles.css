@@ -2025,9 +2025,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 .home-pick { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-72); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
 .home-dashboard { min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 2.5vw, 28px); }
-.home-dashboard .home-pick { gap: 16px; border: 0; padding: 0; background: transparent; animation: none; }
+.home-dashboard .home-pick { gap: 16px; border: 0; padding: 0; background: var(--transparent); animation: none; }
 .home-dashboard .recap-wait { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-72); }
-.home-dashboard .recap-wait h3 { font: 650 15px var(--font-sans); text-transform: none; letter-spacing: normal; }
+.home-dashboard .recap-wait h3 { font: 650 15px var(--font-display); text-transform: none; letter-spacing: normal; }
 .home-card { min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-72); }
 .home-card h2, .home-project-charts h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
 .home-card h3 { margin: 0; font-size: 14px; font-weight: 650; }
@@ -2051,7 +2051,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-chart-legend i { width: 8px; height: 8px; border-radius: 50%; }
 .home-flow { display: flex; height: 10px; gap: 2px; overflow: hidden; border-radius: 8px; background: var(--line); }
 .home-load li { display: grid; grid-template-columns: 1fr auto; gap: 4px; overflow-wrap: anywhere; }
-.home-load i { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: linear-gradient(to right, var(--chart-1) var(--load), var(--line) var(--load)); }
+.home-load i { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: linear-gradient(to right, var(--chart-1) var(--load, 0%), var(--line) var(--load, 0%)); }
 .home-card .home-chart-number { font-size: 20px; color: var(--text); }
 .home-sparky .home-voice { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 9px 14px; border-color: var(--ember-soft); background: var(--sparky-15); font-weight: 650; }
 /* Home recap and waiting work */
