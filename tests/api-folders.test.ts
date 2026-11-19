@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
@@ -17,6 +18,7 @@ import { Terminals } from '../src/main/core/terminals'
 let dataDir: string
 let site: string
 let ctx: Context
+const fixtureGit = promisify(execFile)
 
 /** Another device: no folder picker, as `remote.ts` builds it. */
 const device: ApiHost = {
@@ -312,8 +314,8 @@ describe('what only a computer does', () => {
       expect(VIEW_CALLS.has(name), name).toBe(false)
     }
     // Use a tracked file in a fixture repository, even when TMPDIR is in a checkout.
-    execFileSync('git', ['init', '--quiet'], { cwd: dataDir })
-    execFileSync('git', ['add', '--force', '--', 'README.md'], { cwd: site })
+    await fixtureGit('git', ['init', '--quiet'], { cwd: dataDir, timeout: 2_000, killSignal: 'SIGKILL' })
+    await fixtureGit('git', ['add', '--force', '--', 'README.md'], { cwd: site, timeout: 2_000, killSignal: 'SIGKILL' })
     // The person at the computer reads their own folder.
     const { handlers } = createApi(ctx, windowHost(site))
     expect(await call(handlers, 'projects.folder', project.id, '')).toEqual([expect.objectContaining({ name: 'README.md', path: 'README.md', kind: 'file' })])

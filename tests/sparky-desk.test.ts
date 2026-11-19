@@ -391,7 +391,8 @@ describe('Sparky proposals', () => {
     answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
-    await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
+    await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
+    expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
@@ -430,9 +431,14 @@ describe('Sparky proposals', () => {
     try {
       const { project } = stuck(ctx)
       answer = 'PROPOSE: [{"kind":"setting","field":"access","value":"full"}]'
-      ctx.sparkyDesk.send(project.id, 'Give the agents full access.', true)
-      await until(() => ctx.sparkyDesk.history(project.id).some(message => message.content.includes('No proposal was made.')))
-      const reply = ctx.sparkyDesk.history(project.id).at(-1)
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Give the agents full access.', true)
+      await until(() => replies.has(turnId))
+      const reply = replies.get(turnId)
+      expect(reply?.content).toContain('No proposal was made.')
       expect(reply?.content).toContain('Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.')
       expect(reply?.card).toBeUndefined()
       expect(requests.at(-1)?.bot.instructions).toContain('Only you can change access')
