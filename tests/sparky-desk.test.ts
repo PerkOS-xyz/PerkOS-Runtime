@@ -87,6 +87,38 @@ function stuck(ctx: Context) {
 }
 
 describe("a project's own chat with Sparky", () => {
+  it('reads full named tasks from this project and compact records for other open tasks', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const agent = sparkyOf(ctx.bots.list())!.id
+      const computer = ctx.nodes.self().id
+      const prompt = 'Keep the existing chart filters. ' + 'Show totals. '.repeat(25)
+      const acceptance = 'Totals match source data. ' + 'Retain exports. '.repeat(20)
+      const named = ctx.projects.createTask({
+        projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
+      })
+      const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
+      ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
+      ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
+      ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
+      await until(() => requests.length > 0)
+      const instructions = requests[0]!.bot.instructions
+      expect(instructions).toContain('Tasks named in the request:')
+      expect(instructions).toContain(JSON.stringify({
+        task: named.code, name: named.name, status: 'Done', prompt: prompt.trim(), acceptance: acceptance.trim(),
+        waits: [task.code], agent, computer,
+      }))
+      expect(instructions).toContain(JSON.stringify({
+        task: open.code, name: open.name, status: 'Backlog', prompt: prompt.slice(0, 120) + ' [shortened]',
+        acceptance: acceptance.slice(0, 120) + ' [shortened]', waits: [named.code], agent: null, computer: null,
+      }))
+      expect(instructions).not.toContain('Foreign project prompt')
+      expect(instructions).not.toContain('Archived')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
@@ -428,6 +460,12 @@ describe('Sparky proposals', () => {
       expect(() => check([{ kind: 'create', name: 'Menu', computer: ctx.nodes.self().id, agent: 'fake' }])).toThrow('agent is unavailable')
       expect(() => check([{ kind: 'create', name: 'Menu', router: true }])).toThrow('routing is off')
       expect(() => check([{ kind: 'close-cycle', cycle: 2 }])).toThrow('current open cycle')
+      const create = { kind: 'create', name: 'Charts', key: 'charts' }
+      const wait = { kind: 'update', task: task.code, waits: ['@charts'] }
+      expect(() => check([wait, create])).toThrow('Task @charts is not in this project')
+      expect(() => check([create, create])).toThrow('Duplicate task key')
+      expect(() => check([{ ...create, waits: [task.code] }, wait])).toThrow('create a cycle')
+      expect(() => check([{ ...create, waits: ['@charts'] }])).toThrow('Task @charts is not in this project')
       expect(check([
         { kind: 'drop-wait', task: second.id, parent: task.id },
         { kind: 'update', task: task.id, waits: [second.id] },
@@ -443,6 +481,29 @@ describe('Sparky proposals', () => {
         ['tasks.reviewAgain', task.id],
         ['tasks.sendBack', task.id, 'Fix the checks'],
       ])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows named waits on the confirmation card and saves the actual IDs of tasks created in the proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', name: 'Charts', key: 'charts' },
+        { kind: 'create', name: 'Exports', key: 'exports', waits: ['@charts'] },
+        { kind: 'update', task: task.code, waits: ['@charts', '@exports'] },
+        { kind: 'update', task: '@charts', acceptance: 'Pie charts show totals' },
+      ])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!.card
+      expect(card?.kind === 'proposal' && card.rows[1]?.details).toEqual(['Waits: Charts, Exports'])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      const charts = board.find(each => each.name === 'Charts')!
+      const exports = board.find(each => each.name === 'Exports')!
+      expect(charts).toMatchObject({ code: expect.any(String), acceptance: 'Pie charts show totals' })
+      expect(exports.parents).toEqual([charts.id])
+      expect(ctx.projects.task(task.id)?.parents).toEqual([charts.id, exports.id])
     } finally { await ctx.fiber.dispose() }
   })
 
