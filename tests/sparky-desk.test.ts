@@ -11,6 +11,7 @@ import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { LiveTurns } from '../src/main/core/live'
 import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Orgs } from '../src/main/core/orgs'
@@ -394,6 +395,57 @@ describe('Sparky proposals', () => {
     await until(() => cards(ctx.sparkyDesk.history(projectId), 'proposal').some(message => message.id === turnId))
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
+
+  it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
+    const ctx = await core()
+    let projectId: string
+    let proposalId: string
+    try {
+      await ctx.plugin(LiveTurns)
+      projectId = stuck(ctx).project.id
+      const seen: string[] = []
+      ctx.on('turn/event', event => {
+        if ('chatId' in event && event.chatId === sparkyChatId(projectId)) seen.push(event.type)
+      })
+      // Echo yields text and closes without a separate final chunk.
+      proposalId = (await offer(ctx, projectId, [{ kind: 'goal', goal: 'Roast coffee' }])).id
+      expect(seen).toContain('turn/start')
+      expect(ctx.live.list()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+
+    const reopened = await core()
+    try {
+      expect(reopened.sparkyDesk.history(projectId)).toContainEqual(expect.objectContaining({
+        id: proposalId, card: expect.objectContaining({ kind: 'proposal', available: true }),
+      }))
+      const api = createApi(reopened, { ...host, local: true }).handlers
+      await api['projects.sparky.decideProposal']!(projectId, proposalId, true, 'button')
+      expect(reopened.projects.project(projectId)?.goal).toBe('Roast coffee')
+      expect(reopened.sparkyDesk.history(projectId)).toContainEqual(expect.objectContaining({
+        id: proposalId, card: expect.objectContaining({ kind: 'proposal', available: false }),
+      }))
+      await expect(api['projects.sparky.decideProposal']!(projectId, proposalId, true, 'button')).rejects.toThrow('no longer available')
+    } finally { await reopened.fiber.dispose() }
+  })
+
+  it('clears the live snapshot if answer finalization fails before a terminal event', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(LiveTurns)
+      const chatId = sparkyChatId(stuck(ctx).project.id)
+      const errors: string[] = []
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/error' && event.chatId === chatId) errors.push(event.error)
+      })
+      ctx.chats.converse({
+        id: chatId, botId: sparkyOf(ctx.bots.list())!.id, readOnly: true,
+        finish: () => { throw new Error('Could not save the answer.') },
+      }, 'What changed?')
+      await until(() => errors.length > 0)
+      expect(errors).toEqual(['Could not save the answer.'])
+      expect(ctx.live.list()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('hides the protocol and rejects invalid payloads and privileged or extra fields', () => {
     expect(splitProposal('Here is a plan.\nPROPO')).toEqual({ text: 'Here is a plan.' })

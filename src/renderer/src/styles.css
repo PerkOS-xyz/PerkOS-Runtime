@@ -3721,6 +3721,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-proposal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sparky-proposal-row summary { cursor: pointer; }
 .sparky-proposal-row p { margin: 6px 0; color: var(--text-muted); }
+.sparky-proposal-blocked { margin: 0; padding: 0 12px 8px; color: var(--text-muted); font-size: 12.5px; }
 .sparky-proposal-buttons { display: flex; gap: 8px; padding: 0 12px 10px; }
 .sparky-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sparky-item-where { flex: none; font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }

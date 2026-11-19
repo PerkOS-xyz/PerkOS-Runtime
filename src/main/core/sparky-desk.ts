@@ -111,24 +111,26 @@ function approved(task: Task | undefined): boolean {
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string }
 
 export class SparkyDesk extends Service {
   static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
 
   private readonly readFile: string
+  private readonly proposalsFile: string
   private readonly batchMs: number
   private readonly gapMs: number
   private readonly pending = new Map<string, Pending[]>()
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly seen = new Set<string>()
-  private readonly proposals = new Map<string, { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId: string | undefined }>()
   private readonly executing = new Set<string>()
   private readonly startedAt = Date.now()
 
   constructor(ctx: Context, config: SparkyDeskConfig) {
     super(ctx, 'sparkyDesk')
     this.readFile = join(config.dataDir, 'sparky-read.json')
+    this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
     ctx.effect(() => () => {
@@ -164,8 +166,9 @@ export class SparkyDesk extends Service {
    */
   history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
-    const active = this.proposals.get(projectId)?.id
-    return this.ctx.chats.history(sparkyChatId(projectId)).map(message => message.card?.kind === 'proposal'
+    const history = this.ctx.chats.history(sparkyChatId(projectId))
+    const active = this.activeProposal(projectId, history)?.id
+    return history.map(message => message.card?.kind === 'proposal'
       ? { ...message, card: { ...message.card, available: canConfirm && message.id === active } }
       : message)
   }
@@ -194,7 +197,6 @@ export class SparkyDesk extends Service {
         knowledge: this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? '',
       }),
     }, text)
-    this.proposals.delete(projectId)
     // Written before the answer, which waits for its runtime first: the model never reads the card itself.
     const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
     const same = previous?.card?.kind === 'status' && JSON.stringify({ ...previous.card.status, at: 0 }) === JSON.stringify({ ...status, at: 0 })
@@ -227,7 +229,7 @@ export class SparkyDesk extends Service {
       const actions = parseProposal(json)
       const checked = this.check(project, actions)
       const rows = proposalRows(checked)
-      this.proposals.set(projectId, { id, actions, checked, cycleId: project.currentCycleId })
+      this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
       const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
       return { ...message, id, content: [text, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
     } catch (error) {
@@ -239,10 +241,10 @@ export class SparkyDesk extends Service {
     projectId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown,
   ): Promise<void> {
-    const proposal = this.proposals.get(projectId)
+    const proposal = this.activeProposal(projectId, this.ctx.chats.history(sparkyChatId(projectId)))
     if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
-    this.proposals.delete(projectId)
+    this.saveProposal(projectId)
     this.executing.add(projectId)
     try {
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
@@ -343,8 +345,30 @@ export class SparkyDesk extends Service {
 
   clear(projectId: string): void {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
-    this.proposals.delete(projectId)
+    this.saveProposal(projectId)
     this.ctx.chats.clear(sparkyChatId(projectId))
+  }
+
+  private proposals(): Record<string, PendingProposal> {
+    return readJson(this.proposalsFile, {}) as Record<string, PendingProposal>
+  }
+
+  private activeProposal(projectId: string, history: ChatMessage[]): PendingProposal | undefined {
+    const proposal = this.proposals()[projectId]
+    if (proposal === undefined) return undefined
+    return history.some(message => message.id === proposal.id && message.card?.kind === 'proposal')
+      ? proposal : undefined
+  }
+
+  private saveProposal(projectId: string, proposal?: PendingProposal): void {
+    const proposals = this.proposals()
+    if (proposal === undefined) {
+      if (!Object.hasOwn(proposals, projectId)) return
+      delete proposals[projectId]
+    } else {
+      proposals[projectId] = proposal
+    }
+    writeJson(this.proposalsFile, proposals)
   }
 
   private reads(): Record<string, number> {

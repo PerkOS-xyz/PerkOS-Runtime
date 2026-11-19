@@ -84,11 +84,12 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   const [job, setJob] = useState<{ line: string; progress: number } | undefined>()
   const [ripple, setRipple] = useState(0)
   const submitting = useRef<string | undefined>(undefined)
-  const lastUser = history.findLastIndex(message => message.role === 'user')
-  const latestProposal = history.slice(lastUser + 1).findLast(message => message.card?.kind === 'proposal')
+  const latestProposal = history.findLast(message => message.card?.kind === 'proposal')
   const proposalId = atTheWindow() && latestProposal?.card?.kind === 'proposal' && latestProposal.card.available
     && !history.some(message => message.id === 'result-' + latestProposal.id) ? latestProposal.id : undefined
-  const proposalBlocked = proposalId !== undefined && (job !== undefined || live !== undefined)
+  const blockedReason = proposalId === undefined ? undefined
+    : job?.line ?? (live === undefined ? undefined : 'Wait for Sparky to finish answering.')
+  const proposalBlocked = blockedReason !== undefined
   useEffect(() => {
     window.perkos.coordination.get(project.id).then(result => setMessages(result.messages), () => undefined)
     return window.perkos.onEvent((event: CoreEvent) => {
@@ -156,13 +157,14 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
             </details>}
           </li>)}
         </ul>
+        {id !== undefined && id === proposalId && blockedReason !== undefined && <p className="sparky-proposal-blocked" role="status">{blockedReason}</p>}
         {id !== undefined && id === proposalId && <div className="sparky-proposal-buttons">
           <button type="button" className="primary" disabled={proposalBlocked} onClick={() => decide(id, true, 'button')}>Do it</button>
           <button type="button" className="ghost" disabled={proposalBlocked} onClick={() => decide(id, false, 'button')}>Cancel</button>
         </div>}
       </section>
     </>
-  }, [tasks, desk.groups, proposalId, proposalBlocked, decide])
+  }, [tasks, desk.groups, proposalId, proposalBlocked, blockedReason, decide])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }
