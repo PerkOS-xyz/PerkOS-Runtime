@@ -17,7 +17,7 @@ import { AgentsView } from './agents/AgentsView'
 import { useNodeAgentActivity } from './agents/useNodeAgentActivity'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation } from './chat/Conversation'
-import { LiveStore, LiveStoreContext, useLiveTurn } from './chat/live-store'
+import { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } from './chat/live-store'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
@@ -1030,9 +1030,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   )
 }
 
-function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live'>) {
+function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed'>) {
   const live = useLiveTurn(props.sparky?.id)
-  return <HomeView {...props} live={live} />
+  const completed = useCompletedTurn(props.sparky?.id)
+  return <HomeView {...props} live={live} completed={completed} />
 }
 
 function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>) {

@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { CoreEvent } from '../../../shared/contract'
+import type { ChatMessage, CoreEvent } from '../../../shared/contract'
 import { KeyedStore, useEntry } from '../snapshots'
 import type { LiveTurn } from './Conversation'
 
@@ -12,6 +12,9 @@ function upsert<T extends { id: string }>(entries: T[] = [], entry: T): T[] {
 }
 
 export class LiveStore extends KeyedStore<LiveTurn> {
+  // A turn can start and finish between renders. Keep its answer available to the voice loop.
+  readonly completed = new KeyedStore<ChatMessage>()
+
   /** Reports whether the event started or ended the running turn. */
   handle(event: TurnEvent): boolean {
     const { chatId, turnId } = event
@@ -39,6 +42,7 @@ export class LiveStore extends KeyedStore<LiveTurn> {
       case 'turn/error':
         // Sparky cards are history messages and can share the running turn's id.
         if (event.type === 'turn/done' && event.message.card !== undefined) return false
+        if (event.type === 'turn/done') this.completed.set(chatId, event.message)
         this.set(chatId, undefined)
         return true
     }
@@ -52,4 +56,10 @@ export function useLiveTurn(chatId: string | undefined): LiveTurn | undefined {
   const store = useContext(LiveStoreContext)
   if (store === null) throw new Error('Live chat requires a LiveStore')
   return useEntry(store, chatId)
+}
+
+export function useCompletedTurn(chatId: string | undefined): ChatMessage | undefined {
+  const store = useContext(LiveStoreContext)
+  if (store === null) throw new Error('Live chat requires a LiveStore')
+  return useEntry(store.completed, chatId)
 }

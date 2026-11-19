@@ -38,7 +38,7 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -60,6 +60,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
   history: ChatMessage[]
   live: LiveTurn | undefined
+  completed?: ChatMessage | undefined
   notice: string | undefined
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
@@ -216,15 +217,17 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
           : (
             <Conversation
+              key={sparky.id}
               speaker={sparky}
               history={alone ? [] : shown}
               live={arriving}
+              completed={completed}
               notice={alone ? undefined : notice}
               placeholder="Ask Sparky anything, about any project or none"
               lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
-              liveTalk
+              liveTalk={!onDevice}
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               onSend={say}

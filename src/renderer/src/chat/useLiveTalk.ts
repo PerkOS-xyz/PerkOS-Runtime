@@ -48,7 +48,7 @@ const TURN_STARTS_MS = 20_000
  * @param input.onSend - sends what the person said.
  * @param input.onDraft - what was dictated while no live conversation is on: it goes in the box, never sent.
  */
-export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; notice?: string | undefined; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
+export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
   const [muted, setMutedState] = useState(voiceMuted)
   const now = useRef<LiveState>(LIVE_OFF)
@@ -61,6 +61,7 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   const dictation = useRef<Dictation | undefined>(undefined)
   // The last notice this conversation saw, to tell a new one from one that was already there.
   const noticed = useRef<string | undefined>(input.notice)
+  const seenAnswer = useRef(input.completed)
 
   const dispatch = (event: LiveEvent): void => {
     const from = now.current.phase
@@ -98,9 +99,11 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   dictation.current = held
 
   // The answer: whole once the turn is over and the page has it.
-  const { history, live, notice } = input
+  const { history, live, completed, notice } = input
   useEffect(() => {
     const phase = now.current.phase
+    const newAnswer = completed !== undefined && completed !== seenAnswer.current
+    if (!answering(live)) seenAnswer.current = completed
     // Something new went wrong in this conversation, whatever he was doing. A notice that was already showing when
     // the conversation was turned on is old news and ends nothing.
     const news = notice !== undefined && notice !== noticed.current
@@ -118,12 +121,13 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     }
     if (phase !== 'answering') return
     if (answering(live)) { asked.current.began = true; return }
+    if (newAnswer) return dispatch({ type: 'answered', text: completed.partial === true ? '' : completed.content })
     const last = history.at(-1)
     if (asked.current.began && last?.role === 'assistant' && history.length > asked.current.length) return dispatch({ type: 'answered', text: last.partial === true ? '' : last.content })
     const began = asked.current.began
     const timer = window.setTimeout(() => dispatch(began ? { type: 'answered', text: '' } : { type: 'failed', why: `${latest.current.name} did not answer, so the live conversation stopped.` }), began ? ANSWER_SHOWS_MS : TURN_STARTS_MS)
     return () => window.clearTimeout(timer)
-  }, [live, history, notice, state.phase])
+  }, [live, completed, history, notice, state.phase])
 
   // Listening means a recording is running: one that ended without a word to say starts again.
   useEffect(() => {
