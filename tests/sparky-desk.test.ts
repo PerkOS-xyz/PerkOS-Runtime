@@ -29,10 +29,12 @@ import { sharedData } from './shared-data'
 let dataDir: string
 let requests: RuntimeChatRequest[]
 let answer: string | ((request: RuntimeChatRequest) => string)
+let contextWindow: number | undefined
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-sparky-desk-'))
   requests = []
+  contextWindow = undefined
   answer = 'TASK-1 waits on its checks: press Send back with a note.'
 })
 
@@ -42,6 +44,7 @@ afterEach(() => {
 
 const echo: BotRuntime = {
   id: 'echo',
+  contextWindow: () => contextWindow,
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     requests.push(request)
@@ -92,6 +95,8 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
+      contextWindow = 9_000
+      ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
       const prompt = 'Keep the existing chart filters. ' + 'Show totals. '.repeat(25)
@@ -100,21 +105,30 @@ describe("a project's own chat with Sparky", () => {
         projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
       })
       const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
+      const active = Array.from({ length: 70 }, (_, index) => {
+        const status = index % 3 === 0 ? 'In progress' : 'Review'
+        const dispatch = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Board task ' + index, agentId: agent, ownerNode: computer })
+        ctx.projects.record(task.id, { status, dispatchState: dispatch })
+        return { task: task.code, name: task.name, status, agent, computer, dispatch }
+      })
       ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
       const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
       ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
       ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
+      expect(instructions).toContain('Briefs left out:')
       expect(instructions).toContain('Tasks named in the request:')
       expect(instructions).toContain(JSON.stringify({
-        task: named.code, name: named.name, status: 'Done', prompt: prompt.trim(), acceptance: acceptance.trim(),
-        waits: [task.code], agent, computer,
+        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance: acceptance.trim(),
+        waits: [task.code],
       }))
       expect(instructions).toContain(JSON.stringify({
-        task: open.code, name: open.name, status: 'Backlog', prompt: prompt.slice(0, 120) + ' [shortened]',
-        acceptance: acceptance.slice(0, 120) + ' [shortened]', waits: [named.code], agent: null, computer: null,
+        task: open.code, name: open.name, status: 'Backlog', agent: null, computer: null,
       }))
+      for (const row of active) expect(instructions).toContain(JSON.stringify(row))
+      expect(instructions).not.toContain('Additional tasks omitted')
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
@@ -420,8 +434,8 @@ describe("a project's own chat with Sparky", () => {
 
 describe('Sparky proposals', () => {
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
-  const offer = async (ctx: Context, projectId: string, actions: unknown[]) => {
-    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.') => {
+    answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
     await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
@@ -783,6 +797,56 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('keeps both agent and computer proposals off the merger and busy builders', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      const self = ctx.nodes.self()
+      const local = ctx.bots.create({ name: 'Laptop builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: local.id, name: self.name })
+      const peer = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [] }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{
+        nodeId: peer.id, name: peer.name, busy: 1, agents: [
+          { id: 'busy', name: 'Codex 2', role: 'builder', runtime: 'echo', accessLevels: ['ask'] },
+          { id: 'free', name: 'Free builder', role: 'builder', runtime: 'echo', accessLevels: ['ask'] },
+        ],
+      }])
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other project' })
+      ctx.projects.createTask({ projectId: other.id, name: 'Build', ownerNode: peer.id, agentId: 'busy', status: 'In progress' })
+      const check = (actions: unknown[]) => {
+        const current = ctx.projects.project(project.id)!
+        return checkActions(current, ctx.projects.board(project.id), assignments(ctx, current), parseProposal(JSON.stringify(actions)))
+      }
+      const actions = check([
+        { kind: 'create', name: 'From agent', agent: local.id },
+        { kind: 'create', name: 'From computer', computer: self.id },
+        { kind: 'update', task: task.id, agent: 'busy' },
+      ])
+      expect(actions.map(({ call }) => call[0] === 'tasks.create' ? call[1].agentId : call[0] === 'tasks.update' ? call[2].agentId : null))
+        .toEqual(['free', 'free', 'free'])
+      expect(actions[0]?.assignmentReason).toContain('reserved for merges and merge checks')
+      expect(actions[2]?.assignmentReason).toContain('Codex 2 is busy with another task')
+
+      const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
+      ctx.projects.createTask({ projectId: project.id, name: 'Second build', ownerNode: peer.id, agentId: 'free', status: 'In progress' })
+      await stale.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The board or assignment changed.')
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Stale assignment')).toBe(false)
+
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
+      const invalidIntro = 'Laptop builder will build Menu.'
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', agent: local.id }], invalidIntro)
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      expect(message?.content).toContain('is reserved for merges and merge checks, so Sparky chose the router.')
+      expect(message?.content).not.toContain(invalidIntro)
+      expect(check([{ kind: 'create', name: 'Menu', agent: 'busy' }])[0]?.call)
+        .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
+      expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
+        .toContain('The only free fitting builders are on ' + self.name)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows named waits on the confirmation card and saves the actual IDs of tasks created in the proposal', async () => {
     const ctx = await core()
     try {
@@ -812,6 +876,7 @@ describe('Sparky proposals', () => {
       await ctx.plugin(Log, { dataDir })
       const { project, task } = stuck(ctx)
       const { id: computer, name } = ctx.nodes.self()
+      ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const proposal = await offer(ctx, project.id, [
         { kind: 'close-cycle', cycle: 1 },
         { kind: 'create', name: 'Menu', prompt: 'Show prices', acceptance: 'All prices shown', waits: [task.code], computer },

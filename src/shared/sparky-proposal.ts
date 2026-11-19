@@ -29,7 +29,7 @@ export const proposalBrief = [
   'The app shows one card and only the person can confirm it. Never claim it already ran. Never propose approval, merging, access or permission changes.',
   'Use only these objects and include only fields needed:',
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
-  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it. For a change of computer without an agent, that computer chooses.',
+  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
   '- {"kind":"drop-wait","task":"TASK-2","parent":"TASK-1"}',
