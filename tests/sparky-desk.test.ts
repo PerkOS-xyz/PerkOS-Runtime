@@ -1016,3 +1016,55 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 })
+
+it('rechecks linked memory pressure and builder preference for proposals and waiting moves', async () => {
+  const ctx = await core(true)
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  try {
+    const { project } = stuck(ctx)
+    const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true }
+    const mini = { ...studio, id: 'mini', name: 'Mini', pressure: false }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
+    const announced = [
+      { nodeId: studio.id, name: studio.name, busy: 0, agents: [
+        { id: 'local', name: 'Local builder', role: 'builder', runtime: 'ollama' },
+      ] },
+      { nodeId: mini.id, name: mini.name, busy: 0, agents: [
+        { id: 'named', name: 'Cloud Reviewer', role: 'builder', runtime: 'echo' },
+        { id: 'reviewer', name: 'Cloud specialist', role: 'reviewer', runtime: 'echo' },
+        { id: 'full', name: 'Full only', role: 'builder', runtime: 'grok', accessLevels: ['full'] },
+        { id: 'builder', name: 'Cloud builder', role: 'builder', runtime: 'echo' },
+      ] },
+    ] as ReturnType<Roster['list']>
+    const roster = vi.spyOn(ctx.roster, 'list').mockReturnValue(announced)
+    const check = (agent: string) => checkActions(project, ctx.projects.board(project.id), assignments(ctx, project),
+      [{ kind: 'create', name: 'New build', agent }])[0]
+    for (const agent of ['local', 'named', 'reviewer']) {
+      expect(check(agent)?.call).toMatchObject(['tasks.create', { ownerNode: mini.id, agentId: 'builder' }])
+    }
+    expect(check('local')?.assignmentReason).toContain('Studio is short of memory')
+
+    const waiting = ['One', 'Two'].map(name => ctx.projects.createTask({
+      projectId: project.id, name, ownerNode: studio.id, pin: name === 'One',
+    }))
+    const waits = await api.handlers['tasks.buildWaits']!(project.id)
+    for (const task of waiting) {
+      expect(waits).toMatchObject({ [task.id]: {
+        notice: 'Studio has no build slots available because it is short of memory.',
+        move: { ownerNode: mini.id, agentId: 'builder' },
+      } })
+    }
+    await api.handlers['tasks.moveWaitingBuild']!(waiting[0]!.id, mini.id, 'builder')
+    expect(ctx.projects.task(waiting[0]!.id)).toMatchObject({ ownerNode: mini.id, agentId: 'builder' })
+
+    ctx.projects.createTask({ projectId: project.id, name: 'Building', ownerNode: mini.id, agentId: 'builder', status: 'In progress' })
+    expect(() => api.handlers['tasks.moveWaitingBuild']!(waiting[1]!.id, mini.id, 'builder')).toThrow('This move is no longer available')
+    roster.mockReturnValue(announced.map(node => node.nodeId === mini.id
+      ? { ...node, agents: node.agents.filter(agent => agent.id === 'full') } : node))
+    expect(await api.handlers['tasks.buildWaits']!(project.id)).toMatchObject({ [waiting[1]!.id]: { move: undefined } })
+
+    studio.pressure = false
+    expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
+    expect(await api.handlers['tasks.buildWaits']!(project.id)).toEqual({})
+  } finally { api.dispose(); await ctx.fiber.dispose() }
+})

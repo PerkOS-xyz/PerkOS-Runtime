@@ -551,3 +551,30 @@ it('updates the details when a linked agent starts or finishes work', async () =
   expect(line()).toBe('0 free agents')
   expect(call).toHaveBeenCalledTimes(1)
 })
+
+it('shows the zero-slot notice and offers a move in both board layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const waiting = { ...task, ownerNode: 'local' }
+  const move = { ownerNode: 'mini', ownerName: 'Mac mini', agentId: 'b', agentName: 'Builder' }
+  const moveWaitingBuild = vi.fn().mockResolvedValue(undefined)
+  window.perkos = {
+    tasks: {
+      buildWaits: async () => ({ [waiting.id]: { ownerNode: waiting.ownerNode, notice: 'Mac Studio has no build slots available because it is short of memory.', move } }),
+      moveWaitingBuild,
+    },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: () => () => {},
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const card of ['.board-card', '.board-compact-task']) {
+    if (card === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    const tile = host.querySelector(card)
+    expect(tile.textContent).toContain('Mac Studio has no build slots available because it is short of memory.')
+    const offer = [...tile.querySelectorAll('button')].find(button => button.textContent.trim() === 'Move to Builder on Mac mini')
+    expect(offer).toBeDefined()
+    await act(async () => offer.click())
+    expect(moveWaitingBuild).toHaveBeenLastCalledWith(waiting.id, 'mini', 'b')
+    expect(host.querySelector('[role="dialog"]')).toBeNull()
+  }
+})

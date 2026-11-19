@@ -95,9 +95,9 @@ it('reports the builder slots, queue, availability and last finish across busine
   const self = ctx.nodes.self()
   expect(status).toMatchObject({ version: 1, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
   expect(status.builders).toEqual([
-    { id: first.id, name: first.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: false },
-    { id: second.id, name: second.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: false },
-    { id: free.id, name: free.name, runtime: 'fake', accessLevels: ['ask', 'full'], free: true },
+    { id: first.id, name: first.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: second.id, name: second.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: free.id, name: free.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
     [project.id]: { folder: false, held: false, builders: [first.id, free.id] },
@@ -197,4 +197,25 @@ it('saves taking tasks only from the local window and keeps the choice across a 
   expect(local['router.takes']!()).toBe(false)
   expect(local['router.status']!()).toMatchObject({ takes: false })
   expect(local['router.setTakes']!(true)).toBe(true)
+})
+
+it('blocks local models under memory pressure and prefers builders over reviewer names', async () => {
+  await core()
+  await ctx.plugin(nodeLoad, { appLoad: undefined })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', ownerNode: ctx.nodes.self().id })
+  const local = ctx.bots.create({ ...agent, name: 'Local builder', role: 'builder', runtime: 'ollama' })
+  const named = ctx.bots.create({ ...agent, name: 'Cloud Reviewer', role: 'builder' })
+  const reviewer = ctx.bots.create({ ...agent, name: 'Cloud specialist', role: 'reviewer' })
+  const cloud = ctx.bots.create({ ...agent, name: 'Cloud builder', role: 'builder' })
+
+  expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
+  ctx.nodeLoad.pressure = true
+  expect(ctx.router.status().limit).toBe(0)
+  expect(ctx.router.status().projects[project.id]?.builders).toEqual([cloud.id, named.id])
+  expect(ctx.router.pick(task, bot => bot.id === local.id || bot.id === reviewer.id)).toBeUndefined()
+  expect(ctx.router.pick(task)?.builder.id).toBe(cloud.id)
+
+  ctx.nodeLoad.pressure = false
+  expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
 })
