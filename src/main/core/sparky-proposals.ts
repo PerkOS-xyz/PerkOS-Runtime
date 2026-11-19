@@ -4,10 +4,11 @@ import type { Initiator } from '../../shared/initiator'
 import type { ProposedAction } from '../../shared/sparky-proposal'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
+import { isMergingComputer } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 
-type Agent = { id: string; name: string }
+type Agent = { id: string; name: string; busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
@@ -27,7 +28,28 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
   const nodes = ctx.nodes
   const roster = ctx.get('roster')?.list() ?? []
   const business = ctx.orgs.list().find(org => org.id === project.orgId)?.name
-  return [
+  const localId = nodes.self().id
+  const occupied = new Map<string, Set<string>>()
+  const keyOf = (nodeId: string, agentId: string) => JSON.stringify([nodeId, agentId])
+  const markBusy = (nodeId: string, agentId: string | undefined, taskId: string) => {
+    if (agentId === undefined) return
+    const key = keyOf(nodeId, agentId)
+    const tasks = occupied.get(key) ?? new Set<string>()
+    tasks.add(taskId)
+    occupied.set(key, tasks)
+  }
+  for (const run of ctx.get('work')?.states() ?? []) markBusy(localId, run.agentId, run.taskId)
+  for (const current of ctx.projects.list()) {
+    for (const task of ctx.projects.board(current.id)) {
+      if (task.status === 'Done') continue
+      if (task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working') {
+        markBusy(task.ownerNode ?? localId, task.agentId, task.id)
+      }
+      const review = task.reviews?.find(record => record.id === task.reviewAttempt)
+      if (review?.state === 'queued' || review?.state === 'reviewing') markBusy(review.nodeId, review.agentId, task.id)
+    }
+  }
+  const computers = [
     {
       ...nodes.self(),
       agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
@@ -39,9 +61,21 @@ export function assignments(ctx: Context, project: Project): Assignment[] {
       const { candidates } = buildersFor(agents.map(agent => ({
         ...agent, avatar: agent.sparky === true ? SPARKY_AVATAR : undefined,
       })), project.orgId)
-      return { ...node, agents, candidates: candidates.filter(agent => supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) }
+      return {
+        ...node, agents,
+        candidates: node.state === 'online'
+          ? candidates.filter(agent => supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+      }
     }),
   ]
+  return computers.map(node => ({
+    ...node,
+    candidates: node.candidates.map(bot => ({ ...bot, busyOn: occupied.get(keyOf(node.id, bot.id)) })),
+  }))
+}
+
+function freeFor(agent: Agent, taskId?: string): boolean {
+  return agent.busyOn === undefined || (taskId !== undefined && agent.busyOn.size === 1 && agent.busyOn.has(taskId))
 }
 
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
@@ -62,6 +96,10 @@ export function checkActions(
     if (task === undefined) throw new Error('Task ' + ref + ' is not in this project.')
     return task
   }
+  const freeOnMerger = computers.find(node => isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
+  const freeElsewhere = computers.some(node => !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
+  const onlyMerger = freeOnMerger === undefined || freeElsewhere ? undefined
+    : 'The only free fitting builders are on ' + freeOnMerger.name + ', which is reserved for merges and merge checks.'
   let closed = false
   return actions.map((action, index) => {
     try {
@@ -90,11 +128,7 @@ export function checkActions(
           }
           let group: string | undefined
           let assignmentReason: string | undefined
-          if (action.kind === 'create' && action.router === true) {
-            if (project.router?.moves !== true) throw new Error('Task routing is off for this project.')
-            group = 'with the router'
-            details.push('Assignment: router (' + project.router.name + ')')
-          } else if (agent !== undefined || computer !== undefined) {
+          if (agent !== undefined || computer !== undefined) {
             const choices = computers.filter(each => computer !== undefined
               ? each.id === computer
               : agent !== undefined && each.agents.some(bot => bot.id === agent))
@@ -102,27 +136,45 @@ export function checkActions(
             if (choices.length !== 1 || chosen === undefined) throw new Error('Choose one known computer for the assignment.')
             const bot = agent === undefined ? undefined : chosen.agents.find(each => each.id === agent)
             if (agent !== undefined && bot === undefined) throw new Error('That agent is unavailable on the chosen computer.')
-            const eligible = bot === undefined ? undefined : chosen.candidates.find(each => each.id === bot.id)
-            const replacement = bot === undefined ? undefined : eligible ?? chosen.candidates[0]
-            const router = bot !== undefined && replacement === undefined && action.kind === 'create' ? project.router : undefined
-            if (router?.moves === true) {
+            const merging = isMergingComputer(project, chosen.id)
+            const eligible = chosen.candidates.find(each => each.id === bot?.id)
+            const available = (node: Assignment) => isMergingComputer(project, node.id)
+              ? [] : node.candidates.filter(each => freeFor(each, task?.id))
+            const here = available(chosen)
+            const destination = here.length > 0 ? chosen : computers.find(node => available(node).length > 0)
+            const replacement = here.find(each => each.id === bot?.id)
+              ?? (destination === undefined ? undefined : available(destination)[0])
+            const router = action.kind === 'create' && project.router?.moves === true ? project.router : undefined
+            if (replacement !== undefined && destination !== undefined) {
+              patch.ownerNode = destination.id
+              patch.agentId = replacement.id
+              group = 'on ' + destination.name
+              details.push('Assignment: ' + replacement.name + ' on ' + destination.name)
+            } else if (router !== undefined) {
               group = 'with the router'
               details.push('Assignment: router (' + router.name + ')')
-            } else {
-              patch.ownerNode = chosen.id
-              patch.agentId = replacement?.id ?? ''
-              group = 'on ' + chosen.name
-              details.push('Assignment: ' + (replacement?.name ?? 'Agent chosen when started') + ' on ' + chosen.name)
             }
-            if (bot !== undefined && eligible === undefined) {
-              const choice = replacement?.name ?? (router?.moves === true ? 'the router' : 'automatic assignment on ' + chosen.name)
-              assignmentReason = bot.name + ' cannot build this task at the project’s access level, so Sparky chose ' + choice + '.'
-              details.push(assignmentReason)
+            const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
+              : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
+              : eligible === undefined ? bot.name + ' cannot build this task at the project’s access level'
+              : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task' : undefined
+            if (reason !== undefined) {
+              const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
+              const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
+              assignmentReason = reason + (choice === undefined
+                ? '. No free fitting builder is available' + unavailable + '.'
+                : ', so Sparky chose ' + choice + '.')
+              if (replacement === undefined && onlyMerger !== undefined) assignmentReason += ' ' + onlyMerger
             }
-          } else if (action.kind === 'create' && project.router?.moves === true) {
-            group = 'with the router'
-            details.push('Assignment: router (' + project.router.name + ')')
+          } else if (action.kind === 'create') {
+            if (action.router === true && project.router?.moves !== true) throw new Error('Task routing is off for this project.')
+            if (project.router?.moves === true) {
+              group = 'with the router'
+              details.push('Assignment: router (' + project.router.name + ')')
+            }
+            assignmentReason = onlyMerger
           }
+          if (assignmentReason !== undefined) details.push(assignmentReason)
           const explanation = assignmentReason === undefined ? {} : { assignmentReason }
           if (action.kind === 'create') {
             const draft = { ...patch, name: action.name, projectId: project.id }

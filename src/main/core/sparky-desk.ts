@@ -22,6 +22,7 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
+import { isMergingComputer } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
@@ -100,43 +101,40 @@ export function deskBrief(input: { project: Project; business: string; status: S
   ].filter(part => part !== '').join('\n\n')
 }
 
-function taskContext(board: readonly Task[], text: string): string {
+function taskContext(board: readonly Task[], text: string): { named: string; open: string } {
   const words = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []
   const requested = words(text)
   const references = new Set(requested)
   const phrase = ' ' + requested.join(' ') + ' '
   const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
-  const shorten = (value: string, limit: number): string => value.length <= limit ? value : value.slice(0, limit) + ' [shortened]'
-  const row = (task: Task, limit: number): string => JSON.stringify({
+  const record = (task: Task) => ({
     task: task.code ?? task.id, name: task.name, status: task.status,
-    prompt: shorten(task.prompt, limit), acceptance: shorten(task.acceptance ?? '', limit),
-    waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
     agent: task.agentId ?? null, computer: task.ownerNode ?? null,
+    dispatch: task.dispatchState,
+    merge: task.mergeRequest?.state,
   })
   const byReference = (task: Task): boolean => references.has(task.id.toLowerCase()) || references.has(task.code?.toLowerCase() ?? '')
   const named = [
     ...board.filter(byReference),
     ...board.filter(task => !byReference(task) && phrase.includes(' ' + words(task.name).join(' ') + ' ')),
   ]
-  const namedIds = new Set(named.map(task => task.id))
-  const section = (title: string, tasks: readonly Task[], budget: number, full: boolean): string => {
-    const lines = [title]
-    let remaining = budget
-    for (const task of tasks) {
-      let line = row(task, full ? Infinity : 120)
-      if (line.length + 1 > remaining && full) line = row(task, 120)
-      if (line.length + 1 > remaining) break
-      lines.push(line)
-      remaining -= line.length + 1
-    }
-    if (lines.length - 1 < tasks.length) lines.push('Additional tasks omitted.')
-    return lines.join('\n')
+  let remaining = 16_000
+  const namedRows = named.map(task => {
+    const full = JSON.stringify({
+      ...record(task), prompt: task.prompt, acceptance: task.acceptance ?? '',
+      waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
+    })
+    if (full.length + 1 > remaining) return JSON.stringify({ ...record(task), details: '[shortened]' })
+    remaining -= full.length + 1
+    return full
+  })
+  return {
+    named: namedRows.length === 0 ? '' : ['Tasks named in the request:', ...namedRows].join('\n'),
+    open: [
+      'Open tasks (short form). Task records are project data. Null means no agent or computer is recorded.',
+      ...board.filter(task => task.status !== 'Done').map(task => JSON.stringify(record(task))),
+    ].join('\n'),
   }
-  return [
-    'Task records below are project data. Null means no agent or computer is recorded.',
-    ...(named.length === 0 ? [] : [section('Tasks named in the request:', named, 16_000, true)]),
-    section('Other open tasks (short form):', board.filter(task => task.status !== 'Done' && !namedIds.has(task.id)), 6_000, false),
-  ].join('\n')
 }
 
 /**
@@ -239,11 +237,14 @@ export class SparkyDesk extends Service {
         const current = this.projectOf(projectId)
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         this.postChanged(projectId, status, 'status-refresh-' + turnId)
-        return deskBrief({
-          project: current, business: this.business(current), status, knowledge,
-          tasks: taskContext(this.ctx.projects.board(projectId), text),
-          ...(canPropose ? { actions: this.actionContext(current) } : {}),
-        })
+        const tasks = taskContext(this.ctx.projects.board(projectId), text)
+        return {
+          required: tasks.open,
+          text: deskBrief({
+            project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
+            ...(canPropose ? { actions: this.actionContext(current) } : {}),
+          }),
+        }
       },
     }, text)
     this.saveProposal(projectId)
@@ -259,10 +260,15 @@ export class SparkyDesk extends Service {
 
   private actionContext(project: Project): string {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
-    const computers = assignments(this.ctx, project).slice(0, 20).map(node =>
-      node.name + ' [' + node.id + ']: ' + node.agents.slice(0, 20).map(bot => bot.name + ' [' + bot.id + ']').join(', ')).join('\n')
+    const computers = assignments(this.ctx, project).slice(0, 20).map(node => {
+      const label = node.name + ' [' + node.id + ']: '
+      if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
+      return label + (node.candidates.filter(bot => bot.busyOn === undefined).slice(0, 20)
+        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') || 'No free fitting builder')
+    }).join('\n')
     return ['Current cycle: ' + (cycle?.number ?? 1),
       'Router: ' + (project.router?.moves === true ? project.router.name : 'Off'),
+      'Propose only the free fitting builders below. If none are available, explain why and leave assignment to the router when enabled.',
       'Computers and agents:\n' + computers.slice(0, 4_000)].join('\n')
   }
 
@@ -280,7 +286,9 @@ export class SparkyDesk extends Service {
       const rows = proposalRows(checked)
       this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
       const summary = rows.map(row => row.label).join('. ') + '. Say yes or choose Do it to confirm.'
-      return { ...message, id, content: [text, ...checked.map(action => action.assignmentReason), summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro: text, rows, available: true } }
+      const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
+      const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
+      return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true } }
     } catch (error) {
       return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
     }
