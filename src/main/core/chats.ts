@@ -49,7 +49,7 @@ export interface ChatThread {
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
-  brief?: (botId: string, runs?: string) => string
+  brief?: (botId: string, runs?: string, signal?: AbortSignal) => string | Promise<string>
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
   finish?: (message: ChatMessage, turnId: string) => ChatMessage
@@ -448,7 +448,7 @@ export class Chats extends Service {
       return ''
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
-      const brief = thread.brief?.(botId, runtime.id) ?? ''
+      const brief = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields, journalRun })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
@@ -471,8 +471,13 @@ export class Chats extends Service {
     let tools: ToolView[] = []
     let failure: string | undefined
     try {
+      const window = await modelWindow(runtime, model)
+      if (this.disposed) return ''
+      controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
-      const brief = thread.brief?.(botId, runtime.id) ?? ''
+      const brief = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
+      if (this.disposed) return ''
+      controller.signal.throwIfAborted()
       let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
       const history = this.history(chatId).filter(message => message.card === undefined)
@@ -490,8 +495,6 @@ export class Chats extends Service {
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
-      const window = await modelWindow(runtime, model)
-      if (this.disposed) return ''
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
