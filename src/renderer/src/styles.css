@@ -2056,6 +2056,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-chart-legend li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; }
 .home-chart-legend i { width: 8px; height: 8px; border-radius: 50%; }
 .home-flow { display: flex; height: 10px; gap: 2px; overflow: hidden; border-radius: 8px; background: var(--line); }
+.home-load-preview { width: 100%; }
+.home-load-preview .home-load { margin-top: 8px; }
+.home-load-detail + .home-load-detail { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.home-load-detail { overflow-wrap: anywhere; }
 .home-flow-overview { align-self: stretch; display: grid; gap: 8px; }
 .home-flow-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 16px; overflow-wrap: anywhere; }
 .home-flow-details h3, .home-flow-details p, .home-flow-details ul { margin: 0 0 8px; }

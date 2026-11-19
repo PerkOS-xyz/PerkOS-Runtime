@@ -1,4 +1,4 @@
-import type { Bot, HomeSummary, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -17,7 +17,6 @@ const project: ProjectProgress = {
       Review: sampleTasks('Check a runtime change', 3),
       Done: sampleTasks('Finish a runtime fix', 21),
     },
-    load: [{ name: 'Codex 1', open: 6 }, { name: 'Codex 2', open: 5 }, { name: 'Codex 3', open: 4 }],
     problems: { failed: 1, sentBack: 2, mergeBlocked: 0 }, pullRequests: 3, merges: 18,
   },
 }
@@ -28,6 +27,23 @@ const research: ProjectProgress = { projectId: 'research', orgId: 'perkos', name
 const sparky: Bot = { id: 'sparky', name: 'Sparky', role: 'coordinator', avatar: SPARKY_AVATAR, runtime: 'local', model: '', instructions: '', createdAt: 0 }
 const noop = () => {}
 const computers = [{ id: 'here', name: 'PerkOS' }, { id: 'mini', name: 'Mac mini' }, { id: 'studio', name: 'Mac Studio' }]
+const workload: HomeWorkload = {
+  load: {
+    title: 'Load per core by computer (%)', kind: 'bar', labels: computers.map(computer => computer.name),
+    series: [
+      { label: '1 minute', values: [82, 39, null] },
+      { label: '5 minutes', values: [66, 43, null] },
+      { label: '15 minutes', values: [58, 35, null] },
+    ],
+  },
+  computers: computers.map((computer, index) => ({
+    ...computer, online: index < 2, lastSeenAt: null, version: null, cores: index < 2 ? 8 : null,
+    loadAverage: null, loadPerCorePercent: null, cpuBusyPercent: null, memoryFreePercent: null, swapUsedPercent: null,
+    builderSlots: { used: index < 2 ? 2 - index : null, allowed: index < 2 ? 3 : null }, agents: [],
+    ...(index === 2 && { reason: 'This computer is offline.' }),
+  })),
+  tasks: [],
+}
 const waiting: HomeSummary['review'] = [
   { questionId: 'research-question', name: 'Coordinator question', projectId: research.projectId, orgId: research.orgId, reason: 'Open question', ownerNode: 'here', since: Date.now() - 3 * hour, action: 'open' },
   { taskId: 'task-22', code: 'TASK-22', name: 'Check the paired phone layout', projectId: project.projectId, orgId: project.orgId, reason: 'Ready for your review', ownerNode: 'mini', since: Date.now() - 2 * hour, action: 'open' },
@@ -47,6 +63,7 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
+    home: { workload: async () => workload },
     desks: { list: async () => [] },
     recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
     stats: { get: async (range: { from: number; to: number }) => facts(range) },
