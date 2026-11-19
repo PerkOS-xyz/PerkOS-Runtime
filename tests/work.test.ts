@@ -534,12 +534,12 @@ it('starts immediately after the person drops an unfinished wait', async () => {
 })
 
 describe('automatic agent selection', () => {
-  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
+  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'incompatible builder', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
     const ctx = await core()
     try {
       ctx.bots.update(ctx.bots.list().find(bot => bot.name === 'Sparky')!.id, { runtime: 'fake', model: '' })
       const reviewer = ctx.bots.create({ name: 'Grok Reviewer', role: '  ReViEwEr  ', runtime: 'fake', model: '', instructions: '' })
-      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: scenario === 'incompatible builder' ? 'grok' : 'fake', model: '', instructions: '' })
       if (scenario.endsWith('reply')) ctx.bots.create({ name: 'Other Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build', goal: '' })
       const item = ctx.projects.createTask({ projectId: project.id, name: 'Build it', prompt: '', ownerNode: ctx.nodes.self().id, ...(scenario === 'manual reviewer' ? { agentId: reviewer.id } : {}) })
@@ -548,9 +548,12 @@ describe('automatic agent selection', () => {
         prompts.push(request.messages.map(message => message.content).join('\n'))
         yield scenario === 'unknown reply' ? 'Unknown agent' : reviewer.name
       }
-      if (scenario === 'no builders') {
-        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No builder on this computer supports the project’s access level.')
-        expect(ctx.projects.task(item.id)?.status).toBe('Backlog')
+      if (scenario === 'no builders' || scenario === 'incompatible builder') {
+        const notice = scenario === 'no builders'
+          ? 'No agent on this computer can build it: add a builder here or choose another computer.'
+          : 'No builder on this computer supports the project’s access level.'
+        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow(notice)
+        expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: notice })
         expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()
         expect(ctx.projects.task(item.id)?.agentName).toBeUndefined()
         expect(ctx.work.states()).toEqual([])

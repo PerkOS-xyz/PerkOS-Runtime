@@ -38,7 +38,6 @@ import type {} from './projects'
 import type {} from './roster'
 import type {} from './work'
 import type {} from './runtimes'
-import { NO_BUILDER } from '../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { UPDATE_RESTORED } from './update-restore'
 
@@ -797,7 +796,8 @@ export class Health extends Service {
   }
 
   private noteFixWaiting(task: Task, project: Project): void {
-    if (task.status === 'Backlog' && task.agentId === undefined && task.waitNotice !== NO_BUILDER
-      && projectBuilders(this.ctx, project).candidates.length === 0) this.ctx.projects.record(task.id, { waitNotice: NO_BUILDER })
+    if (task.status !== 'Backlog' || task.agentId !== undefined) return
+    const { waitNotice } = projectBuilders(this.ctx, project)
+    if (waitNotice !== undefined && task.waitNotice !== waitNotice) this.ctx.projects.record(task.id, { waitNotice })
   }
 }

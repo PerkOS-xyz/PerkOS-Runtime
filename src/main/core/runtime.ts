@@ -5,7 +5,7 @@
  */
 import type { AccessMode, ApprovalView, Bot, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
-import { buildersFor, runtimeAccess } from '../../shared/setup'
+import { buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
@@ -115,8 +115,10 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
 }
 
 export function projectBuilders(ctx: Context, project: Project) {
-  return buildersFor(ctx.get('bots')?.list() ?? [], project.orgId,
-    bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
+  const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
+  const candidates = builders.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
+  const waitNotice = candidates.length > 0 ? undefined : builders.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
+  return { sparky, candidates, waitNotice }
 }
 
 const sourcePriority = { default: 0, flag: 1, reported: 2 }

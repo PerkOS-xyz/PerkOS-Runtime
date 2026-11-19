@@ -31,7 +31,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
+import { NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
@@ -1003,8 +1003,8 @@ export class Work extends Service {
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) {
-      this.waitForBuilder(task)
-      throw new Error(NO_BUILDER)
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
+      throw new Error(NO_ACCESS_BUILDER)
     }
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
     const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(taskId) ?? []
@@ -1981,9 +1981,9 @@ export class Work extends Service {
     return agentId
   }
 
-  private waitForBuilder(task: Task): Task {
-    if (task.waitNotice === NO_BUILDER && task.agentId === undefined && task.dispatchState === undefined) return task
-    return this.ctx.projects.record(task.id, { status: 'Backlog', agentId: null, agentName: null, dispatchState: null, error: null, waitNotice: NO_BUILDER })
+  private waitForBuilder(task: Task, waitNotice: string): Task {
+    if (task.waitNotice === waitNotice && task.agentId === undefined && task.dispatchState === undefined) return task
+    return this.ctx.projects.record(task.id, { status: 'Backlog', agentId: null, agentName: null, dispatchState: null, error: null, waitNotice })
   }
 
   /**
@@ -2000,15 +2000,15 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const noBuilder = (current = task): Task => {
-      const waiting = this.waitForBuilder(current)
-      if (!freeOnly) throw new Error(NO_BUILDER)
+    const noBuilder = (current = task, notice = NO_BUILDER): Task => {
+      const waiting = this.waitForBuilder(current, notice)
+      if (!freeOnly) throw new Error(notice)
       return waiting
     }
     const router = this.ctx.get('router')
     if (router !== undefined) {
       const picked = router.pick(task)
-      if (picked === undefined) return noBuilder()
+      if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
       if (freeOnly && !picked.builder.free) {
         return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
       }
@@ -2017,9 +2017,9 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }
-    const { sparky, candidates } = projectBuilders(this.ctx, project)
+    const { sparky, candidates, waitNotice } = projectBuilders(this.ctx, project)
     const first = candidates[0]
-    if (first === undefined) return noBuilder()
+    if (first === undefined) return noBuilder(task, waitNotice)
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
       const prompt = [
@@ -2037,7 +2037,9 @@ export class Work extends Service {
     const agent = this.ctx.bots.get(chosen.id)
     if (current === undefined || !this.ctx.projects.owns(current) || this.assignedAgent(current) !== undefined) return current ?? task
     if (settings === undefined || agent === undefined || agent.runtime !== chosen.runtime
-      || !localRuntimeAccess(this.ctx, agent.runtime).includes(settings.access ?? 'ask')) return noBuilder(current)
+      || !localRuntimeAccess(this.ctx, agent.runtime).includes(settings.access ?? 'ask')) {
+      return noBuilder(current, settings === undefined ? undefined : projectBuilders(this.ctx, settings).waitNotice)
+    }
     return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name, waitNotice: null })
   }
 
@@ -3354,7 +3356,7 @@ export class Work extends Service {
     if (task === undefined || project === undefined) return
     if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')
       || (!('error' in picked) && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask'))) {
-      this.waitForBuilder(task)
+      this.waitForBuilder(task, NO_ACCESS_BUILDER)
       return
     }
     const checkFields = taskJournal(task)

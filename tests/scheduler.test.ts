@@ -368,6 +368,30 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each([false, true])('keeps the no-builder notice with router enabled = %s', async enabled => {
+    const ctx = await core()
+    try {
+      if (enabled) {
+        await ctx.plugin(Brakes)
+        await ctx.plugin(router, { dataDir })
+      }
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'No builders' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', ownerNode: ctx.nodes.self().id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      const waiting = ctx.projects.task(task.id)!
+      expect(waiting).toMatchObject({
+        status: 'Backlog',
+        waitNotice: 'No agent on this computer can build it: add a builder here or choose another computer.',
+      })
+      expect(waiting.agentId).toBeUndefined()
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)?.waitNotice).toBe(waiting.waitNotice)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it.each([false, true])('waits for a compatible runtime with router enabled = %s', async enabled => {
     const ctx = await core()
     try {

@@ -15,7 +15,7 @@ import { reviewHold, reviewHoldLine } from '../../shared/review-limit'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, NodeLoad, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
-import { NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
+import { NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
 import { localRuntimeAccess } from './runtime'
@@ -286,7 +286,8 @@ export class Scheduler extends Service {
           if (this.disposed || this.ctx.nodes.updater?.updating) break
           // One task at a time per agent: the next one starts when it is free.
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
-            if (hasSlot && picked.waitNotice !== undefined && picked.waitNotice !== NO_BUILDER) this.ctx.projects.record(task.id, { waitNotice: null })
+            if (hasSlot && picked.waitNotice !== undefined && picked.waitNotice !== NO_BUILDER
+              && picked.waitNotice !== NO_ACCESS_BUILDER) this.ctx.projects.record(task.id, { waitNotice: null })
             this.ctx.work.noteReady(task, 'no-free-agent', board)
             if (agentId === undefined) continue
             if (await this.rebalance(task, project, reserved)) {
