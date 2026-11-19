@@ -8,7 +8,10 @@ import { createApi } from '../src/main/api'
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
 const dirs: string[] = []
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => {
+  vi.useRealTimers()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 function journal() {
   const lines: Array<{ level: string; event: string; fields: { msg?: string; data?: unknown } }> = []
@@ -16,8 +19,11 @@ function journal() {
 }
 
 function fakeWindow() {
-  const window = Object.assign(new EventEmitter(), { webContents: Object.assign(new EventEmitter(), { loadURL: vi.fn(async (_url: string) => undefined) }), isDestroyed: () => false })
-  return window
+  const webContents = Object.assign(new EventEmitter(), {
+    loadURL: vi.fn(async (_url: string) => undefined),
+    forcefullyCrashRenderer: vi.fn(),
+  })
+  return Object.assign(new EventEmitter(), { webContents, isDestroyed: () => false })
 }
 
 const build = { version: '0.0.1-abc1234', commit: 'abc1234def' }
@@ -79,14 +85,49 @@ it('reloads a window whose process went, with a journal line, and shows the Relo
 })
 
 it('leaves a window that closed on purpose alone, and journals one that stops answering', () => {
+  vi.useFakeTimers()
   const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
   const window = fakeWindow()
   guardWindow(keeper, window, 'file:///app/index.html')
   window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit', exitCode: 0 })
   window.emit('unresponsive')
   window.emit('responsive')
+  vi.advanceTimersByTime(5_000)
+  expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
   expect(window.webContents.loadURL).not.toHaveBeenCalled()
   expect(log.lines.map(line => line.event)).toEqual(['window.unresponsive', 'window.responsive'])
+})
+
+it('ends a still-hung renderer after five seconds and reloads it through the crash guard', () => {
+  vi.useFakeTimers()
+  const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
+  const window = fakeWindow()
+  const { forcefullyCrashRenderer, loadURL } = window.webContents
+  guardWindow(keeper, window, 'file:///app/index.html')
+  for (let i = 1; i <= 4; i++) {
+    window.emit('unresponsive')
+    vi.advanceTimersByTime(4_999)
+    window.emit('unresponsive')
+    expect(forcefullyCrashRenderer).toHaveBeenCalledTimes(i - 1)
+    vi.advanceTimersByTime(1)
+    expect(forcefullyCrashRenderer).toHaveBeenCalledTimes(i)
+    window.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 })
+    expect(loadURL).toHaveBeenCalledTimes(i)
+    expect(loadURL).toHaveBeenLastCalledWith(`file:///app/index.html#${i < 4 ? 'reloaded' : 'crashed'}`)
+  }
+  expect(log.lines.filter(line => line.event === 'window.unresponsive')).toHaveLength(4)
+  expect(log.lines.at(-1)?.fields.data).toMatchObject({ reason: 'unresponsive', action: 'reload_page' })
+})
+
+it.each(['closed', 'render-process-gone'])('cancels hang recovery on %s', event => {
+  vi.useFakeTimers()
+  const window = fakeWindow()
+  guardWindow(new CrashKeeper(build), window, 'file:///app/index.html')
+  window.emit('unresponsive')
+  if (event === 'closed') window.emit('closed')
+  else window.webContents.emit(event, {}, { reason: 'crashed', exitCode: 1 })
+  vi.advanceTimersByTime(5_000)
+  expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
 })
 
 it('journals helper processes that went and the main process errors, also those from before the journal was there', () => {

@@ -3,9 +3,9 @@
  * and pulses while it thinks or acts, what it does now, what it runs on, its latest words) and, under it, the
  * person's own chat with Sparky about the project, where where-things-stand shows as cards with buttons.
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
-import type { Bot, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
@@ -110,7 +110,16 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   }, [latest])
 
   // News that arrives while the chat shows makes the orb ripple once.
-  const newsCount = history.filter(message => message.card?.kind === 'news').length
+  const { newsCount, news, lastAnswer } = useMemo(() => {
+    const items = history.filter(message => message.card?.kind === 'news')
+    const last = items.at(-1)?.card
+    return {
+      newsCount: items.length,
+      news: last?.kind === 'news' ? last.items.at(-1) : undefined,
+      lastAnswer: history.findLast(message => message.role === 'assistant' && message.card === undefined && message.content !== '')?.content,
+    }
+  }, [history])
+  const drawCard = useCallback((message: ChatMessage) => sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked }), [tasks, desk.groups])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }
@@ -129,10 +138,8 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     : live === undefined ? 'listening'
     : live.tools?.some(each => each.state === 'running') === true ? 'acting'
     : live.text === '' ? 'thinking' : 'speaking'
-  const lastNews = history.findLast(message => message.card?.kind === 'news')
-  const news = lastNews?.card?.kind === 'news' ? lastNews.card.items.at(-1) : undefined
   const activity = activityLine(live, job?.line, news)
-  const said = live !== undefined && live.text !== '' ? live.text : history.findLast(message => message.role === 'assistant' && message.card === undefined && message.content !== '')?.content
+  const said = live !== undefined && live.text !== '' ? live.text : lastAnswer
   const caption = said === undefined ? undefined : said.replace(/\s+/g, ' ').trim().slice(0, CAPTION) + (said.length > CAPTION ? '…' : '')
   // The model it last answered with, else the one it is set to, else what its runtime uses by default.
   const model = (sparky === undefined ? undefined : readRuntimeIdentity(sparky.observedRuntime)?.model) || sparky?.model || runtime?.defaultModel || ''
@@ -188,7 +195,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
               live={live}
               notice={notice}
               placeholder={`Ask ${name} about ${project.name}`}
-              card={message => sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })}
+              card={drawCard}
               above={(
                 <div className="sparky-starters">
                   <button type="button" className="room-starter sparky-status-button" onClick={status}>Status</button>

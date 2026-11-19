@@ -3,12 +3,11 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
+import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import * as cards from '../src/renderer/src/work/SparkyCards'
+import * as timestamps from '../src/renderer/src/chat/message-time'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
-// The conversation as a plain list: each message's card, or its words, then what sits above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({
-  Conversation: ({ history, card, above, empty }) => <div>{history.length === 0 && empty}{history.map((message, index) => <div key={index} className="msg">{card?.(message) ?? message.content}</div>)}{above}</div>,
-}))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const NOW = 1_800_000_000_000
@@ -40,6 +39,8 @@ const card = { id: 'status-1', role: 'assistant', content: 'Where it stands', at
 let root, container, api
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
   HTMLDialogElement.prototype.showModal = function showModal() { this.setAttribute('open', '') }
   api = {
     projects: { sparky: { history: vi.fn().mockResolvedValue([card]), send: vi.fn().mockResolvedValue({ turnId: 'x' }), status: vi.fn().mockResolvedValue(), did: vi.fn().mockResolvedValue(), read: vi.fn().mockResolvedValue(), clear: vi.fn().mockResolvedValue(), stop: vi.fn().mockResolvedValue() } },
@@ -55,6 +56,7 @@ afterEach(() => {
   act(() => root?.unmount())
   document.body.replaceChildren()
   delete window.runtimeLifecycle
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -77,6 +79,54 @@ async function type(element, value) {
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('keeps the transcript and status cards out of the typing path on a 230-task board', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  const boardTasks = [...tasks, ...Array.from({ length: 230 - tasks.length }, (_, i) => task(i + 13, { status: 'Backlog' }))]
+  const history = Array.from({ length: 60 }, (_, i) => ({ ...card, id: `reply-${i}`, at: NOW + i, card: i % 10 === 0 ? card.card : undefined }))
+  api.projects.sparky.history.mockResolvedValue(history)
+  const drawCard = vi.spyOn(cards, 'sparkyCard')
+  const formatTime = vi.spyOn(timestamps, 'messageTime')
+  const panel = { project, sparky, tasks: boardTasks, computers: 2, onNotice: vi.fn(), onRead: vi.fn() }
+  const render = live => root.render(
+    <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: onCollapse => <SparkyPanel {...panel} live={live} onCollapse={onCollapse} /> }} />,
+  )
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => render(undefined))
+  const open = container.querySelector('.desk-rail-sparky')
+  if (open !== null) await click(open)
+  const input = container.querySelector('.sparky-conversation textarea')
+  expect(container.querySelector('.board-columns')).toBeTruthy()
+  expect(container.querySelectorAll('.sparky-conversation .msg')).toHaveLength(history.length)
+  expect(drawCard).toHaveBeenCalled()
+  drawCard.mockClear()
+  formatTime.mockClear()
+
+  const draft = 'Please summarize what needs my attention across this project.\n'.repeat(100)
+  const start = performance.now()
+  await type(input, draft)
+  for (const key of 'Check the latest reviews.') await type(input, input.value + key)
+  const elapsed = performance.now() - start
+  console.info(`Sparky typing on 230 tasks: ${input.value.length} characters, 26 edits in ${elapsed.toFixed(1)} ms, ${formatTime.mock.calls.length} timestamp formats, ${drawCard.mock.calls.length} card draws`)
+  expect(input.value).toBe(draft + 'Check the latest reviews.')
+  expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Listening')
+  expect(formatTime).not.toHaveBeenCalled()
+  expect(drawCard).not.toHaveBeenCalled()
+  expect(api.projects.sparky.send).not.toHaveBeenCalled()
+
+  await act(async () => render({ turnId: 'live', source: 'Echo', text: 'Reviewing the board.' }))
+  expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Speaking')
+  expect(drawCard).not.toHaveBeenCalled()
+  expect(input.value).toBe(draft + 'Check the latest reviews.')
+  await act(async () => render(undefined))
+  await click(container.querySelector('button[aria-label="Send"]'))
+  expect(api.projects.sparky.send).toHaveBeenCalledWith(project.id, draft + 'Check the latest reviews.')
+  expect(input.value).toBe('')
+})
 
 it('draws where the project stands as cards with their buttons, and the presence above them', async () => {
   await mount({ desktop: false })
