@@ -67,13 +67,13 @@ it('takes away the folders and merged branches that finished and deleted tasks l
     ctx.projects.setReview(project.id, 'person')
     ctx.projects.setFolder(project.id, repo)
     ctx.projects.setAccess(project.id, 'full')
-    const names = ['Merged', 'By hand', 'Going', 'Deleted', 'Merged earlier', 'Moved away']
+    const names = ['Merged', 'By hand', 'Going', 'Deleted', 'Merged earlier', 'Moved away', 'Moved away with edits']
     const agents = names.map(name => ctx.bots.create({ name: `Agent ${name}`, role: '', runtime: 'fake', model: '', instructions: '' }))
     const tasks = names.map((name, index) => ctx.projects.createTask({ projectId: project.id, name, agentId: agents[index]!.id }))
     for (const task of tasks) ctx.work.start(task.id)
     await expect.poll(() => tasks.every(task => ctx.projects.task(task.id)?.status === 'Review'), { timeout: 20_000 }).toBe(true)
     await expect.poll(() => ctx.work.states(), { timeout: 20_000 }).toEqual([])
-    const [wasMergedTask, byHand, going, deleted, earlier, movedAway] = tasks.map(task => ctx.projects.task(task.id)!)
+    const [wasMergedTask, byHand, going, deleted, earlier, movedAway, movedWithEdits] = tasks.map(task => ctx.projects.task(task.id)!)
     const branches = (): string[] => git(repo, 'branch', '--format=%(refname:short)').split('\n')
     for (const task of [wasMergedTask!, byHand!, going!, deleted!, earlier!]) { expect(existsSync(task.worktree!)).toBe(true); expect(branches()).toContain(task.branch) }
 
@@ -86,6 +86,9 @@ it('takes away the folders and merged branches that finished and deleted tasks l
     // Given to another computer, which finished it: its folder here is nobody's any more.
     ctx.oplog.write(`project:${project.id}`, 'task', movedAway!.id, { ownerNode: 'studio', ownerName: 'Mac Studio', status: 'Done' })
     expect(ctx.projects.owns(ctx.projects.task(movedAway!.id)!)).toBe(false)
+    const draft = join(movedWithEdits!.worktree!, 'draft.txt')
+    writeFileSync(draft, 'An uncommitted edit from the previous builder.')
+    ctx.oplog.write(`project:${project.id}`, 'task', movedWithEdits!.id, { ownerNode: 'studio', ownerName: 'Mac Studio', status: 'Done', worktree: null })
 
     // Nothing goes while a task only just finished.
     expect(await ctx.work.tidy()).toBe(0)
@@ -109,6 +112,7 @@ it('takes away the folders and merged branches that finished and deleted tasks l
     // Moved to another computer and Done there: the folder goes; its branch and its record are not this computer's.
     expect(existsSync(movedAway!.worktree!)).toBe(false)
     expect(branches()).toContain(movedAway!.branch)
+    expect(existsSync(draft)).toBe(true)
     // Still going: untouched.
     expect(existsSync(going!.worktree!)).toBe(true)
     expect(ctx.projects.task(going!.id)?.worktree).toBe(going!.worktree)

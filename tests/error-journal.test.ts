@@ -189,8 +189,17 @@ it('refuses diagnostics.report to a paired device and journals what the own wind
   expect(() => paired.handlers['diagnostics.report']!({ code: 'window.render', view: 'board', message: 'x', components: [] })).toThrow('Do this in PerkOS Runtime')
   const own = createApi(stub, { ...host, local: true })
   for (let n = 0; n < 30; n++) own.handlers['diagnostics.report']!({ code: 'window.uncaught', view: `home-${n}`, message: `failure ${n}`, components: ['Home'] })
+  const sample = { code: 'window.long_tasks', view: 'board', count: 2, totalMs: 180, maxMs: 105 }
+  expect(() => paired.handlers['diagnostics.report']!(sample)).toThrow('Do this in PerkOS Runtime')
+  own.handlers['diagnostics.report']!({ ...sample, totalMs: Infinity })
+  own.handlers['diagnostics.report']!(sample)
   ctx.log.flush()
-  const written = lines(file).filter(entry => entry.event === 'error.caught')
+  const entries = lines(file)
+  const { code: _code, ...data } = sample
+  expect(entries.filter(entry => entry.event === 'window.long_tasks')).toEqual([
+    expect.objectContaining({ level: 'info', data }),
+  ])
+  const written = entries.filter(entry => entry.event === 'error.caught')
   // Each view differs, so none folds: 20 of the 30 reports are kept.
   expect(written).toHaveLength(20)
   expect(written[0]!.data).toMatchObject({ code: 'window.uncaught', view: 'home-0', components: ['Home'] })

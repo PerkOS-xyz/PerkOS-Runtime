@@ -1,3 +1,4 @@
+import { cannotRunCommands } from '../../shared/command-status'
 import { taskJournal } from './attempt-journal'
 import type { JournalEvent } from '../../shared/journal-events'
 /**
@@ -19,7 +20,7 @@ import type { JournalEvent } from '../../shared/journal-events'
  */
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
+import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
@@ -37,6 +38,16 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './work'
+
+/** Count one outcome for this build attempt, including when the task has moved away. */
+export function journalCommandRepair(ctx: Context, task: Task, runId: string, agent: Bot, moved: boolean): void {
+  ctx.get('log')?.write('info', moved ? 'repair.build_commands_moved' : 'repair.build_commands_asked', {
+    projectId: task.projectId, taskId: task.id, taskCode: task.code, runId, agentId: agent.id,
+    attemptId: task.attempt?.runId === runId ? task.attempt.attemptId : null,
+    msg: `${agent.name} cannot run commands.`,
+    data: { reason: 'the builder could not run commands' },
+  })
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -328,11 +339,13 @@ export class Repair extends Service {
       }
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
+      const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''))
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
         return false
       }
       if (secretLocations !== undefined) this.ctx.projects.record(task.id, { repair: next })
+      if (blocked) return true // The command retry journals the move or the handoff to the person.
     } else if (!this.ctx.work.repairReview(task.id, next)) return false
     this.tell(project, task, note)
     this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count, durationMs: duration() } })

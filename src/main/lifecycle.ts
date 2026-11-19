@@ -1,4 +1,5 @@
 import { app, type BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions, nativeImage, Tray } from 'electron'
+import { timed } from './core/perf'
 
 /** Window visibility never owns the core's lifetime. Only an accepted quit does. */
 export function keepRunning(window: BrowserWindow, options: {
@@ -46,12 +47,12 @@ export function keepRunning(window: BrowserWindow, options: {
   })
   app.on('activate', open)
   app.on('window-all-closed', () => { /* The node stays online without visible windows. */ })
-  ipcMain.on('perkos:quit-answer', (event, accepted: unknown) => {
+  ipcMain.on('perkos:quit-answer', (event, accepted: unknown) => timed('window.call.quit-answer', () => {
     if (event.sender !== window.webContents || !asking) return
     asking = false
     window.webContents.send('perkos:quit-request', null)
     if (accepted === true) finish()
-  })
+  }))
   const finish = (): void => {
     if (quitting) return
     options.stopping?.()

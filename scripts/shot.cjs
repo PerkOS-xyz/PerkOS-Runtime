@@ -54,6 +54,21 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
           await new Promise(resolve => requestAnimationFrame(resolve))
         })()`)
       }
+      if (view === 'nodes-map') {
+        await window.webContents.executeJavaScript(`(() => {
+          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
+          const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
+            .find(label => label.textContent === 'Cannot run commands')
+          if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
+            throw new Error('Builder command status did not render in the Nodes map')
+          }
+          row.scrollIntoView({ block: 'center', behavior: 'instant' })
+          const bounds = status.getBoundingClientRect()
+          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
+            throw new Error('Builder command status is outside the screenshot')
+          }
+        })()`)
+      }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')
@@ -86,7 +101,16 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
         await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
-      const image = await window.webContents.capturePage()
+      const contents = window.webContents
+      const changedLayout = projectSettings || view === 'nodes-map'
+      if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      const image = changedLayout
+        ? await new Promise(resolve => {
+          // Capture the offscreen frame after Chromium composites the popover or scroll.
+          contents.once('paint', (_event, _dirty, frame) => resolve(frame))
+          contents.invalidate()
+        })
+        : await contents.capturePage()
       if (image.isEmpty()) throw new Error('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)

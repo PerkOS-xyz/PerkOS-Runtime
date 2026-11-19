@@ -9,13 +9,13 @@
 import { median, p90 } from './stats'
 
 /** What the app moved alone. A later repair adds its own event here. task.merged_main and merge.retried are routine. */
-export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_split', 'merge.again', 'merge.checks_back']
+export const REPAIRED_EVENTS: readonly string[] = ['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned', 'repair.size_split', 'merge.again', 'merge.checks_back', 'repair.build_commands_moved']
 
 /**
  * What the app handed to the person: a question about a task (not a reminder, `asked: false`), the reviewer asking
  * them, and the health notices. An entry ending in a dot stands for every event that starts with it.
  */
-export const HANDED_EVENTS: readonly string[] = ['repair.asked', 'review.asked_person', 'health.']
+export const HANDED_EVENTS: readonly string[] = ['repair.asked', 'repair.build_commands_asked', 'review.asked_person', 'health.']
 
 /** What can be moved by hand; counted only when the person or a coordinator did it. */
 export const BY_HAND_EVENTS: readonly string[] = ['task.sent_back', 'task.approved', 'task.stopped', 'review.asked_again']
@@ -33,6 +33,7 @@ export interface RepairStep {
   /** Empty for a health notice, which belongs to no single project. */
   projectId: string
   taskCode?: string
+  runId?: string
   /** Who set it going, as the journal writes it. */
   by?: string
   /** `data.reason`, or the cause of a health notice. */
@@ -84,6 +85,7 @@ function reasonOf(step: RepairStep): string {
 
 /** @returns the key a step counts once under: its task and reason, or its task and event for a hand move. */
 export function selfRepairKey(step: RepairStep, kind: SelfRepairKind): string {
+  if (step.event.startsWith('repair.build_commands_') && step.runId !== undefined) return `${kind}\0${step.taskId}\0${step.runId}`
   return `${kind}\0${step.taskId}\0${kind === 'byHand' ? step.event : reasonOf(step)}`
 }
 
@@ -229,6 +231,7 @@ export function repairStepOf(entry: Record<string, unknown>): RepairStep | undef
   const reason = typeof data['reason'] === 'string' ? data['reason'] : typeof data['cause'] === 'string' ? data['cause'] : undefined
   return {
     at, event, taskId,
+    ...(event.startsWith('repair.build_commands_') && typeof entry['runId'] === 'string' ? { runId: entry['runId'] } : {}),
     projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
     ...(typeof entry['taskCode'] === 'string' && entry['taskCode'] !== '' ? { taskCode: entry['taskCode'] } : {}),
     ...(typeof entry['by'] === 'string' ? { by: entry['by'] } : {}),

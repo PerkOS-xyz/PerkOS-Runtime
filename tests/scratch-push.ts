@@ -11,7 +11,7 @@ export function scratchPush(dir: string, origin: string): string {
   // The sandbox may place this fixture beneath the app's ESM package.
   writeFileSync(join(bin, 'package.json'), JSON.stringify({ type: 'commonjs' }))
   const log = join(dir, 'push.json')
-  const wrapper = join(bin, 'git')
+  const wrapper = join(bin, 'git.cjs')
   // Temporary folders can inherit either module type from their parent package.
   writeFileSync(wrapper, `#!${process.execPath}
 Promise.all([import('node:child_process'), import('node:fs')]).then(([{execFileSync}, fs]) => {
@@ -25,6 +25,8 @@ catch(e) { if(e.stdout) process.stdout.write(e.stdout); process.stderr.write(e.s
 });
 `)
   chmodSync(wrapper, 0o755)
+  const shellQuote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'"
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *https://github.com/*) exec ${shellQuote(wrapper)} "$@";; *) exec ${shellQuote(binary)} "$@";; esac\n`, { mode: 0o755 })
   vi.stubEnv('PATH', `${bin}:${process.env.PATH}`)
   return log
 }

@@ -12,6 +12,18 @@ interface SavedAnswer { facts: StatFacts; savedAt: number }
 // Keep answers when leaving the map, for the lifetime of this renderer session.
 const session = new WeakMap<PerkosApi, Map<NetworkStatsRange, Map<string, SavedAnswer>>>()
 
+function answersFor(api: PerkosApi, range: NetworkStatsRange): Map<string, SavedAnswer> {
+  const ranges = session.get(api) ?? new Map<NetworkStatsRange, Map<string, SavedAnswer>>()
+  session.set(api, ranges)
+  const answers = ranges.get(range) ?? new Map<string, SavedAnswer>()
+  ranges.set(range, answers)
+  return answers
+}
+
+export function seedNetworkStats(api: PerkosApi, range: NetworkStatsRange, facts: StatFacts, savedAt: number): void {
+  answersFor(api, range).set(facts.nodeId, { facts, savedAt })
+}
+
 export function useNetworkStats(range: NetworkStatsRange, nodes: readonly NodeView[], enabled: boolean) {
   const api = window.perkos
   const online = JSON.stringify(nodes.filter(node => node.state === 'online').map(node => node.id).sort())
@@ -22,10 +34,7 @@ export function useNetworkStats(range: NetworkStatsRange, nodes: readonly NodeVi
       setReading({ pending: 0 })
       return
     }
-    const ranges = session.get(api) ?? new Map<NetworkStatsRange, Map<string, SavedAnswer>>()
-    session.set(api, ranges)
-    const answers = ranges.get(range) ?? new Map<string, SavedAnswer>()
-    ranges.set(range, answers)
+    const answers = answersFor(api, range)
 
     const ids = [HERE, ...JSON.parse(online) as string[]]
     const inFlight = new Set<string>()
