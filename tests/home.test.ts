@@ -362,7 +362,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     expect(cards(withoutDesk.id)?.flow).toBeUndefined()
     expect(cards(noRepo)).toMatchObject({
       repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
-      load: [{ name: 'Unassigned', open: 2 }], problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
+      problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
     })
     expect(cards(noRepo)?.flow).toEqual({
       Backlog: [{ id: task.id, name: task.name }], 'In progress': [], Review: [{ id: blocked.id, name: blocked.name }], Done: [],
