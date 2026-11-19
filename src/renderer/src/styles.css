@@ -2057,7 +2057,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* Home recap and waiting work */
 .recap { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); min-width: 0; }
 .recap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.recap-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.recap-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .recap-switch { display: flex; flex-wrap: wrap; gap: 4px; }
 .recap-switch button { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--transparent); color: var(--text-muted); font-size: 12px; }
 .recap-switch button[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); }
@@ -2086,10 +2086,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .recap-week th, .recap-week td { padding: 3px 4px; border-top: 1px solid var(--line); text-align: right; overflow-wrap: anywhere; font-weight: 400; }
 .recap-week th:first-child { text-align: left; width: 28%; }
 .recap-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
-.recap-folded { margin: 0; padding: 6px 2px; font-size: 13px; color: var(--text-muted); }
-.home-pick-group { display: flex; flex-direction: column; gap: 2px; }
-.home-pick-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 4px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
-.home-pick-group h3 svg { width: 13px; height: 13px; color: var(--ember-soft); }
+.home-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.home-card > div > h2 { margin: 0; font-size: 15px; }
+.home-card > div > p { margin: 4px 0 0; font-size: 13px; color: var(--text-muted); }
+.home-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.home-card-actions button { display: inline-flex; align-items: center; gap: 5px; }
+.dialog.home-card-detail { margin: auto; width: min(880px, calc(100vw - 24px)); color: var(--text); }
+.home-card-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.home-card-detail-head h2 { margin: 0; }
 .self-repair-project { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; }
 .self-repair-project .resume-meta { white-space: normal; }
 .self-repair-bars { display: flex; align-items: flex-end; gap: 3px; height: 24px; margin: 4px 0; }

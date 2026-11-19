@@ -38,11 +38,12 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
     desks: { list: async () => [] },
-    recap: { seen: async () => Date.now() - 6 * hour },
+    recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
     stats: { get: async (range: { from: number; to: number }) => facts(range) },
     nodes: {
       self: async () => computers[0],
       list: async () => computers.slice(1).map(computer => ({ ...computer, state: 'offline' })),
+      call: async () => { throw new Error('Computer is offline') },
     },
   } as unknown as PerkosApi
 }

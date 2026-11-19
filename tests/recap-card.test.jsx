@@ -10,6 +10,7 @@ vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () =
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const sparky = { id: 'sparky', name: 'Sparky', role: '', avatar: 'sparky', runtime: 'fake', model: '', instructions: '', createdAt: 1 }
+const scout = { ...sparky, id: 'scout', name: 'Scout' }
 const waiting = [
   { taskId: 't1', code: 'P-1', name: 'Fix the menu', projectId: 'p1', orgId: 'o1', reason: 'Ready for your review', ownerNode: 'n1', since: Date.now() - 3_600_000, action: 'open' },
   { taskId: 't2', code: 'P-2', name: 'Ship the page', projectId: 'p1', orgId: 'o1', reason: 'Ready to merge', ownerNode: 'n1', since: Date.now() - 7_200_000, action: 'open-pull-request' },
@@ -22,15 +23,63 @@ let container
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   window.localStorage.clear()
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  }
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(api, shown = summary, handlers = {}) {
   window.perkos = { desks: { list: async () => [] }, knowledge: { scopes: async () => [] }, onEvent: () => () => {}, ...api }
-  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={shown} firstDay={false} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={() => {}} {...handlers} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={() => {}} onNewProject={() => {}} onNewAgent={() => {}} onStartDesk={() => {}} />) })
+  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={shown} firstDay={false} bots={[sparky, scout]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={() => {}} {...handlers} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={() => {}} onNewProject={() => {}} onNewAgent={() => {}} onStartDesk={() => {}} />) })
   await act(async () => {})
 }
+
+const maximize = title => act(async () => {
+  container.querySelector(`button[aria-label="Maximize ${title}"]`).click()
+})
+
+it('gives each Home card one working quick action and keeps details behind Maximize', async () => {
+  const raw = '<tool_result>{"error":"permission denied"}</tool_result>'
+  const get = vi.fn(async () => facts({
+    repairs: [{ at: Date.now() - 1000, event: 'repair.asked', taskId: 't1', projectId: 'p1', reason: raw }],
+  }))
+  const onOpenProject = vi.fn()
+  const onOpenChat = vi.fn()
+  const markSeen = vi.fn(async () => Date.now())
+  await home(
+    { recap: { ...recap, markSeen }, stats: { get }, nodes },
+    { ...summary, chats: [{ botId: 'scout', orgId: 'o1', at: Date.now(), snippet: raw }] },
+    { onOpenProject, onOpenChat },
+  )
+  const cards = [...container.querySelectorAll('.home-card:has([data-home-quick])')]
+  expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Recap', 'Projects', 'Conversations', 'Self-repair'])
+  expect(container.querySelector('.home-pick').textContent).not.toContain(raw)
+  const detailText = ['Since you looked', 'Cafe site', raw, raw]
+  for (const [index, card] of cards.entries()) {
+    const title = card.querySelector('h2').textContent
+    expect(card.querySelectorAll('button')).toHaveLength(2)
+    expect(card.querySelectorAll('button[data-home-quick]:enabled')).toHaveLength(1)
+    expect(card.textContent).not.toContain(detailText[index])
+    expect(card.querySelector('dialog')).toBeNull()
+    await maximize(title)
+    const dialog = card.querySelector('dialog[open]')
+    expect(dialog.textContent).toContain(detailText[index])
+    await act(async () => { dialog.querySelector('header button').click() })
+    expect(card.querySelector('dialog')).toBeNull()
+  }
+  const readsBeforeRefresh = get.mock.calls.length
+  for (const card of cards) {
+    await act(async () => { card.querySelector('[data-home-quick]').click() })
+  }
+  expect(markSeen).toHaveBeenCalledOnce()
+  expect(onOpenProject).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+  expect(onOpenChat).toHaveBeenCalledExactlyOnceWith('scout', 'o1')
+  expect(get.mock.calls.length).toBeGreaterThan(readsBeforeRefresh + 1)
+})
 
 it('lists what waits once, under Needs you beside the recap', async () => {
   const done = [{ taskId: 'd1', projectId: 'p1', at: Date.now() - 1000, name: 'Done one', ownerNode: 'n1', code: 'P-9' }]
@@ -49,8 +98,11 @@ it('lists what waits once, under Needs you beside the recap', async () => {
   expect(rows[0].querySelector('button').textContent).toBe('Open the pull request')
   expect(rows[1].querySelector('button').textContent).toBe('Open')
   expect(text.split('Fix the menu')).toHaveLength(2)
+  await maximize('Recap')
+  expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
+  expect(container.querySelector('.home-card-detail .recap-wait')).toBeNull()
   expect(container.querySelector('.recap-hero').textContent).toBe('1 task Done')
-  expect(container.querySelector('.recap-head h2').textContent).toBe('Since you looked, 6 h ago')
+  expect(container.querySelector('.recap-head h3').textContent).toBe('Since you looked, 6 h ago')
 })
 
 it('names a computer it could not reach, and shows "?" for it in the 7 days table', async () => {
@@ -63,6 +115,7 @@ it('names a computer it could not reach, and shows "?" for it in the 7 days tabl
       call: async () => { throw new Error('unreachable') },
     },
   })
+  await maximize('Recap')
   await act(async () => { [...container.querySelectorAll('.recap-switch button')].find(button => button.textContent === '7 days').click() })
   await act(async () => {})
   expect(container.querySelector('.recap-foot').textContent).toContain('Could not reach Mac Studio')
@@ -82,6 +135,7 @@ it('opens Nodes on the computer whose part of the Done bar was clicked', async (
   const done = [{ taskId: 'd1', projectId: 'p1', at: Date.now() - 1000, name: 'Done one', ownerNode: 'n1', code: 'P-9' }]
   const onOpenNodes = vi.fn()
   await home({ recap, stats: { get: async () => facts({ done }) }, nodes }, summary, { onOpenNodes })
+  await maximize('Recap')
   await act(async () => { container.querySelector('.recap-bar button.recap-part').click() })
   expect(onOpenNodes).toHaveBeenCalledWith('n1')
 })
@@ -91,6 +145,7 @@ it('opens Project settings at Review limit from Change the limit', async () => {
   const onOpenProjectSettings = vi.fn()
   const onOpenProject = vi.fn()
   await home({ recap, stats: { get: async () => facts({ held }) }, nodes }, summary, { onOpenProjectSettings, onOpenProject })
+  await maximize('Recap')
   const button = [...container.querySelectorAll('.recap-held button')].find(item => item.textContent === 'Change the limit')
   await act(async () => { button.click() })
   expect(onOpenProjectSettings).toHaveBeenCalledWith('p1', 'o1')
@@ -108,22 +163,25 @@ it('opens the pull request, not the project, from Open the pull request', async 
   expect(onOpenProject).not.toHaveBeenCalled()
 })
 
-it('starts folded when nothing is Done and nothing waits', async () => {
+it('shows a plain headline when nothing waits', async () => {
   await home({
     recap: { seen: async () => Date.now() - 5 * 3_600_000, markSeen: async () => Date.now() },
     stats: { get: async () => facts() },
     nodes: { self: async () => ({ id: 'n1', name: 'Mac mini' }), list: async () => [], call: async () => { throw new Error('none') } },
   }, { ...summary, review: [] })
-  expect(container.querySelector('.recap-folded').textContent).toContain('0 Done · 0 wait for you')
+  expect(container.querySelector('.home-card:has([aria-label="Maximize Recap"]) p').textContent).toBe('Nothing waiting for you')
   expect(container.querySelector('.recap-head')).toBeNull()
 })
 
-it('writes the seen mark and folds into Today after Got it', async () => {
+it('writes the seen mark from the quick action and opens the Today details next', async () => {
   const markSeen = vi.fn(async () => Date.now())
   await home({ recap: { ...recap, markSeen }, stats: { get: async () => facts() }, nodes })
+  await maximize('Recap')
   expect(container.querySelector('.recap-held')).toBeNull()
   expect(container.querySelector('.recap-handled')).toBeNull()
-  await act(async () => { container.querySelector('.recap-foot button').click() })
+  await act(async () => { container.querySelector('.home-card-detail-head button').click() })
+  await act(async () => { container.querySelector('.home-card:has([aria-label="Maximize Recap"]) [data-home-quick]').click() })
   expect(markSeen).toHaveBeenCalledOnce()
-  expect(container.querySelector('.recap-folded').textContent).toBe('Today: 0 Done · 2 wait for you · Open summary')
+  await maximize('Recap')
+  expect(container.querySelector('.recap-head h3').textContent).toBe('Today')
 })

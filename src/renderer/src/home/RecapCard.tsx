@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { HomeSummary, NodeView } from '../../../shared/contract'
 import {
-  agoText, combineHeld, computerParts, dayBuckets, dayName, distinctDone, duration, foldedLine, handledLine, heldLine, journalStart,
-  rangeLabel, recapRange, recapStartsFolded, startOfDay, weekTable, type RecapRange, type RecapView,
+  agoText, combineHeld, computerParts, dayBuckets, dayName, distinctDone, duration, handledLine, heldLine, journalStart,
+  rangeLabel, recapRange, weekTable, type RecapRange, type RecapView,
 } from '../../../shared/recap'
 import { statsTable, type StatFacts } from '../../../shared/stats'
+import { HomeCard } from './HomeCard'
 
 type Waiting = HomeSummary['review'][number]
 type Project = HomeSummary['projects'][number]
@@ -49,8 +50,6 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   const [view, setView] = useState<RecapView>('since')
   const [seen, setSeen] = useState<{ at: number | undefined } | undefined>()
   const [loaded, setLoaded] = useState<Loaded | 'failed' | undefined>()
-  const [todayDone, setTodayDone] = useState<number>()
-  const [folded, setFolded] = useState<boolean | undefined>()
   const [list, setList] = useState(false)
   const [by, setBy] = useState<'computer' | 'project'>('computer')
 
@@ -73,21 +72,15 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   const done = useMemo(() => distinctDone(facts?.facts ?? []), [facts])
   const table = useMemo(() => (facts === undefined || facts.facts.length === 0 ? undefined : statsTable(facts.facts, { by: 'computer', now: facts.range.to })), [facts])
 
-  // It starts folded when there is little to say; once the person opens or folds it, it stays as they left it.
-  useEffect(() => {
-    if (folded === undefined && facts !== undefined) setFolded(recapStartsFolded(facts.range, done.length, waiting.length))
-  }, [facts, folded, done.length, waiting.length])
-
-  useEffect(() => {
-    if (!folded || facts === undefined || facts.range.from <= startOfDay(facts.range.to)) return
-    let live = true
-    window.perkos.stats.get(recapRange('today', Date.now())).then(result => {
-      if (live) setTodayDone(distinctDone([result]).length)
-    }, () => undefined)
-    return () => { live = false }
-  }, [folded, facts])
-
   if (loaded === undefined) return null
+  const markSeen = (): void => {
+    void window.perkos.recap?.markSeen().then(at => {
+      setList(false)
+      setView('today')
+      setSeen({ at })
+    }, () => undefined)
+  }
+  const action = { label: 'Got it', run: markSeen, disabled: window.perkos.recap === undefined }
   const now = Date.now()
   const names = new Map((facts?.computers ?? []).map(computer => [computer.id, computer.name]))
   const projectOf = (projectId: string): Project | undefined => projects.find(project => project.projectId === projectId)
@@ -95,15 +88,6 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
   if (facts === undefined || table === undefined) return null
 
   const range = facts.range
-  const midnight = startOfDay(range.to)
-  if (folded !== false) {
-    return (
-      <section className="recap" aria-label="Recap" data-folded="true">
-        <p className="recap-folded">{foldedLine(range.from <= midnight ? done.filter(task => task.at >= midnight).length : todayDone ?? done.length, waiting.length)} · <button type="button" className="link-button" onClick={() => setFolded(false)}>Open summary</button></p>
-      </section>
-    )
-  }
-
   const number = (metric: string): number => {
     const cell = table.rows.find(row => row.metric === metric)?.combined
     return typeof cell === 'number' ? cell : 0
@@ -128,10 +112,10 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
     spread === undefined ? undefined : `half took ${duration(spread.median)} or less from start to Done`,
   ].filter(Boolean).join(' · ')
 
-  return (
-    <section className="recap" aria-label="Recap" data-view={view}>
+  const details = (
+    <div className="recap" data-view={view}>
       <header className="recap-head">
-        <h2>{headline}</h2>
+        <h3>{headline}</h3>
         <div className="recap-switch" role="group" aria-label="Range">
           {VIEWS.map(item => <button key={item.id} type="button" aria-pressed={view === item.id} onClick={() => { setView(item.id); setList(false) }}>{item.label}</button>)}
         </div>
@@ -209,13 +193,10 @@ export function RecapCard({ waiting, projects, onOpenProject, onOpenNodes, onOpe
       <footer className="recap-foot">
         <p>{rangeLabel(range)}</p>
         <p>Counted from the shared records of {plural(facts.facts.length, 'computer')}{facts.unreached.length > 0 ? `. Could not reach ${facts.unreached.map(computer => computer.name).join(', ')}` : ''}.{first === undefined ? '' : ` The journals hold data from ${dayName(first)}.`}</p>
-        <button type="button" className="ghost" onClick={() => {
-          const mark = window.perkos.recap?.markSeen()
-          void mark?.then(at => { setFolded(true); setList(false); setView('today'); setSeen({ at }) }, () => undefined)
-        }}>Got it</button>
       </footer>
-    </section>
+    </div>
   )
+  return <HomeCard kind="recap" count={waiting.length} action={action}>{details}</HomeCard>
 }
 
 export function NeedsYouCard({ waiting, onOpenProject }: {
