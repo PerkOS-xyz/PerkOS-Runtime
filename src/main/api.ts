@@ -486,18 +486,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
       ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
     }),
-    'projects.pickFolder': async id => {
+    'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
       if (folder === undefined) return undefined
-      ctx.projects.setFolder(projectId, folder)
+      if (preview !== true) ctx.projects.setFolder(projectId, folder)
       return folder
     },
-    // A linked computer has no folder picker here: it types the folder's path, checked on the computer that owns it.
-    'projects.setFolderPath': (id, path) => {
+    'projects.setFolderPath': (id, path, picked) => {
       const projectId = text(id, 'project')
       if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
-      return ctx.projects.setFolder(projectId, checkFolderPath(text(path, 'folder'))).folder
+      const folder = text(path, 'folder')
+      if (picked === true) onThisComputer()
+      return ctx.projects.setFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
