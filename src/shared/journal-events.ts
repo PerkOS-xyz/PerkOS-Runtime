@@ -12,6 +12,7 @@ export const journalEvents = {
   'agents.environment': ['names'],
   'app.started': ['version', 'commit', 'pid', 'bootId', 'previousExit', 'previousUptimeMs'],
   'app.stopping': ['reason', 'bootId', 'uptimeMs'],
+  'app.terminal_lost': ['stream', 'code', 'version', 'commit'],
   'brakes.resumed': ['resumed'],
   'brakes.stopped': ['stopped'],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
