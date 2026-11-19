@@ -143,7 +143,7 @@ export async function closeEmptyPullRequest(
  * @param consult - calls a model for the PR body; falls back to the task name when absent or when it fails.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean): Promise<Shipped> {
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean, onRepair?: Parameters<typeof gitPush>[2]): Promise<Shipped> {
   const existing = task.pushRepo && task.branch ? await pullRequests.find(folder, { github: task.pushRepo, branch: task.branch }) : undefined
   task = { ...task, pr: existing?.url }
   // The app's own notes in the worktree (its setup's log) and the agents' proof files never go into the work.
@@ -168,9 +168,13 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
   if (!task.branch) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
+  let pushedHead = head
   const [{ title, body, summary }] = await Promise.all([
     pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired, diffLimit), consult }),
-    gitPush(folder, { github: task.pushRepo, branch: task.branch }),
+    gitPush(folder, { github: task.pushRepo, branch: task.branch }, repair => {
+      if (repair.from === head) pushedHead = repair.to
+      onRepair?.(repair)
+    }),
   ])
-  return { kind: 'pr', head, pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }), ...(summary === undefined ? {} : { summary }) }
+  return { kind: 'pr', head: pushedHead, pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }), ...(summary === undefined ? {} : { summary }) }
 }
