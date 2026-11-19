@@ -78,6 +78,8 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  commandAttempt: Task['commandAttempt']
+  commandBlockId: string | null
   attempt: Task['attempt']
   waitNotice: string | null
   sendBackNotes: string[]
@@ -1007,6 +1009,7 @@ export class Projects extends Service {
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
       ...(reassigned || place ? assignment : {}),
+      ...(reassigned ? { error: null, waitNotice: null } : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -1083,7 +1086,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'commandBlockId', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1135,10 +1138,11 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
+    const { commandRetry, ...assignment } = to
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null, ...(commandRetry ? { commandBlockId: null } : {}) })
     return this.task(id) as Task
   }
 

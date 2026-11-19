@@ -607,6 +607,78 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('replaces incompatible agents on creates and updates, keeps fitting agents, and clears old failures', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
+      const builder = ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const named = ctx.bots.create({ name: 'Named builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout', agentId: grok.id })
+      ctx.projects.record(task.id, { dispatchState: 'failed', failures: 3, error: 'Full access required', waitNotice: 'Old notice' })
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', name: 'Menu', agent: grok.id },
+        { kind: 'update', task: task.id, agent: grok.id },
+        { kind: 'create', name: 'Prices', agent: named.id },
+      ])
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      const reason = 'Grok 1 cannot build this task at the project’s access level, so Sparky chose Local builder.'
+      expect(message?.content).toContain(reason)
+      const rows = message?.card?.kind === 'proposal' ? message.card.rows : []
+      expect(rows.map(row => row.details.includes(reason))).toEqual([true, true, false])
+
+      await proposal.decide(true)
+      const updated = ctx.projects.task(task.id)
+      expect(updated?.agentId).toBe(builder.id)
+      expect(updated?.error).toBeUndefined()
+      expect(updated?.waitNotice).toBeUndefined()
+      expect(updated?.dispatchState).toBeUndefined()
+      expect(updated?.failures).toBeUndefined()
+      const created = ctx.projects.board(project.id).filter(each => each.id !== task.id)
+      expect(created.map(each => [each.name, each.agentId])).toEqual(expect.arrayContaining([
+        ['Menu', builder.id], ['Prices', named.id],
+      ]))
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('leaves the create for the router when no builder fits on the proposed computer', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const self = ctx.nodes.self()
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
+      const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', agent: grok.id }])
+      const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
+      expect(message?.content).toContain('Grok 1 cannot build this task at the project’s access level, so Sparky chose the router.')
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task?.agentId).toBeUndefined()
+      expect(task?.placement).toBeDefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('checks the receiving computer’s access level when replacing a peer agent', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      const full = ctx.projects.setAccess(project.id, 'full')
+      const peer = {
+        id: 'peer', name: 'Peer', url: 'http://peer', state: 'online' as const, linkedAt: 0, queued: [],
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{
+        nodeId: peer.id, name: peer.name, busy: 0, agents: [
+          { id: 'full-only', name: 'Full only', role: 'builder', runtime: 'echo', accessLevels: ['full'] },
+          { id: 'fits', name: 'Fits both', role: 'builder', runtime: 'echo', accessLevels: ['ask', 'full'] },
+        ],
+      }])
+      const [action] = checkActions(full, [], assignments(ctx, full), [{ kind: 'create', name: 'Menu', agent: 'full-only' }])
+      expect(action?.call).toEqual(['tasks.create', { projectId: full.id, name: 'Menu', ownerNode: peer.id, agentId: 'fits' }])
+      expect(action?.assignmentReason).toContain('Sparky chose Fits both.')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows named waits on the confirmation card and saves the actual IDs of tasks created in the proposal', async () => {
     const ctx = await core()
     try {

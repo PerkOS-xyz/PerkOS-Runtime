@@ -1,1 +1,11 @@
-[{"size":"1280x800","view":"home"},{"size":"520x760","view":"home"}]
+[
+  {"size":"1280x800","view":"nodes-map","chat":"closed"},
+  {"size":"1280x800","view":"nodes","chat":"closed"},
+  {"size":"1280x800","view":"home"},
+  {"size":"390x844","view":"home"},
+  {"size":"1280x800","view":"project-settings","chat":"closed"},
+  {"size":"1280x800","view":"project-settings-bottom","chat":"closed"},
+  {"size":"1280x800","view":"project-settings-limits","chat":"closed"},
+  {"size":"390x844","view":"project-settings","chat":"closed"},
+  {"size":"1280x800","view":"board","chat":"open"}
+]
