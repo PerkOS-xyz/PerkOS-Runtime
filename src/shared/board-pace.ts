@@ -77,8 +77,8 @@ export function freeAgentsByComputer(
     && computer.runtimes?.some(runtime => runtime.id === agent.runtime && runtime.state === 'ready')).length]))
 }
 
-export function reviewPace(task: Pick<Task, 'reviewRounds' | 'reviewRoundLimit' | 'statusAt'>, typical: number | undefined, now: number): string {
-  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
+export function reviewPace(task: Pick<Task, 'reviewRounds' | 'reviewRoundLimit' | 'statusAt'>, typical: number | undefined, now: number, roundLimit = REVIEW_ROUND_CAP): string {
+  const limit = task.reviewRoundLimit ?? roundLimit
   const round = Math.min(limit, (task.reviewRounds ?? 0) + 1)
   const pace = task.statusAt === undefined ? '' : ` · in Review ${took(now - task.statusAt)}${typical === undefined ? '' : ` (typical ${took(typical)})`}`
   return `Round ${round} of ${limit}${pace}`

@@ -4,15 +4,32 @@ import type { BrowserWindow } from 'electron'
 import type { Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
+const onNotice = vi.hoisted(() => vi.fn())
 vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: class {
   static isSupported() { return true }
-  on() {}
+  on = onNotice
   show = show
 } }))
-import { notifyWork } from '../src/main/notify'
+import { notifyWork, showNotice } from '../src/main/notify'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('keeps system notices working when their console writes fail', () => {
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {
+    throw Object.assign(new Error('write EIO'), { code: 'EIO' })
+  })
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {
+    throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+  })
+  const window = { isDestroyed: () => false } as BrowserWindow
+  expect(() => showNotice(window, 'Title', 'Body')).not.toThrow()
+  expect(show).toHaveBeenCalledOnce()
+  expect(info).toHaveBeenCalledOnce()
+  const failed = onNotice.mock.calls.find(([event]) => event === 'failed')![1]
+  expect(() => failed({}, 'System refused the notice')).not.toThrow()
+  expect(error).toHaveBeenCalledOnce()
+})
 
 it('delivers startup, focused reminders, one hold transition, settlement, and disposes', () => {
   vi.useFakeTimers()
@@ -95,6 +112,35 @@ it('tells a stopped task once when the lead asks the person about it and the esc
   change()
   expect(show).toHaveBeenCalledTimes(1)
   stop()
+})
+
+it('announces a blocked builder once and names it even in a grouped notice', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+  const base: Task = { id: 't1', projectId: 'p', name: 'Build', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+  let tasks = [base, { ...base, id: 'review', status: 'Review' as const }]
+  const callbacks = new Map<string, () => void>()
+  const ctx = {
+    projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
+    coordinator: { messages: () => [] },
+    nodes: { self: () => ({ id: 'local' }), list: () => [] },
+    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+  }
+  const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
+  try {
+    const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandBlockId: 'run', commandAttempt: { id: 'run', denied: true, ran: false } }
+    tasks = [blocked, tasks[1]!]
+    callbacks.get('tasks/changed')!()
+    vi.advanceTimersByTime(500)
+    expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks wait for you in Runtime changes', body: 'Scout cannot run commands.' })
+    tasks = [blocked]
+    callbacks.get('tasks/changed')!()
+    vi.advanceTimersByTime(60 * 60_000)
+    expect(show).toHaveBeenCalledTimes(2)
+  } finally { stop() }
 })
 
 it('shows a local daily summary while the window is focused', async () => {

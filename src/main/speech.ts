@@ -7,6 +7,7 @@ import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadFromAny } from './core/download'
+import { timed } from './core/perf'
 import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from './speech-core'
 
 /**
@@ -136,9 +137,9 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
       rmSync(dir, { recursive: true, force: true })
     },
   }
-  for (const [name, handler] of Object.entries(api)) ipcMain.handle(`perkos:speech.${name}`, (event, ...args) => {
+  for (const [name, handler] of Object.entries(api)) ipcMain.handle(`perkos:speech.${name}`, (event, ...args) => timed(`window.call.speech.${name}`, () => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || !trusted()) throw new Error('Speech is available only in this computer’s app window.')
     return (handler as (...args: unknown[]) => unknown)(...args)
-  })
+  }))
   return () => { controller.abort(); recording = undefined; for (const name of Object.keys(api)) ipcMain.removeHandler(`perkos:speech.${name}`) }
 }

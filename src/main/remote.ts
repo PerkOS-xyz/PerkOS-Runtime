@@ -23,6 +23,7 @@ import type { NotPeer, Peer } from './core/account'
 import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
+import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
@@ -975,8 +976,11 @@ export class RemoteAccess {
         return
       }
       Promise.resolve()
-        .then(async () => handler(...fromJson(args)))
-        .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
+        .then(() => timed(`remote.call.${method}`, () => handler(...fromJson(args))))
+        .then(result => send({ id, result: result ?? null }), (error: unknown) => {
+          this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
+          send({ id, error: error instanceof Error ? error.message : String(error) })
+        })
     })
     client.on('close', code => {
       clearTimeout(handshakeTimer)

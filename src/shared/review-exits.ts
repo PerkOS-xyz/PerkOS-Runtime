@@ -160,6 +160,8 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: MERGE_CHECK_TIMEOUT, kind: 'none', reason: 'merge checks timed out' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },
+  { match: /^(Waiting for you: )?task changed during checks$/, kind: 'person', reason: 'the task changed during merge checks', waitMs: 0 },
+  { match: /^(Waiting for you: )?task branch changed during checks$/, kind: 'person', reason: 'the task branch changed during merge checks', waitMs: 0 },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -247,6 +249,8 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
   'the person stopped it': 'Review it yourself, or start it again.',
+  'the task changed during merge checks': 'Review the updated task before merging.',
+  'the task branch changed during merge checks': 'Review the updated branch before merging.',
   'it changes a sensitive path': 'Look at that change and merge it yourself.',
   'it may add a secret': 'Take the secret out, then start it again.',
   'it is larger than the merge limit': 'Raise the limit in Project settings and it merges by itself, or merge it yourself.',

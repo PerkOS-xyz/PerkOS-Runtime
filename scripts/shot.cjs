@@ -10,8 +10,8 @@ const maximized = view === 'board-maximized'
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'logs', 'devices', 'home'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|logs|devices|home [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'logs', 'devices', 'editor', 'home', 'welcome'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|logs|devices|editor|home|welcome [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -29,7 +29,55 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : '[data-shot-ready]'
+      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (view === 'editor') {
+        await window.webContents.executeJavaScript(`(() => {
+          const pane = document.querySelector('.board-area')
+          const tabs = pane.querySelector('.desk-center-tabs')
+          const editor = pane.querySelector('.desk-editor')
+          const header = editor.querySelector('.desk-editor-head')
+          const scroller = editor.querySelector('.cm-scroller')
+          const code = editor.querySelector('.code-view')
+          if (!scroller) throw new Error('Project code editor did not load')
+          const matches = (actual, expected) => Math.abs(actual - expected) <= 1
+          const checkLayout = () => {
+            const area = pane.getBoundingClientRect()
+            const outer = editor.getBoundingClientRect()
+            const inner = code.getBoundingClientRect()
+            const scroll = scroller.getBoundingClientRect()
+            const padding = getComputedStyle(editor)
+            if (!matches(outer.top, tabs.getBoundingClientRect().bottom) ||
+                !matches(area.bottom, innerHeight) ||
+                !matches(inner.left, area.left + parseFloat(padding.paddingLeft)) ||
+                !matches(inner.right, area.right - parseFloat(padding.paddingRight)) ||
+                !matches(inner.top, header.getBoundingClientRect().bottom) ||
+                !matches(inner.bottom, area.bottom - parseFloat(padding.paddingBottom)) ||
+                !matches(scroll.height, inner.height - code.clientTop * 2)) {
+              throw new Error('Code editor must fill the center pane below the tabs and file header')
+            }
+            return inner.width
+          }
+          const closedWidth = checkLayout()
+          if (scroller.scrollHeight <= scroller.clientHeight ||
+              !['auto', 'scroll'].includes(getComputedStyle(scroller).overflowY)) {
+            throw new Error('Long files must overflow inside the code editor')
+          }
+          scroller.scrollTop = scroller.scrollHeight
+          if (scroller.scrollTop <= 0 || document.scrollingElement.scrollHeight > innerHeight) {
+            throw new Error('Scrolling must move the code without growing the page')
+          }
+          scroller.scrollTop = 0
+          if (innerWidth >= 1280) {
+            for (const panel of document.querySelectorAll('.desk-side')) {
+              panel.dataset.open = 'true'
+              if (checkLayout() >= closedWidth) throw new Error('Editor must shrink when a side panel opens')
+              panel.dataset.open = 'false'
+              if (!matches(checkLayout(), closedWidth)) throw new Error('Editor must expand when a side panel closes')
+            }
+          }
+        })()`)
+      }
       if (view === 'devices') {
         await window.webContents.executeJavaScript(`new Promise((resolve, reject) => {
           const panel = document.querySelector('.devices-mcp')
@@ -66,6 +114,21 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
           await new Promise(resolve => requestAnimationFrame(resolve))
         })()`)
       }
+      if (view === 'nodes-map') {
+        await window.webContents.executeJavaScript(`(() => {
+          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
+          const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
+            .find(label => label.textContent === 'Cannot run commands')
+          if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
+            throw new Error('Builder command status did not render in the Nodes map')
+          }
+          row.scrollIntoView({ block: 'center', behavior: 'instant' })
+          const bounds = status.getBoundingClientRect()
+          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
+            throw new Error('Builder command status is outside the screenshot')
+          }
+        })()`)
+      }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')
@@ -98,7 +161,16 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
         await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
-      const image = await window.webContents.capturePage()
+      const contents = window.webContents
+      const changedLayout = projectSettings || view === 'nodes-map'
+      if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      const image = changedLayout
+        ? await new Promise(resolve => {
+          // Capture the offscreen frame after Chromium composites the popover or scroll.
+          contents.once('paint', (_event, _dirty, frame) => resolve(frame))
+          contents.invalidate()
+        })
+        : await contents.capturePage()
       if (image.isEmpty()) throw new Error('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)

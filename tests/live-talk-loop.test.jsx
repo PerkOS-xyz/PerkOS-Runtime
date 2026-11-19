@@ -19,6 +19,9 @@ vi.mock('../src/renderer/src/chat/speak', () => ({
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const { Conversation } = await import('../src/renderer/src/chat/Conversation')
+const { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } = await import('../src/renderer/src/chat/live-store')
+const { HomeView } = await import('../src/renderer/src/home/HomeView')
+const { SparkyPanel } = await import('../src/renderer/src/work/SparkyPanel')
 
 const sparky = { id: 'sparky', name: 'Sparky', role: '', runtime: 'fake', model: '', instructions: '', createdAt: 1 }
 const turn = { turnId: 't', source: 'fake', text: '' }
@@ -135,6 +138,42 @@ it('listens, sends what was said, speaks the answer and listens again', async ()
   expect(mic.begin.mock.calls.length).toBeGreaterThan(listened)
   expect(line()).toBe('Sparky is listening. Speak, then pause.')
   expect(phases.filter((phase, index) => phase !== phases[index - 1])).toEqual(['off', 'listening', 'answering', 'speaking', 'listening'])
+})
+
+it('speaks a fast reply on Home when the turn starts and finishes between renders', async () => {
+  const store = new LiveStore()
+  const chatId = sparky.id
+  const event = { chatId, botId: sparky.id, turnId: 'fast' }
+  const start = () => store.handle({ ...event, type: 'turn/start', source: 'fake' })
+  const finish = content => store.handle({ ...event, type: 'turn/done', message: { role: 'assistant', content, at: 2 } })
+  // There may already be a completed reply when Home opens.
+  start()
+  finish('An old reply.')
+
+  function Home() {
+    const live = useLiveTurn(chatId)
+    const completed = useCompletedTurn(chatId)
+    return <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} live={live} completed={completed} onSend={sent} />
+  }
+  window.perkos = { desks: { list: async () => [] } }
+  try {
+    await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
+    const face = container.querySelector('.home-sparky-face')
+    await press(button('Live conversation'))
+    expect(face.dataset.talk).toBe('listening')
+    await hear('Hello Sparky')
+    expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')
+    expect(voice.said).toEqual([])
+
+    await act(async () => {
+      start()
+      finish('Hello back.')
+    })
+    expect(voice.said).toEqual(['Hello back.'])
+    expect(face.dataset.talk).toBe('speaking')
+    await act(async () => { voice.end() })
+    expect(face.dataset.talk).toBe('listening')
+  } finally { delete window.perkos }
 })
 
 it('keeps dictation as it was while no live conversation is on: words land in the box, unsent', async () => {
@@ -421,3 +460,95 @@ it('keeps one microphone for the whole conversation, and lets it go however the 
   expect(kept()).toBe(false)
 })
 
+
+
+it('passes the spoken reply with the answer’s id and speaks the direct result without another model turn', async () => {
+  const onSpokenSend = vi.fn((text, id) => text === 'Yes.' && id === 'proposal' ? 'result-proposal' : undefined)
+  await show([], undefined, { onSpokenSend })
+  await press(button('Live conversation'))
+  await hear('Close this cycle')
+  expect(sent).toHaveBeenCalledExactlyOnceWith('Close this cycle')
+  const asked = [{ role: 'user', content: 'Close this cycle', at: 1 }]
+  await show(asked, turn, { onSpokenSend })
+  const replied = [...asked, { id: 'proposal', role: 'assistant', content: 'The full proposal is on the card.', at: 2,
+    card: { kind: 'proposal', available: true, intro: '', rows: [{ label: 'Close Cycle 2', details: [] }] } }]
+  await show(replied, undefined, { onSpokenSend })
+  const recordings = mic.begin.mock.calls.length
+  expect(button('Dictate').disabled).toBe(true)
+  await hear('Yes.')
+  expect(onSpokenSend).not.toHaveBeenCalled()
+  expect(container.querySelector('textarea').value).toBe('')
+  expect(mic.begin).toHaveBeenCalledTimes(recordings)
+  await act(async () => voice.end())
+  expect(mic.begin.mock.calls.length).toBeGreaterThan(recordings)
+  await hear('Yes.')
+  expect(onSpokenSend).toHaveBeenLastCalledWith('Yes.', 'proposal')
+  expect(sent).toHaveBeenCalledTimes(1)
+  const news = [...replied, { id: 'news', role: 'assistant', content: 'Other board news.', at: 3 }]
+  await show(news, undefined, { onSpokenSend })
+  expect(voice.said).toEqual(['Should I close Cycle 2?'])
+  await show([...news, { id: 'result-proposal', role: 'assistant', content: 'Done: Close Cycle 2.', at: 4 }], undefined, { onSpokenSend })
+  expect(voice.said).toEqual(['Should I close Cycle 2?', 'Done: Close Cycle 2.'])
+})
+
+it.each([
+  ['Go ahead!', true],
+  ['¡Sí!', true],
+  ['No', false],
+  ['Yes, but change the priority', false],
+  ['', undefined],
+  ['Yes', undefined, true],
+])('handles the board proposal reply %j (decision %j, failed playback %j)', async (reply, accept, playbackFailed) => {
+  const listeners = new Set()
+  const store = new LiveStore()
+  const chatId = 'sparky-p'
+  const project = { id: 'p', name: 'Coffee shop' }
+  const proposal = {
+    id: 'proposal', role: 'assistant', at: 2, content: 'Full proposal with before and after values.',
+    card: { kind: 'proposal', available: true, intro: reply === '¡Sí!' ? 'Puedo cerrar el ciclo.' : '', rows: [{ label: 'Close Cycle 2', details: [] }] },
+  }
+  const decideProposal = vi.fn().mockResolvedValue(undefined)
+  window.runtimeLifecycle = {}
+  window.perkos = {
+    projects: { sparky: { history: vi.fn().mockResolvedValue([]), send: sent.mockResolvedValue({ turnId: 'proposal' }), decideProposal } },
+    coordination: { get: vi.fn().mockResolvedValue({ messages: [] }) },
+    onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+  }
+  function Panel() {
+    return <SparkyPanel project={project} sparky={sparky} tasks={[]} computers={1} live={useLiveTurn(chatId)} completed={useCompletedTurn(chatId)} onNotice={vi.fn()} onRead={vi.fn()} />
+  }
+  try {
+    await act(async () => root.render(<LiveStoreContext.Provider value={store}><Panel /></LiveStoreContext.Provider>))
+    await press(button('Live conversation'))
+    await hear('Close this cycle')
+    await act(async () => {
+      const start = { chatId, botId: 'sparky', turnId: 'proposal', type: 'turn/start', source: 'fake' }
+      const done = { ...start, type: 'turn/done', message: proposal }
+      store.handle(start)
+      store.handle(done)
+      listeners.forEach(listener => listener(done))
+    })
+    expect(voice.said).toEqual([reply === '¡Sí!' ? '¿Confirmas los cambios de la tarjeta?' : 'Should I close Cycle 2?'])
+    await hear('yes')
+    expect(decideProposal).not.toHaveBeenCalled()
+    await act(async () => {
+      if (playbackFailed) voice.step('speak-error', { code: 'audio-hardware' })
+      voice.end()
+    })
+    await hear(reply)
+    expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
+    if (accept === undefined) {
+      expect(decideProposal).not.toHaveBeenCalled()
+      const doIt = container.querySelector('.sparky-proposal-buttons .primary')
+      expect(doIt.disabled).toBe(false)
+      await press(doIt)
+      expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', true, 'button')
+    } else {
+      await hear('yes')
+      expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', accept, 'voice')
+    }
+  } finally {
+    delete window.perkos
+    delete window.runtimeLifecycle
+  }
+})

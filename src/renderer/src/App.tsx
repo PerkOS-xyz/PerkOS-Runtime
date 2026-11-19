@@ -17,7 +17,7 @@ import { AgentsView } from './agents/AgentsView'
 import { useNodeAgentActivity } from './agents/useNodeAgentActivity'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation } from './chat/Conversation'
-import { LiveStore, LiveStoreContext, useLiveTurn } from './chat/live-store'
+import { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } from './chat/live-store'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
@@ -157,6 +157,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
   const [showing, setShowing] = useState(false)
+  const [welcomeVersion, setWelcomeVersion] = useState<string>()
+  const [splashActive, setSplashActive] = useState(false)
   const selectedRef = useRef<string | undefined>(undefined)
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
@@ -182,14 +184,19 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // The welcome's line and timer start once the window is on screen: the window opens hidden until its first paint.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
+    let mounted = true
     const begin = (): void => {
       if (timer !== undefined || document.visibilityState !== 'visible') return
       setShowing(true)
+      void window.perkos.nodes.self().then(computer => {
+        if (mounted) setWelcomeVersion(computer.version)
+      }).catch(() => undefined)
       timer = setTimeout(() => setWelcomed(true), WELCOME_MS)
     }
     begin()
     document.addEventListener('visibilitychange', begin)
     return () => {
+      mounted = false
       document.removeEventListener('visibilitychange', begin)
       if (timer !== undefined) clearTimeout(timer)
     }
@@ -343,10 +350,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // anything else. A paired phone or browser does not sit at the computer: it is never asked.
   const unnamed = loaded && profile.introduced === false && !onDevice
   useEffect(() => {
-    if (screen !== 'welcome' || !loaded || !welcomed) return
+    if (screen !== 'welcome' || !loaded || !welcomed || splashActive) return
     // With no model yet the app still opens: Home says what Sparky lacks, and the setup is one press from there.
     setScreen(unnamed ? 'names' : 'app')
-  }, [screen, loaded, welcomed, unnamed])
+  }, [screen, loaded, welcomed, splashActive, unnamed])
 
   useEffect(() => {
     setNotice(undefined)
@@ -661,7 +668,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       <div className="first-run">
         <Embers />
         {screen === 'welcome'
-          ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} />
+          ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} version={welcomeVersion} onSplashActive={setSplashActive} />
           : screen === 'names'
           ? <NamesStep profile={profile} start={namesStart} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setEveryWay(false); setFirstRun(true); setScreen('setup') }} />
           : everyWay
@@ -1030,9 +1037,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   )
 }
 
-function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live'>) {
+function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed'>) {
   const live = useLiveTurn(props.sparky?.id)
-  return <HomeView {...props} live={live} />
+  const completed = useCompletedTurn(props.sparky?.id)
+  return <HomeView {...props} live={live} completed={completed} />
 }
 
 function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>) {
@@ -1040,9 +1048,11 @@ function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>
   return <ProjectChat {...props} live={live} />
 }
 
-function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live'>) {
-  const live = useLiveTurn(sparkyChatId(props.project.id))
-  return <SparkyPanel {...props} live={live} />
+function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' | 'completed'>) {
+  const chatId = sparkyChatId(props.project.id)
+  const live = useLiveTurn(chatId)
+  const completed = useCompletedTurn(chatId)
+  return <SparkyPanel {...props} live={live} completed={completed} />
 }
 
 function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {

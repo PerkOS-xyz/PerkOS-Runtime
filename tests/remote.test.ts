@@ -12,6 +12,7 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
+import { Log } from '../src/main/core/log'
 import { writeJson } from '../src/main/core/store'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -184,6 +185,7 @@ describe('remote access', () => {
   })
 
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
+    await ctx.plugin(Log, { dataDir })
     const status = await remote.enable()
     expect(status.enabled).toBe(true)
     expect((await pairWith('123456')).status).toBe(410)
@@ -215,7 +217,13 @@ describe('remote access', () => {
       if (message.id === 2) resolve(message)
     }))
     socket.send(JSON.stringify({ id: 2, method: 'remote.pair', args: [] }))
-    expect((await denied).error).toContain('on the computer itself')
+    const response = await denied
+    expect(response).toEqual({ id: 2, error: expect.stringContaining('on the computer itself') })
+    const { entries } = await ctx.log.query({ eventPrefix: 'error.caught' })
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error', event: 'error.caught',
+      data: expect.objectContaining({ code: 'remote.call', where: 'remote.ts remote.pair', message: response.error }),
+    }))
 
     const closed = new Promise(resolve => socket.once('close', resolve))
     remote.revoke(remote.status().devices[0]?.id ?? '')
@@ -481,7 +489,8 @@ describe('remote access', () => {
     back.socket.close()
   })
 
-  it('batches task fields per project and gives older clients and reconnects full boards', async () => {
+  // Seeding the large persisted board can exceed the default timeout under concurrent checks.
+  it('batches task fields per project and gives older clients and reconnects full boards', { timeout: 30_000 }, async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Active' })

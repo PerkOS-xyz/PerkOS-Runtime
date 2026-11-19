@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
+import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
@@ -71,7 +72,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     },
   })
   const send = (event: CoreEvent): void => {
-    if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
+    if (window.isDestroyed()) return
+    window.webContents.send(EVENT_CHANNEL, event)
+    countWindowEvent(event)
   }
   const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
   const handlers: Record<string, Handler> = {
@@ -82,12 +85,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'mcp.test': (id: unknown) => remote?.testAgent(id) ?? false,
   }
   for (const [name, handler] of Object.entries(handlers)) {
-    ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => {
-      if ((name === 'logs.export' || name.startsWith('mcp.')) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
+    ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
+      if ((name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.')) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
         throw new Error(NOT_FROM_A_DEVICE)
       }
       return handler(...args)
-    })
+    }))
   }
   const stop = forwardEvents(ctx, send)
   if (load !== undefined) {

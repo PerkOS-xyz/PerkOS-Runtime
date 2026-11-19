@@ -419,7 +419,8 @@ export class Health extends Service {
       const agents = roster.find(node => node.nodeId === nodeId)?.agents ?? []
       return { agents: agents.length, reviewers: agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer').map(agent => agent.name) }
     }
-    const version = (each: { version?: string; updatingTo?: string; updateError?: string; updateBlocked?: HealthComputer['updateBlocked'] }): Pick<HealthComputer, 'version' | 'updatingTo' | 'updateError' | 'updateBlocked'> => ({
+    const version = (each: { version?: string; versionCommit?: string; updatingTo?: string; updateError?: string; updateBlocked?: HealthComputer['updateBlocked'] }): Pick<HealthComputer, 'version' | 'versionCommit' | 'updatingTo' | 'updateError' | 'updateBlocked'> => ({
+      ...(each.versionCommit === undefined ? {} : { versionCommit: each.versionCommit }),
       ...(each.updateBlocked === undefined ? {} : { updateBlocked: each.updateBlocked }),
       ...(each.version === undefined ? {} : { version: each.version }), ...(each.updatingTo === undefined ? {} : { updatingTo: each.updatingTo }), ...(each.updateError === undefined ? {} : { updateError: each.updateError }),
     })

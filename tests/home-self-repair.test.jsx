@@ -18,10 +18,12 @@ const facts = (nodeId, repairs) => ({ nodeId, nodeName: nodeId, from: now - 7 * 
 const line = (event, taskId, patch = {}) => ({ at, event, taskId, taskCode: taskId.toUpperCase(), projectId: 'p', ...patch })
 
 function render(element) {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
   act(() => root.render(element))
+  act(() => { host.querySelector('button[aria-haspopup="dialog"]')?.click() })
   return host
 }
 
@@ -32,7 +34,7 @@ it('shows what the app repaired alone, handed to the person and was moved by han
   // A question asked again for the same task and reason counts once.
   handed.push(line('repair.asked', 'ask-0', { reason: 'checks failed', at: at + 1 }))
   const byHand = [line('task.sent_back', 'hand-1', { by: 'person:window' }), line('task.stopped', 'hand-2', { by: 'computer:n2/coordinator:Claude' }), line('review.asked_again', 'hand-3', { by: 'person:Phone' }), line('task.sent_back', 'hand-4', { by: 'reviewer' })]
-  const page = render(<SelfRepairCard facts={[facts('here', [...repaired.slice(0, 6), ...handed]), facts('there', [...repaired.slice(6), ...byHand])]} missing={['Studio']} now={now} />)
+  const page = render(<SelfRepairCard facts={[facts('here', [...repaired.slice(0, 6), ...handed]), facts('there', [...repaired.slice(6), ...byHand])]} missing={['Studio']} onRefresh={() => {}} now={now} />)
   expect(page.textContent).toContain('Today: 12 repaired alone, 5 handed to you, 3 moved by hand (60%)')
   expect(page.textContent).toContain('7 days: 12 repaired alone, 5 handed to you, 3 moved by hand (60%)')
   expect(page.textContent).toContain('Typically stuck 20 min')
@@ -42,8 +44,17 @@ it('shows what the app repaired alone, handed to the person and was moved by han
 })
 
 it('shows nothing when there is nothing to count and every computer answered', () => {
-  const page = render(<SelfRepairCard facts={[facts('here', [])]} missing={[]} now={now} />)
+  const page = render(<SelfRepairCard facts={[facts('here', [])]} missing={[]} onRefresh={() => {}} now={now} />)
   expect(page.textContent).toBe('')
+})
+
+
+it('counts successive command-denial moves and the handoff to the person', () => {
+  const first = line('repair.build_commands_moved', 'build', { runId: 'one' })
+  const second = line('repair.build_commands_moved', 'build', { runId: 'two' })
+  const handed = line('repair.build_commands_asked', 'build', { runId: 'three' })
+  const page = render(<SelfRepairCard facts={[facts('here', [first, first, second, handed])]} missing={[]} now={now} />)
+  expect(page.textContent).toContain('Today: 2 repaired alone, 1 handed to you, 0 moved by hand (67%)')
 })
 
 it('shows seven-day size counts only for projects with measurements', () => {
@@ -56,7 +67,7 @@ it('shows seven-day size counts only for projects with measurements', () => {
     line('size.measured', 'task-5', { projectId: 'r' }),
   ])
   own.projects.push({ id: 'q', name: 'Other' }, { id: 'r', name: 'Measured only' })
-  const page = render(<SelfRepairCard facts={[own]} missing={[]} now={now} />)
+  const page = render(<SelfRepairCard facts={[own]} missing={[]} onRefresh={() => {}} now={now} />)
   const [runtime, other, measuredOnly] = page.querySelectorAll('.self-repair-project')
   expect(runtime.textContent).toContain('Size: 2 changes measured, 1 over your limits, 1 split by Sparky, 1 handed to you')
   expect(other.textContent).toContain('Other')

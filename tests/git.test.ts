@@ -3,7 +3,7 @@ import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
+import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 
 import { scratchPush } from './scratch-push'
@@ -96,12 +96,44 @@ describe('reading git', () => {
 
 describe('a branch, a commit and a push, each the person\'s click', () => {
   it.each([
+    ['fetch', 'error: unable to update local ref', 2, 3],
+    ['push', 'remote: error: cannot lock ref', 3, 4],
+    ['push', 'remote: error: cannot lock ref', 4, 4],
+  ])('retries %s ref lock failures (%s, %i failures)', async (command, output, failures, attempts) => {
+    sh(repo, 'switch', '-qc', 'topic')
+    sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/test/cafe.git')
+    scratchPush(dir, origin)
+    const wrapper = join(dir, 'transport', 'git.cjs')
+    const count = join(dir, 'attempts')
+    const fail = `
+if (args.includes(${JSON.stringify(command)})) {
+  const file = ${JSON.stringify(count)};
+  const attempt = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) + 1 : 1;
+  fs.writeFileSync(file, String(attempt));
+  if (attempt <= ${failures}) {
+    process.stderr.write(${JSON.stringify(output)});
+    process.exit(1);
+  }
+}
+`
+    writeFileSync(wrapper, readFileSync(wrapper, 'utf8').replace('try { process.stdout', fail + 'try { process.stdout'))
+    if (command === 'fetch') {
+      expect(await git(repo, ['fetch', 'origin'])).toMatchObject({ code: 0 })
+    } else {
+      const pushed = gitPush(repo, { github: 'test/cafe', branch: 'topic' })
+      if (failures === attempts) await expect(pushed).rejects.toThrow(/cannot lock ref/i)
+      else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
+    }
+    expect(readFileSync(count, 'utf8')).toBe(String(attempts))
+  })
+
+  it.each([
     ['', 'Git could not push. Check that this computer can reach the repository.'],
     ['error: failed to push some refs\n ! [remote rejected] HEAD -> topic (protected branch)', 'GitHub refused the push: protected branch'],
   ])('reports a failed push without its destination header (%s)', async (output, message) => {
     sh(repo, 'switch', '-qc', 'topic')
     scratchPush(dir, origin)
-    const wrapper = join(dir, 'transport', 'git')
+    const wrapper = join(dir, 'transport', 'git.cjs')
     const refusal = `To https://github.com/test/cafe.git\n${output}\n`
     writeFileSync(wrapper, readFileSync(wrapper, 'utf8').replace('try { process.stdout', `if (args.includes('push')) { process.stderr.write(${JSON.stringify(refusal)}); process.exit(1); }\ntry { process.stdout`))
     await expect(gitPush(repo, { github: 'test/cafe', branch: 'topic' })).rejects.toThrow(message)

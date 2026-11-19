@@ -143,12 +143,16 @@ export function whyNotComputer(status: RouterStatus, now: number): DestinationRe
     : status.builders.length === 0 ? 'no builder' : 'no free builder')
 }
 
+export function isMergingComputer(project: { merger?: { nodeId: string } }, nodeId: string): boolean {
+  return nodeId === project.merger?.nodeId
+}
+
 function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: RouteInput): DestinationReason | undefined {
   const status = Object.hasOwn(statuses, nodeId) ? statuses[nodeId] : undefined
   const blocked = statusBlock(status, now)
   if (status === undefined || blocked !== undefined) return blocked
   if (settings?.excluded?.includes(nodeId)) return 'excluded'
-  if (nodeId === project.merger?.nodeId && settings?.mergerBuilds === 'never') return 'merger never builds'
+  if (isMergingComputer(project, nodeId) && settings?.mergerBuilds === 'never') return 'merger never builds'
   const local = status.projects[project.id]
   if (!local?.folder) return 'no folder'
   if (local.held) return 'held there'

@@ -18,8 +18,15 @@ export type BuilderLimit = 'auto' | number
 /** The model used or expected for a turn, with the evidence for that name. */
 export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
+/** A runtime report about a command. */
+export type CommandOutcome = 'ran' | 'denied'
+
 /** A bot the person created. Stored locally. */
 export interface Bot {
+  /** Its latest build or chat reported a command ran. */
+  commandOutcome?: 'ran'
+  /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
+  commandDeniedUntil?: Record<string, number>
   id: string
   name: string
   /**
@@ -114,6 +121,8 @@ export interface Project {
   selfRepair?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
+  /** Default reviewer rounds per task before the project asks for help. */
+  reviewRoundLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
   /** Who sits in each seat of its desk; shared by every computer on the project. */
@@ -249,7 +258,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -306,6 +315,10 @@ export interface TaskNote {
 }
 
 export interface Task {
+  /** Identity of the notice left when no builder can take this task. */
+  commandBlockId?: string
+  /** The most recent build's command reports, keyed by its attempt run ID. */
+  commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
@@ -701,6 +714,7 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  version?: string
   /** Forced update drain; relayed so indirect peers do not assign new reviews. */
   updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
@@ -708,7 +722,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[] }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
   /** Projects configured for Full access on this computer. */
   fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
@@ -812,7 +826,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -980,6 +994,7 @@ export interface HealthComputer {
   local: boolean
   online: boolean
   version?: string
+  versionCommit?: string
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
@@ -1061,6 +1076,14 @@ export interface HealthError {
 }
 
 /** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowLongTaskReport {
+  code: 'window.long_tasks'
+  view: string
+  count: number
+  totalMs: number
+  maxMs: number
+}
+
 export interface WindowErrorReport {
   code: 'window.render' | 'window.uncaught' | 'window.rejection'
   /** The main view it happened in, such as `board`. */
@@ -1155,6 +1178,8 @@ export interface ComputerVersion {
   versionCommit?: string
   versionDate?: string
   version?: string
+  /** First-parent build count last fetched from the upstream default branch. */
+  latestBuild?: number
   updatesSupported?: boolean
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
@@ -1479,6 +1504,7 @@ export interface PerkosApi {
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
+    setReviewRoundLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
@@ -1523,6 +1549,7 @@ export interface PerkosApi {
       send(id: string, text: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
       did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>
       /** The person read the chat. */
@@ -1671,9 +1698,9 @@ export interface PerkosApi {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
-  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  /** Renderer errors and long-task samples, journalled on the computer hosting the window. */
   diagnostics: {
-    report(report: WindowErrorReport): Promise<void>
+    report(report: WindowErrorReport | WindowLongTaskReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */

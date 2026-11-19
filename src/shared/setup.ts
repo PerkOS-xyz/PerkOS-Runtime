@@ -29,7 +29,7 @@ export function answers(status: RuntimeStatus | undefined): boolean {
  * @param bots - the person's agents.
  * @returns Sparky: the agent with Sparky's face, or else the one named Sparky.
  */
-export function sparkyOf(bots: readonly Bot[]): Bot | undefined {
+export function sparkyOf<T extends Pick<Bot, 'avatar' | 'name'>>(bots: readonly T[]): T | undefined {
   return bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 }
 
@@ -53,7 +53,9 @@ export function supportsRemoteAccess(
   return supported.includes(project.access ?? 'ask') && supported.includes(node?.fullAccessProjects?.includes(project.id) ? 'full' : 'ask')
 }
 
-export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
+export function buildersFor<T extends Pick<Bot, 'avatar' | 'name' | 'orgId' | 'role'>>(
+  bots: readonly T[], orgId: string,
+): { sparky: T | undefined; candidates: T[] } {
   const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
   const sparky = sparkyOf(eligible)
   return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }

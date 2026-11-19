@@ -13,6 +13,10 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 }
 
 export const REVIEW_ROUND_CAP = 3
+export const MAX_REVIEW_ROUND_LIMIT = 50
+export function isReviewRoundLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_REVIEW_ROUND_LIMIT
+}
 export const REVIEW_DIFF_LIMIT = diffBudget()
 export const DEFAULT_MERGE_MAX_LINES = 600
 export const MAX_MERGE_MAX_LINES = 5_000
@@ -64,7 +68,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  * @param sparky - whether Sparky moves stuck work in this project; when it does not, or has used its two tries on
  *   this task, the line asks the person instead of promising a retry.
  */
-export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number): string {
+export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number, roundLimit = REVIEW_ROUND_CAP): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
   if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
@@ -75,7 +79,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
+  const limit = task.reviewRoundLimit ?? roundLimit
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }

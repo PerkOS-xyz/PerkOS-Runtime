@@ -280,7 +280,15 @@ describe('permission denials are reported in the task result', () => {
     expect(textChunk?.delta).toContain('WebFetch')
   })
 
-  it('emits no text chunk when no actual answer preceded the denial (empty run stays empty so it fails)', () => {
+  it('uses the result denial even when the tool already returned a failed result', () => {
+    const state = { streamed: false }
+    CLAUDE_CODE.read({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'command-1', name: 'Bash' }] } }, state)
+    CLAUDE_CODE.read({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'command-1', is_error: true }] } }, state)
+    expect(CLAUDE_CODE.read({ type: 'result', is_error: true, permission_denials: [{ tool_use_id: 'command-1', tool_name: 'Bash' }] }, state)
+      .filter(chunk => chunk.type === 'command')).toEqual([{ type: 'command', outcome: 'denied' }])
+  })
+
+  it('emits no text chunk when no actual answer preceded the denial', () => {
     const state = { streamed: false }
     const chunks = CLAUDE_CODE.read({
       type: 'result',
