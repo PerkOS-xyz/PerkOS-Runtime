@@ -125,6 +125,17 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note.author === 'string' && typeof note.at === 'number' &&
       ['queued', 'delivered', 'recorded'].includes(note.state))
   }
+  if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
+  // Each blocked task is written independently so linked merge computers can add evidence concurrently.
+  if (optional.healthCause?.startsWith('merge-check-outside-test:')) {
+    const notes = new Map(optional.notes?.map(note => [note.id, note]))
+    for (const [id, value] of Object.entries(fields)) {
+      if (!id.startsWith('merge-check-blocked:') || notes.has(id) || !value || typeof value !== 'object'
+        || !('code' in value) || typeof value.code !== 'string' || !('at' in value) || typeof value.at !== 'number') continue
+      notes.set(id, { id, text: 'Blocked task: ' + value.code, author: 'Sparky', at: value.at, state: 'queued' })
+    }
+    if (notes.size > 0) optional.notes = [...notes.values()].sort((a, b) => a.at - b.at)
+  }
   if (Array.isArray(fields['conflictFiles'])) optional.conflictFiles = fields['conflictFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
@@ -145,7 +156,6 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     && Array.isArray(catchUp.files) && catchUp.files.every(file => typeof file === 'string')) optional.catchUp = catchUp as unknown as Task['catchUp']
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
-  if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
   const checksWithout = fields['checksWithout'] as Record<string, unknown> | null | undefined
   if (checksWithout && typeof checksWithout.key === 'string' && typeof checksWithout.base === 'string'
     && typeof checksWithout.firstError === 'string' && typeof checksWithout.at === 'number'

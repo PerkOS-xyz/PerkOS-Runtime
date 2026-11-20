@@ -26,8 +26,9 @@ export interface Check {
 }
 
 interface FailedFiles { own: string[]; untouched: string[] }
+export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
-export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[]) => void
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
 export function failingNames(output: string): string[] {
@@ -190,6 +191,9 @@ interface FailedNames {
   frames: Set<string>
   /** The runner's own count of failed test files. */
   count?: number
+  unhandled?: true
+  error?: string
+  outsideTest?: OutsideTestError
 }
 
 const TEST_PATH = String.raw`((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))`
@@ -209,6 +213,18 @@ function hearFailure(found: FailedNames, line: string): void {
   if (frame) found.frames.add(frame[1]!.replace(/^\.\//, ''))
   const count = /Test Files\s+(\d+) failed/.exec(clean)
   if (count) found.count = Number(count[1])
+
+  const diagnostic = clean.trim()
+  if (/^Vitest caught [1-9]\d* unhandled errors? during the test run\./.test(diagnostic)) {
+    found.unhandled = true
+    found.error = undefined
+  }
+  if (found.unhandled && !found.outsideTest) {
+    const error = /^(?:[\w.]*Error|[\w.]*Exception): (.+)$/.exec(diagnostic)
+    if (error) found.error = error[1]
+    const file = /^This error originated in "([^"]+)" test file\./.exec(diagnostic)?.[1]
+    if (file && found.error) found.outsideTest = { error: found.error, file }
+  }
 }
 
 /**
@@ -366,7 +382,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     }
     const note = prefix + suiteNote
     proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
-    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles, startLoad)
+    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles, startLoad,
+      result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined)
   }
   return proof
 }
