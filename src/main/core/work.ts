@@ -27,7 +27,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  */
 import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
-import { ActivityThrottle, AGENT_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
+import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -3721,7 +3721,7 @@ export class Work extends Service {
       ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
       : undefined
     const slotNotice = full ?? (spacing > 0
-      ? `Starts in about ${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
+      ? `${BUILDER_SPACING_WAIT}${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
       : undefined)
     let changed = false
     let logged = false
@@ -3791,7 +3791,7 @@ export class Work extends Service {
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, observedRuntime: null })
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)
