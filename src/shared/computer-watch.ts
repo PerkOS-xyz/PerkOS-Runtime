@@ -9,6 +9,7 @@ export interface ComputerProblem {
   action?: CoordinationAction
 }
 export type ComputerBoards = ReadonlyArray<ReadonlyArray<Task>>
+export const COMPUTER_OFFLINE_MS = 10 * 60_000
 
 export function computerWork(boards: ComputerBoards, nodeId: string): Task[] {
   return boards.flatMap(board => board.filter(task => task.ownerNode === nodeId && (task.status === 'In progress' || task.status === 'Review' || (task.status === 'Backlog' && (task.parents ?? []).every(id => board.some(parent => parent.id === id && parent.status === 'Done'))))))
@@ -25,7 +26,7 @@ export function computerProblems(self: WatchedComputer, nodes: readonly NodeView
   const problems: ComputerProblem[] = []
   for (const node of nodes) {
     const tasks = computerWork(boards, node.id)
-    if (node.state === 'offline' && node.lastSeenAt !== undefined && now - node.lastSeenAt >= 10 * 60_000 && tasks.length) {
+    if (node.state === 'offline' && node.lastSeenAt !== undefined && now - node.lastSeenAt >= COMPUTER_OFFLINE_MS && tasks.length) {
       problems.push({ kind: 'offline', nodeId: node.id, cause: 'offline', text: `${node.name} has not answered for ${Math.floor((now - node.lastSeenAt) / 60_000)} minutes. Tasks: ${tasks.slice(0, 5).map(task => task.code).join(', ')}. Open the app on it, or restart it.` })
     }
   }

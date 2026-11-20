@@ -7,7 +7,9 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{above}<button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}
+  {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => onSpokenSend(text, history.at(-1)?.id)} />)}
+  <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
 vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -119,6 +121,26 @@ it('turns what Sparky proposed into a button, and does nothing until it is press
   expect(opened).not.toHaveBeenCalled()
   await act(async () => { container.querySelector('.home-start[data-proposed]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+})
+
+it.each([['yes', true], ['no', false], ['maybe', false]])('uses the Home card’s voice reply %s once', async (reply, accepted) => {
+  const decideProposal = vi.fn(async () => {})
+  window.perkos.home = { decideProposal }
+  const history = [
+    { role: 'user', content: 'Add a menu', at: 1 },
+    { id: 'proposal', role: 'assistant', content: 'Create Menu in Cafe site.', at: 2,
+      card: { kind: 'proposal', intro: '', rows: [{ label: 'Cafe site · Create Menu', details: [] }], available: true } },
+  ]
+  await talk(history)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Cafe site · Create Menu')
+  await act(async () => { container.querySelector('[data-spoken=""]').click() })
+  expect(decideProposal).not.toHaveBeenCalled()
+  expect(container.querySelector('.sparky-proposal-buttons button').textContent).toBe('Do it')
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledExactlyOnceWith('proposal', accepted, 'voice')
+  expect(container.querySelector('.sparky-proposal-buttons')).toBeNull()
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledOnce()
 })
 
 it('starts a desk with the name and goal that were talked through', async () => {
@@ -239,7 +261,7 @@ it('offers the first day its own starts until there is a project', async () => {
 it('always shows Needs you and project rings, and switches cards with the selected project', async () => {
   const baseline = summary.projects[0]
   const development = {
-    components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: [{ id: 't1', name: 'Plan the landing page' }],
       'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
@@ -265,15 +287,34 @@ it('always shows Needs you and project rings, and switches cards with the select
     { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
     { id: 'peer', name: 'Studio', builderSlots: { used: 0, allowed: 2 }, agents: [] },
     { id: 'off', name: 'Mini', reason: 'Link closed', builderSlots: { used: null, allowed: null }, agents: [] },
+    { id: 'desk', name: 'Desktop', builderSlots: { used: 0, allowed: 2 }, agents: [] },
+    { id: 'server', name: 'Server', builderSlots: { used: 0, allowed: 2 }, agents: [] },
   ]
   const workload = vi.fn(async () => ({
     computers,
     load: { labels: computers.map(computer => computer.name), series: [
-      { label: '1 minute', values: [120, 30, null] },
-      { label: '5 minutes', values: [80, 0, null] },
-      { label: '15 minutes', values: [60, 40, null] },
+      { label: '1 minute', values: [120, 30, null, 0, 0] },
+      { label: '5 minutes', values: [80, 0, null, 0, 0] },
+      { label: '15 minutes', values: [60, 40, null, 0, 0] },
     ] },
     tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
+    openTasks: { title: 'Open tasks by computer', kind: 'pie', slices: [
+      { label: 'Laptop', value: 1, percent: 20 },
+      { label: 'Studio', value: 0, percent: 0 },
+      { label: 'Mini', value: 2, percent: 40 },
+      { label: 'Desktop', value: 1, percent: 20 },
+      { label: 'Server', value: 1, percent: 20 },
+    ] },
+    openTaskGroups: [
+      { computerId: 'here', name: 'Laptop', tasks: [{ id: 't2', code: 'TASK-2', name: 'Build the menu', status: 'In progress' }] },
+      { computerId: 'peer', name: 'Studio', tasks: [] },
+      { computerId: 'off', name: 'Mini', tasks: [
+        { id: 't1', name: 'Plan the landing page', status: 'Backlog' },
+        { id: 't5', name: 'Plan offline work', status: 'Backlog' },
+      ] },
+      { computerId: 'desk', name: 'Desktop', tasks: [{ id: 't6', name: 'Check the docs', status: 'Review' }] },
+      { computerId: 'server', name: 'Server', tasks: [{ id: 't7', name: 'Update the docs', status: 'Backlog' }] },
+    ],
   }))
   window.perkos.home = { workload }
   await home([], undefined, { summary: { ...summary, projects, review } })
@@ -294,7 +335,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
 
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer', 'Pull requests', 'Merges'])
   const flow = container.querySelector('.home-chart-grid > section')
   expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
     ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
@@ -305,7 +346,12 @@ it('always shows Needs you and project rings, and switches cards with the select
   opened.mockClear()
   const dialogPrototype = HTMLDialogElement.prototype
   const originalShowModal = dialogPrototype.showModal
+  const originalClose = dialogPrototype.close
   dialogPrototype.showModal = function () { this.open = true }
+  dialogPrototype.close = function () {
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  }
   try {
     await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
     const groups = [...flow.querySelectorAll('dialog section')].map(group => [
@@ -318,15 +364,40 @@ it('always shows Needs you and project rings, and switches cards with the select
     ])
     await act(async () => { flow.querySelector('dialog').dispatchEvent(new Event('close')) })
     expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
+    const pie = container.querySelector('.home-card:has([aria-label="Maximize Open tasks by computer"])')
+    const pieHeading = pie.querySelector('h2')
+    expect(pie.getAttribute('aria-labelledby')).toBe(pieHeading.id)
+    expect(pieHeading.nextElementSibling.textContent).toBe('5 open tasks')
+    expect([...pie.querySelectorAll('.home-card-actions button')].map(button => button.textContent)).toEqual([
+      'Refresh workload', 'Maximize',
+    ])
+    expect([...pie.querySelectorAll('.home-chart-legend li')].map(row => row.textContent)).toEqual([
+      'Laptop1 (20%)', 'Studio0 (0%)', 'Mini2 (40%)', 'Desktop1 (20%)', 'Server1 (20%)',
+    ])
+    expect(pie.querySelector('.home-circle').getAttribute('style')).toContain(
+      'conic-gradient(var(--chart-1) 0% 20%, var(--chart-2) 20% 60%, var(--chart-3) 60% 80%, var(--chart-2) 80% 100%)',
+    )
+    expect(pie.textContent).not.toContain('Plan offline work')
+    await act(async () => { pie.querySelector('[aria-label="Maximize Open tasks by computer"]').click() })
+    expect([...pie.querySelectorAll('dialog section')].map(group => [
+      group.querySelector('h3').textContent,
+      [...group.querySelectorAll('li, p')].map(task => task.textContent),
+    ])).toEqual([
+      ['Laptop', ['TASK-2 Build the menu · In progress']], ['Studio', ['No open tasks']],
+      ['Mini', ['Plan the landing page · Backlog', 'Plan offline work · Backlog']],
+      ['Desktop', ['Check the docs · Review']], ['Server', ['Update the docs · Backlog']],
+    ])
+    await act(async () => { pie.querySelector('dialog header button').click() })
+    expect(pie.querySelector('dialog')).toBeNull()
     const rows = [...container.querySelectorAll('.home-load li')]
-    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
-    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
+    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable', 'Desktop0%', 'Server0%'])
+    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined, '0%', '0%'])
     expect(container.textContent).not.toContain('Ship bars')
     await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
     expect(workload).toHaveBeenCalledTimes(2)
     await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
     const details = [...container.querySelectorAll('.home-load-detail')]
-    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
+    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini', 'Desktop', 'Server'])
     expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
     expect(details[1].textContent).toContain('5 minutes: 0%')
     expect(details[2].textContent).toContain('Link closed')
@@ -334,6 +405,8 @@ it('always shows Needs you and project rings, and switches cards with the select
   } finally {
     if (originalShowModal === undefined) delete dialogPrototype.showModal
     else dialogPrototype.showModal = originalShowModal
+    if (originalClose === undefined) delete dialogPrototype.close
+    else dialogPrototype.close = originalClose
   }
   await act(async () => { rings()[1].click() })
   expect(workload).toHaveBeenCalledTimes(2)
@@ -342,7 +415,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   expect(container.querySelector('dialog')).toBeNull()
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer'])
   expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })

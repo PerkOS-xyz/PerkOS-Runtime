@@ -4,6 +4,7 @@ import { Maximize2 } from 'lucide-react'
 // Only fixed wording and validated counts can reach a card headline.
 const headlines = {
   load: { title: 'Load per core', summary: (n: number) => `${n} ${n === 1 ? 'computer' : 'computers'}` },
+  openTasks: { title: 'Open tasks by computer', summary: (n: number) => `${n} open ${n === 1 ? 'task' : 'tasks'}` },
   recap: { title: 'Recap', summary: (n: number) => n === 0 ? 'Nothing waiting for you' : `${n} waiting for you` },
   projects: { title: 'Projects', summary: (n: number) => `${n} recent ${n === 1 ? 'project' : 'projects'}` },
   conversations: { title: 'Conversations', summary: (n: number) => `${n} recent ${n === 1 ? 'conversation' : 'conversations'}` },

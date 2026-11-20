@@ -1,4 +1,4 @@
-import type { Bot, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, ChatMessage, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -10,7 +10,7 @@ const project: ProjectProgress = {
   projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 36, done: 21, doneToday: 21,
   review: 3, working: 5, agentIds: [], at: 0,
   home: {
-    repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    repository: true, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: sampleTasks('Plan runtime follow-up', 7),
       'In progress': sampleTasks('Improve runtime behavior', 5),
@@ -43,6 +43,16 @@ const workload: HomeWorkload = {
     ...(index === 2 && { reason: 'This computer is offline.' }),
   })),
   tasks: [],
+  openTasks: {
+    title: 'Open tasks by computer', kind: 'pie',
+    slices: computers.map((computer, index) => ({
+      label: computer.name, value: [7, 5, 3][index]!, percent: [47, 33, 20][index]!,
+    })),
+  },
+  openTaskGroups: computers.map((computer, index) => {
+    const status = (['Backlog', 'In progress', 'Review'] as const)[index]!
+    return { computerId: computer.id, name: computer.name, tasks: project.home!.flow![status].map(task => ({ ...task, status })) }
+  }),
 }
 const waiting: HomeSummary['review'] = [
   { questionId: 'research-question', name: 'Coordinator question', projectId: research.projectId, orgId: research.orgId, reason: 'Open question', ownerNode: 'here', since: Date.now() - 3 * hour, action: 'open' },
@@ -82,12 +92,19 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
 }
 
 export function ShotHome() {
+  const history: ChatMessage[] = new URLSearchParams(location.search).get('chat') === 'open' ? [
+    { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
+    { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
+      kind: 'proposal', available: true, intro: '',
+      rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
+    } },
+  ] : []
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={2} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
+        bots={[sparky]} orgs={[]} runtimes={[]} history={history} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />

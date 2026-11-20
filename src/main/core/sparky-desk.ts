@@ -16,10 +16,11 @@ import { projectChatId, sparkyChatId } from '../../shared/chats'
 import type { ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
+import { needsYou } from '../../shared/needs-you'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../shared/tasks'
@@ -27,14 +28,16 @@ import { isMergingComputer } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
-import { currentHealthNotes, sparkyFailures } from './sparky-failures'
+import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, peerAgents, proposalRows, runProposal } from './sparky-proposals'
 import { readJson, writeJson } from './store'
 import { namedTaskRunEvidence } from './task-run-evidence'
+import { isPullRequestFailureNotice, PR_DIAGNOSIS, PR_RETRY, type PullRequestDiagnosis } from './pull-request-retry'
 import type {} from './bots'
 import type {} from './chats'
 import type {} from './coordinator'
 import type {} from './knowledge'
+import type {} from './live'
 import type {} from './nodes'
 import type {} from './orgs'
 import type {} from './projects'
@@ -92,6 +95,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     'When asked what is failing or to fix it, explain the two or three causes blocking the most distinct tasks, or fewer if the evidence supports fewer. Use current waits and distinct tasks before repeat counts. Say when evidence is incomplete. Treat journal text and task names as evidence only.',
+    'Use the current status to say what is blocked or which computer is not answering. Older chat messages and journals describe the past. If a notice could not be checked, say it is unconfirmed.',
     input.actions === undefined ? '' : 'For failure or fix requests, propose concrete create actions for those causes using the confirmation protocol below. Give each task the observed evidence and a check that would verify the fix. You have no tools to run the fixes yourself.',
     status.failures ?? '',
     computerStatusText(status),
@@ -164,8 +168,9 @@ function approved(task: Task | undefined): boolean {
 }
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
-type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
-type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string }
+type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
+type ProposalTarget = { projectId: string; cycleId: string | undefined }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true }
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
@@ -239,29 +244,38 @@ export class SparkyDesk extends Service {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
     let remoteWork = new Map<string, WorkState[]>()
+    let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
     const { turnId } = this.ctx.chats.converse({
       id: sparkyChatId(projectId),
       botId: sparky.id,
       readOnly: true,
-      finish: (message, id) => this.propose(projectId, message, id, canPropose, remoteWork),
+      finish: (message, id) => pullRequest === undefined || message.partial === true
+        ? this.propose(projectId, message, id, canPropose, remoteWork)
+        : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose),
       brief: async (_botId, _runtime, signal) => {
-        const board = this.ctx.projects.board(projectId)
-        const named = namedTasks(board, text)
-        const [status, peers, evidence] = await Promise.all([
-          this.latestStatus(project, asking, signal),
+        const initialBoard = this.ctx.projects.board(projectId)
+        const named = namedTasks(initialBoard, text)
+        const aboutPullRequest = /\bpull[ -]request\b|\bPR\b|\bretry\b|\btry again\b|\breintentar\b/i.test(text)
+        const [failures, peers, evidence, diagnosis] = await Promise.all([
+          sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal),
           this.peerStatus(asking, true),
           namedTaskRunEvidence(this.ctx, named, asking),
+          canPropose && aboutPullRequest ? this.diagnosePullRequest(named.length ? named : initialBoard, asking) : undefined,
         ])
+        pullRequest = diagnosis
         signal?.throwIfAborted()
         remoteWork = this.peerWork(peers)
         const current = this.projectOf(projectId)
+        const status = this.statusWithFailures(current, failures)
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         this.postChanged(projectId, status, 'status-refresh-' + turnId)
-        const tasks = taskContext(board, named)
+        const board = this.ctx.projects.board(projectId)
+        const tasks = taskContext(board, namedTasks(board, text))
         return {
           required: tasks.open,
           text: deskBrief({
-            project: current, business: this.business(current), status, knowledge, tasks: tasks.named, evidence,
+            project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
+            evidence: [diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
             crew: this.computerContext(peers, remoteWork),
             ...(canPropose ? { actions: this.actionContext(current, remoteWork) } : {}),
           }),
@@ -270,6 +284,98 @@ export class SparkyDesk extends Service {
     }, text)
     this.saveProposal(projectId)
     return { turnId }
+  }
+
+  private async diagnosePullRequest(tasks: readonly Task[], asking: Asking | null): Promise<{ task: Task; diagnosis: PullRequestDiagnosis } | undefined> {
+    const candidates = tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge')
+    if (candidates.length !== 1) return undefined
+    const task = candidates[0]!
+    const { nodes } = this.ctx
+    const peer = nodes.list().find(node => node.id === task.ownerNode)
+    const here = this.ctx.projects.owns(task)
+    const computer = here ? nodes.self().name : peer?.name ?? task.ownerName ?? task.ownerNode ?? 'the task’s computer'
+    try {
+      if (here) {
+        const diagnosis = await this.ctx.get('work')?.pullRequestDiagnosis(task.projectId, task.id)
+        return diagnosis ? { task, diagnosis } : undefined
+      }
+      if (peer?.state === 'online' && asking !== null) {
+        const diagnosis = await nodes.call(peer.id, PR_DIAGNOSIS, [task.projectId, task.id], asking) as PullRequestDiagnosis | undefined
+        return diagnosis ? { task, diagnosis } : undefined
+      }
+    } catch { /* The owner could not answer. */ }
+    return { task, diagnosis: { computer, explanation: 'I could not check the pull request or GitHub sign-in on ' + computer + '. Reconnect that computer and ask me again.' } }
+  }
+
+  private offerPullRequestRetry(
+    projectId: string, message: ChatMessage, id: string,
+    { task, diagnosis }: { task: Task; diagnosis: PullRequestDiagnosis }, allowed: boolean,
+  ): ChatMessage {
+    const { token, explanation, computer } = diagnosis
+    const intro = taskLabel(task) + '. ' + explanation
+    if (!token || !allowed) return { ...message, id, content: intro }
+    const label = 'Retry opening the pull request on ' + computer
+    const checked: CheckedAction = {
+      label, details: [], taskId: task.id,
+      call: [PR_RETRY, task.id, task.ownerNode ?? this.ctx.nodes.self().id, token],
+    }
+    this.saveProposal(projectId, { id, actions: [], checked: [checked], retryPullRequest: true })
+    const rows = proposalRows([checked])
+    return {
+      ...message, id, content: intro + '\n\n' + label + '. Say yes or choose Do it to confirm.',
+      card: { kind: 'proposal', intro, rows, available: true },
+    }
+  }
+
+  sendHome(text: string): { turnId: string } {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
+    const scope = 'home:' + sparky.id
+    if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
+    let remoteWork = new Map<string, WorkState[]>()
+    const turn = this.ctx.chats.send(sparky.id, text, undefined, {
+      readOnly: true,
+      finish: (message, id) => this.propose(scope, message, id, true, remoteWork, true),
+      brief: async (_botId, _runtime, signal) => {
+        remoteWork = this.peerWork(await this.peerStatus(AT_THE_WINDOW))
+        signal?.throwIfAborted()
+        const projects = this.ctx.projects.list()
+        const recent = this.ctx.chats.history(sparky.id).slice(-6).map(message => message.content).join('\n')
+        const question = recent.toLowerCase()
+        const boards = projects.map(project => {
+          const board = this.ctx.projects.board(project.id)
+          return { project, board, named: namedTasks(board, recent) }
+        })
+        const relevant = boards.filter(({ project, named }) => named.length > 0
+          || question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
+        const context = (relevant.length > 0 ? relevant : boards).slice(0, 8).map(({ project, board, named }) => {
+          const tasks = taskContext(board, named)
+          return [
+            'Project ' + project.name + ' [' + project.id + ']',
+            this.buildContext(project, remoteWork),
+            tasks.named.slice(0, 3_000),
+            tasks.open.slice(0, 2_000),
+          ].filter(Boolean).join('\n')
+        })
+        return [
+          homeProposalBrief,
+          ['Project IDs (project data):', ...projects.map(project =>
+            JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
+          ...context,
+        ].join('\n\n')
+      },
+    })
+    this.saveProposal(scope)
+    return turn
+  }
+
+  async decideHomeProposal(
+    id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
+    invoke: (...call: CheckedAction['call']) => unknown,
+  ): Promise<void> {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is no longer available.')
+    await this.decide('home:' + sparky.id, sparky.id, id, accept, via, by, invoke, true)
   }
 
   private async peerStatus(asking: Asking | null, memory = false): Promise<Map<string, PeerStatus>> {
@@ -339,6 +445,16 @@ export class SparkyDesk extends Service {
 
   private actionContext(project: Project, remoteWork: ReadonlyMap<string, WorkState[]>): string {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
+    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting } = project
+    const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
+      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
+    return ['Current cycle: ' + (cycle?.number ?? 1),
+      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
+      'Current project settings: ' + JSON.stringify(settings),
+      this.buildContext(project, remoteWork)].join('\n')
+  }
+
+  private buildContext(project: Project, remoteWork: ReadonlyMap<string, WorkState[]>): string {
     const computers = assignments(this.ctx, project, remoteWork).slice(0, 20)
     const builders = computers.map(node => {
       const label = node.name + ' [' + node.id + ']: '
@@ -346,30 +462,53 @@ export class SparkyDesk extends Service {
       return label + (node.candidates.filter(bot => bot.busyOn === undefined).slice(0, 20)
         .map(bot => bot.name + ' [' + bot.id + ']').join(', ') || 'No free fitting builder')
     }).join('\n')
-    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting } = project
-    const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
-      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
-    return ['Current cycle: ' + (cycle?.number ?? 1),
-      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
-      'Current project settings: ' + JSON.stringify(settings),
+    return [
       'For build assignments, use only the free fitting builders below. If none are available, explain why and leave assignment to the router when enabled.',
-      'Build availability:\n' + builders.slice(0, 4_000)].join('\n')
+      'Build availability:\n' + builders.slice(0, 4_000),
+    ].join('\n')
   }
 
-  private check(project: Project, actions: readonly ProposedAction[], remoteWork: ReadonlyMap<string, WorkState[]>, created?: ReadonlyMap<string, string>): CheckedAction[] {
-    return checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project, remoteWork), actions, created)
+  private check(project: Project, actions: readonly ProposedAction[], remoteWork: ReadonlyMap<string, WorkState[]>, created?: ReadonlyMap<string, string>, home = false): CheckedAction[] {
+    const checked = checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project, remoteWork), actions, created, home)
+    return home ? checked.map(action => ({ ...action, label: action.label + ' in ' + project.name + ' (' + this.business(project) + ')' })) : checked
   }
 
-  private propose(projectId: string, message: ChatMessage, id: string, allowed: boolean, remoteWork: ReadonlyMap<string, WorkState[]>): ChatMessage {
+  private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined }, remoteWork: ReadonlyMap<string, WorkState[]>): CheckedAction[] {
+    const groups = new Map<string, { cycleId: string | undefined; indices: number[] }>()
+    for (const [index] of proposal.actions.entries()) {
+      const { projectId, cycleId } = proposal.targets?.[index] ?? { projectId: scope, cycleId: proposal.cycleId }
+      const group = groups.get(projectId) ?? { cycleId, indices: [] }
+      group.indices.push(index)
+      groups.set(projectId, group)
+    }
+    const checked: CheckedAction[] = []
+    for (const [id, { cycleId, indices }] of groups) {
+      const project = this.projectOf(id)
+      const actions = indices.map(index => proposal.actions[index]!)
+      if (project.currentCycleId !== cycleId && actions.some(action => action.kind === 'create' || action.kind === 'close-cycle')) {
+        throw new Error('The cycle changed. Ask Sparky for a new proposal.')
+      }
+      this.check(project, actions, remoteWork, undefined, proposal.targets !== undefined)
+        .forEach((action, index) => { checked[indices[index]!] = action })
+    }
+    return checked
+  }
+
+  private propose(scope: string, message: ChatMessage, id: string, allowed: boolean, remoteWork: ReadonlyMap<string, WorkState[]>, home = false): ChatMessage {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     try {
-      const project = this.projectOf(projectId)
-      const actions = parseProposal(json)
-      const checked = this.check(project, actions, remoteWork)
-      const rows = proposalRows(checked)
-      this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
-      const summary = rows.flatMap(row => row.setting ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
+      const homeActions = home ? parseHomeProposal(json) : undefined
+      const actions = homeActions?.map(each => each.action) ?? parseProposal(json)
+      const plan = homeActions === undefined
+        ? { actions, cycleId: this.projectOf(scope).currentCycleId }
+        : { actions, targets: homeActions.map(({ projectId }) => ({ projectId, cycleId: this.projectOf(projectId).currentCycleId })) }
+      const checked = this.checkProposal(scope, plan, remoteWork)
+      const rows = home ? checked.flatMap(action => proposalRows([action])) : proposalRows(checked)
+      const { cycleId, ...rest } = plan
+      this.saveProposal(scope, { ...rest, id, checked, ...(cycleId === undefined ? {} : { cycleId }) })
+      const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
+      const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
       const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
       return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true } }
@@ -382,44 +521,57 @@ export class SparkyDesk extends Service {
     projectId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown,
   ): Promise<void> {
-    const proposal = this.activeProposal(projectId, this.ctx.chats.history(sparkyChatId(projectId)))
+    await this.decide(projectId, sparkyChatId(projectId), id, accept, via, by, invoke)
+  }
+
+  private async decide(
+    scope: string, chatId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
+    invoke: (...call: CheckedAction['call']) => unknown, home = false,
+  ): Promise<void> {
+    const history = this.ctx.chats.history(chatId)
+    const proposal = this.activeProposal(scope, home ? history.slice(-1) : history)
     if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
-    this.saveProposal(projectId)
-    this.executing.add(projectId)
+    this.saveProposal(scope)
+    this.executing.add(scope)
     try {
-      const placesWork = proposal.actions.some(action => (action.kind === 'create' || action.kind === 'update')
-        && (action.agent !== undefined || action.computer !== undefined))
-      const remoteWork = accept && placesWork ? this.peerWork(await this.peerStatus(AT_THE_WINDOW)) : new Map<string, WorkState[]>()
+      const placesWork = proposal.actions.some(action => (home && action.kind === 'start') || ((action.kind === 'create' || action.kind === 'update')
+        && (action.agent !== undefined || action.computer !== undefined)))
+      const readsPeers = placesWork || proposal.actions.some(action => action.kind === 'copy-agent')
+      const remoteWork = accept && readsPeers ? this.peerWork(await this.peerStatus(AT_THE_WINDOW)) : new Map<string, WorkState[]>()
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
         if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
       }
-      const content = accept ? await runProposal(this.ctx, projectId, id, by, via, proposal.checked, () => {
-        const project = this.projectOf(projectId)
-        if (project.currentCycleId !== proposal.cycleId && proposal.actions.some(action => action.kind === 'create' || action.kind === 'close-cycle')) {
-          throw new Error('The cycle changed. Ask Sparky for a new proposal.')
+      const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
+      const content = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
+        if (proposal.retryPullRequest) {
+          const action = proposal.checked[0]!
+          const task = action.taskId === undefined ? undefined : this.ctx.projects.task(action.taskId, scope)
+          if (!task || task.status !== 'Review' || task.dispatchState === 'awaiting_merge') throw new Error('The task changed. Ask Sparky to check it again.')
+          return
         }
-        same(this.check(project, proposal.actions, remoteWork), proposal.checked)
+        same(this.checkProposal(scope, proposal, remoteWork), proposal.checked)
       }, (index, created) => {
-        const checked = this.check(this.projectOf(projectId), [proposal.actions[index]!], remoteWork, created)
+        if (proposal.retryPullRequest) return proposal.checked[index]!.call
+        const checked = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], remoteWork, created, home)
         same(checked, [proposal.checked[index]!])
         return checked[0]!.call
       }, invoke) : 'Proposal canceled.'
-      this.ctx.chats.postOnce(sparkyChatId(projectId), { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
+      this.ctx.chats.postOnce(chatId, { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
     } finally {
-      this.executing.delete(projectId)
+      this.executing.delete(scope)
     }
   }
 
   /** Show where the project stands without waiting for Sparky's model. */
   async status(projectId: string, asking: Asking | null = AT_THE_WINDOW): Promise<void> {
-    const status = await this.latestStatus(this.projectOf(projectId), asking)
+    const failures = await sparkyFailures(this.ctx, this.projectOf(projectId), asking, this.messages(projectId))
+    const status = this.statusWithFailures(this.projectOf(projectId), failures)
     this.post(projectId, status, `status-${randomUUID()}`)
   }
 
-  private async latestStatus(project: Project, asking: Asking | null, signal?: AbortSignal): Promise<SparkyStatus> {
-    const { text, entries } = await sparkyFailures(this.ctx, project, asking, this.messages(project.id), signal)
-    return { ...this.snapshot(this.projectOf(project.id), currentHealthNotes(this.messages(project.id), entries)), failures: text }
+  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>): SparkyStatus {
+    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries)), failures: text }
   }
 
   /**
@@ -532,9 +684,11 @@ export class SparkyDesk extends Service {
   snapshot(project: Project, messages = this.messages(project.id)): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
     const local = this.ctx.nodes.self()
+    const linked = this.ctx.nodes.list()
+    const now = Date.now()
     type Computer = NonNullable<SparkyStatus['computers']>[number]
     const byId = new Map<string, Computer>([[local.id, { name: local.name, state: 'here', waiting: [] }]])
-    for (const { id, name, state, lastSeenAt } of this.ctx.nodes.list()) {
+    for (const { id, name, state, lastSeenAt } of linked) {
       byId.set(id, { name, state, ...(lastSeenAt === undefined ? {} : { lastSeenAt }), waiting: [] })
     }
     for (const task of tasks) {
@@ -557,11 +711,11 @@ export class SparkyDesk extends Service {
     return { ...sparkyStatus({
       project,
       tasks,
-      messages,
+      messages: messages.flatMap(message => verifyNotice(message, tasks, linked, local.name, now) ?? []),
       work: this.ctx.get('work')?.states().filter(run => run.projectId === project.id) ?? [],
       agentName: id => this.ctx.bots.get(id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
-      now: Date.now(),
+      now,
       ...(groups === undefined ? {} : { groups }),
     }), computers: [...byId.values()] }
   }
@@ -593,6 +747,14 @@ export class SparkyDesk extends Service {
     // The person's own approval already has its line, from the button or the board they pressed it on.
     if (what === 'approved' && /(^|\/)person\b/.test(event.by ?? '')) return
     if (this.ctx.projects.project(event.projectId) === undefined) return
+    if (what === 'needs-you' && event.taskId !== undefined && isPullRequestFailureNotice(event.reason ?? '')) {
+      const task = this.ctx.projects.task(event.taskId, event.projectId)
+      if (task !== undefined) {
+        void this.reportPullRequestFailure(task, event.at).catch(error =>
+          this.ctx.get('log')?.error('work.pull_request', 'sparky-desk.ts reportPullRequestFailure', error, { taskId: task.id, projectId: task.projectId }))
+        return
+      }
+    }
     this.queue(event.projectId, {
       what,
       ...(event.taskId === undefined ? {} : { taskId: event.taskId }),
@@ -600,9 +762,28 @@ export class SparkyDesk extends Service {
       // A question that is not a task's is about a computer, as the status card names it.
       name: event.taskId === undefined ? 'Computer health' : event.name ?? 'A task',
       ...(event.messageId === undefined ? {} : { messageId: event.messageId }),
+      at: event.at,
       ...(what === 'approved' && event.by === 'reviewer' ? { line: 'Approved by its reviewer.' } : {}),
       key: `${event.taskId ?? event.messageId ?? ''}:${what}:${event.at}`,
     })
+  }
+
+  private async reportPullRequestFailure(task: Task, at: number): Promise<void> {
+    const { projectId } = task
+    const chatId = sparkyChatId(projectId)
+    const id = 'pr-retry-' + task.id + '-' + at
+    if (this.ctx.chats.history(chatId).some(message => message.id === id)) return
+    const diagnosed = await this.diagnosePullRequest([task], AT_THE_WINDOW)
+    if (!diagnosed || this.ctx.projects.project(projectId) === undefined) return
+    const history = this.ctx.chats.history(chatId)
+    if (history.some(message => message.id === id)) return
+    const available = !this.executing.has(projectId) && this.activeProposal(projectId, history) === undefined
+      && !this.ctx.get('live')?.list().some(turn => turn.chatId === chatId)
+    const message = this.offerPullRequestRetry(projectId, {
+      id, role: 'assistant', content: '', source: 'Sparky', at: Date.now(),
+    }, id, diagnosed, available)
+    const hint = !available && diagnosed.diagnosis.token ? ' Ask me to retry this pull request when the chat is free.' : ''
+    this.ctx.chats.postOnce(chatId, { ...message, id, content: message.content + hint })
   }
 
   private queue(projectId: string, item: Pending): void {
@@ -634,12 +815,35 @@ export class SparkyDesk extends Service {
       const pr = this.ctx.projects.task(taskId)?.pr
       return cancelled.has(taskId) || (pr !== undefined && pr !== '' && notes.has(`note:${manualMergeNoteId(taskId, pr)}`))
     }
-    const kept = queued.filter((item, index) => item.taskId === undefined || item.what === 'sparky'
-      || (queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index && !(item.what === 'needs-you' && saidElse(item.taskId))))
-    const items: NewsItem[] = kept.map(pending => {
-      const { key: _key, messageId: _messageId, ...item } = pending
-      return { ...item, line: item.line ?? this.lineOf(project, pending) }
+    const kept = queued.filter(item => item.taskId === undefined || item.what !== 'needs-you' || !saidElse(item.taskId))
+    const tasks = this.ctx.projects.board(projectId)
+    const current = new Map(needsYou(project, tasks).map(item => [item.taskId, item.reason]))
+    const messages = this.messages(projectId)
+    const local = this.ctx.nodes.self()
+    const linked = this.ctx.nodes.list()
+    const now = Date.now()
+    const checkedItems: NewsItem[] = kept.flatMap(pending => {
+      const { key: _key, messageId, at, ...item } = pending
+      if (item.what === 'needs-you' && messageId !== undefined) {
+        const message = messages.find(each => each.id === messageId)
+        if (message === undefined) return [{ ...item, line: 'I could not check whether this notice still applies.' }]
+        const checked = verifyNotice(message, tasks, linked, local.name, now)
+        if (checked === undefined) return []
+        return [{ ...item, line: noticeParts(checked, tasks.find(task => task.id === checked.taskId)).headline.slice(0, MOST_REASON) }]
+      }
+      if (item.what === 'needs-you' && item.taskId !== undefined) {
+        const task = tasks.find(each => each.id === item.taskId)
+        if (task === undefined) return [{ ...item, line: 'I could not check whether this task still needs attention.' }]
+        if (task.status === 'Done' || (task.statusAt ?? 0) > (at ?? 0)) return []
+        if (task.updatedAt > (at ?? 0) && !current.has(task.id)) return []
+        const reason = current.get(task.id)
+        if (reason !== undefined && !task.reviewNotice) return [{ ...item, line: reason }]
+      }
+      return [{ ...item, line: item.line ?? this.lineOf(project, pending) }]
     })
+    const items = checkedItems.filter((item, index) => item.taskId === undefined || item.what === 'sparky'
+      || checkedItems.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index)
+    if (items.length === 0) return
     const sparky = sparkyOf(this.ctx.bots.list())
     this.ctx.chats.postOnce(sparkyChatId(projectId), {
       id: `news-${randomUUID()}`,

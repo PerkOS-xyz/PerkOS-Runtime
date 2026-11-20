@@ -9,7 +9,7 @@ import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
 import type { NodeTeam } from './useNodes'
 import { NodeLoadPanel } from './NodeLoadPanel'
-import type { NodeLoads } from './useNodeLoad'
+import { useNodeLoad, type NodeLoads } from './useNodeLoad'
 import { type AgentActivity } from '../agents/agentActivity'
 import { AgentTaskCounts, AgentWeekLine } from '../agents/AgentTaskCounts'
 import { useActivityStats } from '../agents/useActivityStats'
@@ -126,6 +126,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   onSignIn?: () => void
   onTask?: (projectId: string, taskId: string) => void
 }) {
+  const loadStore = useNodeLoad(loads === undefined)
+  const loadPanel = (id?: string, offline?: boolean) => <NodeLoadPanel
+    store={loadStore} id={id} offline={offline} fixture={loads} />
   const computer = useComputer()
   const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
@@ -239,6 +242,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 stats={statsFor(selectedComputer.node)}
                 numbers={numbers}
                 today={<>
+                  {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
@@ -268,7 +272,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
               {updateError && <p role="alert">{updateError}</p>}
             </div>
-            {loads !== undefined && <NodeLoadPanel load={loads.local} />}
+            {loadPanel()}
             {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
@@ -291,7 +295,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
-              {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
+              {loadPanel(node.id, node.state !== 'online')}
               {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
