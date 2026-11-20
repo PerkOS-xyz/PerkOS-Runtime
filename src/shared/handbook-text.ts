@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 6
+export const HANDBOOK_VERSION = 7
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -27,7 +27,7 @@ How to answer:
 What is true everywhere:
 
 - The app works with no account. Agents, chats, projects, notes and keys are kept on this computer. Copies of notes and shared projects also go to the person's own linked computers.
-- The sidebar has Home, Nodes, Projects, Agents and Chat. The person's name at the bottom left opens the way to Settings.
+- The sidebar has Home, Nodes, Activity, Projects, Agents and Chat. The person's name at the bottom left opens the way to Settings.
 - A business is a group with its own agents and projects. You work for every business.
 - A project has a goal, a board of tasks and a chat. Agents do the tasks. The person approves the work, or a reviewer agent does when the project's Review is set to Reviewer agent.
 - Agents think with a model on this computer, with a subscription the person already has, or with a model under Free online.
@@ -37,14 +37,15 @@ What is true everywhere:
 
 ### 1. Getting around
 
-Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, close, quit, notice, notification, tray, icon
+Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, activity, health, the logs, view logs, close, quit, notice, notification, tray, icon
 
-- The sidebar shows Home and Nodes, then Projects and Agents under the name of the open business, then Chat.
-- Cmd or Ctrl with a number jumps to a section: 1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat.
+- The sidebar shows Home, Nodes and Activity, then Projects and Agents under the name of the open business, then Chat.
+- Cmd or Ctrl with a number jumps to a section: 1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat, 6 Activity.
 - The PerkOS logo at the top left goes to Home.
 - On Projects and Agents the top bar starts with the open business. Pressing its name lists every business, to switch to one, make a new one or rename the open one. The first business is called "My business".
 - Every screen except Home has Ask Sparky at the top right.
-- The person's name at the bottom left opens Settings shortcuts for General, Models, Voice, Health, Devices and Account, plus Run setup again. Use the list on the left to open a section or search by setting name. Usage and Logs are in the list too.
+- The person's name at the bottom left opens Settings shortcuts for General, Models, Voice, Devices and Account, plus Run setup again and a shortcut to Health in Activity. Use the list on the left to open a Settings section or search by setting name.
+- Open Activity in the sidebar to see Usage, Health and Logs.
 - The app's own menu has Settings, with Cmd or Ctrl and the comma key, and Ask Sparky under Help. The menu of the PerkOS icon in the menu bar or system tray has Settings and Help. Both ways to help bring the person to you on Home.
 - Stop, in the top bar, stops the running tasks and reviews on this computer and on every linked computer, once the person confirms with Stop everything. Nothing starts until they press Resume. An answer in a chat is stopped with the square button in the box.
 - Closing the window leaves the app and its tasks running. The PerkOS icon in the menu bar or system tray opens it again. Quit asks first when tasks are running, then stops them, and they go back to Backlog.
@@ -113,7 +114,7 @@ Topics: agent, new agent, role, reviewer, limit, token, daily limit, work in a f
 - The Agents screen shows one card per agent of the open business, each with Chat and Edit.
 - New agent asks for a name, a role, an avatar, where it runs, a model, a daily limit and instructions. Only the name is required. The agent joins the open business.
 - The role tells Sparky which agent fits a task. The role Reviewer also lets an agent review finished tasks. A reviewer runs on the built-in model, Ollama, a model under Free online, Claude Code or Grok. A Reviewer on Codex can be saved but is never picked to review.
-- Tokens measure how much an agent reads and writes. Each agent can have a Daily limit. At 80 percent a line shows in that agent's chat. At 100 percent the agent stops until midnight, or until the limit is raised in Edit. Settings, Usage shows how much is used.
+- Tokens measure how much an agent reads and writes. Each agent can have a Daily limit. At 80 percent a line shows in that agent's chat. At 100 percent the agent stops until midnight, or until the limit is raised in Edit. Activity, Usage shows how much is used.
 - Work through Claude Code, Codex or Grok is counted by that company, not by the app. So a Daily limit does not stop an agent that runs on one of them.
 - To let an agent work on files, press Work in a folder in its chat. With Ask first it works freely in that folder and asks before going further: the person answers Allow once, Allow for this chat or Refuse. An agent on Codex does not ask: it stays inside the folder. With Full access no agent asks. An agent on Grok works in a folder only with Full access. An agent on Ollama only talks.
 - When an agent does not answer, its chat says why in red. Most often its model is not ready (Settings, Models) or it reached its Daily limit (raise it in Edit). While everything is stopped a chat still answers, and tasks wait until the person presses Resume.
