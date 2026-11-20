@@ -58,7 +58,7 @@ function fixture(remoteError?: string, offline = false) {
   return { client, call }
 }
 
-it('passes the coordinator tool’s load chart and work data through the Home API', async () => {
+it('passes the coordinator tool’s charts and work data through the Home API', async () => {
   const { client } = fixture(undefined, true)
   const ctx = new Context()
   const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
@@ -71,6 +71,16 @@ it('passes the coordinator tool’s load chart and work data through the Home AP
     }
     expect(await api.handlers['home.workload']!('project')).toEqual({
       load: tool.charts[0],
+      openTasks: tool.charts[4],
+      openTaskGroups: [
+        { computerId: 'local', name: 'Laptop', tasks: [
+          { id: 'build', name: 'Build it', code: 'TASK-1', status: 'In progress' },
+          { id: 'unassigned', status: 'Backlog' },
+        ] },
+        { computerId: 'remote', name: 'Studio', tasks: [
+          { id: 'review', name: 'Review it', code: 'TASK-2', status: 'Review' },
+        ] },
+      ],
       computers: tool.computers.map(computer => computer.online ? { ...computer, lastSeenAt: expect.any(Number) } : computer),
       tasks: tool.tasks,
     })

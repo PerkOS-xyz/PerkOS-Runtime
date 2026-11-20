@@ -34,7 +34,7 @@ const plural = (count: number, one: string, many = `${one}s`): string => `${coun
  * opens a menu to go to a sibling or make a new one; switching business keeps
  * the section and leaves the other business's project or agent behind.
  */
-export function TopBar({ place, computer, orgs, activeOrg, projects, project, agents, agent, sparky, summary, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
+export function TopBar({ place, computer, orgs, activeOrg, projects, project, agents, agent, sparky, summary, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onProjectSettings, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
   place: Place
   /** On another computer's agent: where, such as "Builder on Mac Studio". */
   computer?: string
@@ -52,6 +52,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
   onRenameBusiness: (org: Org) => void
   onProjects: () => void
   onProject: (projectId: string) => void
+  onProjectSettings?: (() => void) | undefined
   onNewProject: () => void
   onAgents: () => void
   onAgent: (botId: string) => void
@@ -110,6 +111,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
                 return { id: item.id, label: item.name, lead: <span className="project-mark" aria-hidden="true" />, ...(count === undefined ? {} : { meta: plural(count, 'task') }), checked: item.id === project?.id, onPick: () => onProject(item.id) }
               })}
               actions={[
+                ...(place !== 'project' || onProjectSettings === undefined ? [] : [{ label: 'Project settings', Icon: Settings, onPick: onProjectSettings }]),
                 { label: 'All projects', Icon: LayoutGrid, onPick: onProjects },
                 { label: 'New project', Icon: Plus, onPick: onNewProject },
               ]}

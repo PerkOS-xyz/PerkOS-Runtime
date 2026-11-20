@@ -3,9 +3,9 @@ import type { ProjectHome, ProjectProgress, TaskStatus } from '../../../shared/c
 import { repositoryComponent, type HomeComponent } from '../../../shared/desks'
 import { HomeCard } from './HomeCard'
 
-import { ComputerLoadCard } from './ComputerLoadCard'
+import { ComputerLoadCard, useHomeWorkload } from './ComputerLoadCard'
 
-type Part = { label: string; count: number; color: string }
+type Part = { label: string; count: number; color: string; percent?: number }
 const backlog = 'var(--chart-3)'
 const working = 'var(--chart-1)'
 const review = 'var(--chart-2)'
@@ -36,8 +36,8 @@ function Circle({ parts, ring = false, children }: { parts: Part[]; ring?: boole
 }
 
 function Legend({ parts }: { parts: Part[] }) {
-  return <ul className="home-chart-legend">{parts.map(part => (
-    <li key={part.label}><i style={{ background: part.color }} /><span>{part.label}</span><b>{part.count}</b></li>
+  return <ul className="home-chart-legend">{parts.map((part, index) => (
+    <li key={index}><i style={{ background: part.color }} /><span>{part.label}</span><b>{part.count}{part.percent !== undefined && ` (${part.percent}%)`}</b></li>
   ))}</ul>
 }
 
@@ -72,7 +72,39 @@ function DevelopmentFlow({ flow, onOpen }: { flow: NonNullable<ProjectHome['flow
   )
 }
 
-function ProjectChart({ component, project, onOpen }: { component: HomeComponent; project: ProjectProgress; onOpen: () => void }) {
+function OpenTasksByComputer({ workload, status, refresh }: ReturnType<typeof useHomeWorkload>) {
+  const slices = workload?.openTasks.slices ?? []
+  const colors = [working, review, backlog]
+  const wedgeCount = slices.filter(slice => slice.value > 0).length
+  let wedgeIndex = 0
+  const parts = slices.map(({ label, value, percent }) => {
+    const colorIndex = wedgeIndex % colors.length
+    // Only visible wedges touch, and the last one also touches the first.
+    const closesOnFirstColor = value > 0 && wedgeCount > 1 && wedgeIndex === wedgeCount - 1 && colorIndex === 0
+    if (value > 0) wedgeIndex += 1
+    return { label, count: value, percent, color: colors[closesOnFirstColor ? 1 : colorIndex]! }
+  })
+  const message = status === 'failed' ? 'Could not refresh open tasks.' : 'Reading open tasks…'
+
+  return <HomeCard kind="openTasks" count={parts.reduce((sum, part) => sum + part.count, 0)}
+    action={{ label: 'Refresh workload', run: refresh, disabled: status === 'reading' }}
+    preview={<div aria-busy={status === 'reading'}>
+      {(status === 'failed' || workload === undefined) && <p role="status">{message}</p>}
+      {workload && <div className="home-chart-body"><Circle parts={parts} /><Legend parts={parts} /></div>}
+    </div>}>
+    {workload === undefined && <p>{message}</p>}
+    {workload?.openTaskGroups.map(group => <section className="home-load-detail" key={group.computerId}>
+      <h3>{group.name}</h3>
+      {group.tasks.length === 0 ? <p>No open tasks</p> : <ul>{group.tasks.map(task =>
+        <li key={task.id}>{[task.code, task.name].filter(Boolean).join(' ')} · {task.status}</li>,
+      )}</ul>}
+    </section>)}
+  </HomeCard>
+}
+
+function ProjectChart({ component, project, onOpen, workload }: {
+  component: HomeComponent; project: ProjectProgress; onOpen: () => void; workload: ReturnType<typeof useHomeWorkload>
+}) {
   const home = project.home
   if (home === undefined) return null
   switch (component) {
@@ -91,7 +123,9 @@ function ProjectChart({ component, project, onOpen }: { component: HomeComponent
       </section>
     }
     case 'load':
-      return <ComputerLoadCard key={project.projectId} projectId={project.projectId} />
+      return <ComputerLoadCard {...workload} />
+    case 'open-tasks-by-computer':
+      return <OpenTasksByComputer {...workload} />
     case 'open-tasks': {
       const parts = taskParts(project)
       return <section className="home-card" aria-label="Open tasks">
@@ -104,6 +138,16 @@ function ProjectChart({ component, project, onOpen }: { component: HomeComponent
     case 'merges':
       return <section className="home-card" aria-label="Merges"><h3>Merges</h3><p className="home-chart-number">{home.merges} merged</p></section>
   }
+}
+
+function ProjectChartGrid({ components, project, onOpen }: {
+  components: HomeComponent[]; project: ProjectProgress; onOpen: () => void
+}) {
+  const readsWorkload = components.some(component => component === 'load' || component === 'open-tasks-by-computer')
+  const workload = useHomeWorkload(readsWorkload ? project.projectId : undefined)
+  return <div className="home-chart-grid">{components.map(component =>
+    <ProjectChart key={component} component={component} project={project} onOpen={onOpen} workload={workload} />,
+  )}</div>
 }
 
 export function HomeCharts({ projects, onOpenProject }: {
@@ -129,7 +173,7 @@ export function HomeCharts({ projects, onOpenProject }: {
     </section>
     {project !== undefined && <section className="home-project-charts" aria-label={project.name}>
       <header><h2>{project.name}</h2><button type="button" className="link-button" onClick={open}>Open project</button></header>
-      {components.length > 0 && <div className="home-chart-grid">{components.map(component => <ProjectChart key={component} component={component} project={project} onOpen={open} />)}</div>}
+      {components.length > 0 && <ProjectChartGrid key={project.projectId} components={components} project={project} onOpen={open} />}
     </section>}
   </>
 }

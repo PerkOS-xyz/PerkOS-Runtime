@@ -16,7 +16,7 @@ import { reviewHold, reviewHoldLine } from '../../shared/review-limit'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, NodeLoad, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
-import { NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
+import { buildPreference, NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
 import { localRuntimeAccess } from './runtime'
@@ -180,7 +180,7 @@ export class Scheduler extends Service {
     if (candidates.some(candidate => candidate.computer.id !== project.merger?.nodeId)) {
       candidates = candidates.filter(candidate => candidate.computer.id !== project.merger?.nodeId)
     }
-    candidates.sort((a, b) => Number(b.bot.runtime === runtime) - Number(a.bot.runtime === runtime) || a.use - b.use || a.bot.id.localeCompare(b.bot.id))
+    candidates.sort((a, b) => buildPreference(a.bot) - buildPreference(b.bot) || Number(b.bot.runtime === runtime) - Number(a.bot.runtime === runtime) || a.use - b.use || a.bot.id.localeCompare(b.bot.id))
     const chosen = candidates[0]
     const current = this.ctx.projects.task(task.id)
     const currentProject = this.ctx.projects.project(project.id)

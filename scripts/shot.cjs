@@ -91,29 +91,33 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
         })`)
       }
       if (projectSettings) {
-        await window.webContents.executeJavaScript(`(() => {
+        await window.webContents.executeJavaScript(`(async () => {
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
           const settingsButton = () => Array.from(document.querySelectorAll('.project-head button'))
             .find(button => button.textContent === 'Project settings' && button.getClientRects().length)
           if (!settingsButton()) document.querySelector('.project-control-more button')?.click()
           settingsButton()?.click()
-          const panel = document.querySelector('.project-settings[aria-label="Project settings"]:popover-open')
-          if (!panel) throw new Error('Project settings did not open')
-          const limit = panel.querySelector('[data-review-limit]')
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
-          limit.dispatchEvent(new Event('input', { bubbles: true }))
-          if (${settingsBottom}) panel.scrollTop = panel.scrollHeight
+          await frame()
+          const page = document.querySelector('main[aria-label="Project settings"]')
+          if (!page) throw new Error('Project settings did not open')
+          const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : 'Workspace'
+          Array.from(page.querySelectorAll('nav button')).find(button => button.textContent === section)?.click()
+          await frame()
+          if (${settingsBottom}) {
+            const limit = page.querySelector('[data-review-limit]')
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
+            limit.dispatchEvent(new Event('input', { bubbles: true }))
+            const content = page.querySelector('.project-settings-content')
+            content.scrollTop = content.scrollHeight
+          }
+          if (${settingsLimits}) {
+            const limits = page.querySelector('.project-merge-limits')
+            limits.open = true
+            limits.scrollIntoView({ block: 'center' })
+          }
         })()`)
       }
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
-      if (settingsLimits) {
-        await window.webContents.executeJavaScript(`(async () => {
-          const settings = document.querySelector('.project-settings[aria-label="Project settings"]:popover-open')
-          const limits = settings.querySelector('.project-merge-limits')
-          limits.open = true
-          limits.scrollIntoView({ block: 'center' })
-          await new Promise(resolve => requestAnimationFrame(resolve))
-        })()`)
-      }
       if (view === 'nodes-map') {
         await window.webContents.executeJavaScript(`(() => {
           const row = document.querySelector('.netmap-panel [data-bot="l1"]')
@@ -166,7 +170,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
         ? await new Promise(resolve => {
-          // Capture the offscreen frame after Chromium composites the popover or scroll.
+          // Capture the offscreen frame after Chromium composites the new page or scroll.
           contents.once('paint', (_event, _dirty, frame) => resolve(frame))
           contents.invalidate()
         })
