@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
-import { useNodeLoad } from '../src/renderer/src/nodes/useNodeLoad'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
-vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null, avatarImage: () => undefined }))
+const agentOrb = vi.hoisted(() => vi.fn(() => null))
+vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: agentOrb, avatarImage: () => undefined }))
 
 const nodes = [
   { id: 'studio', name: 'Studio Mac', state: 'online', url: 'http://studio:3170', queued: [] },
@@ -157,66 +158,113 @@ it('shows routing details in the selected map panel', async () => {
   expect(container.querySelector('.netmap-panel .computer-routing').textContent).toContain('2 of 3 builders working, 4 agents free')
   expect(container.querySelector('.router-summary').textContent).toContain('Router: this computer, for Runtime')
 })
-it('renders all load levels and dates the last sample of an offline computer', async () => {
-  const at = Date.UTC(2026, 10, 17, 12)
-  const makeLoad = (cpuBusy, memoryFreePercent) => {
-    const latest = { at, cpuBusy, cores: 8, loadAverage: [12, 7, 3], memoryUsedBytes: 4 * 1024 ** 3, memoryFreePercent, work: { agents: 2, checks: 1, reviews: 3, merges: 1, queued: 4 } }
-    return { latest, series: [{ ...latest, at: at - 2000, cpuBusy: 35 }, latest] }
+
+function loadSample({ cpu = 32, memoryFreePercent = 78, perCore = 0.25, limits, at = Date.now(), agents = 1 } = {}) {
+  const latest = {
+    at, cpuBusy: cpu, cores: 8, loadAverage: [perCore * 8, 1, 1], memoryUsedBytes: 0, memoryFreePercent,
+    work: { agents, checks: 1, reviews: 3, merges: 1, queued: 4 }, limits,
   }
-  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{
-    local: makeLoad(59, 45),
-    linked: { studio: makeLoad(60, 15), laptop: makeLoad(85.1, 40) },
-  }} onChat={() => {}} />))
-  const [local, studio, laptop] = container.querySelectorAll('.node-load')
-  expect(local.textContent).toContain('Room for work')
-  expect(studio.textContent).toContain('Busy')
-  expect(studio.textContent).toContain('1.50 load per core')
-  expect(studio.textContent).toContain('4 queued')
-  expect(studio.querySelector('meter[aria-label="Memory"]').value).toBe(85)
-  expect(studio.querySelectorAll('svg polyline')).toHaveLength(2)
-  expect(laptop.textContent).toContain('Full')
-  expect(laptop.dataset.offline).toBe('true')
-  expect(laptop.querySelector('time').dateTime).toBe(new Date(at).toISOString())
+  return { latest, series: [latest] }
+}
+
+it.each([
+  [59, 41, 0.59, 'room'],
+  [60, 40, 0.60, 'busy'],
+  [85, 15, 0.85, 'busy'],
+  [85.1, 14.9, 0.851, 'full'],
+  [100, 0, 1.50, 'full'],
+])('colors each gauge at the utilization thresholds (%s%% CPU)', async (cpu, memoryFreePercent, perCore, state) => {
+  const loads = { local: loadSample({ cpu, memoryFreePercent, perCore }), linked: {} }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
+  const gauges = [...container.querySelectorAll('[role="meter"]')]
+  expect(gauges.map(gauge => gauge.getAttribute('aria-label'))).toEqual(['CPU', 'Memory', 'Load per core'])
+  expect(gauges.map(gauge => gauge.dataset.state)).toEqual([state, state, state])
+  expect(gauges[2].getAttribute('aria-valuetext')).toBe(perCore.toFixed(2))
+  expect(container.querySelectorAll('.node-load-history polyline')).toHaveLength(2)
 })
 
-it('subscribes only while Nodes is open and keeps the last offline sample on return', async () => {
+it('maps gauge states to their colors and disables gauge transitions in reduced motion', () => {
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/--brand-gradient: linear-gradient\(90deg, #EB1B69, #EF5B57\)/)
+  expect(css).toMatch(/data-state='room'\] \{ --gauge-state: var\(--ok\);/)
+  expect(css).toMatch(/data-state='busy'\] \{ --gauge-state: var\(--gauge-peach\);/)
+  expect(css).toMatch(/data-state='full'\] \{ --gauge-state: var\(--gauge-coral\);/)
+  expect(css).toMatch(/\.node-load-fill \{ stroke: var\(--gauge-state\); transition: stroke-dasharray/)
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.node-load-fill \{ transition: none; \}/)
+})
+
+it('shows counts with scheduler limits when present, including a zero limit', async () => {
+  const loads = { local: loadSample({ limits: { builders: 0, checks: 7 } }), linked: { studio: loadSample() } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
+  const counters = area => [...container.querySelectorAll(`[aria-label="${area}"] .node-load-work > div`)]
+    .map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent])
+  expect(counters('This computer')).toEqual([
+    ['Builders', '1 / 0'], ['Checks', '1 / 7'], ['Reviews', '3'], ['Merges', '1'], ['Queued', '4'],
+  ])
+  expect(counters('Studio Mac').slice(0, 2)).toEqual([['Builders', '1'], ['Checks', '1']])
+})
+
+it('shows plain No data for missing samples and offline computers with cached samples', async () => {
+  const loads = { linked: { laptop: loadSample() } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
+  const panels = container.querySelectorAll('.node-load')
+  expect(panels).toHaveLength(3)
+  for (const panel of panels) {
+    expect(panel.textContent).toBe('No data')
+    expect(panel.querySelector('[role="meter"], dl, figure')).toBeNull()
+  }
+})
+
+it('shows the selected computer’s gauges on the map', async () => {
+  localStorage.setItem('perkos.nodes.mode', 'map')
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  const loads = { local: loadSample(), linked: { studio: loadSample({ cpu: 95 }) } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
+  const cpu = () => container.querySelector('.netmap-panel [aria-label="CPU"]')
+  expect(cpu().getAttribute('aria-valuetext')).toBe('32%')
+  await act(async () => container.querySelector('.netmap-card input[value="studio"]').click())
+  expect(cpu().getAttribute('aria-valuetext')).toBe('95%')
+})
+
+it('subscribes only while Nodes is mounted and updates load panels in place', async () => {
   const listeners = new Set()
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
   }
   const watchLoad = window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(undefined)
-  const at = Date.UTC(2026, 10, 17, 12)
-  const latest = { at, cpuBusy: 32, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 0, memoryFreePercent: 78, work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 } }
-  function Page({ open, computers }) {
-    const loads = useNodeLoad(open)
-    return open ? <NodesView nodes={computers} teams={{}} loads={loads} onChat={() => {}} /> : null
-  }
-  const show = (open, computers = nodes) => act(async () => root.render(<Page open={open} computers={computers} />))
-  await show(false)
   expect(watchLoad).not.toHaveBeenCalled()
-  await show(true)
+  await renderAgents()
   expect(watchLoad).toHaveBeenLastCalledWith(true)
-  await act(async () => {
-    for (const receive of listeners) receive({ type: 'nodes/load', local: { latest: null, series: [] }, linked: { studio: { latest, series: [latest] } } })
+  const panel = container.querySelector('[aria-label="Studio Mac"] .node-load')
+  expect(panel.textContent).toBe('No data')
+  const receive = studio => act(async () => {
+    for (const listener of listeners) listener({
+      type: 'nodes/load', local: { latest: null, series: [] }, linked: { studio },
+    })
   })
-  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('32%')
-  await show(false)
+  await receive(loadSample({ at: 100, limits: { builders: 3, checks: 2 } }))
+  const gauge = panel.querySelector('[aria-label="CPU"]')
+  expect(gauge.textContent).toContain('32%')
+  const orbRenders = agentOrb.mock.calls.length
+  expect(orbRenders).toBeGreaterThan(0)
+  await receive(loadSample({ cpu: 90, at: 2100, agents: 2, limits: { builders: 2, checks: 1 } }))
+  expect(panel.querySelector('[aria-label="CPU"]')).toBe(gauge)
+  expect(gauge.textContent).toContain('90%')
+  expect(gauge.dataset.state).toBe('full')
+  expect(panel.querySelector('dd').textContent).toBe('2 / 2')
+  expect(panel.querySelector('polyline').getAttribute('points').split(' ')).toHaveLength(2)
+  expect(agentOrb).toHaveBeenCalledTimes(orbRenders)
+  await receive({ latest: null, series: [] })
+  expect(panel.textContent).toBe('No data')
+  await act(async () => root.render(null))
   expect(watchLoad).toHaveBeenLastCalledWith(false)
   expect(listeners.size).toBe(0)
-  await show(true, [{ ...nodes[0], state: 'offline' }])
-  const panel = container.querySelector('[aria-label="Studio Mac"] .node-load')
-  expect(panel.textContent).toContain('32%')
-  expect(panel.querySelector('time').dateTime).toBe(new Date(at).toISOString())
 })
 
 it('renders Nodes without a load panel or error when the load monitor is unavailable', async () => {
   window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(false)
-  function Page() {
-    const loads = useNodeLoad(true)
-    return <NodesView nodes={nodes} teams={teams} loads={loads} onChat={() => {}} />
-  }
-  await act(async () => root.render(<Page />))
+  await renderAgents()
   expect(window.perkos.nodes.watchLoad).toHaveBeenCalledWith(true)
   expect(container.querySelector('h1').textContent).toBe('Nodes')
   expect(container.textContent).toContain('Builder')
@@ -438,12 +486,6 @@ it('continues to create locally with the supplied runtimes when no computer is s
   expect(call).not.toHaveBeenCalled()
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(saved).toHaveBeenCalledWith({ id: 'local' })
-})
-
-it('an idle Mac with normal memory reads Room for work', async () => {
-  const latest = { at: Date.now(), cpuBusy: 7, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 42, memoryFreePercent: 58, work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 } }
-  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: { studio: { latest, series: [latest] } } }} onChat={() => {}} />))
-  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('Room for work')
 })
 
 it('offers advertised effort levels from the linked computer and saves its own setting', async () => {

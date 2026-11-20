@@ -44,7 +44,6 @@ import { useSparkyUnread } from './work/useSparkyDesk'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
-import { useNodeLoad } from './nodes/useNodeLoad'
 import { RailProjects } from './work/RailProjects'
 import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
@@ -147,7 +146,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams, updateBot } = useNodes()
   const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && (view === 'agents' || view === 'nodes'))
-  const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
@@ -1003,7 +1001,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           />
         )
         : view === 'nodes'
-        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity}
             local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
             projects={projects}
             onChat={(nodeId, botId) => {

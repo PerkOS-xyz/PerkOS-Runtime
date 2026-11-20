@@ -1393,6 +1393,7 @@ export interface NodeLoadSample {
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
+  limits?: { builders?: number; checks: number }
 }
 
 export interface NodeLoad {
