@@ -16,7 +16,7 @@ const heldEnter = (event: KeyboardEvent<HTMLInputElement>): void => { if (event.
  * The first things asked the first time the app opens, by Sparky and where Home will find him: what to call the
  * person, then what to call this computer. One question at a time. The person's name starts as the system has it,
  * and the computer arrives with its name, to keep with one press or to change. Asked once; later both are changed
- * in Settings, under Profile.
+ * in Settings, under Account.
  *
  * Either question can be left as the system has it: "Skip" on the name keeps the one the app starts with, and the
  * computer keeps its name with one press. The second question leads back to the first.
@@ -135,7 +135,7 @@ export function NamesStep({ profile, computer, start = 'you', onDone }: {
                 </div>
               </form>
               {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-              <p className="asks-hint">The app greets you with it. Change it any time in Settings, under Profile.</p>
+              <p className="asks-hint">The app greets you with it. Change it any time in Settings, under Account.</p>
               <nav className="asks-nav" aria-label="Other ways on"><button type="button" className="link-button" disabled={busy} onClick={skipName}>Skip</button></nav>
             </>
           )
@@ -169,7 +169,7 @@ export function NamesStep({ profile, computer, start = 'you', onDone }: {
                   </div>
                 )}
               {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-              <p className="asks-hint">Linked computers and paired phones see this name. Change it any time in Settings, under Profile.</p>
+              <p className="asks-hint">Linked computers and paired phones see this name. Change it any time in Settings, under Account.</p>
               <nav className="asks-nav" aria-label="Other ways on"><button type="button" className="link-button" disabled={busy} onClick={backToName}>Back</button></nav>
             </>
           )}

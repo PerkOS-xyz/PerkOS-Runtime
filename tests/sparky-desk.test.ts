@@ -34,6 +34,7 @@ import { Milestones, watchMilestones } from '../src/main/milestones'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
+import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
@@ -394,6 +395,20 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
+
+  it('includes one line for the latest local main-thread warning in status', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project } = stuck(ctx)
+      ctx.log.write('warn', MAIN_THREAD_BUSY, { data: { op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 } })
+      await ctx.sparkyDesk.status(project.id)
+      const card = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      const line = 'This computer · task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).'
+      expect(card?.content.split('\n').filter(part => part.includes('main thread'))).toEqual([line])
+      expect(card?.card).toMatchObject({ kind: 'status', status: { mainThreadWarning: line } })
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()

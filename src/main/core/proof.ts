@@ -14,7 +14,7 @@ import type { Log, LogFields } from './log'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { ProofCaptureRun, ProofShot, TaskProof } from '../../shared/contract'
+import type { ProofCaptureRun, TaskProof } from '../../shared/contract'
 import { readProofShot } from '../../shared/proof'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
@@ -51,12 +51,40 @@ export function checkJournal(log: Log | undefined, fields: LogFields, context: {
     data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
+      ...(check.captureToolFailure ? { captureToolFailure: check.captureToolFailure } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
   })
 }
 
-const SHOT_TIMEOUT_MS = 10 * 60_000
+const SHOT_BUILD_TIMEOUT_MS = 10 * 60_000
+
+export function captureWaitMs(load: number, processors: number): number {
+  return 30_000 + Math.round(90_000 * Math.min(1, Math.max(0, load / Math.max(1, processors) - 1)))
+}
+
+interface CaptureRetry {
+  label: string
+  reason: string
+  loadavg: number[]
+  processors: number
+  waitMs: number
+  status: TaskProof['status']
+}
+
+function captureToolFailure(output: string): string | undefined {
+  const lines = output.split('\n')
+  const reported = lines.find(line => line.startsWith('Capture tool: '))
+  if (reported) return reported.slice('Capture tool: '.length).trim().slice(0, 300)
+  // Older capture scripts print these messages without a prefix.
+  if (lines.some(line => /^Capture check: |^Error: Renderer errors:/.test(line))) return undefined
+  if (/render frame (?:was )?disposed\b/i.test(output)) return 'Render frame disposed'
+  const exited = lines.find(line => line.startsWith('Renderer exited:'))
+  if (exited) return exited.slice(0, 300)
+  if (/^Screenshot timed out\s*$/m.test(output)) return 'Screenshot timed out'
+  if (/^Electron terminated by SIG|\bspawn .+ (?:ENOENT|EACCES|EPERM)\b|^sh: .*: (?:not found|command not found|Permission denied)\s*$|^Error: Electron failed to install correctly|^Error: Cannot find module ['"][^\n]+shot[^\n]*\.cjs['"]/im.test(output)) return 'Capture script could not start or Electron exited'
+  return undefined
+}
 /** The most checks one task runs. */
 const MOST_CHECKS = 8
 /** How much of a check's output its proof keeps. */
@@ -389,12 +417,16 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
   return proof
 }
 
-/** Only projects that supply capture tooling receive screenshot instructions. */
-export async function hasShotScript(folder: string): Promise<boolean> {
+async function shotScripts(folder: string): Promise<Record<string, unknown> | undefined> {
   try {
     const pkg = await readJsonFile(join(folder, 'package.json')) as { scripts?: Record<string, unknown> } | undefined
-    return typeof pkg?.scripts?.shot === 'string'
-  } catch { return false }
+    return pkg?.scripts
+  } catch { return undefined }
+}
+
+/** Only projects that supply capture tooling receive screenshot instructions. */
+export async function hasShotScript(folder: string): Promise<boolean> {
+  return typeof (await shotScripts(folder))?.shot === 'string'
 }
 
 /** Freeze explicit PNGs locally. Validation is shared with the earlier attachment reader. */
@@ -428,12 +460,13 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
 }
 
 /** Run captures in the app's desktop session, after ordinary checks. */
-export async function runShots(folder: string, dataDir: string, captureRun: ProofCaptureRun, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[]> {
+export async function runShots(folder: string, dataDir: string, captureRun: ProofCaptureRun, signal?: AbortSignal, onFinished?: CheckFinished, onRetried?: (retry: CaptureRetry) => void): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
   const started = performance.now()
   const startLoad = onFinished && loadavg()
   try {
-    if (!await hasShotScript(folder)) return proof
+    const scripts = await shotScripts(folder)
+    if (typeof scripts?.shot !== 'string') return proof
     const manifestPath = join(folder, SHOT_MANIFEST)
     if (!existsSync(manifestPath)) return proof
     const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
@@ -446,37 +479,63 @@ export async function runShots(folder: string, dataDir: string, captureRun: Proo
     const outputDir = join(root, '.perkos/proof')
     const rel = relative(root, await realpath(outputDir))
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')
-    const run = (command: string) => runShell({ command, cwd: folder, timeoutMs: SHOT_TIMEOUT_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+    const run = (command: string, timeoutMs: number, env: Record<string, string> = {}) =>
+      runShell({ command, cwd: folder, timeoutMs, env: { CI: '1', ...env }, ...(signal === undefined ? {} : { signal }) })
     let buildError = ''
-    if (shots.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
-      const build = await run('npm run build')
+    // An existing renderer can predate the task changes or the merge being reviewed.
+    if (shots.length && (typeof scripts.build === 'string' || !existsSync(join(folder, 'out/renderer/index.html')))) {
+      const build = await run('npm run build', SHOT_BUILD_TIMEOUT_MS)
       if (build.code !== 0 || build.timedOut) buildError = `Build failed${build.timedOut ? ' (timed out)' : ''}: ${noteOf(build.output)}`
     }
-    const names: string[] = []
-    for (const [index, raw] of shots.entries()) {
+    const names = new Map<number, string>()
+    const capture = async (index: number, raw: unknown, retryReason?: string): Promise<void> => {
+      signal?.throwIfAborted()
       const started = performance.now()
-      const startLoad = onFinished && loadavg()
+      const startLoad = loadavg()
+      const processors = cpus().length
+      const waitMs = captureWaitMs(startLoad[0] ?? 0, processors)
       const label = `Screenshot ${index + 1}`
       let command = 'npm run shot'
-      let shot: ProofShot | undefined
-      try {
-        shot = readProofShot(raw)
-        if (!shot) throw new Error('Invalid shot options')
-        if (buildError) throw new Error(buildError)
+      const shot = readProofShot(raw)
+      let captureToolFailureReason: string | undefined
+      let status: TaskProof['status'] = 'failed'
+      let note = shot ? buildError : 'Invalid shot options'
+      if (shot && !buildError) {
         const name = `.perkos/proof/shot-${randomUUID()}.png`
         const { size, view, chat, team, density } = shot
         command = `npm run shot -- --size ${size} --view ${view}${chat ? ` --chat ${chat}` : ''}${team ? ` --team ${team}` : ''}${density ? ` --density ${density}` : ''} --out ${name}`
-        const result = await run(command)
-        if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
-        names.push(name)
-        proof.push({ status: 'passed', label, command, note: noteOf(result.output), at: Date.now(), capture: { ...captureRun, shot } })
-      } catch (error) {
-        if (signal?.aborted) throw error
-        proof.push({ status: 'failed', label, command, note: String(error), at: Date.now(), ...(shot === undefined ? {} : { capture: { ...captureRun, shot } }) })
+        try {
+          // Allow time for Electron to exit and the launcher to clean up.
+          const result = await run(command, waitMs + 15_000, { PERKOS_SHOT_WAIT_MS: String(waitMs) })
+          note = noteOf(result.output)
+          if (result.code === 0 && !result.timedOut) {
+            status = 'passed'
+            names.set(index, name)
+          } else {
+            captureToolFailureReason = captureToolFailure(result.output)
+              ?? (result.timedOut ? 'Capture command timed out' : result.signal ? `Capture command exited with ${result.signal}` : undefined)
+            if (!note && captureToolFailureReason) note = captureToolFailureReason
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          captureToolFailureReason = 'Capture command could not start'
+          note = String(error)
+        }
       }
-      onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), proof.at(-1)?.note, undefined, startLoad)
+      const line: TaskProof = {
+        status: captureToolFailureReason ? 'skipped' : status, label, command, note, at: Date.now(),
+        ...(captureToolFailureReason ? { captureToolFailure: captureToolFailureReason } : {}),
+        ...(shot ? { capture: { ...captureRun, shot } } : {}),
+      }
+      proof[index] = line
+      if (retryReason !== undefined) onRetried?.({ label, reason: retryReason, loadavg: startLoad, processors, waitMs, status: line.status })
+      onFinished?.(line, Math.round(performance.now() - started), note, undefined, startLoad)
     }
-    const images = await readProofImages(folder, names, dataDir)
+    for (const [index, raw] of shots.entries()) await capture(index, raw)
+    for (const [index, line] of proof.entries()) {
+      if (line.captureToolFailure) await capture(index, shots[index], line.captureToolFailure)
+    }
+    const images = await readProofImages(folder, [...names.entries()].sort(([a], [b]) => a - b).map(([, name]) => name), dataDir)
     let i = 0
     return proof.map(line => {
       if (line.status !== 'passed') return line

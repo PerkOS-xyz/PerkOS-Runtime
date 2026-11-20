@@ -13,6 +13,11 @@ export const isShipping = (line: Pick<TaskProof, 'label'>): boolean => SHIPPING.
 /** @returns the proof lines that are checks of the work. */
 export const checksOf = (proof: readonly TaskProof[] | undefined): TaskProof[] => (proof ?? []).filter(line => !isShipping(line))
 
+export function missingCaptureSummary(proof: readonly TaskProof[] | undefined): string | undefined {
+  const count = proof?.filter(line => line.captureToolFailure).length ?? 0
+  if (count) return `${count} ${count === 1 ? 'capture' : 'captures'} could not be taken`
+}
+
 /** The images shown under the task's proof checks. */
 export const proofImagesOf = (proof: readonly TaskProof[] | undefined): (TaskProof & { image: NonNullable<TaskProof['image']> })[] =>
   (proof ?? []).filter((line): line is TaskProof & { image: NonNullable<TaskProof['image']> } => line.image !== undefined)

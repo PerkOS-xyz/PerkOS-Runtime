@@ -222,8 +222,11 @@ export const REVIEW_EXITS: readonly Rule[] = [
 ]
 
 /** @returns the way out of a notice; an unknown notice goes to the person. */
+export const BLOCKED_PROOF_NOTICE = 'The builder could not run: '
+
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
+  if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
@@ -285,6 +288,7 @@ function sentenceCase(text: string): string {
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
+  if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
     return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
   }
