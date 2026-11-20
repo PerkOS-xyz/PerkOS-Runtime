@@ -913,7 +913,8 @@ export class Work extends Service {
     const cores = cpus().length
     // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
     const { agents: running, queued } = this.load()
-    return { cores, limit: this.builderSlots(cores, loadavg()[0] ?? 0), running, queued }
+    const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
+    return { cores, limit, running, queued }
   }
 
   builderSlots(cores: number, load: number): number {
