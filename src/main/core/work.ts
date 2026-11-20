@@ -742,6 +742,10 @@ export class Work extends Service {
     return undefined
   }
 
+  checkingMerges(): boolean {
+    return this.checking !== undefined || this.mergeCheckStops.size > 0
+  }
+
   computerBusy(): boolean {
     return this.editOperations.size > 0 || this.shipping.size > 0 || this.retryingPullRequests.size > 0
       || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined

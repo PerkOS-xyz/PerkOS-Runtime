@@ -45,6 +45,26 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimer
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each(['list', 'map'])('shows waiting time, reason and Update now on the local %s card', async mode => {
+  vi.useFakeTimers()
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const computer = {
+    name: 'Here', keepLatest: true, updatingTo: 'abcdef0',
+    updatePendingSince: Date.now() - 45 * 60_000, updateWaitReason: 'merge check',
+  }
+  window.perkos.nodes.self.mockResolvedValue(computer)
+  window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
+  expect(card.textContent).toContain('Update waiting 45 min · Waiting for a running merge check')
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  expect(card.textContent).toContain('Update waiting 46 min')
+  const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
+  await act(async () => button.click())
+  expect(window.perkos.nodes.updateNow).toHaveBeenCalledOnce()
+})
+
 function routerOverview() {
   const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
     id, { name, limit: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
