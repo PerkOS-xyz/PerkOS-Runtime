@@ -272,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -1265,7 +1267,7 @@ export interface ComputerVersion {
   updateDraining?: boolean
   updatePending?: boolean
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }

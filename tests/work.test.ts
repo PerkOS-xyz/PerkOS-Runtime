@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
@@ -27,6 +28,12 @@ import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
+import { journalPerformance } from '../src/main/core/perf'
+import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
+import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
+
+vi.mock(import('node:fs/promises'), { spy: true })
+
 
 // Real Git subprocesses share CPU with other checks. Let polling finish before
 // Vitest tears down the context and removes its files.
@@ -349,6 +356,101 @@ it('finishes an interrupted run without accessing disposed services or starting 
     expect(started).toBe(1)
   } finally {
     release()
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each([false, true])('hands in Codex work when temp removal encounters ENOTEMPTY (persistent: %s)', async persistent => {
+  const repo = join(dataDir, 'repo')
+  const bin = join(dataDir, 'bin')
+  const cli = join(bin, 'perkos-test-codex')
+  mkdirSync(repo)
+  mkdirSync(bin)
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  git(repo, 'init', '-q', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  writeFileSync(join(repo, '.gitignore'), '!/.perkos/\n')
+  git(repo, 'add', '.gitignore')
+  git(repo, 'commit', '-qm', 'Initial')
+  writeFileSync(cli, `#!/bin/sh
+case "$1" in
+  --version) echo 'codex-cli 1.0.0'; exit 0 ;;
+  exec) ;;
+  *) exit 0 ;;
+esac
+set -e
+worktree=$(pwd -P)
+case "$TMPDIR" in
+  */.perkos/.perkos-codex-tmp-*)
+    if [ "$(cd "$TMPDIR/../.." && pwd -P)" = "$worktree" ]; then
+      cat >/dev/null
+      printf 'task work' > change.txt
+      printf 'temporary work' > "$TMPDIR/scratch"
+      printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}'
+      exit 0
+    fi
+    ;;
+esac
+echo "Expected a Codex temporary folder inside $worktree, got $TMPDIR" >&2
+exit 1
+`)
+  chmodSync(cli, 0o755)
+  const previousPath = process.env.PATH
+  const { rm } = await vi.importActual<typeof fsPromises>('node:fs/promises')
+  let keepFailing = persistent
+  let removedPath: string | undefined
+  const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
+    if (!String(path).includes('/.perkos/.perkos-codex-tmp-')) return rm(path, options)
+    removedPath = String(path)
+    expect(readFileSync(join(removedPath, 'scratch'), 'utf8')).toBe('temporary work')
+    expect(options).toMatchObject({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    // Model the recursive remover's first ENOTEMPTY and its retry. A persistent failure exhausts that budget.
+    for (let attempt = 0; attempt <= options!.maxRetries!; attempt++) {
+      if (attempt > 0 && !keepFailing) return rm(path, options)
+    }
+    throw Object.assign(new Error('Directory not empty'), { code: 'ENOTEMPTY' })
+  })
+  const ctx = await core(undefined, undefined, undefined, true)
+  ctx.effect(() => journalPerformance(ctx.log))
+  process.env.PATH = [bin, previousPath].join(delimiter)
+  try {
+    writeFileSync(join(dataDir, 'subscriptions.json'), JSON.stringify({ connected: ['codex'] }))
+    await ctx.plugin(subscriptions, { dataDir, vendors: [{
+      ...CODEX, binary: 'perkos-test-codex',
+      account: async () => ({ signedIn: true, detail: '', models: ['m'], defaultModel: 'm' }),
+    }] })
+    const { task } = setup(ctx)
+    const item = task('Finish with a busy temporary folder')
+    const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'codex', model: '', instructions: '' })
+    ctx.projects.record(item.id, { agentId: agent.id })
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.setAccess(item.projectId, 'ask')
+    ctx.work.start(item.id)
+    await until(() => ctx.work.states().length === 0)
+    const current = ctx.projects.task(item.id)!
+    expect(current.status).toBe('Review')
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.finished', taskId: item.id })
+    expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ outcome: 'done' }) }))
+    expect(removedPath).toBeDefined()
+    expect(existsSync(removedPath!)).toBe(persistent)
+    const warnings = (await ctx.log.query({ eventPrefix: 'run.temp_not_removed' })).entries
+    expect(warnings).toMatchObject(persistent ? [{ data: { path: removedPath, code: 'ENOTEMPTY' } }] : [])
+    await gitOperations.gitRecordTaskWork(current.worktree!, current.branch!)
+    expect(git(current.worktree!, 'ls-tree', '-r', '--name-only', 'HEAD')).toBe('.gitignore\nchange.txt')
+    if (persistent) {
+      const leftover = removedPath!
+      keepFailing = false
+      for await (const _ of ctx.runtimes.get('codex')!.chat({
+        bot: agent, model: '', signal: new AbortController().signal,
+        messages: [{ role: 'user', content: 'Continue', at: 0 }],
+        workspace: { folder: current.worktree!, access: 'ask' },
+      })) { /* Drain the real CLI and its cleanup. */ }
+      expect(existsSync(leftover)).toBe(false)
+    }
+  } finally {
+    remove.mockReset()
+    process.env.PATH = previousPath
     await ctx.fiber.dispose()
   }
 })
