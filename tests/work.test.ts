@@ -503,7 +503,7 @@ describe('builder slots', () => {
       ctx.projects.record(reviewed.id, { status: 'Review', reviewAttempt: 'slot-review' })
       vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('Looks good.\nVERDICT: approve')
       ctx.projects.createReview({ id: 'slot-review', taskId: reviewed.id, projectId: reviewed.projectId, round: 1, agentId: low.agentId!, agentName: 'Scout', nodeId: started.id, nodeName: started.name, source: reviewSource(ctx.projects.task(reviewed.id)!), prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
-      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(2_000)
       expect(ctx.projects.reviewRecord(reviewed.projectId, 'slot-review')?.state).toBe('approved')
       expect(ctx.projects.task(first.id)?.dispatchState).toBe('working')
       expect(ctx.projects.task(low.id)?.dispatchState).toBe('queued')

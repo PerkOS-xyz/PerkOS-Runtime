@@ -177,6 +177,11 @@ interface CachedReview {
   summary?: TaskReview
 }
 
+interface ReviewIndex {
+  records: Map<string, CachedReview>
+  summaries?: { sorted: TaskReview[]; byTask: Map<string, TaskReview[]> }
+}
+
 export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
@@ -184,7 +189,7 @@ export class Projects extends Service {
   private readonly taskJournal: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: Project[]
-  private readonly reviewsRead = new Map<string, Map<string, CachedReview>>()
+  private readonly reviewsRead = new Map<string, ReviewIndex>()
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
 
@@ -208,8 +213,9 @@ export class Projects extends Service {
         this.reviewsRead.delete(projectId)
         return
       }
-      const records = this.reviewsRead.get(projectId)
-      if (records === undefined) return
+      const index = this.reviewsRead.get(projectId)
+      if (index === undefined) return
+      const { records } = index
       const reviewIds = new Set<string>()
       const ownerChanges = new Set<string>()
       for (const change of touched) {
@@ -223,6 +229,7 @@ export class Projects extends Service {
           if (this.reviewOwner(scope, record.taskId, owners) !== record.owner) reviewIds.add(id)
         }
       }
+      if (reviewIds.size > 0) index.summaries = undefined
       for (const id of reviewIds) {
         const taskId = this.ctx.oplog.get(scope, 'review', id, 'taskId')?.taskId
         records.set(id, this.readReview(projectId, id, taskId, owners))
@@ -745,17 +752,11 @@ export class Projects extends Service {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const creators = this.ctx.oplog.creators(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope, TASK)
-    const reviews = new Map<string, TaskReview[]>()
-    for (const review of this.reviewSummaries(projectId)) {
-      const taskReviews = reviews.get(review.taskId) ?? []
-      taskReviews.push(review)
-      reviews.set(review.taskId, taskReviews)
-    }
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
         const createdOn = creators.get(each.id)
-        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.get(task.id) ?? [] }]
+        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -901,7 +902,7 @@ export class Projects extends Service {
   }
 
   reviewRecord(projectId: string, reviewId: string): ReviewRecord | undefined {
-    const record = this.reviewIndex(projectId).get(reviewId)
+    const record = this.reviewIndex(projectId).records.get(reviewId)
     if (record?.summary === undefined || record.owner === undefined) return undefined
     const evidence = this.ctx.oplog.authored(projectScope(projectId), 'review', reviewId, record.owner, 'evidence')
     return { ...record.summary, ...evidence } as ReviewRecord
@@ -909,19 +910,50 @@ export class Projects extends Service {
 
   /** Review metadata shared with boards, tasks and the review queue. */
   reviewSummaries(projectId: string): TaskReview[] {
-    return [...this.reviewIndex(projectId).values()].flatMap(record => record.summary ? [{ ...record.summary }] : [])
-      .sort((a, b) => a.createdAt - b.createdAt || a.round - b.round || (a.id < b.id ? -1 : 1))
+    return this.reviewSummaryIndex(projectId).sorted.map(review => ({ ...review }))
   }
 
-  private reviewIndex(projectId: string): Map<string, CachedReview> {
-    let records = this.reviewsRead.get(projectId)
-    if (records === undefined) {
-      const owners = new Map<string, string | undefined>()
-      records = new Map(this.ctx.oplog.list(projectScope(projectId), 'review', 'taskId')
-        .map(({ id, fields }) => [id, this.readReview(projectId, id, fields.taskId, owners)]))
-      this.reviewsRead.set(projectId, records)
+  taskReviews(projectId: string, taskId: string): TaskReview[] {
+    return this.reviewSummaryIndex(projectId).byTask.get(taskId)?.map(review => ({ ...review })) ?? []
+  }
+
+  private reviewSummaryIndex(projectId: string): NonNullable<ReviewIndex['summaries']> {
+    const index = this.reviewIndex(projectId)
+    if (index.summaries !== undefined) return index.summaries
+    const sorted = [...index.records.values()].flatMap(record => record.summary === undefined ? [] : [record.summary])
+      .sort((a, b) => a.createdAt - b.createdAt || a.round - b.round || (a.id < b.id ? -1 : 1))
+    const byTask = new Map<string, TaskReview[]>()
+    for (const review of sorted) {
+      const reviews = byTask.get(review.taskId)
+      if (reviews === undefined) byTask.set(review.taskId, [review])
+      else reviews.push(review)
     }
-    return records
+    return index.summaries = { sorted, byTask }
+  }
+
+  private reviewIndex(projectId: string): ReviewIndex {
+    let index = this.reviewsRead.get(projectId)
+    if (index === undefined) {
+      const owners = new Map<string, string | undefined>()
+      const records = new Map(this.ctx.oplog.list(projectScope(projectId), 'review', 'taskId')
+        .map(({ id, fields }) => [id, this.readReview(projectId, id, fields.taskId, owners)]))
+      index = { records }
+      this.reviewsRead.set(projectId, index)
+    }
+    return index
+  }
+
+  /** Task fields used to reconcile reviews against the current project state. */
+  reviewTaskMap(projectId: string): Map<string, Task> {
+    const scope = projectScope(projectId)
+    const changedAt = this.ctx.oplog.changedAt(scope, TASK)
+    const conflicts = this.ctx.oplog.conflicts(scope, TASK)
+    const tasks = new Map<string, Task>()
+    for (const { id, fields } of this.ctx.oplog.list(scope, TASK)) {
+      const task = readTask(projectId, id, fields, changedAt.get(id), conflicts)
+      if (task !== undefined) tasks.set(id, task)
+    }
+    return tasks
   }
 
   private reviewOwner(scope: string, taskId: string, owners: Map<string, string | undefined>): string | undefined {
@@ -996,7 +1028,7 @@ export class Projects extends Service {
       : patch.state === 'failed' ? 'review.failed' : patch.state === 'cancelled' ? 'review.cancelled'
       : patch.state === 'not started' ? 'review.not_started' : 'review.verdict'
     const startedAt = patch.startedAt ?? (typeof progress.startedAt === 'number' ? progress.startedAt : record.startedAt)
-    const subject = record.attempt === undefined ? this.reviewIndex(record.projectId).get(record.id)?.summary ?? record : record
+    const subject = record.attempt === undefined ? this.reviewIndex(record.projectId).records.get(record.id)?.summary ?? record : record
     this.ctx.get('log')?.write(event === 'review.failed' ? 'warn' : 'info', event, {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
@@ -1089,7 +1121,7 @@ export class Projects extends Service {
     const fields = found?.fields ?? this.ctx.oplog.get(scope, TASK, id)
     if (fields === undefined) return undefined
     const task = readTask(projectId, id, fields, this.ctx.oplog.changedAt(scope, TASK).get(id), this.ctx.oplog.conflicts(scope, TASK))
-    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviewSummaries(projectId).filter(review => review.taskId === id) }
+    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, id) }
   }
 
   /**

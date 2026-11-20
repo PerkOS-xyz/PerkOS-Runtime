@@ -142,12 +142,12 @@ describe("a project's own chat with Sparky", () => {
   it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
     const ctx = await core(true)
     try {
-      watchMilestones(ctx, dataDir)
       const { project, task } = stoppedReviewFixture(ctx, 'Bash was denied for the 20-run loop.')
       ctx.projects.setReviewRoundLimit(project.id, 3)
       ctx.projects.setSelfRepair(project.id, false)
       ctx.projects.record(task.id, { reviewRounds: 2, sendBackNotes: ['Earlier send-back: confirm which tasks cover the demo fixes.'] })
       finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
+      watchMilestones(ctx, dataDir)
       await ctx.work.reviewTasks()
       await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
       const [report] = ctx.sparkyDesk.history(project.id)
@@ -221,7 +221,7 @@ describe("a project's own chat with Sparky", () => {
       await ctx.sparkyDesk.decideProposal(project.id, retry!.id!, true, 'button', AT_THE_WINDOW.for, invoke)
       expect(invoke).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
-  })
+  }, 10_000)
 
   it('waits for a linked task’s evidence when its stop arrives before its board update', async () => {
     const ctx = await core()

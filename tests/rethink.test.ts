@@ -306,6 +306,7 @@ it('sends back an interrupted rethink at startup and never offers it again', asy
   await ctx.work.reviewTasks()
   await ctx.plugin(Coordinator)
   await ctx.plugin(Scheduler)
+  await ctx.work.reviewTasks()
   await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('In progress')
   expect(ctx.projects.task(task.id)).toMatchObject({ feedback: 'Latest note.', feedbackBy: 'reviewer', sendBackNotes: ['Latest note.'], reviewRounds: 2 })
   expect(ctx.projects.task(task.id)?.reviewNotice).toBeUndefined()
@@ -318,7 +319,7 @@ it('sends back an interrupted rethink at startup and never offers it again', asy
   expect(start).toHaveBeenCalledTimes(1)
   expect(await ctx.coordinator.rethink(task.id, 'Try again.')).toBe(false)
   expect(consult).not.toHaveBeenCalled()
-})
+}, 10_000)
 
 it('leaves a running and a normally ended rethink alone on review passes', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)

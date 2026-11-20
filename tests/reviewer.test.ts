@@ -35,7 +35,6 @@ import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
-// These assertions observe background reconciliation, which can pause for up to five seconds.
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
@@ -94,7 +93,7 @@ afterEach(async () => {
     answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
   }
 })
-async function machine(existing = false): Promise<Context> {
+async function machine(existing = false, useReviewCooldown = false): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-review-'))
   if (existing) writeFileSync(join(dir, 'projects.json'), JSON.stringify([{ id: 'old', orgId: 'org', name: 'Old', goal: '', createdAt: 1, updatedAt: 1 }]))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
@@ -106,7 +105,7 @@ async function machine(existing = false): Promise<Context> {
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { builderSpacingMs: 0, reviewSpacingMs: useReviewCooldown ? undefined : 0, dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
@@ -152,34 +151,83 @@ it('journals reconciliation exceptions once as scheduler failures', async () => 
   expect(ctx.projects.reviews(project.id)).toEqual([])
 })
 
-it('applies a completed local review during the background reconciliation cooldown', async () => {
-  const ctx = await machine()
+it('applies a completed local review after the reconciliation cooldown', async () => {
+  const ctx = await machine(false, true)
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
-  await ctx.work.reviewTasks()
-  const now = performance.now.bind(performance)
-  const clock = vi.spyOn(performance, 'now')
-  const summaries = ctx.projects.reviewSummaries.bind(ctx.projects)
-  vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(projectId => {
-    clock.mockImplementation(() => now() + 4_000)
-    return summaries(projectId)
-  })
   await ctx.work.reviewTasks()
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(local.name)
 })
 
+it('reconciles 800 historical reviews with one lightweight task scan and one review sort', async () => {
+  const ctx = await machine()
+  const { task: first, author, project } = task(ctx)
+  const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', agentId: author.id })
+  const scope = `project:${project.id}`
+  for (let index = 0; index < 800; index++) {
+    const taskId = index % 2 ? first.id : second.id
+    ctx.oplog['log'].write(scope, 'review', `review-${index}`, {
+      taskId, round: 1, nodeId: 'remote', createdAt: 800 - index,
+    })
+  }
+  ctx.projects['reviewsRead'].delete(project.id)
+  const tasks = vi.spyOn(ctx.projects, 'reviewTaskMap')
+  const readTask = vi.spyOn(ctx.projects, 'task')
+  const list = vi.spyOn(ctx.oplog, 'list')
+  const sorts = vi.spyOn(Array.prototype, 'sort')
+  const reviewSorts = () => sorts.mock.contexts.filter(records => Array.isArray(records) && records.length === 800 && records[0]?.taskId !== undefined)
+  await ctx.work['reviewPass']()
+  expect(tasks).toHaveBeenCalledExactlyOnceWith(project.id)
+  expect(list.mock.calls.filter(([id, entity]) => id === scope && entity === 'task')).toHaveLength(1)
+  expect(readTask).not.toHaveBeenCalled()
+  expect(reviewSorts()).toHaveLength(1)
+  expect(ctx.projects.task(first.id)?.reviews?.map(review => review.createdAt)).toEqual(
+    Array.from({ length: 400 }, (_, index) => index * 2 + 1),
+  )
+  expect(reviewSorts()).toHaveLength(1)
+})
+
+it('coalesces board events during the two-second review pass cooldown', async () => {
+  vi.useFakeTimers()
+  try {
+    const ctx = await machine(false, true)
+    const { project } = task(ctx)
+    await vi.advanceTimersByTimeAsync(6_000)
+    const pass = vi.spyOn(ctx.work as unknown as { reviewPass(): Promise<void> }, 'reviewPass')
+    await ctx.work.reviewTasks()
+    expect(pass).toHaveBeenCalledTimes(1)
+    for (let index = 0; index < 4; index++) {
+      ctx.emit('tasks/changed', project.id, [])
+      await vi.advanceTimersByTimeAsync(400)
+    }
+    await vi.advanceTimersByTimeAsync(399)
+    expect(pass).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(pass).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(pass).toHaveBeenCalledTimes(2)
+  } finally { vi.useRealTimers() }
+})
+
 it('shares one more review pass among the asks made during a pass', async () => {
-  const ctx = await machine(); task(ctx)
-  await ctx.work.reviewTasks()
-  const reviews = vi.spyOn(ctx.projects, 'reviewSummaries')
-  await ctx.work.reviewTasks()
-  const perPass = reviews.mock.calls.length
-  reviews.mockClear()
-  // Four asks at once: the first runs, the other three share the one after it.
-  await Promise.all([ctx.work.reviewTasks(), ctx.work.reviewTasks(), ctx.work.reviewTasks(), ctx.work.reviewTasks()])
-  expect(perPass).toBeGreaterThan(0)
-  expect(reviews.mock.calls.length).toBe(2 * perPass)
+  vi.useFakeTimers()
+  try {
+    const ctx = await machine(false, true)
+    task(ctx)
+    await vi.advanceTimersByTimeAsync(6_000)
+    const reviews = vi.spyOn(ctx.projects, 'reviewSummaries')
+    const running = ctx.work.reviewTasks()
+    const followUp = ctx.work.reviewTasks()
+    expect(ctx.work.reviewTasks()).toBe(followUp)
+    expect(ctx.work.reviewTasks()).toBe(followUp)
+    await running
+    const perPass = reviews.mock.calls.length
+    expect(perPass).toBeGreaterThan(0)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await followUp
+    expect(reviews.mock.calls.length).toBe(2 * perPass)
+  } finally { vi.useRealTimers() }
 })
 it('picks a reviewer other than the author and prefers another runtime', async () => {
   const ctx = await machine()
@@ -802,6 +850,7 @@ it('changed evidence drops a verdict and clears pending state', async () => {
   ctx.projects.record(t.id, { result: 'Different result' })
   release('Checked the diff and tests.\nVERDICT: approve')
   await expect.poll(() => ctx.work.states().length).toBe(0)
+  await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
 })
@@ -1976,7 +2025,7 @@ it('gives a review that used up its attempts three more after the app version ch
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   // Wait for the owner to reconcile the last failed review before changing versions.
   await expect.poll(async () => {
-    await ctx.work.reviewTasks(true)
+    await ctx.work.reviewTasks()
     const current = ctx.projects.task(t.id)
     return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
   }).toEqual({ attempt: undefined, attempts: 3, failed: true })
@@ -1987,7 +2036,7 @@ it('gives a review that used up its attempts three more after the app version ch
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
   await expect.poll(async () => {
-    await ctx.work.reviewTasks(true)
+    await ctx.work.reviewTasks()
     return ctx.projects.task(t.id)?.reviewedBy
   }).toBeDefined()
   expect(asked).toHaveLength(7)
@@ -2347,22 +2396,22 @@ it('keeps a running review on priority edits and replaces it once after text edi
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
-    // Skip the reconciliation cooldown while the test controls the clock.
-    await ctx.work.reviewTasks(true)
+    // Await reconciliation while the test controls the edit clock.
+    await ctx.work.reviewTasks()
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
     now += 20_000
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
-    await ctx.work.reviewTasks(true)
+    await ctx.work.reviewTasks()
     now += 29_999
-    await ctx.work.reviewTasks(true)
+    await ctx.work.reviewTasks()
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
     now += 1
     // Keep the edit deadline elapsed and let any wall-clock retry deadlines advance.
     const offset = now - realNow()
     clock.mockImplementation(() => realNow() + offset)
-    await ctx.work.reviewTasks(true)
+    await ctx.work.reviewTasks()
     await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
     clock.mockRestore()
@@ -2674,14 +2723,14 @@ it('gives each part its full deadline after earlier parts occupy the reviewer fo
   ctx.projects.createReview({ ...first, id: 'pending:part:2', part: { ...part, index: 2 } })
   ctx.projects.createReview({ ...first, id: 'pending:part:3', part: { ...part, index: 3 } })
   // Simulate progress synced from a remote reviewer.
-  vi.spyOn(ctx.projects, 'reviews').mockImplementation(() => [first,
-    { ...first, id: 'pending:part:2', part: { ...part, index: 2 } },
-    { ...first, id: 'pending:part:3', part: { ...part, index: 3 } },
-  ].map((record, index) => ({ ...record, ...[
-    { state: 'approved' as const, startedAt: createdAt, finishedAt: now - 20 * 60_000 },
-    { state: 'reviewing' as const, startedAt: now - 20 * 60_000, deadlineMs: 25 * 60_000 },
-    {},
-  ][index] })))
+  const read = ctx.projects.reviewRecord.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'reviewRecord').mockImplementation((projectId, id) => {
+    const record = read(projectId, id)
+    if (record === undefined) return undefined
+    if (id === first.id) return { ...record, state: 'approved', startedAt: createdAt, finishedAt: now - 20 * 60_000 }
+    if (id === 'pending:part:2') return { ...record, state: 'reviewing', startedAt: now - 20 * 60_000, deadlineMs: 25 * 60_000 }
+    return record
+  })
   const expire = vi.spyOn(ctx.projects, 'expireReviewPart')
   await ctx.work.reviewTasks()
   expect(expire).not.toHaveBeenCalled()
@@ -3027,7 +3076,7 @@ it.each(['commit-pr', 'untouched-tests'])('records uncounted %s send-backs, retr
   const write = vi.spyOn(ctx.log, 'write')
   answer = async () => `Publication only.\nREASON: ${reason}\nVERDICT: send back`
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 1, proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: [], untouchedFailedFiles: ['tests/old.test.ts'] }] })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '', { timeout: 5_000 }).toContain('Stopped after 3 review attempts')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '').toContain('Stopped after 3 review attempts')
   const current = ctx.projects.task(t.id)!
   expect(asked.filter(request => request.reviewOnly).map(request => request.bot.id)).toEqual([first.id, second.id, first.id])
   expect(current.reviewRounds).toBe(1)
@@ -3068,12 +3117,20 @@ async function otherComputersTask(copy: () => Partial<ReturnType<typeof task>['t
   const ctx = await machine(); const { task: t, project } = task(ctx); const r = reviewer(ctx)
   await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: r.id, agentName: r.name })
-  const real = ctx.projects.task.bind(ctx.projects)
-  vi.spyOn(ctx.projects, 'task').mockImplementation(id => {
-    const found = real(id)
-    if (found === undefined || id !== t.id) return found
+  const taskCopy = (found: typeof t | undefined) => {
+    if (found === undefined || found.id !== t.id) return found
     const fields = copy()
     return fields === undefined ? undefined : { ...found, ownerNode: 'owner-computer', ...fields }
+  }
+  const readTask = ctx.projects.task.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'task').mockImplementation((id, projectId) => taskCopy(readTask(id, projectId)))
+  const readMap = ctx.projects.reviewTaskMap.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'reviewTaskMap').mockImplementation(projectId => {
+    const tasks = readMap(projectId)
+    const found = taskCopy(tasks.get(t.id))
+    if (found === undefined) tasks.delete(t.id)
+    else tasks.set(t.id, found)
+    return tasks
   })
   return { ctx, t, project, record }
 }
