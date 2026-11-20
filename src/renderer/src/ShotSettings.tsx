@@ -1,4 +1,4 @@
-import type { ConnectionView, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
+import type { ConnectionView, CoreEvent, NodeLoadSample, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
 import { DEFAULT_NOTICE_PREFS } from '../../shared/notice-prefs'
 import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
@@ -7,6 +7,7 @@ const shot = new URLSearchParams(location.search).get('shot')
 export const shotSettingsTab = shot === 'settings' ? 'general'
   : shot === 'themes' ? 'themes'
   : shot === 'account' ? 'account'
+  : shot === 'settings-computer' || shot === 'settings-computer-held' ? 'computer'
   : shot === 'settings-models' ? 'models'
   : shot === 'voice' || shot === 'settings-voice' ? 'voice'
   : shot === 'settings-profile' ? 'profile'
@@ -53,19 +54,36 @@ const connections: ConnectionView[] = [{
 
 // The screenshot window has no preload. Provide only the fixture APIs used by these sections.
 if (shotSettingsTab !== undefined && !window.perkos) {
+  const held = shot === 'settings-computer-held'
+  const loadListeners = new Set<(event: CoreEvent) => void>()
+  const load: NodeLoadSample = {
+    at: Date.now(), cores: 8, cpuBusy: held ? 62 : 28, loadAverage: [2, 2, 2],
+    memoryUsedBytes: (held ? 30 : 20) * 1024 ** 3, memoryFreePercent: held ? 7 : 38,
+    swapUsedPercent: held ? 89 : 12, diskFreeBytes: 186.4 * 1024 ** 3,
+    work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
+    limits: { builders: held ? 0 : 2, builderSetting: 2, checks: 2 },
+  }
   const api = {
     reports: { dailyHour: async () => 17 },
     notices: { prefs: async () => DEFAULT_NOTICE_PREFS },
     nodes: {
       self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
       builderLimit: async () => 2,
+      watchLoad: async (open: boolean) => {
+        if (open) for (const tell of loadListeners) {
+          tell({ type: 'nodes/load', local: { latest: load, series: [load], memoryPressure: held }, linked: {} })
+        }
+      },
     },
     router: { takes: async () => true },
     runtimes: { refresh: done },
     checks: { slots: async () => ({ setting: 'auto', slots: 2, cores: 8, workers: 2 }) },
     account: { status: async () => ({ canSignIn: true, canSignInWithCode: false, signingIn: false }) },
     diagnostics: { report: done },
-    onEvent: () => noop,
+    onEvent: (tell: (event: CoreEvent) => void) => {
+      loadListeners.add(tell)
+      return () => { loadListeners.delete(tell) }
+    },
   } satisfies { [Key in keyof PerkosApi]?: Partial<PerkosApi[Key]> }
   window.perkos = api as unknown as PerkosApi
 
