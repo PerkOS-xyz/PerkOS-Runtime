@@ -21,7 +21,7 @@ export interface DeskLayout {
 }
 
 /** How narrow and how wide Sparky's panel may be. */
-export const SPARKY_WIDTH = { least: 320, default: 360, most: 480 } as const
+export const SPARKY_WIDTH = { least: 300, default: 360, most: 480 } as const
 
 /**
  * How a desk first opens: both side panels beside the board on a wide window. On a narrower one, a phone included,

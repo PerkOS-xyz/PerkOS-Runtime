@@ -1,3 +1,4 @@
+import { SettingRow, SettingSelect } from './SettingControls'
 import { useEffect, useState } from 'react'
 import { agentClients, agentSetup, type AgentClient, type AgentConnection, type AgentLaunch, type AgentPairing } from '../../../shared/agent-setup'
 
@@ -54,11 +55,11 @@ export function ConnectAgent({ connection, enabled }: { connection: AgentConnect
         })}>{pairing ? 'Open a new code' : 'Open pairing code'}</button>
       </div>
       {setup && <>
-        <label className="devices-mcp-client">MCP client
-          <select value={client} onChange={event => { setClient(event.target.value as AgentClient); setFeedback('') }} disabled={busy}>
-            {Object.entries(agentClients).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select>
-        </label>
+        <SettingRow label="MCP client" help="Choose the client to configure.">
+          <SettingSelect label="MCP client" value={client} disabled={busy}
+            onChange={value => { setClient(value as AgentClient); setFeedback('') }}
+            options={Object.entries(agentClients).map(([value, label]) => ({ value, label }))} />
+        </SettingRow>
         <p>{setup.file ? <>Add this entry to <code>{setup.file}</code>, keeping existing settings, then reload the client.</> : 'Use these values for a local stdio server named perkos.'}</p>
         <pre aria-label={agentClients[client] + ' configuration'}>{setup.config}</pre>
         <div className="devices-mcp-actions">

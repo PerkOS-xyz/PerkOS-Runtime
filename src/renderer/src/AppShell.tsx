@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
+import { Activity, House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
@@ -10,11 +10,12 @@ export const TABS = [
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
   { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
   { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
+  { id: 'activity', label: 'Activity', Icon: Activity, key: '6' },
   // Shown under Agents, outside the open business's group: every agent to talk to, on this computer and on the linked ones.
   { id: 'chats', label: 'Chat', Icon: MessagesSquare, key: '5' },
 ] as const
 /** Sections that span every business, above the open business's sections. */
-const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])
+const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes', 'activity'])
 /** Sections that span every business too, shown under the open business's own: Chat lists the agents of all of them. */
 const AFTER_TABS: ReadonlySet<string> = new Set(['chats'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'

@@ -1,52 +1,26 @@
-import { SpeechSetting, hasVoice } from './SpeechSetting'
-import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
+import { SpeechSetting } from './SpeechSetting'
+import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticePrefs } from '../../../shared/notice-prefs'
-import { Activity, ChartColumn, Cpu, List, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
-import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
+import type { CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
-import { HealthSection } from './HealthSection'
-import { LogsSection } from './LogsSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
-import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
-import { BuilderLimitSetting } from './BuilderLimitSetting'
-import { RouterTakesSetting } from './RouterTakesSetting'
+import { ComputerLoadSettings } from './ComputerLoadSettings'
 
-export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'logs' | 'devices' | 'profile' | 'themes'
+import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
+import { SettingsShell, type SettingsTab } from './SettingsShell'
 
-const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
-  { id: 'models', label: 'Models', Icon: Cpu },
-  { id: 'voice', label: 'Voice', Icon: Mic },
-  { id: 'usage', label: 'Usage', Icon: ChartColumn },
-  { id: 'health', label: 'Health', Icon: Activity },
-  { id: 'logs', label: 'Logs', Icon: List },
-  { id: 'devices', label: 'Devices', Icon: Smartphone },
-  { id: 'themes', label: 'Themes', Icon: Palette },
-  { id: 'profile', label: 'Profile', Icon: UserRound },
-]
+export type { SettingsTab } from './SettingsShell'
 
-export function SettingsTabs({ tab, onTab }: { tab: SettingsTab; onTab: (tab: SettingsTab) => void }) {
-  return (
-    <nav className="settings-tabs" aria-label="Settings">
-      {TABS.filter(({ id }) => id !== 'voice' || hasVoice()).map(({ id, label, Icon }) => (
-        <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>
-          <Icon aria-hidden="true" />{label}
-        </button>
-      ))}
-    </nav>
-  )
-}
-
-/** Settings: the models agents think with (on this computer and free online), the voice, and the person's profile. */
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot }: {
+  shot?: boolean
   tab: SettingsTab
-  bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
   cliComparison?: CliComparison
@@ -56,6 +30,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   onRunSetup: () => void
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
+  const [dailyStatus, setDailyStatus] = useState('')
   const [dailyHour, setDailyHour] = useState<number | null>()
   const [savingDailyHour, setSavingDailyHour] = useState(false)
   useEffect(() => {
@@ -63,18 +38,38 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   }, [])
   const saveDailyHour = async (hour: number | null): Promise<void> => {
     setSavingDailyHour(true)
-    setNoticeStatus('')
+    setDailyStatus('')
     try {
       setDailyHour(await window.perkos.reports.setDailyHour(hour))
     } catch (error) {
-      setNoticeStatus(error instanceof Error ? error.message : String(error))
+      setDailyStatus(error instanceof Error ? error.message : String(error))
     } finally {
       setSavingDailyHour(false)
     }
   }
   const [sendingNotice, setSendingNotice] = useState(false)
   const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
-  useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
+  const [savingNoticePrefs, setSavingNoticePrefs] = useState(false)
+  const [noticePrefsLoaded, setNoticePrefsLoaded] = useState(false)
+  const [noticePrefsError, setNoticePrefsError] = useState('')
+  useEffect(() => {
+    void Promise.resolve().then(() => window.perkos.notices.prefs())
+      .then(setNoticePrefs, () => undefined).finally(() => setNoticePrefsLoaded(true))
+  }, [])
+  const saveNoticePref = async (id: NoticeKind, on: boolean): Promise<void> => {
+    setSavingNoticePrefs(true)
+    setNoticePrefsError('')
+    setNoticePrefs({ ...noticePrefs, [id]: on })
+    try {
+      setNoticePrefs(await window.perkos.notices.setPrefs({ [id]: on }))
+    } catch (error) {
+      setNoticePrefs(noticePrefs)
+      setNoticePrefsError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingNoticePrefs(false)
+    }
+  }
+  const noticesOn = NOTICE_KINDS.filter(({ id }) => noticePrefs[id]).length
   const testNotice = async (): Promise<void> => {
     setSendingNotice(true)
     setNoticeStatus('')
@@ -91,65 +86,59 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   useEffect(() => {
     if (tab === 'models') void window.perkos.runtimes.refresh().catch(console.error)
   }, [tab])
-  return (
-    <main className="stage settings">
-      <header className="stage-head">
-        <span className="head-tile"><Settings aria-hidden="true" /></span>
-        <div>
-          <h1>Settings</h1>
-          <div className="source">{ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`} · everything stays on this computer</div>
-        </div>
-      </header>
-      <div className="profile-actions" style={{ padding: '0 32px' }}>
-        <span className="hint">Check desktop notification delivery.</span>
-        <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
-        <label className="hint">
-          Daily summary
-          <select
-            value={dailyHour === undefined ? '' : dailyHour ?? 'off'}
-            disabled={dailyHour === undefined || savingDailyHour}
-            onChange={event => void saveDailyHour(event.target.value === 'off' ? null : Number(event.target.value))}
-          >
-            {dailyHour === undefined && <option value="">Unavailable</option>}
-            <option value="off">Off</option>
-            {Array.from({ length: 17 }, (_, index) => index + 6).map(hour => (
-              <option key={hour} value={hour}>{String(hour).padStart(2, '0')}:00</option>
-            ))}
-          </select>
-        </label>
-        {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
-      </div>
-      <div className="profile-actions" style={{ padding: '0 32px' }} role="group" aria-label="Notice kinds">
-        <span className="hint">Tell me about</span>
-        {NOTICE_KINDS.map(({ id, label }) => (
-          <label key={id} className="hint">
-            <input type="checkbox" checked={noticePrefs[id]} onChange={event => { const on = event.target.checked; setNoticePrefs(previous => ({ ...previous, [id]: on })); void window.perkos.notices.setPrefs({ [id]: on }).then(setNoticePrefs, () => setNoticePrefs(previous => ({ ...previous, [id]: !on }))) }} /> {label}
-          </label>
-        ))}
-      </div>
-      <ComputerUpdateSetting />
-      <SettingsTabs tab={tab} onTab={onTab} />
-      <div className="settings-body">
-        {tab === 'models'
-          ? (
-            <>
-              <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
-              <BuilderLimitSetting />
-              <RouterTakesSetting />
-              <RuntimeSection
-                id="subscriptions"
-                cliComparison={cliComparison}
-                title="Your subscriptions"
-                lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
-                runtimes={runtimes.filter(runtime => runtime.subscription === true)}
-              />
-              <FreeProviders connections={connections} />
-            </>
-          )
-          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'logs' ? <LogsSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
-      </div>
-    </main>
-  )
+  return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
+    entries={{
+      general: [
+        { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
+          <section className="settings-card" aria-labelledby="notifications-title">
+            <header><h3 id="notifications-title">Notifications</h3>
+              {noticePrefsLoaded && <span className="hint" aria-live="polite">{noticesOn} of {NOTICE_KINDS.length} on</span>}
+              <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test</button>
+            </header>
+            {NOTICE_KINDS.map(({ id, label }) => <SettingRow key={id} label={label} help="Show a desktop notice for this activity.">
+              <SettingSwitch label={label} checked={noticePrefs[id]} disabled={!noticePrefsLoaded || savingNoticePrefs}
+                onChange={on => void saveNoticePref(id, on)} />
+            </SettingRow>)}
+            {noticePrefsError && <p className="hint" role="alert">{noticePrefsError}</p>}
+            {noticeStatus && <p className="hint" role="status">{noticeStatus}</p>}
+          </section>,
+        },
+        { names: ['Daily summary'], content:
+          <section className="settings-card" aria-labelledby="daily-summary-title">
+            <header><h3 id="daily-summary-title">Daily summary</h3></header>
+            <SettingRow label="Summary hour" help="Choose when to receive the daily summary.">
+              <SettingSelect label="Daily summary" value={String(dailyHour === undefined ? '' : dailyHour ?? 'off')}
+                options={[{ value: 'off', label: 'Off' }, ...Array.from({ length: 17 }, (_, index) => {
+                  const hour = String(index + 6)
+                  return { value: hour, label: hour.padStart(2, '0') + ':00' }
+                })]} disabled={dailyHour === undefined || savingDailyHour}
+                onChange={value => void saveDailyHour(value === 'off' ? null : Number(value))} />
+            </SettingRow>
+            {dailyStatus && <p className="hint" role="alert">{dailyStatus}</p>}
+          </section>,
+        },
+        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
+      ],
+      computer: [
+        { names: ["This computer's name"], content: <ComputerNameForm /> },
+        { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
+      ],
+      models: [
+        { names: ['On this computer', ...runtimes.filter(runtime => runtime.local).map(runtime => runtime.label)], content: <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} /> },
+        { names: ['Your subscriptions', ...runtimes.filter(runtime => runtime.subscription).map(runtime => runtime.label)], content: <RuntimeSection id="subscriptions" cliComparison={cliComparison}
+          title="Your subscriptions" lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
+          runtimes={runtimes.filter(runtime => runtime.subscription === true)} /> },
+        { names: ['Free online', ...connections.map(connection => connection.label)], content: <FreeProviders connections={connections} /> },
+      ],
+      voice: [
+        { names: ['Voice model'], content: <SpeechSetting /> },
+        { names: ['Test the microphone'], content: <MicrophoneTest /> },
+        { names: ['Hear the voice'], content: <VoiceSample /> },
+      ],
+      devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
+      themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
+      account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
+    }} />
 }
 
 /**
@@ -173,30 +162,21 @@ function ComputerNameForm() {
       (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)),
     )
   }
-  return (
-    <>
-      <div className="conn-section-head profile-setup">
-        <h3 id="computer-name-title">This computer</h3>
-        <p>Its name tells your computers apart. Linked computers and paired phones see it, and your PerkOS account takes it the next time you sign in.</p>
+  const label = "This computer's name"
+  if (onDevice) return <SettingRow label={label} help="Linked computers and paired devices see this name.">{called}</SettingRow>
+
+  return <form aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
+    <SettingRow label={<label id="computer-name-title" htmlFor="computer-name">{label}</label>}
+      help="Leave it empty to use the name the system gives this computer.">
+      <div className="computer-name-control">
+        <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off"
+          onChange={event => { setTyped(event.target.value); setSaved(false) }} />
+        <button type="submit" className="primary" disabled={called === undefined || typed === undefined || cleanComputerName(typed) === cleanComputerName(called)}>Save</button>
       </div>
-      {onDevice
-        ? <p className="hint">{called ?? ''}</p>
-        : (
-          <form className="profile-form" aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
-            <div className="field">
-              <label htmlFor="computer-name">This computer&apos;s name</label>
-              <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off" onChange={event => { setTyped(event.target.value); setSaved(false) }} />
-              <span className="field-hint">Leave it empty to use the name the system gives this computer.</span>
-            </div>
-            {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-            <div className="profile-actions">
-              <button type="submit" className="primary" disabled={called === undefined || typed === undefined || cleanComputerName(typed) === cleanComputerName(called)}>Save</button>
-              {saved && <span className="hint" role="status">Saved.</span>}
-            </div>
-          </form>
-        )}
-    </>
-  )
+    </SettingRow>
+    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {saved && <p className="hint" role="status">Saved.</p>}
+  </form>
 }
 
 const CHECK_SLOT_CHOICES: CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
@@ -216,16 +196,13 @@ function CheckSlotsSetting() {
   }
   return (
     <div className="profile-form">
-      <div className="field">
-        <label htmlFor="check-slots">Checks at once on this computer</label>
-        <select id="check-slots" value={String(slots.setting)} disabled={onDevice} onChange={event => choose(event.target.value)}>
-          {CHECK_SLOT_CHOICES.map(choice => <option key={choice} value={String(choice)}>{choice === 'auto' ? 'Auto' : choice}</option>)}
-        </select>
-        <span className="field-hint">
-          {slots.setting === 'auto' ? `Auto runs ${slots.slots} now on ${slots.cores} cores, one less while the computer is busy. ` : ''}
-          Merge checks of approved work go first. Each check&apos;s tests use up to {slots.workers} {slots.workers === 1 ? 'worker' : 'workers'}.
-        </span>
-      </div>
+      <SettingRow label="Checks at once on this computer" help={<>
+        {slots.setting === 'auto' ? `Auto runs ${slots.slots} now on ${slots.cores} cores, one less while the computer is busy. ` : ''}
+        Merge checks of approved work go first. Each check&apos;s tests use up to {slots.workers} {slots.workers === 1 ? 'worker' : 'workers'}.
+      </>}>
+        <SettingSelect label="Checks at once on this computer" value={String(slots.setting)} disabled={onDevice} onChange={choose}
+          options={CHECK_SLOT_CHOICES.map(choice => ({ value: String(choice), label: choice === 'auto' ? 'Auto' : String(choice) }))} />
+      </SettingRow>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
     </div>
   )
@@ -263,7 +240,6 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
           {saved && <span className="hint" role="status">Saved.</span>}
         </div>
       </form>
-      <ComputerNameForm />
       <CheckSlotsSetting />
       <AccountSection />
       <div className="conn-section-head profile-setup">

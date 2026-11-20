@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS } from '../src/shared/notice-prefs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 // Stand in for sections that require their own settings fixtures.
 vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
 vi.mock('../src/renderer/src/settings/RuntimeSection', () => ({ RuntimeSection: ({ title }) => <section><h3>{title}</h3></section> }))
 vi.mock('../src/renderer/src/settings/FreeProviders', () => ({ FreeProviders: () => null }))
-vi.mock('../src/renderer/src/settings/UsageSection', () => ({ UsageSection: () => null }))
-vi.mock('../src/renderer/src/settings/HealthSection', () => ({ HealthSection: () => null }))
 vi.mock('../src/renderer/src/settings/DevicesSection', () => ({ DevicesSection: () => null }))
 const { SettingsView } = await import('../src/renderer/src/settings/SettingsView')
 const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
@@ -16,15 +15,34 @@ const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
 let container
 let root
 const onTab = vi.fn()
-const setDailyHour = vi.fn(async value => value)
+let dailyHour
+let noticePrefs
+let computer
+let listener
+const setDailyHour = vi.fn(async value => { dailyHour = value; return dailyHour })
+const setPrefs = vi.fn(async patch => { noticePrefs = { ...noticePrefs, ...patch }; return noticePrefs })
+const sendTest = vi.fn(async () => {})
 const setBuilderLimit = vi.fn(async value => value)
-const keepLatest = vi.fn(async () => {})
+const updateComputer = async patch => {
+  computer = { ...computer, ...patch }
+  listener?.({ type: 'computer', computer })
+}
+const keepLatest = vi.fn(on => updateComputer({ keepLatest: on }))
+const updateEvenWhenBusy = vi.fn(on => updateComputer({ updateEvenWhenBusy: on }))
+const reopenGeneral = async () => {
+  act(() => root.unmount())
+  root = createRoot(container)
+  await settings('general')
+}
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
-  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
+  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
   await settle()
 }
 const tabs = () => [...container.querySelectorAll('.settings-tab')].map(tab => tab.textContent)
+const control = label => container.querySelector(`button[aria-label="${label}"]`)
+const options = () => [...container.querySelectorAll('[role="option"]')]
+const click = async button => { await act(async () => { button.click() }) }
 const headings = () => [...container.querySelectorAll('h3')].map(heading => heading.textContent)
 
 beforeEach(() => {
@@ -33,10 +51,18 @@ beforeEach(() => {
   setBuilderLimit.mockClear()
   setDailyHour.mockClear()
   keepLatest.mockClear()
+  updateEvenWhenBusy.mockClear()
+  setPrefs.mockClear()
+  sendTest.mockClear()
+  dailyHour = 18
+  noticePrefs = { ...DEFAULT_NOTICE_PREFS, conflicts: false }
+  computer = { updatesSupported: true, keepLatest: true }
+  listener = undefined
   vi.stubGlobal('perkos', {
-    reports: { dailyHour: async () => 18, setDailyHour },
-    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => ({ updatesSupported: true, keepLatest: true }), keepLatest },
-    onEvent: () => () => {},
+    reports: { dailyHour: async () => dailyHour, setDailyHour },
+    notices: { prefs: async () => noticePrefs, setPrefs, test: sendTest },
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => computer, keepLatest, updateEvenWhenBusy },
+    onEvent: callback => { listener = callback; return () => { listener = undefined } },
     router: { takes: async () => true },
     runtimes: { refresh: vi.fn(async () => {}) },
   })
@@ -46,20 +72,59 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
 
-it('says updates are on in Settings and lets the person turn them off', async () => {
-  await settings('models')
-  const label = [...container.querySelectorAll('label')].find(label => label.textContent.includes('Keep this computer on the latest main'))
-  expect(label.textContent).toContain('· On')
-  const checkbox = label.querySelector('input')
-  expect(checkbox.checked).toBe(true)
-  await act(async () => { checkbox.click() })
+it('shows three General cards with shared controls and saves and reloads both update options', async () => {
+  await settings('computer')
+  const latest = 'Keep this computer on the latest version'
+  const busy = 'Update even when busy'
+  expect(control(latest)).toBeNull()
+  expect(control(busy)).toBeNull()
+  await settings('general')
+  expect(headings()).toEqual(['Notifications', 'Daily summary', 'Updates'])
+  expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
+  for (const label of [latest, busy]) {
+    expect(control(label).getAttribute('role')).toBe('switch')
+    expect(control(label).textContent).toBe('On')
+    await click(control(label))
+    expect(control(label).textContent).toBe('Off')
+  }
   expect(keepLatest).toHaveBeenCalledExactlyOnceWith(false)
+  expect(updateEvenWhenBusy).toHaveBeenCalledExactlyOnceWith(false)
+  await reopenGeneral()
+  expect(control(latest).textContent).toBe('Off')
+  expect(control(busy).textContent).toBe('Off')
 })
 
-it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
+it('loads the five notification settings, updates the count, and reloads saved changes', async () => {
+  await settings('general')
+  const card = container.querySelector('[aria-labelledby="notifications-title"]')
+  const count = card.querySelector('[aria-live]')
+  expect(count.textContent).toBe('4 of 5 on')
+  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(5)
+  for (const { id, label } of NOTICE_KINDS) {
+    const wasOn = id !== 'conflicts'
+    expect(control(label).textContent).toBe(wasOn ? 'On' : 'Off')
+    await click(control(label))
+    expect(setPrefs).toHaveBeenLastCalledWith({ [id]: !wasOn })
+    expect(count.textContent).toBe(`${Object.values(noticePrefs).filter(Boolean).length} of 5 on`)
+  }
+  await reopenGeneral()
+  for (const { id, label } of NOTICE_KINDS) {
+    expect(control(label).textContent).toBe(id === 'conflicts' ? 'On' : 'Off')
+  }
+  expect(container.querySelector('[aria-live="polite"]').textContent).toBe('1 of 5 on')
+})
+
+it('sends a test notification from General', async () => {
+  await settings('general')
+  await click([...container.querySelectorAll('button')].find(button => button.textContent === 'Send test'))
+  expect(sendTest).toHaveBeenCalledOnce()
+  expect(container.querySelector('[role="status"]').textContent).toContain('Test notice sent.')
+})
+
+it('gives Voice its own section beside Models', async () => {
   await settings('models')
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
-  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
@@ -74,33 +139,87 @@ it('gives the voice its own tab in Settings, beside Models, and keeps it out of 
 })
 
 it('shows Auto and the eight computer-wide builder limits and saves the selected value', async () => {
-  await settings('models')
-  const select = [...container.querySelectorAll('label select')].find(field => field.labels[0].textContent.includes('Builder runs at once on this computer'))
-  expect(select.labels[0].textContent).toContain('Builder runs at once on this computer')
-  expect([...select.options].map(option => option.text)).toEqual(['Auto', '1', '2', '3', '4', '5', '6', '7', '8'])
-  expect(select.value).toBe('auto')
+  await settings('computer')
+  const select = control('Builder runs at once on this computer')
+  expect(select.textContent).toBe('Auto')
+  await click(select)
+  expect(options().map(option => option.textContent)).toEqual(['Auto', '1', '2', '3', '4', '5', '6', '7', '8'])
+  expect(options()[0].getAttribute('aria-selected')).toBe('true')
+  expect(document.activeElement).toBe(options()[0])
   await act(async () => {
-    select.value = '3'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }))
   })
+  expect(document.activeElement).toBe(options()[8])
+  await click(options()[3])
   expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(3)
-  expect(select.value).toBe('3')
+  expect(select.textContent).toBe('3')
+  expect(document.activeElement).toBe(select)
   expect(container.querySelector('[role="status"]').textContent).toBe('Saved. This computer now runs up to 3 builders at once.')
-
+  await click(select)
   await act(async () => {
-    select.value = 'auto'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   })
+  expect(options()).toEqual([])
+  expect(document.activeElement).toBe(select)
+  expect(setBuilderLimit).toHaveBeenCalledOnce()
+
+  await click(select)
+  await click(options()[0])
+  expect(select.textContent).toBe('Auto')
   expect(container.querySelector('[role="status"]').textContent).toBe('Saved. This computer now sets its builder limit automatically.')
 
   setBuilderLimit.mockRejectedValueOnce(new Error('Disk unavailable'))
-  await act(async () => {
-    select.value = '4'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
-  expect(select.value).toBe('auto')
+  await click(select)
+  await click(options()[4])
+  expect(select.textContent).toBe('Auto')
   expect(container.querySelector('[role="alert"]').textContent).toContain('Could not save the builder limit.')
   expect(container.textContent).not.toContain('Saved. This computer')
+})
+
+it('shows live pressure and explains a zero builder limit only while pressure holds it', async () => {
+  const listeners = new Set()
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  window.perkos.nodes.watchLoad = vi.fn(async () => {})
+  await settings('computer')
+  const builder = control('Builder runs at once on this computer')
+  const notice = () => builder.closest('.setting-row').querySelector('[role="status"]')
+  const card = container.querySelector('[aria-labelledby="computer-load-title"]')
+  const values = () => [...card.querySelectorAll('dd')].map(value => value.textContent)
+  expect(notice()).toBeNull()
+  expect(values()).toEqual(Array(5).fill('Unavailable'))
+  expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
+
+  const sample = {
+    cpuBusy: 42, cores: 8, loadAverage: [2, 2, 2],
+    memoryFreePercent: 7, memoryUsedBytes: 30 * 1024 ** 3, swapUsedPercent: 89,
+    diskFreeBytes: 100 * 1024 ** 3, work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
+  }
+  let at = 0
+  const load = async (memoryPressure, builders) => {
+    const latest = { ...sample, at: ++at, limits: { builders, checks: 2 } }
+    await act(async () => {
+      for (const receive of listeners) receive({ type: 'nodes/load', local: { latest, memoryPressure, series: [latest] }, linked: {} })
+    })
+  }
+
+  await load(false, 0)
+  expect(notice()).toBeNull()
+  await load(true, 2)
+  expect(notice()).toBeNull()
+  await load(true, 0)
+  expect(notice().textContent).toBe('New builder runs are held at zero. Memory pressure · 7% memory free, 89% swap used.')
+  expect([...card.querySelectorAll('dt')].map(label => label.textContent)).toEqual([
+    'Memory', 'Swap', 'Processor', 'Active builder runs', 'Free disk',
+  ])
+  expect(values()).toEqual(['7% free', '89% used', '42% busy', '1', '100.0 GiB'])
+  await load(false, 2)
+  expect(notice()).toBeNull()
+
+  await settings('general')
+  expect(window.perkos.nodes.watchLoad.mock.calls).toEqual([[true], [false]])
 })
 
 it('handles a failed model refresh when Settings opens', async () => {
@@ -115,11 +234,11 @@ it('handles a failed model refresh when Settings opens', async () => {
   }
 })
 
-it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
+it('has no Voice section where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
-  // Were it ever opened on that tab, nothing of the voice would show there.
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Devices', 'Themes', 'Account'])
+  // Were it ever opened on that section, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')
   expect(headings()).not.toContain('Test the microphone')
@@ -133,23 +252,57 @@ it('opens Settings on Voice from the menu under the person\'s name, at the compu
     return [...container.querySelectorAll('[role="menuitem"]')]
   }
   const items = await menu()
-  expect(items.map(item => item.textContent)).toEqual(['Models', 'Voice', 'Health', 'Devices', 'Profile', 'Run setup again'])
-  await act(async () => { items[1].click() })
+  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Devices', 'Account', 'Run setup again', 'Health'])
+  await act(async () => { items[2].click() })
   expect(onSettings).toHaveBeenCalledExactlyOnceWith('voice')
+  await click(container.querySelector('.user-row'))
+  await click([...container.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Health'))
+  expect(onSettings).toHaveBeenLastCalledWith('health')
   act(() => root.unmount()); root = createRoot(container)
   delete window.runtimeSpeech
-  expect((await menu()).map(item => item.textContent)).toEqual(['Models', 'Health', 'Devices', 'Profile', 'Run setup again'])
+  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Devices', 'Account', 'Run setup again', 'Health'])
 })
 
 it('shows the saved daily hour and lets the person turn the summary off', async () => {
-  await settings('models')
-  const select = [...container.querySelectorAll('label select')].find(field => field.labels[0].textContent.includes('Daily summary'))
-  expect([...select.options].map(option => option.text)).toEqual(['Off', ...Array.from({ length: 17 }, (_, index) => `${String(index + 6).padStart(2, '0')}:00`)])
-  expect(select.value).toBe('18')
-  await act(async () => {
-    select.value = 'off'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  await settings('general')
+  const select = control('Daily summary')
+  expect(select.textContent).toBe('18:00')
+  await click(select)
+  expect(options().map(option => option.textContent)).toEqual(['Off', ...Array.from({ length: 17 }, (_, index) => `${String(index + 6).padStart(2, '0')}:00`)])
+  await click(options()[0])
   expect(setDailyHour).toHaveBeenCalledExactlyOnceWith(null)
-  expect(select.value).toBe('off')
+  expect(select.textContent).toBe('Off')
+  await reopenGeneral()
+  expect(control('Daily summary').textContent).toBe('Off')
+  await click(control('Daily summary'))
+  await click(options().find(option => option.textContent === '22:00'))
+  expect(setDailyHour).toHaveBeenLastCalledWith(22)
+  await reopenGeneral()
+  expect(control('Daily summary').textContent).toBe('22:00')
+})
+
+it('filters by setting name across sections and clears search when navigating', async () => {
+  await settings('models')
+  const input = container.querySelector('input[type="search"]')
+  const search = async value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await search('  DAILY SUM  ')
+  const results = () => [...container.querySelectorAll('.settings-results strong')].map(result => result.textContent)
+  expect(results()).toEqual(['Daily summary'])
+  expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
+  await click(container.querySelector('.settings-results button'))
+  expect(onTab).toHaveBeenLastCalledWith('general')
+  await settings('general')
+  expect(control('Daily summary').textContent).toBe('18:00')
+  await search('Light theme')
+  expect(results()).toEqual(['Light theme'])
+  for (const formerSection of ['Usage', 'Health', 'Logs']) {
+    await search(formerSection)
+    expect(container.querySelector('[role="status"]').textContent).toBe('No settings found.')
+  }
+  await click([...container.querySelectorAll('.settings-tab')].find(button => button.textContent === 'Models'))
+  expect(input.value).toBe('')
+  expect(onTab).toHaveBeenLastCalledWith('models')
 })

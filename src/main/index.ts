@@ -229,6 +229,7 @@ async function main(): Promise<void> {
             ...ctx.live.list().filter(turn => !isSparkyChat(turn.chatId)).map(turn => 'chat ' + turn.chatId),
           ],
           checkingMerges: () => ctx.work.checkingMerges(),
+          canTakeGap: () => ctx.work.canTakeUpdateGap() && !ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
           confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {

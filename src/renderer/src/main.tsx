@@ -10,12 +10,12 @@ import { ShotBoard } from './ShotBoard'
 import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
-import { ShotLogs } from './ShotLogs'
+import { ShotActivity } from './ShotActivityPage'
+import { isActivityTab } from './activity/ActivityView'
 import { ShotSettings, shotSettingsTab } from './ShotSettings'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ShotDeskWizard } from './ShotDeskWizard'
-import { ThemesSection } from './settings/ThemesSection'
 import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
@@ -28,7 +28,8 @@ import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashB
 
 const root = document.getElementById('root')
 if (root !== null) {
-  const shot = new URLSearchParams(location.search).get('shot')
+  const params = new URLSearchParams(location.search)
+  const shot = params.get('shot')
   const start = windowStart()
   watchDecorativeMotion(window)
   // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
@@ -51,12 +52,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
-              <main className="stage settings" data-shot-ready>
-                <header className="stage-head"><h1>Settings</h1></header>
-                <div className="settings-body"><ThemesSection /></div>
-              </main>
-            ) : shot === 'theme-proposal' ? (
+            ) : shot !== null && isActivityTab(shot) ? <ShotActivity initialTab={shot} /> : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && params.get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'theme-proposal' ? (
               <main className="shot-chat" data-shot-ready>
                 <ProposalCard active blockedReason={undefined} onDecision={() => {}} proposal={{
                   kind: 'proposal', available: true, intro: 'I suggest Matrix for this project.',

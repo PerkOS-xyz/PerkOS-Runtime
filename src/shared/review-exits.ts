@@ -83,7 +83,16 @@ export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stop
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
-export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
+export const MERGE_BASE_MOVED = 'Main moved while merging. Checking again.'
+export const MERGE_BASE_MOVED_STOP = 'Main moved during five merge attempts.'
+export const MERGE_BASE_MOVED_BLOCK = `Waiting for you: ${MERGE_BASE_MOVED_STOP}`
+
+/** GitHub's merge response, including the wrapper stored by older versions. */
+export function isMergeBaseMoved(reason: string | undefined): boolean {
+  return /^(?:Waiting for you: )?(?:GitHub could not merge pull request: )?(?:gh: )?(?:the )?(?:base branch was modified|head branch (?:is|was) out of date|head branch (?:is|was) not up[ -]to[ -]date)(?=$|[.!\s])/i.test(reason ?? '')
+}
+
+export const MERGE_RUNNING = /^(Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -95,6 +104,7 @@ const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (isMergeBaseMoved(notice)) return 0
   if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
@@ -149,6 +159,8 @@ export function commitSecretDetails(notice: string | undefined): string | undefi
 }
 
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Main moved while merging\. Checking again\.$/, kind: 'none', reason: 'main moved while merging' },
+  { match: /^Waiting for you: Main moved during five merge attempts\.$/, kind: 'person', reason: 'main moved during five merge attempts' },
   { match: /^Computer is draining for an app update\.$/, kind: 'retry', reason: 'the computer is updating' },
   { match: BUILD_SIZE_MATCH, kind: 'retry', reason: 'the change needs sizing before review' },
   { match: /^Waiting for you: the builder still declined after a size retry\./, kind: 'person', reason: 'the builder still declined after a size retry' },
@@ -222,8 +234,12 @@ export const REVIEW_EXITS: readonly Rule[] = [
 ]
 
 /** @returns the way out of a notice; an unknown notice goes to the person. */
+export const BLOCKED_PROOF_NOTICE = 'The builder could not run: '
+
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
+  if (isMergeBaseMoved(notice)) return { kind: 'none', reason: 'main moved while merging' }
+  if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
@@ -248,6 +264,7 @@ const PERSON_FALLBACK = 'Needs you: review it yourself or send it back.'
 
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'main moved during five merge attempts': 'Try the merge again.',
   'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
@@ -285,6 +302,8 @@ function sentenceCase(text: string): string {
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
+  if (notice === MERGE_BASE_MOVED || isMergeBaseMoved(notice)) return MERGE_BASE_MOVED
+  if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
     return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
   }

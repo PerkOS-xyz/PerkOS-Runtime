@@ -31,6 +31,7 @@ import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/se
 import type {} from '../plugins/node-load/sampler'
 import { projectScope, TASK } from './board'
 import type { LogEntry } from './log'
+import { mainThreadWarnings } from './main-thread'
 import type {} from './coordinator'
 import type {} from './nodes'
 import type {} from './oplog'
@@ -407,7 +408,7 @@ export class Health extends Service {
   }
 
   /**
-   * Settings, Health: every computer of the person with its version, whether
+   * Activity, Health: every computer of the person with its version, whether
    * it is reachable and who reviews on it, and what kept failing on them in
    * the projects this computer has, the latest first.
    */
@@ -465,6 +466,7 @@ export class Health extends Service {
       day: await this.day(now),
       crashes: this.crashes(now),
       errors: await this.errors(now),
+      mainThreadWarnings: await mainThreadWarnings(this.ctx.get('log'), now),
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }

@@ -13,6 +13,7 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './orgs'
 import type {} from './work'
+import type { LinkShare } from '../../shared/contract'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -108,7 +109,7 @@ export class Roster extends Service {
 
   /** Only announcements received while this service is running can authorize a relayed large diff. */
   supportsLargeReviewDiffs(nodeId: string): boolean {
-    return this.computers.get(nodeId)?.largeReviewDiffs === true && this.reviewReachable().has(nodeId)
+    return !this.ctx.nodes.rosterShares?.().has(nodeId) && this.computers.get(nodeId)?.largeReviewDiffs === true && this.reviewReachable().has(nodeId)
   }
 
   /** Write this computer's agents and load; a value that did not change is not written again. */
@@ -160,14 +161,29 @@ export class Roster extends Service {
     return reachable
   }
 
+  forLink(agents: LinkShare['agents'], projects: LinkShare['projects']): RosterNode {
+    const { id, name, version } = this.ctx.nodes.self()
+    const fields = this.ctx.oplog.authored('global', NODE, id, id)
+    const ids = agents === 'all' ? undefined : new Set(agents)
+    const roster = readNode(id, { name, agents: fields.agents })
+    const visible = roster?.agents.filter(agent => ids === undefined || ids.has(agent.id)).map(agent => {
+      if (projects === 'all' || agent.commandDeniedUntil === undefined) return agent
+      const commandDeniedUntil = Object.fromEntries(Object.entries(agent.commandDeniedUntil).filter(([id]) => projects.includes(id)))
+      return { ...agent, commandDeniedUntil }
+    }) ?? []
+    return { nodeId: id, name, version, busy: 0, agents: visible }
+  }
+
   /** @returns every computer as it last announced itself, this one first. */
   list(): RosterNode[] {
     const self = this.ctx.nodes.self().id
-    return this.ctx.oplog.list('global', NODE)
+    const shares = this.ctx.nodes.rosterShares?.() ?? new Map<string, RosterNode>()
+    return [...shares.values(), ...this.ctx.oplog.list('global', NODE)
+      .filter(each => !shares.has(each.id))
       .flatMap(each => {
         const node = readNode(each.id, each.fields)
         return node === undefined ? [] : [node]
-      })
+      })]
       .sort((a, b) => (a.nodeId === self ? -1 : b.nodeId === self ? 1 : a.name.localeCompare(b.name)))
   }
 }
