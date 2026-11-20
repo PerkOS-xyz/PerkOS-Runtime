@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { checkLine } from '../src/main/core/check-line'
@@ -12,6 +13,7 @@ import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { reviewExit } from '../src/shared/review-exits'
+vi.mock('node:timers/promises', { spy: true })
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
 
@@ -71,13 +73,15 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
   const stop = journalPerformance({ write })
   let finishLast!: () => void
   const last = new Promise<void>(resolve => { finishLast = resolve })
-  const attempts: number[] = []
+  let attempts = 0
+  const backoffs: Array<[number | undefined, number]> = []
+  vi.mocked(delay).mockImplementation(async ms => { backoffs.push([ms, attempts]) })
   const route = 'repos/a/b/pulls/1'
   const api = (args: string[]) => hostGithub(args, async command => {
-    if (command[1] === route && attempts.length < 4) {
-      attempts.push(performance.now())
-      if (attempts.length === 4) await last
-      if (attempts.length < 4 || !recovers) return { code: 1, stdout: '', stderr: error }
+    if (command[1] === route && attempts < 4) {
+      attempts++
+      if (attempts === 4) await last
+      if (attempts < 4 || !recovers) return { code: 1, stdout: '', stderr: error }
     }
     return { code: 0, stdout: await github(command), stderr: '' }
   })
@@ -86,10 +90,8 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
   const pending = withGitTiming({ projectId: task.projectId, taskId: task.id },
     () => mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, options)).then(finished)
   try {
-    await expect.poll(() => attempts.length, { timeout: 10_000 }).toBe(4)
-    for (const [index, pauseMs] of [500, 1_000, 2_000].entries()) {
-      expect(attempts[index + 1]! - attempts[index]!).toBeGreaterThanOrEqual(pauseMs - 20)
-    }
+    await expect.poll(() => attempts, { timeout: 10_000 }).toBe(4)
+    expect(backoffs).toEqual([[500, 1], [1_000, 2], [2_000, 3]])
     expect(finished).not.toHaveBeenCalled()
     expect(write.mock.calls.filter(([, event]) => event === 'network.retry').map(([, , fields]) => fields)).toEqual(
       [500, 1_000, 2_000].map((pauseMs, index) => expect.objectContaining({
@@ -98,7 +100,7 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
     )
   } finally {
     finishLast()
-    try { await pending } finally { stop() }
+    try { await pending } finally { vi.mocked(delay).mockReset(); stop() }
   }
   const notice = await pending
   expect(notice).toBe(recovers ? "Merged by PerkOS Runtime after Reviewer's review" : `Waiting for you: GitHub could not read pull request: Network retries exhausted: ${error}`)
