@@ -50,14 +50,14 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   localStorage.setItem('perkos.nodes.mode', mode)
   const computer = {
     name: 'Here', keepLatest: true, updatingTo: 'abcdef0',
-    updatePendingSince: Date.now() - 45 * 60_000, updateWaitReason: 'merge check',
+    updatePendingSince: Date.now() - 45 * 60_000, updateWaitReason: 'merge gap',
   }
   window.perkos.nodes.self.mockResolvedValue(computer)
   window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
   await render()
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
-  expect(card.textContent).toContain('Update waiting 45 min · Waiting for a running merge check')
+  expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
   const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
@@ -67,7 +67,7 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
 
 function routerOverview() {
   const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
-    id, { name, limit: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
+    id, { name, limit: 3, builderSetting: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
   ]))
   return {
     computer: { id: 'here', name: 'Here' },
@@ -113,6 +113,7 @@ it('shows builders and routing on every computer and summarizes the last look', 
   expect(computers).toHaveLength(3)
   for (const computer of computers) {
     expect(computer.textContent).toContain('2 of 3 builders working, 4 agents free')
+    expect(computer.textContent).toContain('3 allowed (set here)')
     expect(computer.textContent).toContain('Takes moved tasks')
   }
   const summary = container.querySelector('[aria-label="Router"]')

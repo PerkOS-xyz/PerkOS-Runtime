@@ -44,11 +44,12 @@ Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, clo
 - The PerkOS logo at the top left goes to Home.
 - On Projects and Agents the top bar starts with the open business. Pressing its name lists every business, to switch to one, make a new one or rename the open one. The first business is called "My business".
 - Every screen except Home has Ask Sparky at the top right.
-- The person's name at the bottom left opens a menu: Models, Voice, Health, Devices, Profile and Run setup again. Each of the first five opens Settings on that tab. Settings has one more tab, Usage.
+- The person's name at the bottom left opens Settings shortcuts for General, Models, Voice, Health, Devices and Account, plus Run setup again. Use the list on the left to open a section or search by setting name. Usage and Logs are in the list too.
 - The app's own menu has Settings, with Cmd or Ctrl and the comma key, and Ask Sparky under Help. The menu of the PerkOS icon in the menu bar or system tray has Settings and Help. Both ways to help bring the person to you on Home.
 - Stop, in the top bar, stops the running tasks and reviews on this computer and on every linked computer, once the person confirms with Stop everything. Nothing starts until they press Resume. An answer in a chat is stopped with the square button in the box.
 - Closing the window leaves the app and its tasks running. The PerkOS icon in the menu bar or system tray opens it again. Quit asks first when tasks are running, then stops them, and they go back to Backlog.
-- While the window is not in front, the computer shows a notice when work waits for review, when Sparky needs the person, or when an agent asks to go further. Send test notice, at the top of Settings, checks that notices arrive.
+- While the window is not in front, the computer shows a notice when work waits for review, when Sparky needs the person, or when an agent asks to go further. To check that notices arrive, open Settings, choose General, and press Send test in the Notifications card header.
+- In Settings, General, the Updates card has Keep this computer on the latest version and Update even when busy.
 
 ### 2. Home and Sparky
 
@@ -184,8 +185,8 @@ Topics: knowledge, note, remember, memory, brain, learned, markdown, trash, abou
 Topics: account, sign in, sign out, log in, login, wallet, cloud, price, cost, pay, paid, payment, free, how much is, plan, offer
 
 - The PerkOS account is optional, and the app works the same without it.
-- To sign in: Settings, Profile, then press Sign in to PerkOS under PerkOS account. The browser opens and the person signs in with a wallet: Ethereum, Solana or Stellar.
-- Today the account does two things. Settings, Profile lists the computers in the account. And two computers signed in to the same account link with the code left empty: turn Devices on at the other one, then type its address in Nodes.
+- To sign in: Settings, Account, then press Sign in to PerkOS under PerkOS account. The browser opens and the person signs in with a wallet: Ethereum, Solana or Stellar.
+- Today the account does two things. Settings, Account lists the computers in the account. And two computers signed in to the same account link with the code left empty: turn Devices on at the other one, then type its address in Nodes.
 - Signing in does not send chats, agents, projects or keys to PerkOS, and it unlocks nothing else in this app.
 - PerkOS on the web is at perkos.xyz: teams of AI agents for small businesses. PerkOS Cloud is PerkOS's own service on the web, outside this app.
 - This version does not run PerkOS Cloud agents from this app, does not use PerkOS's own model service and does not sync a board with PerkOS Cloud. Only the optional PerkOS account sign-in and its list of computers reach PerkOS: the agents, chats and boards stay on the person's own computers.

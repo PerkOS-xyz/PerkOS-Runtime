@@ -11,7 +11,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { editedSinceReview, reviewAgainAt, taskSummary } from '../../../shared/review'
-import { repairsToday } from '../../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, repairsToday } from '../../../shared/review-exits'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -193,6 +193,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
             <div className="proof-row">
               <Icon className="proof-icon" aria-label={line.status} />
               <span className="proof-label">{line.label}</span>
+              {line.captureToolFailure && <span title={line.captureToolFailure}>Could not capture (tool)</span>}
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
@@ -316,7 +317,9 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router, projectFolder, initiallyShowTerminal = false }: {
+  projectFolder?: string | undefined
+  initiallyShowTerminal?: boolean
   router?: Project['router']
   sparky?: boolean
   reviewTypical?: number
@@ -336,7 +339,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 }) {
   const top = useTopBarBottom()
   const onDevice = useOnDevice()
-  const [terminal, setTerminal] = useState(false)
+  const [terminal, setTerminal] = useState(initiallyShowTerminal)
   const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
@@ -369,6 +372,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
+  const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
+  const terminalFolder = task?.worktree ?? (proofTerminal && task?.branch === undefined ? projectFolder : undefined)
   const routerChoice = routed && choice === ''
   const fields = {
     name, prompt, priority, status: column,
@@ -443,7 +448,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     return () => window.clearTimeout(timer)
   }, [reviewAt, offerReviewAgain])
   const hasButton = (inReview || merging !== undefined) && note === undefined
-    || canStart || (!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
+    || canStart || (!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   return (
     <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
       onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
@@ -464,6 +469,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
               {inReview && note === undefined && (
@@ -479,7 +485,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, baseBlock.id, true))}>Try the merge again</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
-              {!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined && (
+              {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (
                 <button type="button" className="ghost icon-label" aria-expanded={terminal} onClick={() => setTerminal(!terminal)}>
                   <SquareTerminal aria-hidden="true" />Terminal
                 </button>
@@ -502,12 +508,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
             </section>
             <div className="task-dialog-main">
+              {terminal && proofTerminal && task?.blockedProof?.filter(issue => issue.path === 'person').map(issue => (
+                <p key={issue.command} className="task-summary-line"><code>{issue.command}</code><br />{issue.reason}</p>
+              ))}
+              {terminal && proofTerminal && onDevice && <p className="task-summary-line">Open the desktop app on the owning computer to run this command.</p>}
               {!onDevice && task !== undefined && (
                 terminalAway
                   ? <p className="task-summary-line">Open this task’s terminal on {awayOn ?? 'its owning computer'}.</p>
-                  : task.worktree === undefined
+                  : terminalFolder === undefined
                     ? <p className="task-summary-line">{task.branch === undefined ? 'This task has no working folder yet.' : 'This task no longer has a working folder.'}</p>
-                    : terminal && <TerminalPanel key={task.worktree} target={{ taskId: task.id }} place={task.worktree}
+                    : terminal && <TerminalPanel key={terminalFolder} target={task.worktree === undefined ? { projectId } : { taskId: task.id }} place={terminalFolder}
                       note={run?.state === 'working' ? 'The agent is working in this folder too.' : undefined}
                       onClose={() => setTerminal(false)} />
               )}

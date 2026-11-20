@@ -51,7 +51,8 @@ export class AutoUpdate {
   private running = false
   private installing = false
 
-  get draining(): boolean { return this.forcedAt !== undefined }
+  get draining(): boolean { return this.forcedAt !== undefined || this.takingGap }
+  get takingGap(): boolean { return this.gapAt !== undefined }
   get applying(): boolean { return this.installing }
   constructor(private readonly options: {
     settleMs?: number
@@ -70,6 +71,7 @@ export class AutoUpdate {
     relaunched?: boolean
     busy: () => boolean
     checkingMerges?: () => boolean
+    canTakeGap?: () => boolean
     sparkyInUse?: () => boolean
     confirmSparkyRestart?: () => Promise<boolean>
     blockingRuns?: () => string[]
@@ -96,6 +98,8 @@ export class AutoUpdate {
   private target = ''
   private pendingSince = 0
   private forcedAt?: number
+  private gapAt?: number
+  private readonly heldMergeChecks = new Set<string>()
   private readonly pausedCodes = new Set<string>()
   private lastTurnAt: number
   private firstSeen = 0
@@ -132,6 +136,7 @@ export class AutoUpdate {
       else if (this.installing) this.status.updateWaitReason = 'installing'
       else if (this.drainingAt === undefined && now < this.retryAt && this.options.busy()) this.status.updateWaitReason = 'retry'
       else if (this.drainingAt === undefined && !this.manual && !this.settled(now)) this.status.updateWaitReason = 'settling'
+      else if (this.takingGap && this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge gap'
       else if (this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge check'
       else this.status.updateWaitReason = 'current work'
     }
@@ -147,14 +152,40 @@ export class AutoUpdate {
     if (this.updating) this.held[kind].add(taskId)
   }
 
+  /** Reserve the next boundary in the durable merge and review queues. */
+  holdForGap(): boolean {
+    if (this.takingGap) return true
+    const now = Date.now()
+    if (this.applying || !this.status.keepLatest || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
+      || this.forcedAt !== undefined || now < this.retryAt || this.sparkyBlocksRestart
+      || !(this.manual || this.settled(now)) || !this.options.canTakeGap?.()) return false
+    this.gapAt = now
+    this.heldMergeChecks.clear()
+    this.held.reviews.clear()
+    this.drainingAt ??= now
+    this.status.updateDraining = true
+    delete this.status.updatePending
+    this.publishStatus()
+    return true
+  }
+
+  holdMergeCheck(taskId: string): void {
+    if (this.takingGap) this.heldMergeChecks.add(taskId)
+  }
+
+  private releaseDrain(): void {
+    this.gapAt = undefined
+    this.forcedAt = undefined
+    delete this.status.updateDraining
+    this.pausedCodes.clear()
+    this.drainingAt = undefined
+  }
+
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
     if (!enabled && !this.applying) {
-      this.target = ''
-      this.forcedAt = undefined
-      delete this.status.updateDraining
-      this.pausedCodes.clear()
-      this.drainingAt = undefined
+      this.clearTarget()
+      this.releaseDrain()
       this.retryAt = 0
       this.manual = false
       this.sparkyRestartAccepted = false
@@ -178,15 +209,25 @@ export class AutoUpdate {
   private deferUpdate(): void {
     if (this.drainingAt === undefined || this.installing) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
-    this.drainingAt = undefined
-    this.forcedAt = undefined
+    this.releaseDrain()
     this.manual = false
     this.sparkyRestartAccepted = false
-    delete this.status.updateDraining
-    this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
     this.status.updatePending = true
     this.publishStatus()
+  }
+
+  /** Recheck after any in-flight look has finished reading the current work state. */
+  async workFinished(mayCheck = () => true): Promise<void> {
+    if (!this.updating || this.applying) return
+    await this.checking
+    if (this.updating && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
+  }
+
+  private clearTarget(): void {
+    this.target = ''
+    this.held.starts.clear()
+    this.held.reviews.clear()
   }
 
   private checking?: Promise<void>
@@ -212,7 +253,7 @@ export class AutoUpdate {
   }
 
   async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
-    if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
+    if (!requested && !this.updating && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
     this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => {
       this.checking = undefined
@@ -224,11 +265,12 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+    if (!this.takingGap && this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
       this.deferUpdate()
       return
     }
-    if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
+    this.holdForGap()
+    if (this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -289,7 +331,7 @@ export class AutoUpdate {
       if (this.target !== target) this.manual = false
       if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       if (target === before) {
-        this.target = ''
+        this.clearTarget()
         this.retryAt = 0
         this.manual = false
         return
@@ -302,8 +344,6 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.status.keepLatest) return
       if (this.target !== target) {
-        this.held.starts.clear()
-        this.held.reviews.clear()
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
@@ -322,6 +362,7 @@ export class AutoUpdate {
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
       if (requested) this.manual = true
+      this.holdForGap()
       const due = this.manual || this.retryAt > 0 || this.settled(now)
       waiting = true
       if (this.sparkyBlocksRestart) {
@@ -425,10 +466,7 @@ export class AutoUpdate {
         this.sparkyRestartAccepted = false
         delete this.status.updatingTo
         delete this.status.updatePending
-        this.drainingAt = undefined
-        this.forcedAt = undefined
-        delete this.status.updateDraining
-        this.pausedCodes.clear()
+        this.releaseDrain()
       }
       this.installing = this.running = ready
       // Publish checkout blocks and their clearance even if the check returns early.
@@ -440,6 +478,10 @@ export class AutoUpdate {
         while (this.sparkyBlocksRestart || this.options.busy()) {
           await new Promise<void>(resolve => setTimeout(resolve, 1_000))
         }
+        if (this.gapAt !== undefined) this.options.log?.('update.took_gap', {
+          target, heldMergeChecks: this.heldMergeChecks.size, heldReviews: this.held.reviews.size,
+          heldMs: Date.now() - this.gapAt,
+        })
         this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
         await this.options.relaunch()
       } catch (error) {
@@ -453,10 +495,7 @@ export class AutoUpdate {
         this.installing = this.running = false
         delete this.status.updatingTo
         delete this.status.updatePending
-        this.drainingAt = undefined
-        this.forcedAt = undefined
-        delete this.status.updateDraining
-        this.pausedCodes.clear()
+        this.releaseDrain()
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.publishStatus()
       }

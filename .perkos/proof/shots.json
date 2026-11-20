@@ -1,5 +1,5 @@
 [
-  {"size":"1280x800","view":"board","chat":"open"},
+  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
   {"chat":"closed","size":"1440x1050","view":"home"},
@@ -29,11 +29,19 @@
   {"size":"420x900","view":"home"},
   {"chat":"open","size":"1280x1400","view":"sparky-workload"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
-  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
   {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
-  {"size":"1440x1050","view":"home"}
+  {"size":"1440x1050","view":"home"},
+  {"density":"full","size":"1280x800","team":"minimized","view":"board"},
+  {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
+  {"size":"1280x800","view":"health"},
+  {"size":"1280x800","view":"settings"},
+  {"size":"1280x800","view":"voice"},
+  {"size":"1280x800","view":"account"},
+  {"size":"1280x800","view":"settings-computer"},
+  {"size":"1280x800","view":"settings-computer-held"},
+  {"size":"1440x960","view":"settings"}
 ]

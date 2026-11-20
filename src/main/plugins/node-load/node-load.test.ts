@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
+import { statfs } from 'node:fs/promises'
 import { freemem, totalmem } from 'node:os'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -9,6 +10,10 @@ import { checkLine } from '../../core/check-line'
 import { builderCapacity } from '../../core/work'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+vi.mock('node:fs/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs/promises')>(),
+  statfs: vi.fn(),
+}))
 
 const ticks = vi.hoisted(() => ({ at: 0 }))
 vi.mock('node:os', async importOriginal => ({
@@ -32,6 +37,26 @@ it('calculates busy CPU from the aggregate deltas across cores', () => {
   expect(cpuBusy(before, after.slice(0, 1))).toBeUndefined()
 })
 
+it('reads available disk space for the data volume and refreshes it every 30 seconds', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const ctx = new Context()
+  const readDisk = vi.mocked(statfs).mockResolvedValueOnce({
+    type: 0, bsize: 8192, frsize: 4096, blocks: 1000, bfree: 500, bavail: 250, files: 0, ffree: 0,
+  }).mockRejectedValueOnce(new Error('Volume unavailable'))
+  await ctx.plugin(NodeLoadSampler, { dataDir: '/app-data', appLoad: undefined })
+  try {
+    await vi.advanceTimersByTimeAsync(28_000)
+    expect(readDisk).toHaveBeenCalledExactlyOnceWith('/app-data')
+    expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBe(250 * 4096)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(readDisk).toHaveBeenCalledTimes(2)
+    expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it('samples every two seconds, retains ten minutes, and clears its timer on disposal', async () => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
@@ -40,14 +65,14 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
   const builderSlots = vi.fn(() => 3)
   const checkSlots = vi.spyOn(checkLine, 'slots').mockReturnValue(2)
   ctx.provide('work', {
-    builderSlots, load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
+    builderSlots, getBuilderLimit: () => 'auto', load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
   })
   await ctx.plugin(NodeLoadSampler, { appLoad })
   try {
     expect(ctx.nodeLoad.read()).toEqual({ latest: null, series: [] })
     vi.advanceTimersByTime(604_000)
     const { latest, series } = ctx.nodeLoad.read()
-    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad(), limits: { builders: 3, checks: 2 } })
+    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad(), limits: { builders: 3, builderSetting: 'auto', checks: 2 } })
     expect(builderSlots).toHaveBeenLastCalledWith(1, latest?.loadAverage[0])
     expect(series[0]?.at).toBe(4000)
     expect(series.map(sample => sample.at)).not.toContain(2000)
@@ -56,7 +81,7 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
     builderSlots.mockReturnValue(0)
     checkSlots.mockReturnValue(1)
     vi.advanceTimersByTime(2000)
-    expect(ctx.nodeLoad.read().latest?.limits).toEqual({ builders: 0, checks: 1 })
+    expect(ctx.nodeLoad.read().latest?.limits).toEqual({ builders: 0, builderSetting: 'auto', checks: 1 })
   } finally {
     await ctx.fiber.dispose()
   }
@@ -221,6 +246,7 @@ it.each([
   const publishVersion = vi.fn()
   ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
   ctx.provide('work', {
+    getBuilderLimit: () => 4,
     builderSlots: (cores: number, load: number) => builderCapacity(4, cores, load, ctx.nodeLoad.pressure).limit,
     load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
   })

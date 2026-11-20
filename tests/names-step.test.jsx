@@ -27,7 +27,8 @@ beforeEach(() => {
   // The core keeps a name without the spaces around it.
   update = vi.fn(async patch => ({ name: 'Ana', introduced: false, ...patch, ...(patch.name === undefined ? {} : { name: patch.name.trim() }) }))
   window.perkos = {
-    nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename },
+    nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename, builderLimit: async () => 'auto' },
+    router: { takes: async () => false },
     profile: { update },
     onEvent: fn => { listeners.push(fn); return () => {} },
   }
@@ -286,7 +287,7 @@ it('still lets the person go on when the computer\'s name cannot be read', async
 })
 
 const settings = async (onDevice = false) => {
-  await act(async () => { root.render(<OnDevice.Provider value={onDevice}><SettingsView tab="profile" onTab={() => {}} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={onDevice}><SettingsView tab="computer" onTab={() => {}} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 

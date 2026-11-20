@@ -1,3 +1,4 @@
+import { SettingRow, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
 import { useOnDevice } from '../remote/device'
 
@@ -24,11 +25,10 @@ export function RouterTakesSetting() {
     }
   }
 
-  return <section className="profile-actions">
-    <label>
-      <input type="checkbox" role="switch" checked={takes ?? false} disabled={takes === undefined || saving} onChange={event => void save(event.target.checked)} />
-      {' '}Take tasks from other computers
-    </label>
+  return <section>
+    <SettingRow label="Take tasks from other computers" help="Let linked computers send builder work here.">
+      <SettingSwitch label="Take tasks from other computers" checked={takes} disabled={saving} onChange={value => void save(value)} />
+    </SettingRow>
     {error && <p role="alert">{error}</p>}
   </section>
 }

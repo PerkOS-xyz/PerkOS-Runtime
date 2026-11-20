@@ -1,8 +1,10 @@
+import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
+import { LinkPermissionRow } from './LinkPermissionRow'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -82,16 +84,11 @@ export function DevicesSection() {
           {status.enabled ? 'Turn off' : 'Turn on'}
         </button>
       </div>
-      <label className="devices-switch">
-        <b>Who can reach it</b>
-        <select aria-label="Who can reach it" value={status.reach ?? 'network'} onChange={event => {
-          const reach = event.target.value === 'local' ? 'local' : 'network'
-          run(() => window.perkos.remote.setReach(reach))
-        }}>
-          <option value="local">Only this computer</option>
-          <option value="network">This computer and your network</option>
-        </select>
-      </label>
+      <SettingRow label="Who can reach it" help="Choose where remote access listens.">
+        <SettingSelect label="Who can reach it" value={status.reach ?? 'network'}
+          onChange={value => run(() => window.perkos.remote.setReach(value === 'local' ? 'local' : 'network'))}
+          options={[{ value: 'local', label: 'Only this computer' }, { value: 'network', label: 'This computer and your network' }]} />
+      </SettingRow>
       {status.problem !== undefined && <div className="notice error" role="alert">{status.problem}</div>}
       {error !== undefined && <div className="notice error" role="alert">{error}</div>}
 
@@ -127,6 +124,7 @@ export function DevicesSection() {
               <div>
                 <b>{device.name}</b>
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
+                {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
               {device.scope !== undefined && (
                 <div className="segmented devices-scope" role="radiogroup" aria-label={`What ${device.name} may do`}>
@@ -136,13 +134,11 @@ export function DevicesSection() {
                 </div>
               )}
               {device.scope === 'coordinate' && (
-                <label className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
-                  <input type="checkbox" role="switch" checked={device.manageAgents === true} onChange={event => {
-                    const on = event.target.checked
-                    run(async () => window.perkos.remote.setManageAgents(device.id, on))
-                  }} />
-                  May create and edit agents
-                </label>
+                <div className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
+                  <span>May create and edit agents</span>
+                  <SettingSwitch label="May create and edit agents" checked={device.manageAgents === true}
+                    onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
+                </div>
               )}
               <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
             </li>

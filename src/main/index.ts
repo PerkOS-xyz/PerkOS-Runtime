@@ -4,6 +4,7 @@
  * through the preload bridge.
  */
 import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
+import { checkLine } from './core/check-line'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -223,11 +224,12 @@ async function main(): Promise<void> {
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
-          blockingRuns: () => ctx.work.states().filter(run => run.state === 'working').map(run => {
-            const task = ctx.projects.task(run.taskId)
-            return task?.code ?? run.taskLabel ?? run.taskId
-          }),
+          blockingRuns: () => [
+            ...ctx.work.updateBlockers(),
+            ...ctx.live.list().filter(turn => !isSparkyChat(turn.chatId)).map(turn => 'chat ' + turn.chatId),
+          ],
           checkingMerges: () => ctx.work.checkingMerges(),
+          canTakeGap: () => ctx.work.canTakeUpdateGap() && !ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
           confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {
@@ -258,7 +260,23 @@ async function main(): Promise<void> {
         const waiting = setInterval(() => {
           if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
-        ctx.effect(() => () => { stopWatchingMerger(); clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
+        const workFinished = (): void => {
+          if (ctx.brakes.stopped !== true) void updater.workFinished(() => ctx.brakes.stopped !== true)
+        }
+        const stopWorkFinished = ctx.on('work/finished', workFinished)
+        const stopCheckFinished = checkLine.onFinished(workFinished)
+        const stopTurnFinished = ctx.on('turn/event', event => {
+          if (event.type === 'turn/done' || event.type === 'turn/error') queueMicrotask(workFinished)
+        })
+        ctx.effect(() => () => {
+          stopWatchingMerger()
+          stopWorkFinished()
+          stopCheckFinished()
+          stopTurnFinished()
+          clearInterval(timer)
+          clearTimeout(initial)
+          clearInterval(waiting)
+        })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }

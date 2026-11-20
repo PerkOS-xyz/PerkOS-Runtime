@@ -234,7 +234,7 @@ describe('Claude Code and Codex as coding agents', () => {
     const codex: ReadState = { streamed: false, folder: '/work/cafe-site' }
     expect(CODEX.read({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm run build' } }, codex)).toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'running' } }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm run build', exit_code: 0, aggregated_output: 'built in 2s' } }, codex))
-      .toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'done', output: 'built in 2s' } }, { type: 'command', outcome: 'ran' }])
+      .toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', command: 'npm run build', state: 'done', output: 'built in 2s' } }, { type: 'command', outcome: 'ran' }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i2', type: 'file_change', changes: [{ path: '/work/cafe-site/src/menu.tsx', kind: 'add' }] } }, codex)[0]).toMatchObject({ tool: { name: 'edit', title: 'src/menu.tsx', state: 'done' } })
   })
 })

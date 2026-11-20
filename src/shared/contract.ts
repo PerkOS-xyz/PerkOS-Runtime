@@ -21,6 +21,7 @@ export interface BuilderStatus {
   limit: number
   running: number
   queued: number
+  setting?: BuilderLimit
   hold?: BuilderHold
 }
 
@@ -247,11 +248,36 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
+export interface BlockedProof {
+  command: string
+  reason: string
+  path: 'app' | 'person'
+}
+
+export interface ProofShot {
+  size: string
+  view: string
+  chat?: 'open' | 'closed'
+  team?: 'open' | 'closed' | 'minimized'
+  density?: 'full' | 'compact'
+}
+
+export interface ProofCaptureRun {
+  taskId: string
+  taskCode?: string
+  attemptId: string
+  runNumber: number
+  computer: string
+}
+
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
+  capture?: ProofCaptureRun & { shot: ProofShot }
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** Git tree verified by this passing project check. */
@@ -399,6 +425,7 @@ export interface Task {
   acceptance?: string
   /** The checks run on the work, and links that show it. */
   proof?: TaskProof[]
+  blockedProof?: BlockedProof[]
   /** While the owner computer runs it. */
   dispatchState?: DispatchState
   /** The pull request the work went to. */
@@ -1150,6 +1177,7 @@ export interface WindowErrorReport {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]
   day?: HealthDay
@@ -1179,6 +1207,24 @@ export interface UsageReport {
  */
 export type DeviceScope = 'view' | 'act' | 'coordinate'
 
+export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
+export type LinkAction = typeof LINK_ACTIONS[number]
+
+export interface LinkPermissionDraft {
+  agents: 'all' | string[]
+  projects: 'all' | string[]
+  may: LinkAction[]
+  until?: number
+  taskLimit?: number
+}
+
+export interface LinkPermission extends LinkPermissionDraft {
+  givenAt: number
+  givenBy: string
+  completed: number
+  endedAt?: number
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   id: string
@@ -1195,6 +1241,7 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  permission?: LinkPermission
 }
 
 /** A message written for an agent on a linked computer, kept on this computer until that one has it. */
@@ -1239,7 +1286,7 @@ export interface ComputerVersion {
   updateDraining?: boolean
   updatePending?: boolean
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }
@@ -1256,6 +1303,7 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  permissionEnded?: number
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1296,6 +1344,7 @@ export interface ToolView {
   name: string
   /** One line: the command, the file or the pattern. */
   title: string
+  command?: string
   state: 'running' | 'done' | 'failed'
   /** The end of what the tool returned, kept short. */
   output?: string
@@ -1418,12 +1467,14 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  /** Available space on the volume holding the app data. */
+  diskFreeBytes?: number
   swapUsedPercent?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
-  limits?: { builders?: number; checks: number }
+  limits?: { builders?: number; builderSetting?: BuilderLimit; checks: number }
 }
 
 export interface NodeLoad {
@@ -1790,6 +1841,8 @@ export interface PerkosApi {
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
+    endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }

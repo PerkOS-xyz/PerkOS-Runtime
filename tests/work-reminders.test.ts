@@ -39,9 +39,11 @@ describe('project reminders', () => {
   })
 
   it('keeps automatic recovery and settled questions silent', () => {
-    const tasks = [{ ...task('a'), reviewNotice: 'Waiting for you: checks: Tests' }]
-    expect(waitingNotice({ ...input, tasks, review: 'reviewer' }).notice).toBeUndefined()
-    expect(waitingNotice({ ...input, tasks, review: 'reviewer', sparky: false }).count).toBe(1)
+    const failedChecks = { ...task('a'), reviewNotice: 'Waiting for you: checks: Tests' }
+    const recovery = { ...input, tasks: [failedChecks], review: 'reviewer' as const }
+    expect(waitingNotice(recovery)).toMatchObject({ count: 0, notice: undefined })
+    expect(waitingNotice({ ...recovery, sparky: false }).count).toBe(1)
+    expect(waitingNotice({ ...recovery, review: 'person' }).count).toBe(1)
     const messages = [{ id: 'q', kind: 'question' as const, from: 'local', fromName: 'Sparky', to: 'person' as const, text: 'Help', ts: 0, taskId: 'a' }]
     expect(waitingNotice({ ...input, tasks: [task('a')], messages }).count).toBe(1)
     expect(waitingNotice({ ...input, tasks: [{ ...task('a'), status: 'Done' }], messages }).notice).toBeUndefined()

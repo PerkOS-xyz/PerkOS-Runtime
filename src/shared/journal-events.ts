@@ -4,6 +4,9 @@ const reviewFields = ['verdict', 'reason', 'durationMs', 'queuedMs', 'deadlineMs
 const checkWaitFields = ['phase', 'kind', 'tasksAhead'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
+/** Only a successful pull request merge produces the 'merged' attempt outcome. */
+export type MergeAttemptOutcome = 'merged' | 'blocked' | 'stopped' | 'already_merged' | 'committed'
+
 export const journalEvents = {
   'account.key_lost': [],
   'account.session_ended': [],
@@ -20,7 +23,8 @@ export const journalEvents = {
   'brakes.stopped': ['stopped'],
   'build.no_commands': [],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
-  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles'],
+  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure'],
+  'capture.retried': ['label', 'reason', 'loadavg', 'processors', 'waitMs', 'status', 'attemptId'],
   'check.started': [...checkWaitFields, 'waitMs', 'durationMs', 'waited', 'startLoad'],
   'check.waiting': [...checkWaitFields, 'runningTaskCode'],
   'context.trimmed': ['window', 'budget', 'cut', 'chatId'],
@@ -74,8 +78,11 @@ export const journalEvents = {
   'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'main', 'processCpuUnit', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
   'node.load_db_failed': [],
   'node.offline': ['peerNodeId', 'direction', 'reason', 'durationMs'],
+  'link.refused': ['peerNodeId', 'action'],
+  'link.permission_migrated': ['peerNodeId'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
   'perf.counters': [],
+  'perf.main_thread_busy': ['op', 'callsPerMinute', 'secondsPerMinute'],
   'perf.slow': ['op', 'durationMs', 'timeout'],
   'network.retry': ['op', 'retry', 'pauseMs', 'error'],
   'pressure.held': [],
@@ -115,6 +122,7 @@ export const journalEvents = {
   'review.queued': ['reviewerNode', 'tree'],
   'review.resolution_full': ['outside'],
   'review.resumed': reviewFields,
+  'review.blocked_proof': ['command', 'reason', 'path'],
   'review.round_not_counted': ['reviewId', 'reasons', 'untouchedFiles'],
   'review.started': [...reviewFields, ...runtimeFields],
   'review.stopped': [],
@@ -134,6 +142,7 @@ export const journalEvents = {
   'router.started': ['waitedMs', 'wouldMove'],
   'router.unreachable': ['nodeId'],
   'router.would_move': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],
+  'run.temp_not_removed': ['path', 'code'],
   'run.finished': [...runtimeFields, 'kind', 'attemptId', 'agentId', 'chatId', 'durationMs', 'firstOutputMs', 'outcome', 'turns', 'toolCalls', 'tokens'],
   'scheduler.failed': ['phase', 'error'],
   'scheduler.held': ['readyHeld', 'held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
@@ -175,6 +184,7 @@ export const journalEvents = {
   'update.deferred': ['target', 'drainedMs'],
   'update.draining': ['target', 'waitedMs'],
   'update.pending': ['target', 'waitedMs', 'restarted'],
+  'update.took_gap': ['target', 'heldMergeChecks', 'heldReviews', 'heldMs'],
   'update.relaunched': ['target', 'waitedMs', 'heldStarts', 'heldReviews'],
   'update.waiting': ['target', 'blockingRuns', 'since'],
   'update.start': ['target'],
@@ -189,6 +199,8 @@ export const journalEvents = {
   'window.unresponsive': ['version', 'commit'],
   'work.dispatch_failed': [],
   'work.run_failed': [],
+  'work.builder_limit_loaded': ['setting'],
+  'work.builder_limit_changed': ['before', 'after'],
   'work.slot_wait': ['working', 'limit', 'loadPerCore'],
   'work.start_time_not_saved': [],
 } as const satisfies Record<string, readonly string[]>

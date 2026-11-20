@@ -95,6 +95,22 @@ afterEach(async () => {
   }
 })
 
+it('shows the sharing computer’s ended permission and clears it when renewed', async () => {
+  const sharer = await computer({ serve: true })
+  const caller = await computer()
+  const nodeId = await linkTo(caller, sharer)
+  const remote = sharer.remote!
+  const deviceId = remote.status().devices[0]!.id
+  const ended = remote.endLinkPermission(deviceId).devices[0]?.permission?.endedAt
+  expect(ended).toBeTypeOf('number')
+  await until(() => caller.ctx.nodes.list()[0]?.permissionEnded === ended)
+  await until(() => caller.ctx.nodes.list()[0]?.state === 'online')
+  await expect(caller.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW)).rejects.toThrow("This link's permission ended on")
+  remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
+  await until(() => caller.ctx.nodes.list()[0]?.permissionEnded === undefined)
+  await expect(caller.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(sharer.ctx.bots.list())
+})
+
 describe('two names for one computer', () => {
   it('are the same by the whole name or the short one, in any case', () => {
     expect(sameComputer('Studio', 'studio ')).toBe(true)
@@ -460,7 +476,7 @@ describe('who asks, said with each call to a linked computer', () => {
       work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
     }
     const history = { latest, series: [{ ...latest, at: latest.at - 2000, cpuBusy: 50 }, latest] }
-    const capacity = { cores: 8, limit: 2, running: 1 }
+    const capacity = { cores: 8, limit: 2, running: 1, setting: 2 }
     home.ctx.provide('work')
     home.ctx.set('work', { builderStatus: () => capacity, load: () => latest.work, states: () => [] } as never)
     const read = vi.spyOn(home.ctx.nodeLoad, 'read').mockImplementation(since => since === undefined ? history : { latest, series: [latest] })

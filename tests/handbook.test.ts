@@ -208,7 +208,9 @@ const NAMES: Array<[string, string, string?]> = [
   ['Show other ways', 'src/renderer/src/welcome/ModelStep.tsx'],
   ['Use for Sparky', 'src/renderer/src/welcome/SetupWizard.tsx'],
   ['Choose how I think', 'src/renderer/src/home/HomeView.tsx'],
-  ['Send test notice', 'src/renderer/src/settings/SettingsView.tsx'],
+  ['Send test', 'src/renderer/src/settings/SettingsView.tsx', '>Send test</button>'],
+  ['Keep this computer on the latest version', 'src/renderer/src/nodes/useComputer.tsx'],
+  ['Update even when busy', 'src/renderer/src/nodes/useComputer.tsx'],
   ['+ Task', 'src/renderer/src/work/ProjectBoard.tsx'],
   ['Plan with Sparky', 'src/renderer/src/work/ProjectBoard.tsx'],
   ['Runs on its own', 'src/renderer/src/work/ProjectBoard.tsx'],
@@ -286,9 +288,9 @@ describe('the names the handbook quotes', () => {
     expect(gone).toEqual([])
   })
 
-  it('names the tabs of Settings and the sections of the sidebar as they are', () => {
-    const settings = source('src/renderer/src/settings/SettingsView.tsx')
-    for (const tab of ['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Profile']) expect(settings, tab).toContain(`'${tab}'`)
+  it('names the sections of Settings and the sections of the sidebar as they are', () => {
+    const settings = source('src/renderer/src/settings/SettingsShell.tsx')
+    for (const section of ['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs']) expect(settings, section).toContain(`'${section}'`)
     const shell = source('src/renderer/src/AppShell.tsx')
     for (const [label, key] of [['Home', '1'], ['Projects', '2'], ['Agents', '3'], ['Nodes', '4'], ['Chat', '5']]) expect(new RegExp(`label: '${label}'[^}]*key: '${key}'`).test(shell), label).toBe(true)
     expect(HANDBOOK_TEXT).toContain('1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat')

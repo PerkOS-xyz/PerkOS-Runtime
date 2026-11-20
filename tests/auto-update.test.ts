@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
-import { CheckLine } from '../src/main/core/check-line'
+import { CheckLine, checkLine } from '../src/main/core/check-line'
+import { Work } from '../src/main/core/work'
+import type { Project, Task } from '../src/shared/contract'
 import { SparkyDrafts } from '../src/main/sparky-drafts'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
 
@@ -73,7 +75,7 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate'>
+type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt'>
 
 async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
@@ -205,18 +207,85 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
 
-it('records the two blocking runs once for an update target', async () => {
-  const saveWaitingSince = vi.fn()
-  const { updater, log } = await policySetup('old', false, undefined, () => true, {
-    blockingRuns: () => ['TASK-1', 'TASK-2'], saveWaitingSince,
+it('relaunches when the last blocking check finishes without a periodic look', async () => {
+  const line = new CheckLine()
+  let finish!: () => void
+  const checking = new Promise<void>(resolve => { finish = resolve })
+  const f = await setup(false, () => line.running > 0)
+  const check = line.run({ code: 'TASK-1', kind: 'merge' }, () => checking)
+  let recheck: Promise<void> | undefined
+  const unsubscribe = line.onFinished(() => { recheck = f.updater.workFinished() })
+  try {
+    await f.updater.updateNow()
+    expect(f.updater.updating).toBe(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+    finish()
+    await check
+    await recheck
+    expect(f.relaunch).toHaveBeenCalledOnce()
+  } finally {
+    unsubscribe()
+    finish()
+    await check
+  }
+})
+
+it('reports starts and reviews held before the drain target changes', async () => {
+  const f = await setup()
+  f.busy()
+  await f.updater.updateNow()
+  f.updater.noteHeld('starts', 'TASK-1')
+  f.updater.noteHeld('reviews', 'TASK-2')
+  // Give this test its own origin so advancing it cannot affect other fixtures.
+  const origin = join(f.root, 'origin.git')
+  await f.git('remote', 'set-url', 'origin', origin)
+  await f.git('checkout', '--detach', f.target)
+  await f.git('commit', '--allow-empty', '-m', 'newer update')
+  const newer = await f.git('rev-parse', 'HEAD')
+  await f.git('push', 'origin', 'HEAD:main')
+  await f.git('checkout', 'main')
+  await f.updater.check(true, true)
+  expect(f.updater.status.updatingTo).toBe(newer.slice(0, 7))
+  f.updater.noteHeld('starts', 'TASK-3')
+  f.idle()
+  await f.updater.workFinished()
+  expect(f.log).toHaveBeenCalledWith('update.relaunched', {
+    target: newer, waitedMs: expect.any(Number), heldStarts: 2, heldReviews: 1,
   })
-  await updater.check(true)
-  const since = Date.now()
-  await updater.check(true, true)
-  expect(log.mock.calls.filter(([event]) => event === 'update.waiting')).toEqual([
-    ['update.waiting', { target: 'target-commit', blockingRuns: ['TASK-1', 'TASK-2'], since }],
-  ])
-  expect(saveWaitingSince).toHaveBeenCalledExactlyOnceWith({ 'target-commit': since })
+})
+
+it('journals the running check and review task codes once for an update target', async () => {
+  let finish!: () => void
+  const checking = new Promise<void>(resolve => { finish = resolve })
+  const check = checkLine.run({ code: 'TASK-1', kind: 'merge' }, () => checking)
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes: {}, projects: { task: () => ({ code: 'TASK-2' }), reviewRecord: () => ({ taskId: 'reviewed-task' }) } },
+    baseChecking: new Set(),
+    runs: new Map([['review-record', { review: true, state: { taskId: 'review-record', projectId: 'project', state: 'working' } }]]),
+    reviewing: new Set(),
+    mergeCheckStops: new Map(),
+    mergeBusy: new Set(),
+    merging: new Set(),
+    shipping: new Map(),
+    retryingPullRequests: new Set(),
+    editOperations: new Map(),
+  })
+  const saveWaitingSince = vi.fn()
+  try {
+    const { updater, log } = await policySetup('old', false, undefined, () => work.computerBusy(), {
+      blockingRuns: () => work.updateBlockers(), saveWaitingSince,
+    })
+    await updater.check(true)
+    const since = Date.now()
+    await updater.check(true, true)
+    expect(log.mock.calls.filter(([event]) => event === 'update.waiting')).toEqual([
+      ['update.waiting', { target: 'target-commit', blockingRuns: ['review TASK-2', 'check TASK-1'], since }],
+    ])
+    expect(saveWaitingSince).toHaveBeenCalledExactlyOnceWith({ 'target-commit': since })
+  } finally {
+    finish()
+    await check
+  }
   vi.mocked(Date.now).mockRestore()
   const restarted = await policySetup('old', false, undefined, () => true, { waitingSince: saveWaitingSince.mock.calls[0]![0] })
   await restarted.updater.check(true)
@@ -918,4 +987,84 @@ describe('busy update turns', () => {
     await f.updater.check(true)
     expect(drain).toHaveBeenCalledExactlyOnceWith(false)
   })
+})
+
+it.each(['settled', 'maximum delay'] as const)('takes a %s update between approved merge checks and resumes in order', async (deadline) => {
+  const project = { id: 'project', merger: { nodeId: 'local' }, mergeAfterApproval: true } as Project
+  const tasks = ['first', 'second', 'third'].map(id => ({
+    id, status: 'Review', dispatchState: 'awaiting_merge', pr: id, mergeRequest: { id, state: 'ready' },
+  } as Task))
+  const order: string[] = []
+  const deferred = () => {
+    let resolve!: () => void
+    const promise = new Promise<void>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const checkStarted = deferred()
+  const checkFinished = deferred()
+  const mergeStarted = deferred()
+  const mergeFinished = deferred()
+  const acceptMerge = vi.fn(async (id: string) => {
+    order.push(id)
+    if (id === 'first') {
+      checkStarted.resolve()
+      await checkFinished.promise
+      mergeStarted.resolve()
+      await mergeFinished.promise
+    }
+    Object.assign(tasks.find(task => task.id === id)!, { status: 'Done', dispatchState: undefined })
+  })
+  const makeWork = (updater?: AutoUpdate): Work => Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: { updater, self: () => ({ id: 'local' }) },
+      emit: vi.fn(),
+      projects: {
+        list: () => [project], board: () => tasks, project: () => project,
+        task: (id: string) => tasks.find(task => task.id === id),
+      },
+    },
+    gone: () => false, braked: () => false,
+    caught: () => (error: unknown) => { throw error },
+    updatedRepositories: new Set(), runs: new Map(), reviewing: new Set(), shipping: new Map(),
+    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(),
+    editOperations: new Set(), retryingPullRequests: new Set(),
+    reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
+  })
+  let work: Work
+  const turnTaken = vi.fn()
+  const fixture = await setup(false, () => work.computerBusy(), {
+    settleMs: deadline === 'settled' ? 1_000 : 60 * 60_000, maxDelayMs: 45 * 60_000,
+    canTakeGap: () => work.canTakeUpdateGap(), checkingMerges: () => work.checkingMerges(),
+    turnTaken, lastTurnAt: Date.now(),
+  })
+  work = makeWork(fixture.updater)
+  fixture.relaunch.mockImplementation(() => { order.push('relaunch') })
+  const pass = work.checkMerges()
+  try {
+    await checkStarted.promise
+    await fixture.updater.check(true)
+    expect(fixture.updater.draining).toBe(false)
+    vi.mocked(Date.now).mockReturnValue(Date.now() + (deadline === 'settled' ? 1_000 : 45 * 60_000))
+    await fixture.updater.check(true)
+    expect(fixture.updater.status.updateWaitReason).toBe('merge gap')
+    expect(turnTaken).not.toHaveBeenCalled()
+    checkFinished.resolve()
+    await mergeStarted.promise
+    vi.mocked(Date.now).mockReturnValue(Date.now() + 15 * 60_000 + 1)
+    await fixture.updater.check(true)
+    expect(fixture.updater.takingGap).toBe(true)
+    expect(order).toEqual(['first'])
+    expect(fixture.updater.applying).toBe(false)
+  } finally {
+    checkFinished.resolve()
+    mergeFinished.resolve()
+    await pass
+  }
+  expect(order).toEqual(['first', 'relaunch'])
+  expect(fixture.log).toHaveBeenCalledWith('update.took_gap', {
+    target: fixture.target, heldMergeChecks: 2, heldReviews: 0, heldMs: 15 * 60_000 + 1,
+  })
+  work = makeWork()
+  await work.checkMerges()
+  expect(order).toEqual(['first', 'relaunch', 'second', 'third'])
 })

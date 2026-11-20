@@ -831,18 +831,23 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
       ? ctx.work.approve(text(id, 'task'), false, by)
       : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId, false, by))),
-    'proof.image': async (id, value) => {
+    'proof.image': async (id, value, project) => {
       const taskId = text(id, 'task')
       const hash = text(value, 'image').toLowerCase()
       if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Image id must be 64 hex characters.')
-      const task = ctx.projects.task(taskId)
-      if (!task?.proof?.some(line => line.image?.id === hash)) throw new Error('That image is not proof of this task.')
+      const projectId = project === undefined ? undefined : text(project, 'project')
+      const task = ctx.projects.task(taskId, projectId)
+      if (projectId !== undefined && task?.projectId !== projectId) throw new Error('That task was not found in this project.')
+      const line = task?.proof?.find(line => line.image?.id === hash)
+      if (!task || !line) throw new Error('That image is not proof of this task.')
       const folder = join(ctx.db.dataDir, 'proof-images')
       const path = join(folder, `${hash}.png`)
       try { return (await readFile(path)).toString('base64') }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-      if (!task.ownerNode || ctx.projects.owns(task) || host.peer !== undefined) throw new Error('Proof image is unavailable on this computer.')
-      const data = await ctx.nodes.call(task.ownerNode, 'proof.image', [taskId, hash], through())
+      const origin = line.capture?.computer ?? task.ownerNode
+      const here = line.capture === undefined ? ctx.projects.owns(task) : origin === ctx.nodes.self().id
+      if (!origin || here || host.peer !== undefined) throw new Error('Proof image is unavailable on this computer.')
+      const data = await ctx.nodes.call(origin, 'proof.image', projectId === undefined ? [taskId, hash] : [taskId, hash, projectId], through())
       if (typeof data !== 'string' || data.length > 12 * 1024 * 1024) throw new Error('Invalid proof image.')
       const png = Buffer.from(data, 'base64')
       if (png.length > 8 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || createHash('sha256').update(png).digest('hex') !== hash) throw new Error('Invalid proof image.')
@@ -1323,6 +1328,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
     },
+    'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
+    'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
