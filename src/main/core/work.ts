@@ -46,7 +46,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isMergeBaseMoved, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, scopeProject, TASK, type BuildMove } from './board'
 import { PAUSED } from './brakes'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -80,8 +80,6 @@ const BUILDER_SPACING_MS = 30_000
 const REVIEW_SPACING_MS = 2_000
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
-const BASE_PROBE_MS = 10 * 60_000
-const BASE_HOUR_MS = 60 * 60_000
 /** How many times the builder resolves main's conflicts with a reviewed task before the person is asked. */
 const CATCH_UP_LIMIT = 3
 const CATCH_UP_EXHAUSTED = `Main conflicted with it again after ${CATCH_UP_LIMIT} resolutions. The person needs to look.`
@@ -1941,10 +1939,7 @@ export class Work extends Service {
         const repo = latest.pushRepo
         const now = Date.now()
         if (!repo || now - at < BASE_PROBE_MS) continue
-        // 10, 30 and 60 minutes from the first failure, then on each hour.
-        const elapsed = at - since
-        const due = since + ([BASE_PROBE_MS, 3 * BASE_PROBE_MS].find(wait => elapsed < wait)
-          ?? (Math.floor(elapsed / BASE_HOUR_MS) + 1) * BASE_HOUR_MS)
+        const due = baseCheckDue(since, at)
         const probe = prefix + key
         const last = this.baseProbes.get(probe)
         if (last !== undefined && now - last < BASE_PROBE_MS && !(last < due && now >= due)) continue

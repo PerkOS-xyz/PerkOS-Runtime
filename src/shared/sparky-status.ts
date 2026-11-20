@@ -5,6 +5,7 @@
  */
 import type { CoordinationAction, CoordinationMessage, Project, Task, TaskStatus, WorkState } from './contract'
 import { isBuilderWait } from './activity'
+import { builderIdleText, type WaitingGroup } from './builder-idle'
 import type { ProjectTheme } from './themes'
 import { cycleTasks } from './cycles'
 import { SPARKY_GROUPS, type SparkyGroup } from './desks'
@@ -79,6 +80,8 @@ export interface SparkyStatus {
   merged: MergedItem[]
   running: RunningItem[]
   groups: StatusGroup[]
+  idleReason?: string
+  waitingGroups?: WaitingGroup[]
   computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
   localUpdate?: string
   failures?: string
@@ -538,6 +541,8 @@ export function statusLines(status: SparkyStatus) {
   ]
   return {
     counts: `Done ${counts.Done} (${doneLastDay} in the last 24 hours) · Review ${counts.Review} · In progress ${counts['In progress']} · Backlog ${counts.Backlog}`,
+    idle: status.idleReason === undefined || status.waitingGroups === undefined ? undefined
+      : builderIdleText({ idleReason: status.idleReason, waitingGroups: status.waitingGroups }),
     needs: needsYou.length === 0 ? 'Nothing needs you now' : `Needs you: ${needsYou.map(cut).join(', ')}`,
     tasks: open.map(item => `${cut(label(item))} · ${isBuilderWait(item.reason) ? item.reason : cut(item.reason)} · ${cut(item.agent)} · ${cut(item.computer)}${pullOf(item.pr)}`),
     merged: `Merged ${period}: ${mergedCount}`,
@@ -550,7 +555,7 @@ export function statusText(status: SparkyStatus): string {
   const lines = statusLines(status)
   if (lines === undefined) return [status.localUpdate, status.mainThreadWarning].filter(Boolean).join('\n')
   const latest = lines.recent.map(item => `${cut(label(item))}${pullOf(item.pr)}`).join(', ')
-  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers,
+  return [lines.counts, lines.needs, lines.idle, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers,
     status.localUpdate, status.mainThreadWarning]
     .filter(Boolean).join('\n')
 }
