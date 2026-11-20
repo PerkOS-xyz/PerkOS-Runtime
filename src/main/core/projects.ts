@@ -375,6 +375,11 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
+  addTeamAgents(id: string, seats: import('../../shared/desks').ProjectSeat[]): void {
+    if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { team: [...(this.desk(id).team ?? []), ...seats] })
+  }
+
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']

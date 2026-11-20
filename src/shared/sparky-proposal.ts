@@ -1,4 +1,5 @@
 import type { TaskPriority } from './contract'
+import { sayable } from './initiator'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
 
 const MARKER = 'PROPOSE:'
@@ -22,6 +23,7 @@ export type ProposedAction =
   | { kind: 'drop-wait'; task: string; parent: string }
   | { kind: 'close-cycle'; cycle: number }
   | { kind: 'goal'; goal: string }
+  | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
   | SettingAction
 
 export const proposalBrief = [
@@ -35,6 +37,7 @@ export const proposalBrief = [
   '- {"kind":"drop-wait","task":"TASK-2","parent":"TASK-1"}',
   '- {"kind":"close-cycle","cycle":2}. Closing the current cycle starts the next one.',
   '- {"kind":"goal","goal":"..."}',
+  '- {"kind":"copy-agent","computer":"computer-id","source":"agent-id","names":["Codex 5","Codex 6"],"addToTeam":true}. Use "count":4 instead of "names" for the next free numbers. Include addToTeam only if requested. Copies keep the source settings and access on that computer.',
   settingsBrief,
   'To reference a task created earlier in this proposal, give its create action a unique "key":"charts" and refer to it as "@charts" in a later task, parent or waits field. For example, update TASK-2 with "waits":["@charts"] to make it wait for the new task.',
   'Use the exact codes for existing tasks and the listed computer IDs, agent IDs and cycle number. Preserve current wording and waits when adding to them. Do not reconstruct text marked as shortened.',
@@ -70,6 +73,19 @@ function string(value: unknown, field: string, max: number, empty = false): stri
 
 function only(value: Record<string, unknown>, keys: readonly string[]): void {
   if (Object.keys(value).some(key => key !== 'kind' && !keys.includes(key))) throw new Error('An action contains an unsupported field.')
+}
+
+export function copyNames(value: unknown, existing: readonly string[] = []): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 50) throw new Error('Choose 1 to 50 names for the copies.')
+  const names = value.map(item => string(item, 'agent name', 60))
+  if (names.some(name => sayable(name) !== name)) throw new Error('Agent names must fit on one line.')
+  const used = new Set(existing.map(name => name.toLowerCase()))
+  for (const name of names) {
+    const key = name.toLowerCase()
+    if (used.has(key)) throw new Error('An agent named ' + name + ' already exists on this computer.')
+    used.add(key)
+  }
+  return names
 }
 
 const TEXT_FIELDS = [
@@ -132,6 +148,18 @@ function parseAction(raw: unknown): ProposedAction {
     case 'goal':
       only(value, ['goal'])
       return { kind, goal: string(value.goal, 'goal', 1000, true) }
+    case 'copy-agent': {
+      only(value, ['computer', 'source', 'names', 'count', 'addToTeam'])
+      if (Object.hasOwn(value, 'names') === Object.hasOwn(value, 'count')) throw new Error('Choose names or a copy count.')
+      if (Object.hasOwn(value, 'addToTeam') && value.addToTeam !== true) throw new Error('Invalid team choice.')
+      const count = value.count
+      if (Object.hasOwn(value, 'count') && (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 50)) {
+        throw new Error('Choose 1 to 50 copies.')
+      }
+      const copies = typeof count === 'number' ? count : copyNames(value.names)
+      return { kind, computer: string(value.computer, 'computer', 200), source: string(value.source, 'source agent', 200),
+        copies, ...(value.addToTeam === true ? { addToTeam: true } : {}) }
+    }
     case 'setting':
       only(value, ['field', 'value'])
       return parseSetting(value.field, value.value)
