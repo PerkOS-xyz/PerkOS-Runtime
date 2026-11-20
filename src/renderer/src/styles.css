@@ -3935,7 +3935,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-card { margin-top: 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-72); white-space: normal; }
 .msg-row[data-workload] { width: 100%; }
 .msg-row[data-workload] .msg { flex: 1; min-width: 0; }
-.workload-summary { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.workload-summary { margin: 4px 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .sparky-workload { color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
 .sparky-workload .sparky-card-head { align-items: center; }
 .sparky-workload button { padding: 3px 7px; font-size: 12px; }
