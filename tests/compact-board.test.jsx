@@ -349,11 +349,12 @@ it('renders only the affected card and dialog for each progress event across thr
   let runs = tasks.map(({ id }) => ({ taskId: id, projectId: 'p', agentId: 'a', state: 'working', text: '' }))
   workStore.replace(runs)
   const profile = vi.fn()
-  const render = next => act(async () => root.render(
+  const renderBoard = next => root.render(
     <Profiler id="board" onRender={profile}>
       <ProjectBoard project={project} tasks={next} crews={crews} agents={[]} work={workStore.assignments} liveWork onEdit={() => {}} />
     </Profiler>
-  ))
+  )
+  const render = next => act(async () => renderBoard(next))
   await render(tasks)
   renderActivity.mockClear()
   await render(tasks.map(task => ({ ...task, acceptance: 'Only shown in the dialog' })))
@@ -361,6 +362,17 @@ it('renders only the affected card and dialog for each progress event across thr
   await render(tasks.map(task => task.id === 'two' ? { ...task, name: 'Renamed' } : { ...task }))
   expect(renderActivity.mock.calls).toEqual([['two']])
   await act(async () => host.querySelector('.board-card-open').click())
+
+  // A phase change updates both the task's subscription and the board's work snapshot.
+  const renamed = tasks.map(task => task.id === 'two' ? { ...task, name: 'Renamed' } : task)
+  runs = runs.map(run => run.taskId === 'two' ? { ...run, phase: 'checks', activity: 'Running tests' } : run)
+  renderActivity.mockClear()
+  await act(async () => {
+    expect(workStore.replace(runs)).toBe(true)
+    renderBoard(renamed)
+  })
+  expect(renderActivity.mock.calls).toEqual([['two']])
+  expect(host.querySelectorAll('.board-card')[1].textContent).toContain('Running tests')
 
   // Twenty-five work snapshots at the producer's 400 ms interval.
   for (let tick = 0; tick < 25; tick++) {

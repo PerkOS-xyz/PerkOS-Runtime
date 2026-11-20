@@ -652,18 +652,19 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
-                    renderCard={(task, index) => (
-                      <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
+                    renderCard={(task, index) => {
+                      const { kind, label } = states.get(task.id)!
+                      return <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork} today={today}
                         buildWait={buildWaits?.projectId === project.id ? buildWaits.waits[task.id] : undefined}
-                        run={suppliedRun(task.id)} state={states.get(task.id)!}
+                        run={suppliedRun(task.id)} stateKind={kind} stateLabel={label}
                         slowLine={compact ? slowCardLine(task, status === 'Backlog' ? undefined : typicalMs, now) : stillCardLine(task, typicalMs, now)}
                         lit={!readOnly && pointed === task.id}
                         blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
                         approve={approve} openTask={openTask}
                       />
-                    )} />
+                    }} />
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
               )
@@ -814,7 +815,7 @@ function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: Build
 }
 
 const TaskCard = memo(function TaskCard({
-  task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, state,
+  task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
   approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait,
 }: {
   task: Task
@@ -829,7 +830,8 @@ const TaskCard = memo(function TaskCard({
   asked: boolean
   attention: boolean
   marked: boolean
-  state: ReturnType<typeof compactTaskState>
+  stateKind: ReturnType<typeof compactTaskState>['kind']
+  stateLabel: string
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
@@ -916,7 +918,7 @@ const TaskCard = memo(function TaskCard({
       <div
         className="board-card"
         data-lit={lit || undefined}
-        data-needs-you={state.kind === 'attention' || state.kind === 'stopped'}
+        data-needs-you={stateKind === 'attention' || stateKind === 'stopped'}
         data-reviewing={pendingReview !== undefined}
         data-working={run?.state === 'working' || away === 'working'}
         data-conflict={task.conflicts !== undefined}
@@ -926,7 +928,7 @@ const TaskCard = memo(function TaskCard({
       >
         <div className="board-card-heading">
           <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
-          <TaskStatePill state={state} />
+          <TaskStatePill state={{ kind: stateKind, label: stateLabel }} />
         </div>
         {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
         {slowStatus}
