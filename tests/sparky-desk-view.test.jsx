@@ -181,6 +181,10 @@ it('keeps the transcript and status cards out of the typing path on a 230-task b
 
 it('draws where the project stands as cards with their buttons, and the presence above them', async () => {
   await mount({ desktop: false })
+  const report = container.querySelector('.sparky-status').textContent
+  const sections = ['Done 1', 'Needs you:', 'TASK-11 Task 11', 'Merged in the last 24 hours: 1']
+  expect(sections.map(section => report.indexOf(section))).toEqual(sections.map(section => report.indexOf(section)).sort((a, b) => a - b))
+  expect(sections.every(section => report.includes(section))).toBe(true)
   expect([...container.querySelectorAll('.sparky-group h3')].map(heading => heading.firstChild.textContent.trim())).toEqual(['Look and approve', 'Conflicts with main', 'Stopped after review rounds', 'Checks failed', 'Review cancelled', 'Waiting on another task'])
   // The count is the board's own rule: what Sparky repairs by itself, or a plain wait, is not the person's.
   expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 6 need you')

@@ -3,7 +3,7 @@
  * and what waits on the person, grouped by the kind of decision. Pure and deterministic, for the core (the snapshot
  * Sparky's answer reads) and the window (the cards and their buttons) alike.
  */
-import type { CoordinationAction, CoordinationMessage, Project, Task, WorkState } from './contract'
+import type { CoordinationAction, CoordinationMessage, Project, Task, TaskStatus, WorkState } from './contract'
 import type { ProjectTheme } from './themes'
 import { cycleTasks } from './cycles'
 import { SPARKY_GROUPS, type SparkyGroup } from './desks'
@@ -80,6 +80,15 @@ export interface SparkyStatus {
   groups: StatusGroup[]
   computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
   failures?: string
+  summary?: {
+    counts: Record<TaskStatus, number>
+    doneLastDay: number
+    mergedCount: number
+    since?: number
+    needsYou: string[]
+    open: Array<Pick<StatusItem, 'code' | 'name' | 'reason' | 'pr'> & { taskId: string; agent: string; computer: string }>
+    freeComputers: string[]
+  }
 }
 
 export function computerStatusText(status: SparkyStatus): string {
@@ -123,6 +132,7 @@ const MOST_MERGED = 10
 const MOST_RUNNING = 25
 const MOST_ITEMS = 25
 const MOST_REASON = 240
+const APPROVED_FOR_MERGE = 'Approved by you, waiting for its merge'
 
 /** The group of each review exit the card can name. A reason missing here goes by its kind. */
 const BY_REASON: Readonly<Record<string, Decision>> = {
@@ -220,7 +230,8 @@ function classify(input: StatusInput, task: Task, today: number): Classification
         causeCode: timedOut ? 'merge-check-timeout' : 'untouched-tests-failed', repairing: true, sinceField: 'mergeRequest' }
     }
   }
-  if (card !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging') {
+  const autoMerge = task.approvalBy === 'person' && project.mergeAfterApproval && merge === 'ready' && task.approvedHead === card?.head
+  if (card !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging' && !autoMerge) {
     const pr = pullLabel(card.pr)
     const cause = reviewExit(card.reason)
     const exit = cause.reason === 'unknown' ? reviewExit(`Waiting for you: ${card.reason}`) : cause
@@ -234,15 +245,23 @@ function classify(input: StatusInput, task: Task, today: number): Classification
   const review = task.reviews?.find(record => record.id === task.reviewAttempt && (record.state === 'queued' || record.state === 'reviewing'))
   const owner = ownerMergeLine(project, task)
   const mergeNode = (task.dispatchState === 'awaiting_merge' || card?.state === 'merging') && owner === undefined ? project.merger?.nodeId : undefined
+  const merging = (): Classification['activity'] => ({
+    phase: 'merge', computer: details?.computers.get(mergeNode ?? task.ownerNode ?? '')
+      ?? (mergeNode === undefined || mergeNode === task.ownerNode ? task.ownerName : undefined)
+      ?? (mergeNode === undefined && task.ownerNode === undefined ? input.here : 'Computer unknown'),
+    state: card?.state === 'merging' || owner?.startsWith('Merging on') ? 'working' : 'queued',
+  })
+  if (task.dispatchState === 'awaiting_merge' && (task.pr || card?.pr)
+    && (task.approvalBy === 'person' || (task.approvalBy === undefined && task.reviewNotice === 'Person decided.'))
+    && task.reviewNotice !== 'Merge stopped by the person.'
+    && (merge === undefined || merge === 'merging' || autoMerge)) {
+    return { decision: 'running', reason: APPROVED_FOR_MERGE, activity: merging() }
+  }
   const offline = details?.offline.get(review?.nodeId ?? mergeNode ?? task.ownerNode ?? '')
   if (offline !== undefined && (review !== undefined || mergeNode !== undefined || task.dispatchState === 'awaiting_merge'
     || task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working')) {
     return { decision: 'decide', reason: `Waiting for ${offline.name} to come online.`, causeCode: 'computer-offline', personAction: `Bring ${offline.name} online.`, since: offline.lastSeenAt === undefined ? undefined : Math.max(task.statusAt ?? task.updatedAt, offline.lastSeenAt) }
   }
-  const merging = (): Classification['activity'] => ({
-    phase: 'merge', computer: details?.computers.get(mergeNode ?? task.ownerNode ?? '') ?? task.ownerName ?? input.here,
-    state: task.mergeRequest?.state === 'merging' || owner?.startsWith('Merging on') ? 'working' : 'queued',
-  })
   if (owner !== undefined && (details === undefined || owner !== 'Merge stopped by the person.')) return { decision: 'running', reason: owner, activity: merging() }
   if (details !== undefined && review !== undefined) return { decision: 'running', reason: reviewCardLine(project.review, task, review, sparky, today, project.reviewRoundLimit),
     activity: reviewActivity(review) }
@@ -299,7 +318,8 @@ export function stuckParent(task: Pick<Task, 'parents'>, board: readonly Task[])
 export function runningTasks(project: Project, board: readonly Task[], details?: StatusInput['details']): Task[] {
   return (details?.complete ? [...board] : cycleTasks(project, board))
     .filter(task => details === undefined || (task.dispatchState !== 'after_update' && !details.offline.has(task.ownerNode ?? '')))
-    .filter(task => task.status !== 'Done' && !wasMerged(task) && (task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'))
+    .filter(task => task.status !== 'Done' && !wasMerged(task) && task.dispatchState !== 'awaiting_merge'
+      && (task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'))
     .sort(byCode)
     .slice(0, details?.complete ? undefined : MOST_RUNNING)
 }
@@ -313,10 +333,12 @@ export interface StatusInput {
   /** What agents work on now, on this computer: each run's task and state, and the rest of it when it is known. */
   work: readonly (Pick<WorkState, 'taskId' | 'state'> & Partial<WorkState>)[]
   /** An agent's name by id, on this computer. */
-  agentName: (id: string) => string | undefined
+  agentName: (id: string, nodeId?: string) => string | undefined
   /** This computer's name. */
   here: string
   now: number
+  since?: number
+  freeComputers?: string[]
   /** The groups the project's desk shows; every group when absent. */
   groups?: readonly Decision[]
   details?: {
@@ -338,33 +360,35 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   const { details } = input
   const tasks = details?.complete ? board : cycleTasks(project, board)
 
-  const merged: MergedItem[] = tasks
-    .filter(task => wasMerged(task) && (details?.complete || now - mergedAt(task) <= DAY_MS))
+  const since = input.since ?? now - DAY_MS
+  const allMerged: MergedItem[] = board
+    .filter(task => wasMerged(task) && mergedAt(task) <= now && (details?.complete || mergedAt(task) > since))
     .map(task => {
       const pr = task.pr ?? task.mergeRequest?.pr
       const by = (task.mergeRequest?.mergedBy ?? /^Merged by (.+?)\.?$/.exec(task.reviewNotice ?? '')?.[1])?.replace(/^Merged by /, '')
       return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, ...(pr === undefined ? {} : { pr }), ...(by === undefined ? {} : { by }), at: mergedAt(task) }
     })
     .sort((a, b) => b.at - a.at || byCode(a, b))
-    .slice(0, MOST_MERGED)
+  const merged = allMerged.slice(0, MOST_MERGED)
 
   const running: RunningItem[] = runningTasks(project, board, details)
     .map(task => {
       const run = work.find(each => each.taskId === task.id)
-      const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId)) ?? task.agentName ?? 'An agent'
+      const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId, task.ownerNode)) ?? task.agentName ?? 'An agent'
       const state: RunningItem['state'] = (run?.state ?? task.dispatchState) === 'queued' ? 'queued' : 'working'
       return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(run?.activity === undefined ? {} : { activity: cut(run.activity) }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
     })
   const runningIds = new Set(running.map(each => each.taskId))
 
   const items = new Map<string, StatusItem & { decision: Decision }>()
-  for (const task of tasks) {
+  for (const task of board) {
     if (task.status === 'Done' || wasMerged(task) || runningIds.has(task.id)) continue
     const found = classify(input, task, today)
     if (found === undefined) continue
     const pr = task.pr ?? task.mergeRequest?.pr
     const item: StatusItem & { decision: Decision } = { decision: found.decision, taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }),
       name: task.name, reason: cut(found.reason), ...(pr === undefined ? {} : { pr }), ...(found.parentId === undefined ? {} : { parentId: found.parentId }) }
+    item.activity = found.activity
     if (details !== undefined) {
       item.causeCode = found.causeCode
       item.repairing = found.causeCode === undefined ? undefined : found.repairing ?? false
@@ -374,7 +398,6 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
         ?? (found.parentId === undefined ? undefined : details.changedAt('reviewNotice', found.parentId))
         ?? task.statusAt ?? task.updatedAt
       item.personAction = found.repairing || found.decision === 'running' ? undefined : found.personAction ?? suggestedAction(found.decision, task, item, board)
-      item.activity = found.activity
     }
     if (item.repairing) item.decision = 'running'
     items.set(task.id, item)
@@ -384,7 +407,8 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   const open = messages.filter(message => message.to === 'person' && message.ok !== true).sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1))
   for (const message of open) {
     const task = message.taskId === undefined ? undefined : board.find(each => each.id === message.taskId)
-    if (message.taskId !== undefined && (task === undefined || task.status === 'Done' || !tasks.includes(task))) continue
+    if (message.taskId !== undefined && (task === undefined || task.status === 'Done' || wasMerged(task))) continue
+    if (task !== undefined && items.get(task.id)?.reason === APPROVED_FOR_MERGE) continue
     const asked = { id: message.id, ...(message.action === undefined ? {} : { action: message.action.kind }) }
     const parentId = message.action?.kind === 'drop-wait' ? message.action.parentId : undefined
     const headline = cut(noticeParts(message, task).headline)
@@ -417,11 +441,41 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     }
   }
 
+  const taskIds = new Set(tasks.map(task => task.id))
   const groups: StatusGroup[] = DECISIONS.flatMap(decision => {
-    const all = [...items.values()].filter(item => item.decision === decision).map(({ decision: _decision, ...item }) => item).sort(byCode)
+    const all = [...items.values()].filter(item => item.decision === decision && (item.taskId === undefined || taskIds.has(item.taskId)))
+      .map(({ decision: _decision, ...item }) => item).sort(byCode)
     return all.length === 0 ? [] : [{ decision, label: DECISION_LABELS[decision], items: details?.complete ? all : all.slice(0, MOST_ITEMS), more: details?.complete ? 0 : Math.max(0, all.length - MOST_ITEMS) }]
   })
-  return forDesk({ at: now, merged, running, groups }, input.groups)
+  const counts: Record<TaskStatus, number> = { Done: 0, Review: 0, 'In progress': 0, Backlog: 0 }
+  for (const task of board) counts[task.status]++
+  const runs = new Map(running.map(item => [item.taskId, item]))
+  const openTasks = board.filter(task => task.status !== 'Done' && !wasMerged(task)).sort(byCode).map(task => {
+    const item = items.get(task.id)
+    const run = runs.get(task.id)
+    const activity = item?.activity
+    const merger = activity?.phase === 'merge' && ownerMergeLine(project, task) === undefined ? project.merger : undefined
+    const agentId = merger?.agentId ?? task.agentId
+    const agent = activity?.agent ?? run?.agent ?? (agentId === undefined ? undefined : input.agentName(agentId, merger?.nodeId ?? task.ownerNode))
+      ?? merger?.name ?? (merger === undefined ? task.agentName : undefined) ?? (agentId === undefined ? 'Unassigned' : 'Agent name unavailable')
+    const computer = activity?.computer ?? run?.computer ?? details?.computers.get(task.ownerNode ?? '') ?? task.ownerName
+      ?? (task.ownerNode !== undefined ? 'Computer unknown' : agentId === undefined ? 'No computer assigned' : input.here)
+    const reason = item?.reason ?? (run?.state === 'queued' ? 'Queued' : run?.activity ?? task.status)
+    const pr = task.pr ?? task.mergeRequest?.pr
+    return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, reason, ...(pr === undefined ? {} : { pr }), agent, computer: shortNodeName(computer) }
+  })
+  const summary: NonNullable<SparkyStatus['summary']> = {
+    counts, doneLastDay: board.filter(task => {
+      const done = task.statusAt ?? mergedAt(task)
+      return task.status === 'Done' && done > now - DAY_MS && done <= now
+    }).length,
+    mergedCount: allMerged.filter(item => item.at > since).length,
+    ...(input.since === undefined ? {} : { since: input.since }),
+    needsYou: [...items.values()].filter(item => item.decision !== 'running').sort(byCode)
+      .map(item => item.taskId === undefined ? item.reason : item.code ?? item.name),
+    open: openTasks, freeComputers: input.freeComputers ?? [],
+  }
+  return forDesk({ at: now, merged, running, groups, summary }, input.groups)
 }
 
 function suggestedAction(decision: Decision, task: Task, item: StatusItem, board: readonly Task[]): string {
@@ -457,20 +511,33 @@ const pullOf = (pr: string | undefined): string => {
   return pull === '' ? '' : ` (${pull})`
 }
 
-/** The snapshot in plain lines: the card's text, and what Sparky's answer reads. */
-export function statusText(status: SparkyStatus): string {
-  const lines: string[] = []
-  lines.push(status.merged.length === 0 ? 'Merged in the last day: nothing.' : `Merged in the last day: ${status.merged.map(each => `${label(each)}${pullOf(each.pr)}`).join('; ')}.`)
-  lines.push(status.running.length === 0 ? 'Running now: nothing.' : `Running now: ${status.running.map(each => `${label(each)} · ${each.agent} on ${each.computer}${each.state === 'queued' ? ' (queued)' : ''}`).join('; ')}.`)
-  const waiting = status.groups.filter(group => group.decision !== 'running')
-  if (waiting.length === 0) lines.push('Nothing waits on the person.')
-  for (const group of status.groups) {
-    const head = group.decision === 'running' ? group.label : `Waiting on the person, ${group.label}`
-    lines.push(`${head}:`)
-    for (const item of group.items) lines.push(`- ${label(item)}: ${item.reason}`)
-    if (group.more > 0) lines.push(`- and ${group.more} more`)
+/** The status lines shared by the clickable card and Sparky's answer. */
+export function statusLines(status: SparkyStatus) {
+  const { summary } = status
+  if (summary === undefined) return undefined
+  const { counts, doneLastDay, mergedCount, needsYou, open, freeComputers } = summary
+  const recent = status.merged.filter(item => item.at > (summary.since ?? status.at - DAY_MS)).slice(0, 3)
+  const period = summary.since === undefined ? 'in the last 24 hours' : 'since the last status'
+  const computers = [
+    ...(status.computers ?? []).filter(computer => computer.state === 'offline').map(computer => `${computer.name} is offline`),
+    ...freeComputers.map(name => `${name} can take more work`),
+  ]
+  return {
+    counts: `Done ${counts.Done} (${doneLastDay} in the last 24 hours) · Review ${counts.Review} · In progress ${counts['In progress']} · Backlog ${counts.Backlog}`,
+    needs: needsYou.length === 0 ? 'Nothing needs you now' : `Needs you: ${needsYou.map(cut).join(', ')}`,
+    tasks: open.map(item => `${cut(label(item))} · ${cut(item.reason)} · ${cut(item.agent)} · ${cut(item.computer)}${pullOf(item.pr)}`),
+    merged: `Merged ${period}: ${mergedCount}`,
+    recent,
+    computers: computers.length === 0 ? '' : `Computers: ${computers.map(cut).join(', ')}`,
   }
-  return lines.join('\n')
+}
+
+export function statusText(status: SparkyStatus): string {
+  const lines = statusLines(status)
+  if (lines === undefined) return ''
+  const latest = lines.recent.map(item => `${cut(label(item))}${pullOf(item.pr)}`).join(', ')
+  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers]
+    .filter(Boolean).join('\n')
 }
 
 /** The buttons a group offers, in order. What runs by itself has none. */

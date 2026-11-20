@@ -7,7 +7,7 @@ import { useState } from 'react'
 import { Check, CircleAlert, ExternalLink, GitMerge, RotateCcw, Sparkles } from 'lucide-react'
 import type { ChatMessage, Task } from '../../../shared/contract'
 import { reviewExit } from '../../../shared/review-exits'
-import { ACTION_LABELS, actionsFor, canDo, type Decision, type DeskAction, forDesk, type NewsItem, type SparkyStatus, type StatusItem } from '../../../shared/sparky-status'
+import { ACTION_LABELS, actionsFor, canDo, type Decision, type DeskAction, forDesk, type NewsItem, type SparkyStatus, type StatusItem, statusLines } from '../../../shared/sparky-status'
 import { pullLabel, taskLabel } from '../../../shared/tasks'
 
 /** A button pressed on a card: what to do, and the tasks it may be done for. */
@@ -159,22 +159,23 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
     return task !== undefined && canDo(action, task, item, tasks) ? task : undefined
   }
   const time = new Date(status.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  const lines = statusLines(shown)
+  const open = new Map(shown.summary?.open.map(item => [item.taskId, item]))
+  const grouped = new Set(shown.groups.flatMap(group => group.items.map(item => item.taskId)))
+  const running = shown.running.filter(item => !grouped.has(item.taskId))
+  const listed = new Set([...grouped, ...running.map(item => item.taskId)])
+  const remaining = [...open.values()].filter(item => !listed.has(item.taskId))
   return (
     <section className="sparky-card sparky-status" aria-label="Where the project stands">
       <header className="sparky-card-head"><span>Where it stands</span><time dateTime={new Date(status.at).toISOString()}>{time}</time></header>
-      {shown.merged.length > 0 && (
-        <div className="sparky-block" data-block="merged">
-          <h3>Merged lately <span className="sparky-count">{shown.merged.length}</span></h3>
-          <ul>{shown.merged.map(item => <li key={item.taskId}><GitMerge aria-hidden="true" /><span className="sparky-item-name">{taskLabel(item)}</span><PullLink pr={item.pr} /></li>)}</ul>
-        </div>
-      )}
-      {shown.running.length > 0 && (
+      {lines !== undefined && <div className="sparky-block"><div>{lines.counts}</div><div>{lines.needs}</div></div>}
+      {running.length > 0 && (
         <div className="sparky-block" data-block="running">
-          <h3>Running now <span className="sparky-count">{shown.running.length}</span></h3>
-          <ul>{shown.running.map(item => <li key={item.taskId}><i className="sparky-pulse" data-state={item.state} aria-hidden="true" /><span className="sparky-item-name">{taskLabel(item)}</span><span className="sparky-item-where">{item.agent} · {item.computer}{item.state === 'queued' ? ' · queued' : ''}</span></li>)}</ul>
+          <h3>Running now <span className="sparky-count">{running.length}</span></h3>
+          <ul>{running.map(item => <li key={item.taskId}><i className="sparky-pulse" data-state={item.state} aria-hidden="true" /><span className="sparky-item-name">{taskLabel(item)}</span><span className="sparky-item-where">{item.agent} · {item.computer}{item.state === 'queued' ? ' · queued' : ''}</span><PullLink pr={open.get(item.taskId)?.pr} /></li>)}</ul>
         </div>
       )}
-      {shown.groups.length === 0 && shown.running.length === 0 && shown.merged.length === 0 && <p className="sparky-quiet">Nothing runs and nothing waits on you.</p>}
+      {shown.summary === undefined && shown.groups.length === 0 && running.length === 0 && shown.merged.length === 0 && <p className="sparky-quiet">Nothing runs and nothing waits on you.</p>}
       {shown.groups.map(group => {
         const actions = actionsFor(group.decision)
         return (
@@ -189,27 +190,45 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
               </div>
             )}
             <ul>
-              {group.items.map(item => (
-                <li key={item.taskId ?? item.messages?.[0]?.id ?? item.name} className="sparky-item">
-                  <div className="sparky-item-title">
-                    {item.code !== undefined && <span className="sparky-code">{item.code}</span>}
-                    <span className="sparky-item-name">{item.name}</span>
-                    <PullLink pr={item.pr} />
-                  </div>
-                  <p className="sparky-reason">{item.reason}</p>
-                  <div className="sparky-item-actions">
-                    {actions.map(action => {
-                      const task = can(action, item)
-                      return task === undefined ? null : <button key={action} type="button" className="ghost sparky-action" data-action={action} onClick={() => onAsk({ action, decision: group.decision, targets: [{ task, item }] })}>{ACTION_LABELS[action]}</button>
-                    })}
-                  </div>
-                </li>
-              ))}
+              {group.items.map(item => {
+                const assigned = item.taskId === undefined ? undefined : open.get(item.taskId)
+                return (
+                  <li key={item.taskId ?? item.messages?.[0]?.id ?? item.name} className="sparky-item">
+                    <div className="sparky-item-title">
+                      {item.code !== undefined && <span className="sparky-code">{item.code}</span>}
+                      <span className="sparky-item-name">{item.name}</span>
+                      {assigned !== undefined && <span className="sparky-item-where">{assigned.agent} · {assigned.computer}</span>}
+                      <PullLink pr={item.pr} />
+                    </div>
+                    <p className="sparky-reason">{item.reason}</p>
+                    <div className="sparky-item-actions">
+                      {actions.map(action => {
+                        const task = can(action, item)
+                        return task === undefined ? null : <button key={action} type="button" className="ghost sparky-action" data-action={action} onClick={() => onAsk({ action, decision: group.decision, targets: [{ task, item }] })}>{ACTION_LABELS[action]}</button>
+                      })}
+                    </div>
+                  </li>
+                )
+              })}
               {group.more > 0 && <li className="sparky-more">And {group.more} more on the board.</li>}
             </ul>
           </div>
         )
       })}
+      {remaining.length > 0 && <div className="sparky-block"><ul>{remaining.map(item => (
+        <li key={item.taskId}><span className="sparky-item-name">{taskLabel(item)}</span><span className="sparky-item-where">{item.reason} · {item.agent} on {item.computer}</span><PullLink pr={item.pr} /></li>
+      ))}</ul></div>}
+      {(shown.summary !== undefined || shown.merged.length > 0) && (
+        <div className="sparky-block" data-block="merged">
+          {lines === undefined
+            ? <h3>Merged lately <span className="sparky-count">{shown.merged.length}</span></h3>
+            : <div>{lines.merged}{lines.recent.length === 0 ? '' : '. Latest: '}{lines.recent.map((item, index) => (
+              <span key={item.taskId}>{index > 0 ? ', ' : ''}{taskLabel(item)}{' '}<PullLink pr={item.pr} /></span>
+            ))}</div>}
+          {lines === undefined && <ul>{shown.merged.slice(0, 3).map(item => <li key={item.taskId}><GitMerge aria-hidden="true" /><span className="sparky-item-name">{taskLabel(item)}</span><PullLink pr={item.pr} /></li>)}</ul>}
+        </div>
+      )}
+      {lines?.computers && <div className="sparky-block">{lines.computers}</div>}
     </section>
   )
 }

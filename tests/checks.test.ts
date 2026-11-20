@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RuntimeStatus, StartupCheck } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -43,6 +43,18 @@ async function core(): Promise<Context> {
 const status = (label: string, state: RuntimeStatus['state']): RuntimeStatus => ({ id: label, label, where: '', local: true, state, detail: '', models: [], defaultModel: '', actions: [] })
 
 describe('startup checks', () => {
+  it('ends quietly when the app closes before the checks finish', async () => {
+    const ctx = await core()
+    let answer: (statuses: RuntimeStatus[]) => void = () => undefined
+    vi.spyOn(ctx.runtimes, 'statuses').mockReturnValue(new Promise(resolve => { answer = resolve }))
+    // The app starts the run and does not wait for it.
+    const run = ctx.checks.run()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await ctx.fiber.dispose()
+    answer([status('Ollama', 'ready')])
+    await expect(run).resolves.toBeUndefined()
+  })
+
   it('reports each check as it finishes and recovers work the app closed on', async () => {
     const first = await core()
     const scout = first.bots.create({ name: 'Scout', role: 'researcher', runtime: 'none', model: '', instructions: '' })
