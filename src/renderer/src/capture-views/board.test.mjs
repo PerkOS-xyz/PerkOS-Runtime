@@ -32,7 +32,7 @@ it.each(['desk-sparky', 'knowledge'])('checks the desk layout for %s', async vie
 
 it('refuses to capture the desk with a stale Files panel', async () => {
   const result = await runShot({ view: 'desk-sparky', width: 1440, height: 900, staleFiles: true })
-  expect(result.error.message).toBe('desk-sparky at 1440x900: Files must appear only on Editor')
+  expect(result.error).toBe('Capture check: Error: desk-sparky at 1440x900: Files must appear only on Editor')
   expect(result.captured).toBe(0)
   expect(result.exitCode).toBe(1)
 })

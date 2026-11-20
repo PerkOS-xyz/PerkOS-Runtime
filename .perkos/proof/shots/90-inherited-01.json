@@ -1,10 +1,10 @@
 [
-  {"density":"full","size":"1280x800","team":"minimized","view":"board"},
-  {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
-  {"size":"1280x800","view":"nodes"},
-  {"size":"520x900","view":"nodes"},
-  {"size":"1440x1050","view":"home"},
-  {"chat":"open","size":"1280x1400","view":"sparky-workload"},
-  {"chat":"open","size":"1440x960","view":"desk-sparky"},
-  {"chat":"open","size":"1440x960","view":"editor"}
+  {"size":"1280x800","view":"usage"},
+  {"size":"1280x800","view":"health"},
+  {"size":"1280x800","view":"logs"},
+  {"size":"1280x800","view":"settings"},
+  {"size":"1280x800","view":"voice"},
+  {"size":"1280x800","view":"devices"},
+  {"size":"1280x800","view":"themes"},
+  {"size":"1280x800","view":"account"}
 ]
