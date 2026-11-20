@@ -867,6 +867,8 @@ export class SparkyDesk extends Service {
       tasks,
       messages: messages.flatMap(message => verifyNotice(message, tasks, linked, local.name, now) ?? []),
       work: this.ctx.get('work')?.states().filter(run => run.projectId === project.id) ?? [],
+      linkedBuilderWait: task => task.ownerNode === undefined || task.ownerNode === local.id
+        ? undefined : this.ctx.nodes.builderWait(task.ownerNode, task.id),
       agentName: (id, nodeId) => nodeId === undefined || nodeId === local.id ? this.ctx.bots.get(id)?.name
         : this.ctx.nodes.knownBots(nodeId)?.find(bot => bot.id === id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
