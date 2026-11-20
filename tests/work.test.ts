@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
@@ -401,7 +401,7 @@ exit 1
   let keepFailing = persistent
   let removedPath: string | undefined
   const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
-    if (!String(path).includes('/.perkos/.perkos-codex-tmp-')) return rm(path, options)
+    if (!basename(String(path)).startsWith('.perkos-codex-tmp-')) return rm(path, options)
     removedPath = String(path)
     expect(readFileSync(join(removedPath, 'scratch'), 'utf8')).toBe('temporary work')
     expect(options).toMatchObject({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 })

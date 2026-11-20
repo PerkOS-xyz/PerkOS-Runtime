@@ -50,7 +50,14 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
   }, [queued.length, load])
 
   useEffect(() => window.perkos.onEvent((event: CoreEvent) => {
-    if (event.type === 'node/reset' && event.nodeId === node.id) load()
+    if (event.type === 'node/reset' && event.nodeId === node.id) {
+      if (event.sharingChanged) {
+        setHistory([])
+        setFolder(undefined)
+        setLive(undefined)
+      }
+      load()
+    }
     if (event.type !== 'node/event' || event.nodeId !== node.id) return
     const inner = event.event
     if (!inner.type.startsWith('turn/') || !('chatId' in inner) || inner.chatId !== bot.id) return
