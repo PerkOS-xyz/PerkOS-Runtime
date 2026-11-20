@@ -56,8 +56,10 @@ function openThemes() {
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
   const cards = [...document.querySelectorAll('.theme-card')]
-  expect(cards.map(card => card.textContent)).toEqual(['Ember night', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour'])
-  const day = cards[1]
+  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember', 'Matrix', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour'])
+  expect(cards[0].getAttribute('aria-pressed')).toBe('true')
+  expect(localStorage.getItem('perkos.theme')).toBeNull()
+  const day = cards.find(card => card.textContent === 'Ember day')
   act(() => day.click())
   expect(day.getAttribute('aria-pressed')).toBe('true')
   expect(document.documentElement.dataset.theme).toBe('ember-day')
@@ -68,14 +70,18 @@ it('applies a theme from its card and saves it on this computer', () => {
 })
 
 it.each([
+  [null, true, 'perkos'],
+  [null, false, 'perkos'],
+  ['ember-night', false, 'ember-night'],
+  ['matrix', false, 'matrix'],
   ['rosewood', true, 'rosewood'],
   ['system', false, 'ember-day'],
   ['system', true, 'ember-night'],
   ['system', false, 'golden-hour', { dark: 'copper', light: 'golden-hour' }],
   ['system', true, 'copper', { dark: 'copper', light: 'golden-hour' }],
   ['system', true, 'ember-night', { dark: 'golden-hour', light: 'missing' }],
-  ['missing', false, 'ember-night'],
-])('applies saved %s before rendering with dark appearance %s (%s)', (saved, dark, expected, pair) => {
+  ['missing', false, 'perkos'],
+])('applies the preference %s before rendering with dark appearance %s (%s)', (saved, dark, expected, pair) => {
   const script = '<script type="module" src="/theme-start.js" blocking="render"></script>'
   expect(html.slice(0, html.indexOf('</head>'))).toContain(script)
   // Inline the external script into the test fixture to exercise parser order without a web server.
@@ -88,7 +94,7 @@ it.each([
     runScripts: 'dangerously',
     beforeParse(target) {
       query = mockAppearance(target, dark)
-      target.localStorage.setItem('perkos.theme', saved)
+      if (saved !== null) target.localStorage.setItem('perkos.theme', saved)
       for (const [scheme, id] of Object.entries(pair ?? {})) target.localStorage.setItem(`perkos.theme.${scheme}`, id)
     },
   })
@@ -110,7 +116,7 @@ it('updates both ways when matching the system and stops following when a card i
   openThemes()
   const checkbox = document.querySelector('.theme-system input:not([role])')
   act(() => checkbox.click())
-  expect(document.documentElement.dataset.theme).toBe('ember-night')
+  expect(document.documentElement.dataset.theme).toBe('perkos')
   expect(localStorage.getItem('perkos.theme')).toBe('system')
   expect(native.setSource).toHaveBeenLastCalledWith('system')
 
@@ -121,10 +127,10 @@ it('updates both ways when matching the system and stops following when a card i
   setDark(false)
   expect(document.documentElement.dataset.theme).toBe('ember-day')
   setDark(true)
-  expect(document.documentElement.dataset.theme).toBe('ember-night')
+  expect(document.documentElement.dataset.theme).toBe('perkos')
 
   const [darkPicker, lightPicker] = document.querySelectorAll('.theme-system-pickers select')
-  expect([...darkPicker.options].map(option => option.value)).toEqual(['ember-night', 'high-contrast', 'copper', 'rosewood'])
+  expect([...darkPicker.options].map(option => option.value)).toEqual(['perkos', 'ember-night', 'matrix', 'high-contrast', 'copper', 'rosewood'])
   expect([...lightPicker.options].map(option => option.value)).toEqual(['ember-day', 'golden-hour'])
   for (const [picker, id] of [[darkPicker, 'copper'], [lightPicker, 'golden-hour']]) {
     act(() => {
@@ -161,9 +167,11 @@ it('shows a fallback when the startup script is unavailable', () => {
 })
 
 function luminance(value) {
-  const rgb = value.startsWith('#')
-    ? value.slice(1).match(/../g).map(channel => parseInt(channel, 16))
-    : value.split(',').map(Number)
+  const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(value)?.[1]
+  const channels = hex?.length === 3 ? [...hex].map(digit => digit.repeat(2)) : hex?.match(/../g)
+  const rgb = channels
+    ? channels.map(channel => parseInt(channel, 16))
+    : value.replace(/^rgb\((.*)\)$/, '$1').split(',').map(Number)
   const linear = rgb.map(channel => {
     const srgb = channel / 255
     return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4
@@ -176,15 +184,21 @@ function contrast(foreground, background) {
   return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05)
 }
 
+function themeTokens(style, id) {
+  const element = document.documentElement
+  element.dataset.theme = id
+  const rules = [...style.sheet.cssRules].filter(rule => rule.selectorText && element.matches(rule.selectorText))
+  const token = name => rules.findLast(rule => rule.style.getPropertyValue(name))
+    ?.style.getPropertyValue(name).trim().replace(/var\((--[\w-]+)\)/g, (_, alias) => token(alias))
+  return token
+}
+
 it('keeps all body text and the filled button gradient stops at 4.5:1 or more', () => {
   const style = document.head.appendChild(document.createElement('style'))
   style.textContent = css
   try {
     for (const [id, { scheme }] of Object.entries(window.perkosTheme.themes)) {
-      const element = document.documentElement
-      element.dataset.theme = id
-      const rules = [...style.sheet.cssRules].filter(rule => rule.selectorText && element.matches(rule.selectorText))
-      const token = name => rules.findLast(rule => rule.style.getPropertyValue(name))?.style.getPropertyValue(name).trim()
+      const token = themeTokens(style, id)
       expect(token('color-scheme'), id).toBe(scheme)
       for (const ink of ['--text', '--text-muted', '--text-faint']) {
         for (const surface of ['--bg-rgb', '--bg-raised-rgb', '--surface-rgb', '--surface-hover-rgb']) {
@@ -194,6 +208,38 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
       for (const fill of ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb']) {
         expect(contrast(token('--primary-ink'), token(fill)), `${id} button ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
       }
+    }
+  } finally {
+    style.remove()
+  }
+})
+
+it.each(['perkos', 'matrix'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    const token = themeTokens(style, id)
+    const foregrounds = [
+      '--text', '--text-strong', '--text-muted', '--text-faint', '--white',
+      '--ok', '--warn', '--danger', '--danger-soft', '--info', '--info-soft',
+      '--off', '--waiting', '--waiting-text', '--priority-high', '--dictation-error', '--learned',
+      '--ember', '--ember-soft', '--ember-light', '--sparky', '--sparky-light',
+      '--blue', '--lavender', '--usage-warm',
+      '--diff-add-text', '--diff-remove-text', '--code-text', '--code-keyword',
+      '--code-string', '--code-number', '--code-name', '--code-type',
+      '--graph-text', '--graph-business-text', '--graph-brain-text', '--graph-tooltip-text',
+      '--terminal-blue', '--terminal-magenta', '--terminal-cyan', '--terminal-bright-red',
+      '--terminal-bright-green', '--terminal-bright-yellow', '--terminal-bright-blue',
+      '--terminal-bright-magenta', '--terminal-bright-cyan', '--terminal-bright-white',
+    ]
+    for (const foreground of foregrounds) {
+      for (const surface of ['--bg', '--surface', '--bg-raised']) {
+        expect(contrast(token(foreground), token(surface)), `${foreground} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+      }
+    }
+    // These foregrounds sit on filled controls.
+    for (const [ink, fill] of [['--team-picker-ink', '--ember-soft'], ['--team-picker-ink', '--sparky'], ['--stop-ink', '--danger']]) {
+      expect(contrast(token(ink), token(fill)), `${ink} on ${fill}`).toBeGreaterThanOrEqual(4.5)
     }
   } finally {
     style.remove()
@@ -225,10 +271,10 @@ it.each([
   await importFile(text)
   expect(document.querySelector('[role=alert]').textContent).toBe(reason)
   expect(action('Use')).toBeUndefined()
-  expect(document.documentElement.dataset.theme).toBe('ember-night')
+  expect(document.documentElement.dataset.theme).toBe('perkos')
 })
 
-it('exports every built-in palette and round-trips one through the import preview', async () => {
+it('exports every built-in palette and re-imports Ember, Matrix and Ember day', async () => {
   const stylesheet = document.head.appendChild(document.createElement('style'))
   stylesheet.textContent = css
   const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:theme')
@@ -238,27 +284,46 @@ it('exports every built-in palette and round-trips one through the import previe
     openThemes()
     const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
     for (const button of exports) act(() => button.click())
-    expect(createUrl).toHaveBeenCalledTimes(6)
+    expect(createUrl).toHaveBeenCalledTimes(8)
     const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
       const text = await blob.text()
       return window.perkosTheme.parseTheme(text, blob.size)
     }))
-    const day = palettes[1]
-    expect(day).toMatchObject({ name: 'Ember day', version: 1, scheme: 'light', tokens: { '--bg-rgb': '#fff8ef' } })
-    expect(click.mock.contexts[1].download).toBe('ember-day.perkos-theme.json')
-    const file = await createUrl.mock.calls[1][0].text()
-    await importFile(file)
-    expect(document.querySelector('.theme-form .theme-preview').dataset.themeScheme).toBe('light')
-    expect(document.documentElement.dataset.theme).toBe('ember-night')
-    act(() => action('Cancel').click())
-    expect(Object.keys(window.perkosTheme.themes)).toHaveLength(6)
-    await importFile(file)
-    act(() => action('Use').click())
-    const id = window.perkosTheme.getPreference()
-    expect(window.perkosTheme.getCustomTheme(id)).toEqual(day)
-    expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('255, 248, 239')
-    expect(document.documentElement.dataset.themeScheme).toBe('light')
-    expect(native.setSource).toHaveBeenLastCalledWith('light')
+    expect(palettes[0]).toMatchObject({
+      name: 'PerkOS', version: 1, scheme: 'dark',
+      tokens: {
+        '--bg-rgb': '#0e0716', '--surface-rgb': '#1d1029', '--bg-raised-rgb': '#1b1833',
+        '--logo-start-rgb': '#eb1b69', '--logo-end-rgb': '#ef5b57', '--line': '#45193c',
+        '--changes-selection': '#76437b', '--welcome-glow-rgb': '#8e2051',
+        '--ember-rgb': '#fd8f50', '--ember-soft-rgb': '#fab46c', '--text': '#ffffff',
+      },
+    })
+    const ember = palettes.find(palette => palette.name === 'Ember')
+    expect(ember.tokens).toMatchSnapshot('original Ember palette tokens')
+
+    for (const [name, slug, scheme, background] of [
+      ['Ember', 'ember', 'dark', '13, 10, 9'],
+      ['Matrix', 'matrix', 'dark', '5, 10, 7'],
+      ['Ember day', 'ember-day', 'light', '255, 248, 239'],
+    ]) {
+      const index = palettes.findIndex(palette => palette.name === name)
+      expect(click.mock.contexts[index].download).toBe(slug + '.perkos-theme.json')
+      const file = await createUrl.mock.calls[index][0].text()
+      act(() => document.querySelector('.theme-preview[data-theme=perkos]').closest('button').click())
+      const themeCount = Object.keys(window.perkosTheme.themes).length
+      await importFile(file)
+      expect(document.querySelector('.theme-form .theme-preview').dataset.themeScheme).toBe(scheme)
+      expect(document.documentElement.dataset.theme).toBe('perkos')
+      act(() => action('Cancel').click())
+      expect(Object.keys(window.perkosTheme.themes)).toHaveLength(themeCount)
+      await importFile(file)
+      act(() => action('Use').click())
+      const id = window.perkosTheme.getPreference()
+      expect(window.perkosTheme.getCustomTheme(id)).toEqual(palettes[index])
+      expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe(background)
+      expect(document.documentElement.dataset.themeScheme).toBe(scheme)
+      expect(native.setSource).toHaveBeenLastCalledWith(scheme)
+    }
     await new Promise(resolve => setTimeout(resolve, 0))
   } finally {
     stylesheet.remove()
@@ -281,9 +346,9 @@ it('previews color edits, resets them, and restores a saved copy before renderin
   stylesheet.textContent = css
   try {
     openThemes()
-    const night = document.querySelector('.theme-entry')
-    expect(action('Delete', night)).toBeUndefined()
-    act(() => action('Duplicate', night).click())
+    const perkos = document.querySelector('.theme-entry')
+    expect(action('Delete', perkos)).toBeUndefined()
+    act(() => action('Duplicate', perkos).click())
     const documentRoot = document.documentElement
     const picker = () => [...document.querySelectorAll('.theme-color')].find(label => label.textContent === 'bg-rgb').querySelector('input')
     const initial = picker().value
@@ -297,7 +362,7 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     changeInput(picker(), '#336699')
     act(() => action('Save').click())
     const id = window.perkosTheme.getPreference()
-    const copy = document.querySelector('[aria-label="Ember night copy"]')
+    const copy = document.querySelector('[aria-label="PerkOS copy"]')
     act(() => action('Rename', copy).click())
     changeInput(document.querySelector('.theme-form input'), 'My palette')
     act(() => action('Save').click())
@@ -320,7 +385,7 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     }
     act(() => action('Delete', document.querySelector('[aria-label="My palette"]')).click())
     expect(window.perkosTheme.getCustomTheme(id)).toBeUndefined()
-    expect(documentRoot.dataset.theme).toBe('ember-night')
+    expect(documentRoot.dataset.theme).toBe('perkos')
     expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
   } finally {
     stylesheet.remove()
@@ -336,7 +401,7 @@ it('transitions the whole window for 200 ms and applies immediately under reduce
   const theme = window.perkosTheme
   const root = document.documentElement
   theme.setProjectTheme('copper')
-  expect(root.dataset.theme).toBe('ember-night')
+  expect(root.dataset.theme).toBe('perkos')
   expect(document.startViewTransition).toHaveBeenCalledOnce()
   await document.startViewTransition.mock.results[0].value.finished
   expect(root.dataset.theme).toBe('copper')
@@ -347,11 +412,11 @@ it('transitions the whole window for 200 ms and applies immediately under reduce
   expect(document.startViewTransition).toHaveBeenCalledOnce()
 })
 
-it('gives High contrast and both Match the system choices priority over the project', () => {
+it.each(['rosewood', 'matrix', 'perkos'])('gives High contrast and both Match the system choices priority over the %s project theme', projectTheme => {
   const theme = window.perkosTheme
   const root = document.documentElement
-  theme.setProjectTheme('rosewood')
-  expect(root.dataset.theme).toBe('rosewood')
+  theme.setProjectTheme(projectTheme)
+  expect(root.dataset.theme).toBe(projectTheme)
   theme.choose('high-contrast')
   expect(root.dataset.theme).toBe('high-contrast')
 
@@ -363,7 +428,7 @@ it('gives High contrast and both Match the system choices priority over the proj
   media.dispatchEvent(new Event('change'))
   expect(root.dataset.theme).toBe('golden-hour')
   theme.choose('ember-day')
-  expect(root.dataset.theme).toBe('rosewood')
+  expect(root.dataset.theme).toBe(projectTheme)
 })
 
 it('uses the Settings switch to disable project palettes and keeps that choice after restart', () => {
@@ -378,10 +443,10 @@ it('uses the Settings switch to disable project palettes and keeps that choice a
   expect(root.style.getPropertyValue('--text')).toBe('#123456')
   act(() => toggle.click())
   expect(toggle.checked).toBe(false)
-  expect(root.dataset.theme).toBe('ember-night')
+  expect(root.dataset.theme).toBe('perkos')
   expect(root.style.getPropertyValue('--text')).toBe('')
   theme.setProjectTheme('copper')
-  expect(root.dataset.theme).toBe('ember-night')
+  expect(root.dataset.theme).toBe('perkos')
   act(() => toggle.click())
   expect(root.dataset.theme).toBe('copper')
   act(() => toggle.click())
@@ -389,5 +454,5 @@ it('uses the Settings switch to disable project palettes and keeps that choice a
   window.eval(boot)
   window.perkosTheme.setProjectTheme(custom)
   expect(window.perkosTheme.getUseProjectThemes()).toBe(false)
-  expect(root.dataset.theme).toBe('ember-night')
+  expect(root.dataset.theme).toBe('perkos')
 })

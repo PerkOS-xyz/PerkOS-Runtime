@@ -1,4 +1,4 @@
-import type { Bot, HomeSummary, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, ChatMessage, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -10,14 +10,13 @@ const project: ProjectProgress = {
   projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 36, done: 21, doneToday: 21,
   review: 3, working: 5, agentIds: [], at: 0,
   home: {
-    repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    repository: true, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: sampleTasks('Plan runtime follow-up', 7),
       'In progress': sampleTasks('Improve runtime behavior', 5),
       Review: sampleTasks('Check a runtime change', 3),
       Done: sampleTasks('Finish a runtime fix', 21),
     },
-    load: [{ name: 'Codex 1', open: 6 }, { name: 'Codex 2', open: 5 }, { name: 'Codex 3', open: 4 }],
     problems: { failed: 1, sentBack: 2, mergeBlocked: 0 }, pullRequests: 3, merges: 18,
   },
 }
@@ -28,7 +27,35 @@ const research: ProjectProgress = { projectId: 'research', orgId: 'perkos', name
 const sparky: Bot = { id: 'sparky', name: 'Sparky', role: 'coordinator', avatar: SPARKY_AVATAR, runtime: 'local', model: '', instructions: '', createdAt: 0 }
 const noop = () => {}
 const computers = [{ id: 'here', name: 'PerkOS' }, { id: 'mini', name: 'Mac mini' }, { id: 'studio', name: 'Mac Studio' }]
+const workload: HomeWorkload = {
+  load: {
+    title: 'Load per core by computer (%)', kind: 'bar', labels: computers.map(computer => computer.name),
+    series: [
+      { label: '1 minute', values: [82, 39, null] },
+      { label: '5 minutes', values: [66, 43, null] },
+      { label: '15 minutes', values: [58, 35, null] },
+    ],
+  },
+  computers: computers.map((computer, index) => ({
+    ...computer, online: index < 2, lastSeenAt: null, version: null, cores: index < 2 ? 8 : null,
+    loadAverage: null, loadPerCorePercent: null, cpuBusyPercent: null, memoryFreePercent: null, swapUsedPercent: null,
+    builderSlots: { used: index < 2 ? 2 - index : null, allowed: index < 2 ? 3 : null }, agents: [],
+    ...(index === 2 && { reason: 'This computer is offline.' }),
+  })),
+  tasks: [],
+  openTasks: {
+    title: 'Open tasks by computer', kind: 'pie',
+    slices: computers.map((computer, index) => ({
+      label: computer.name, value: [7, 5, 3][index]!, percent: [47, 33, 20][index]!,
+    })),
+  },
+  openTaskGroups: computers.map((computer, index) => {
+    const status = (['Backlog', 'In progress', 'Review'] as const)[index]!
+    return { computerId: computer.id, name: computer.name, tasks: project.home!.flow![status].map(task => ({ ...task, status })) }
+  }),
+}
 const waiting: HomeSummary['review'] = [
+  { questionId: 'research-question', name: 'Coordinator question', projectId: research.projectId, orgId: research.orgId, reason: 'Open question', ownerNode: 'here', since: Date.now() - 3 * hour, action: 'open' },
   { taskId: 'task-22', code: 'TASK-22', name: 'Check the paired phone layout', projectId: project.projectId, orgId: project.orgId, reason: 'Ready for your review', ownerNode: 'mini', since: Date.now() - 2 * hour, action: 'open' },
   { taskId: 'task-23', code: 'TASK-23', name: 'Ship the activity report', projectId: project.projectId, orgId: project.orgId, reason: 'Ready to merge', ownerNode: 'studio', since: Date.now() - hour, action: 'open-pull-request', pr: 'https://github.com/example/runtime/pull/23' },
 ]
@@ -46,6 +73,7 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
+    home: { workload: async () => workload },
     desks: { list: async () => [] },
     recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
     stats: { get: async (range: { from: number; to: number }) => facts(range) },
@@ -58,13 +86,20 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
 }
 
 export function ShotHome() {
+  const history: ChatMessage[] = new URLSearchParams(location.search).get('chat') === 'open' ? [
+    { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
+    { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
+      kind: 'proposal', available: true, intro: '',
+      rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
+    } },
+  ] : []
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={2} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
-        onOpenChat={noop} onOpenProject={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
+        bots={[sparky]} orgs={[]} runtimes={[]} history={history} live={undefined} notice={undefined}
+        onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />
     </AppShell>

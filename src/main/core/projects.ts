@@ -387,6 +387,11 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
+  addTeamAgents(id: string, seats: import('../../shared/desks').ProjectSeat[]): void {
+    if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { team: [...(this.desk(id).team ?? []), ...seats] })
+  }
+
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
@@ -946,6 +951,7 @@ export class Projects extends Service {
       ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}),
       startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId,
     } as unknown as TaskReview
+    if (typeof request.expiredAt === 'number') Object.assign(summary, { state: 'failed', note: 'Reviewer did not finish before the deadline.', finishedAt: request.expiredAt })
     return { taskId, owner, summary }
   }
 
@@ -956,6 +962,19 @@ export class Projects extends Service {
     const { state: _state, note: _note, reasons: _reasons, read: _read, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
     this.event(task, 'review.queued', { reviewerNode: record.nodeId, tree: record.tree ?? null }, record.id, record.agentId)
+  }
+
+  recordReviewParts(record: TaskReview, parts: NonNullable<ReviewRecord['parts']>): void {
+    const task = this.task(record.taskId)
+    if (!task || !this.owns(task) || record.part?.group !== record.id) throw new Error('Only the owner records the combined review parts.')
+    if (JSON.stringify(record.parts) === JSON.stringify(parts)) return
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { parts })
+  }
+
+  expireReviewPart(record: ReviewRecord): void {
+    const task = this.task(record.taskId)
+    if (!task || !this.owns(task) || !record.part) throw new Error('Only the owner expires a review part.')
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { expiredAt: Date.now() })
   }
 
   /**

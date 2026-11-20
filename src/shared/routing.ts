@@ -1,4 +1,4 @@
-import { runtimeAccess } from './setup'
+import { buildCandidates, buildPreference, runtimeAccess } from './setup'
 import type { AccessMode, Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
@@ -18,17 +18,21 @@ export interface RouterStatus {
   working: number
   queued: number
   load?: { cpuBusy: number; at: number }
-  builders: Array<{ id: string; name: string; runtime: string; accessLevels?: readonly AccessMode[]; free: boolean; idleSince?: number }>
+  builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; free: boolean; idleSince?: number }>
   projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
 }
 
-type Builder = Omit<RouterStatus['builders'][number], 'name'>
+type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
 type BuilderRule = 'wanted' | 'runtime' | 'free' | 'idle' | 'id'
 
 export function pickBuilder<T extends Builder>(
   builders: readonly T[],
   want: { agentId?: string; runtime?: string } = {},
 ): { builder: T; rule: BuilderRule } | undefined {
+  const ranked = buildCandidates(builders)
+  const first = ranked.find(builder => builder.free) ?? ranked[0]
+  if (first === undefined) return undefined
+  builders = ranked.filter(builder => buildPreference(builder) === buildPreference(first))
   const wanted = builders.find(builder => builder.free && builder.id === want.agentId)
   if (wanted !== undefined) return { builder: wanted, rule: 'wanted' }
 
@@ -37,9 +41,9 @@ export function pickBuilder<T extends Builder>(
   if (runtime.length === 1) return { builder: runtime[0]!, rule: 'runtime' }
   if (runtime.length > 1) candidates = runtime
 
-  const free = candidates.filter(builder => builder.free)
-  if (free.length === 1 && candidates.length > 1) return { builder: free[0]!, rule: 'free' }
-  if (free.length > 0) candidates = free
+  const available = candidates.filter(builder => builder.free)
+  if (available.length === 1 && candidates.length > 1) return { builder: available[0]!, rule: 'free' }
+  if (available.length > 0) candidates = available
 
   const idleSince = (builder: Builder): number => builder.idleSince ?? -Infinity
   const oldest = candidates.reduce((earliest, builder) => Math.min(earliest, idleSince(builder)), Infinity)
@@ -97,7 +101,7 @@ interface Destination {
   agentName: string
 }
 
-type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'free slots' | 'cpu' | 'id'
+type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'free slots' | 'cpu' | 'id' | 'builder role'
 
 interface RouteMove {
   taskId: string
@@ -114,7 +118,7 @@ const byId = (left: string, right: string): number => left < right ? -1 : left >
 function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
-  return status.builders.filter(builder => builders?.includes(builder.id)
+  return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
@@ -156,6 +160,7 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   const local = status.projects[project.id]
   if (!local?.folder) return 'no folder'
   if (local.held) return 'held there'
+  if (status.limit === 0) return 'no free slot'
   if (projectBuilders({ project, settings }, status).length === 0) return 'no builder'
   const owned = board.filter(task => task.ownerNode === nodeId)
   if (!owned.some(task => task.status === 'Done') && owned.some(task => (task.route?.moves ?? 0) > 0)) return 'on trial'
@@ -221,6 +226,7 @@ function immovable(task: Task, input: RouteInput): KeptReason | undefined {
 
 interface Candidate {
   to: Destination
+  preference: number
   runtimeMatch: boolean
   merger: boolean
   updatePending: boolean
@@ -231,6 +237,7 @@ interface Candidate {
 function compare(left: Candidate, right: Candidate): [number, Rule] {
   const mergerOrder = Number(left.merger) - Number(right.merger)
   if (mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.preference !== right.preference) return [left.preference - right.preference, 'builder role']
   if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
   if (left.updatePending !== right.updatePending) return [Number(left.updatePending) - Number(right.updatePending), 'update pending']
   if (left.freeShare !== right.freeShare) return [right.freeShare - left.freeShare, 'free slots']
@@ -293,6 +300,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
         runtime === undefined ? {} : { runtime })!.builder
       return {
         to: { nodeId, name: status.name, agentId: builder.id, agentName: builder.name },
+        preference: buildPreference(builder),
         runtimeMatch: runtime !== undefined && builder.runtime === runtime,
         merger: mergerBuilds === 'last' && nodeId === merger,
         updatePending: status.updatePending,

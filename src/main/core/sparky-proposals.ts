@@ -1,36 +1,43 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Bot, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
+import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import type { ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
 import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
+import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
 import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
+import { PR_RETRY } from './pull-request-retry'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
-type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
+type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
   const announced = peer?.agents ?? []
   const byId = new Map(announced.map(agent => [agent.id, agent]))
+  const byRuntime = new Map(announced.filter(agent => agent.accessLevels !== undefined).map(agent => [agent.runtime, agent.accessLevels]))
+  const businesses = new Map(bots?.flatMap(bot => {
+    const business = byId.get(bot.id)?.business
+    return bot.orgId === undefined || business === undefined ? [] : [[bot.orgId, business] as const]
+  }))
   return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil }) => {
     const agent = byId.get(id)
     return {
       id, name, role, runtime, commandDeniedUntil,
-      business: orgId === undefined ? undefined : businessOf(orgId) ?? agent?.business ?? orgId,
+      business: orgId === undefined ? undefined : businessOf(orgId) ?? agent?.business ?? businesses.get(orgId) ?? orgId,
       sparky: avatar === SPARKY_AVATAR,
-      accessLevels: agent?.runtime === undefined || agent.runtime === runtime ? agent?.accessLevels : undefined,
+      accessLevels: (agent?.runtime === undefined || agent.runtime === runtime ? agent?.accessLevels : undefined) ?? byRuntime.get(runtime),
     }
   }) ?? announced
 }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
+  | [typeof PR_RETRY, string, string, string]
   | ['tasks.create', TaskDraft]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
@@ -43,9 +50,11 @@ type WindowCall =
   | ['projects.setRouter', string, true | null | { moves: boolean }]
   | ['projects.setMerger', string, Project['merger']]
   | ['projects.setMergePolicy', string, string[], number, number?, number?]
+  | ['bots.copy', string, string[]]
+  | ['nodes.call', string, 'bots.copy', [string, string[]]]
 
 type ProposalRow = Extract<SparkyCard, { kind: 'proposal' }>['rows'][number]
-export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; before?: unknown; creates?: string; assignmentReason?: string }
+export type CheckedAction = ProposalRow & { call: WindowCall; taskId?: string; group?: string; before?: unknown; creates?: string; assignmentReason?: string; teamNode?: string }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -83,23 +92,28 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
   const orgs = new Map(ctx.orgs.list().map(org => [org.id, org.name]))
   const business = orgs.get(project.orgId)
   const occupied = assignmentWork(ctx, remote)
+  const localBots = ctx.bots.list()
   const computers = [
     {
       ...nodes.self(),
-      agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
+      pressure: ctx.get('nodeLoad')?.pressure === true,
+      agents: localBots.filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
+      agentNames: localBots.map(bot => bot.name), canCopy: true,
       candidates: projectBuilders(ctx, project).candidates,
     },
     ...nodes.list().map(node => {
       const peer = roster.find(entry => entry.nodeId === node.id)
-      const agents = peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id))
+      const allAgents = peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id))
+      const agents = allAgents
         .filter(agent => agent.business === undefined || agent.business === business || agent.business === project.orgId)
       const { candidates } = buildersFor(agents.map(agent => ({
         ...agent, avatar: agent.sparky === true ? SPARKY_AVATAR : undefined,
       })), project.orgId)
       return {
-        ...node, agents,
-        candidates: node.state === 'online'
-          ? candidates.filter(agent => !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+        ...node, agents, agentNames: allAgents.map(bot => bot.name), canCopy: node.state === 'online',
+        candidates: node.state === 'online' && !node.updateDraining && !node.updatingTo
+          ? buildCandidates(candidates, node.pressure).filter(agent =>
+            !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
     }),
   ]
@@ -112,8 +126,45 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
   }))
 }
 
+function numberedCopies(source: string, count: number, existing: readonly string[]): string[] {
+  const numbered = /^(.*) (\d{1,58})$/.exec(source)
+  const prefix = numbered?.[1] ?? source
+  let number = BigInt(numbered?.[2] ?? '1')
+  const used = new Set(existing.map(name => name.toLowerCase()))
+  const names: string[] = []
+  while (names.length < count) {
+    const suffix = ' ' + ++number
+    const name = (prefix.slice(0, 60 - suffix.length).trimEnd() + suffix).trim()
+    if (!used.has(name.toLowerCase())) names.push(name)
+  }
+  return names
+}
+
 function freeFor(agent: Agent, taskId?: string): boolean {
   return agent.busyOn === undefined || (taskId !== undefined && agent.busyOn.size === 1 && agent.busyOn.has(taskId))
+}
+
+export function buildWaits(ctx: Context, project: Project): Record<string, BuildWait> {
+  if (ctx.get('nodeLoad')?.pressure !== true && !ctx.nodes.list().some(node => node.pressure)) return {}
+  const tasks = ctx.projects.board(project.id)
+  const computers = assignments(ctx, project)
+  const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node.name]))
+  const free = buildCandidates(computers.flatMap(node => node.pressure || isMergingComputer(project, node.id) ? []
+    : node.candidates.filter(agent => freeFor(agent)).map(agent => ({
+      ...agent, ownerNode: node.id, ownerName: node.name, agentId: agent.id, agentName: agent.name,
+    }))))
+  return Object.fromEntries(tasks.flatMap(task => {
+    const ownerNode = task.ownerNode
+    const computer = ownerNode === undefined ? undefined : pressured.get(ownerNode)
+    if (ownerNode === undefined || computer === undefined || !(task.status === 'Backlog' || task.dispatchState === 'queued')
+      || task.dispatchState === 'working') return []
+    const target = task.status === 'Backlog' && task.dispatchState === undefined
+      && neverStarted(task) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
+    const move = target === undefined ? undefined : {
+      ownerNode: target.ownerNode, ownerName: target.ownerName, agentId: target.agentId, agentName: target.agentName,
+    }
+    return [[task.id, { ownerNode, notice: computer + ' has no build slots available because it is short of memory.', move }]]
+  }))
 }
 
 const switchLabel = (value: boolean): string => value ? 'On' : 'Off'
@@ -195,10 +246,11 @@ type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
-  created: ReadonlyMap<string, string> = new Map(),
+  created: ReadonlyMap<string, string> = new Map(), requireFreeBuilder = false,
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
+  const reservedNames = new Map(computers.map(node => [node.id, [...node.agentNames]]))
   // Recheck the live board in the same reference space used for the preview.
   const aliases = new Map([...created].map(([ref, id]) => [id, ref]))
   const board: Board = tasks.map(task => {
@@ -220,6 +272,21 @@ export function checkActions(
       const task = 'task' in action ? get(action.task) : undefined
       const label = task === undefined ? '' : taskLabel(task)
       switch (action.kind) {
+        case 'copy-agent': {
+          const node = computers.find(each => each.id === action.computer)
+          if (node?.canCopy !== true) throw new Error('Choose this computer or an online linked computer.')
+          const source = node.agents.find(bot => bot.id === action.source)
+          if (source === undefined) throw new Error('The source agent is unavailable on ' + node.name + '.')
+          const existing = reservedNames.get(node.id)!
+          const names = copyNames(typeof action.copies === 'number' ? numberedCopies(source.name, action.copies, existing) : action.copies, existing)
+          existing.push(...names)
+          return {
+            label: 'Copy ' + source.name + ' on ' + node.name,
+            details: ['New agents: ' + names.join(', '), ...(action.addToTeam ? ['Add the copies to the project team.'] : [])],
+            call: node === computers[0] ? ['bots.copy', source.id, names] : ['nodes.call', node.id, 'bots.copy', [source.id, names]],
+            ...(action.addToTeam ? { teamNode: node.id } : {}),
+          }
+        }
         case 'create':
         case 'update': {
           const { name, prompt, acceptance, priority, agent, computer, waits } = action
@@ -256,9 +323,12 @@ export function checkActions(
             const available = (node: Assignment) => isMergingComputer(project, node.id)
               ? [] : node.candidates.filter(each => freeFor(each, task?.id))
             const here = available(chosen)
-            const destination = here.length > 0 ? chosen : computers.find(node => available(node).length > 0)
-            const replacement = here.find(each => each.id === bot?.id)
-              ?? (destination === undefined ? undefined : available(destination)[0])
+            const ranked = buildCandidates([chosen, ...computers.filter(node => node !== chosen)].flatMap(node =>
+              available(node).map(candidate => ({ ...candidate, node }))))
+            const first = ranked[0]
+            const replacement = first === undefined ? undefined : ranked.find(each => each.node === chosen
+              && each.id === bot?.id && buildPreference(each) === buildPreference(first)) ?? first
+            const destination = replacement?.node
             const router = action.kind === 'create' && project.router?.moves === true ? project.router : undefined
             if (replacement !== undefined && destination !== undefined) {
               if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
@@ -278,8 +348,10 @@ export function checkActions(
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
+              : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? chosen.name + ' is short of memory'
               : eligible === undefined ? bot.name + ' cannot build this task at the project’s access level'
-              : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task' : undefined
+              : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task'
+              : replacement?.id !== bot.id ? 'A builder is preferred for this task' : undefined
             if (reason !== undefined) {
               const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
               const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
@@ -334,7 +406,15 @@ export function checkActions(
         }
         case 'start':
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
+          if (computers.some(node => node.id === task!.ownerNode && node.pressure)) throw new Error(label + ' is on a computer that is short of memory.')
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
+          if (requireFreeBuilder) {
+            const node = task!.ownerNode === undefined ? computers[0] : computers.find(each => each.id === task!.ownerNode)
+            const agent = node?.candidates.find(each => each.id === task!.agentId)
+            if (node === undefined || isMergingComputer(project, node.id) || agent === undefined || !freeFor(agent, task!.id)) {
+              throw new Error('Assign a free fitting builder outside the merging computer to ' + label + ' before starting it.')
+            }
+          }
           if (task!.parents?.some(id => board.some(parent => parent.id === id && parent.status !== 'Done'))) throw new Error(label + ' still waits for another task.')
           return { label: 'Start ' + label, details: [], taskId: task!.id, call: ['tasks.start', task!.id] }
         case 'stop':
@@ -395,12 +475,12 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
 }
 
 export async function runProposal(
-  ctx: Context, projectId: string, proposalId: string, by: Initiator, via: 'button' | 'voice',
+  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: 'button' | 'voice',
   actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
   const results: string[] = []
-  const created = new Map<string, string>()
+  const createdByProject = new Map<string, Map<string, string>>()
   let skipped = 0
   let stopped = false
   try {
@@ -410,18 +490,27 @@ export async function runProposal(
     results.push('The proposal could not run. ' + errorText(error))
   }
   for (const [index, action] of actions.entries()) {
+    const projectId = projectFor(index)
+    const created = createdByProject.get(projectId) ?? new Map<string, string>()
+    createdByProject.set(projectId, created)
     let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
     let outcome = 'skipped'
     if (!stopped) {
       try {
         const call = check(index, created)
         const result = await invoke(...resolveCall(call, created))
+        if (action.teamNode !== undefined) {
+          const nodeId = action.teamNode
+          ctx.projects.addTeamAgents(projectId, (result as Bot[]).map(bot => ({
+            seat: bot.id, agentId: bot.id, agentName: bot.name, role: bot.role, nodeId,
+          })))
+        }
         if (action.call[0] === 'tasks.create') {
           taskId = (result as Task | undefined)?.id
           if (taskId === undefined) throw new Error('The window did not return the created task.')
           if (action.creates !== undefined) created.set(action.creates, taskId)
         }
-        results.push('Done: ' + action.label + '.')
+        results.push(call[0] === PR_RETRY ? 'The pull request is open. You can review it on GitHub.' : 'Done: ' + action.label + '.')
         outcome = 'done'
       } catch (error) {
         results.push('Could not ' + action.label.charAt(0).toLowerCase() + action.label.slice(1) + ': ' + errorText(error))
@@ -431,7 +520,7 @@ export async function runProposal(
     }
     if (outcome === 'skipped') skipped++
     ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
-      by, projectId, taskId, data: { proposalId, action: action.call[0], label: action.label, outcome, via },
+      by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
     })
   }
   if (skipped > 0) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')

@@ -17,7 +17,7 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
 
     let active = true
     let localAt: number | undefined
-    const links = new Map<string, { at?: number; pending?: NodeLoad; reading?: boolean }>()
+    const links = new Map<string, { at?: number | undefined; pending?: NodeLoad; reading?: boolean }>()
     const readLinks = (ids: Iterable<string>): void => {
       for (const id of ids) {
         let link = links.get(id)
@@ -25,6 +25,11 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
         if (link.reading) continue
         const reading = link
         reading.reading = true
+        const markUnavailable = (): void => {
+          if (!active || reading.at === undefined) return
+          reading.pending = { latest: null, series: [] }
+          reading.at = undefined
+        }
         void Promise.resolve().then(async () => {
           if (active) return call(id, 'nodes.load', reading.at === undefined ? [] : [reading.at])
         }).then(result => {
@@ -32,9 +37,8 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
           if (active && load?.latest && load.latest.at !== reading.at) {
             reading.pending = load
             reading.at = load.latest.at
-          }
-        // Silent: a computer that does not answer keeps its last load and is asked again on the next tick.
-        }).catch(() => undefined).finally(() => { reading.reading = false })
+          } else if (active && !load?.latest) markUnavailable()
+        }).catch(markUnavailable).finally(() => { reading.reading = false })
       }
     }
     const timer = setInterval(() => {

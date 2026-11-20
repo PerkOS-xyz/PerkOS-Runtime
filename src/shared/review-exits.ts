@@ -83,6 +83,8 @@ export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stop
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
+const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
+const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
 
 /**
  * How long an approved task's merge waits before its owner merges it again by itself, or undefined when it does not.
@@ -91,6 +93,7 @@ const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) 
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
   if (tries >= MERGE_AGAIN_TRIES) return undefined
@@ -166,6 +169,9 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
   { match: /^The reviewer ran out of time twice/, kind: 'person', reason: 'the reviewer ran out of time twice' },
+  { match: NETWORK_RETRIES_EXHAUSTED, kind: 'person', reason: 'GitHub or git still cannot connect' },
+  { match: GITHUB_SIGN_IN_FAILED, kind: 'person', reason: 'GitHub refused the request' },
+  { match: /^Multipart review failed\./, kind: 'person', reason: 'a review part could not be completed' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },
@@ -178,6 +184,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /did not confirm reading the whole diff/, kind: 'another reviewer', reason: 'the reviewer did not confirm it read the whole diff', waitMs: 0 },
   { match: /larger than what the reviewer read/, kind: 'retry', reason: 'the change grew after the review', waitMs: 0 },
   { match: /reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
+  { match: /^Waiting for you: multipart review approval incomplete$/, kind: 'retry', reason: 'the review must run again before merging', waitMs: 0 },
   { match: /diff too large for the reviewer/, kind: 'retry', reason: 'the review must run again to record what the reviewer read', waitMs: 0 },
   { match: /GitHub is still checking whether the pull request can merge/, kind: 'retry', reason: 'GitHub was still checking the pull request' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
@@ -242,6 +249,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
+  'a review part could not be completed': 'Review it yourself or split the change.',
   'the reviewer round limit was reached': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'diff too large for every reviewer': 'Split the task or review it yourself.',
@@ -259,6 +267,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',
   'tests it did not change keep failing': 'Run those tests on main. If they pass there, send it back with what you saw.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
+  'GitHub or git still cannot connect': 'Check the connection to GitHub on that computer, then try again.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
 }
 

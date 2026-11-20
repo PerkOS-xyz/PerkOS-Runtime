@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
+import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
+import { runShots } from '../src/main/core/proof'
 
 import { scratchPush } from './scratch-push'
 
@@ -36,6 +38,14 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('lets review read past the display cap without losing the tail', async () => {
+    writeFileSync(join(repo, 'large.css'), 'color: red;\n'.repeat(20000) + 'last-rule\n')
+    expect(await gitDiff(repo)).toContain('the rest is too long to show here')
+    const full = await gitDiff(repo, undefined, 'HEAD', Infinity)
+    expect(full).toContain('+last-rule\n')
+    expect(full).not.toContain('the rest is too long to show here')
+  })
+
   it('reads the whole work diff with Infinity and cuts it by default', async () => {
     const change = 'x'.repeat(250_000)
     writeFileSync(join(repo, 'README.md'), `${change}\n`)
@@ -99,7 +109,8 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     ['fetch', 'error: unable to update local ref', 2, 3],
     ['push', 'remote: error: cannot lock ref', 3, 4],
     ['push', 'remote: error: cannot lock ref', 4, 4],
-  ])('retries %s ref lock failures (%s, %i failures)', async (command, output, failures, attempts) => {
+    ['push', 'fatal: unable to access https://github.com/test/cafe.git/: Could not resolve host: github.com', 3, 4],
+  ])('retries %s after %s (%i failures)', async (command, output, failures, attempts) => {
     sh(repo, 'switch', '-qc', 'topic')
     sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/test/cafe.git')
     scratchPush(dir, origin)
@@ -125,7 +136,7 @@ if (args.includes(${JSON.stringify(command)})) {
       else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
     }
     expect(readFileSync(count, 'utf8')).toBe(String(attempts))
-  })
+  }, 15_000)
 
   it.each([
     ['', 'Git could not push. Check that this computer can reach the repository.'],
@@ -301,6 +312,61 @@ describe('bringing a task branch up to date with main', () => {
     expect(readFileSync(join(repo, 'menu.md'), 'utf8')).toBe('# Menu\n')
     expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD')).toContain(before)
     expect(await gitMergeBase(repo)).toEqual({ kind: 'current' })
+  })
+
+  const mainShots = Array.from({ length: 8 }, (_, i) => ({ size: `${1000 + i}x900`, view: 'nodes' }))
+
+  function conflictingShots(otherConflict = false) {
+    mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
+    if (otherConflict) writeFileSync(join(repo, 'README.md'), 'task readme\n')
+    behind(SHOT_MANIFEST, JSON.stringify([...mainShots, { view: 'home', size: '1280x800' }]) + '\n')
+    mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
+    writeFileSync(join(repo, SHOT_MANIFEST), '[{"size":"1280x800","view":"home"},{"size":"1280x800","view":"home"}]\n')
+    sh(repo, 'add', '--', SHOT_MANIFEST)
+    sh(repo, 'commit', '-qm', 'Task shots')
+    if (otherConflict) {
+      sh(repo, 'switch', '-q', '--detach', 'origin/main')
+      writeFileSync(join(repo, 'README.md'), 'main readme\n')
+      sh(repo, 'commit', '-qam', 'Main readme')
+      sh(repo, 'push', '-q', 'origin', 'HEAD:main')
+      sh(repo, 'switch', '-q', 'task')
+    }
+  }
+
+  it.each([false, true])('records a deduplicated screenshot union automatically (keep conflicts: %s)', async keep => {
+    conflictingShots()
+    expect(await gitMergeBase(repo, keep)).toEqual({ kind: 'merged' })
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ')).toHaveLength(3)
+    expect(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`)).toBe([
+      '[',
+      '  {"size":"1280x800","view":"home"},',
+      ...mainShots.map((shot, i) => `  ${JSON.stringify(shot)}${i === mainShots.length - 1 ? '' : ','}`),
+      ']', '',
+    ].join('\n'))
+    mkdirSync(join(repo, 'out/renderer'), { recursive: true })
+    writeFileSync(join(repo, 'out/renderer/index.html'), '')
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { shot: 'node shot.cjs' } }))
+    // Exercise the app's manifest reader with a synthetic PNG and no desktop capture.
+    writeFileSync(join(repo, 'shot.cjs'), "require('fs').writeFileSync(process.argv.at(-1), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))")
+    const proof = await runShots(repo, join(dir, 'data'))
+    expect(proof.map(line => line.status)).toEqual(Array(8).fill('passed'))
+    const captured = [{ size: '1280x800', view: 'home' }, ...mainShots.slice(0, 7)]
+    for (const [i, shot] of captured.entries()) {
+      expect(proof[i]?.command).toContain(`--size ${shot.size} --view ${shot.view} --out`)
+    }
+  })
+
+  it('reports only the remaining conflicts and preserves both existing conflict modes', async () => {
+    conflictingShots(true)
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'conflicts', files: ['README.md'] })
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(await gitMergeBase(repo, true)).toEqual({ kind: 'conflicts', files: ['README.md'], kept: true })
+    expect(sh(repo, 'diff', '--name-only', '--diff-filter=U')).toBe('README.md\n')
+    expect(readFileSync(join(repo, 'README.md'), 'utf8')).toContain('<<<<<<<')
+    writeFileSync(join(repo, 'README.md'), 'task readme\nmain readme\n')
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'merged' })
+    expect(JSON.parse(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`))).toHaveLength(9)
   })
 
   it('undoes a merge with conflicts and names the files', async () => {

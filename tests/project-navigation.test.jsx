@@ -19,7 +19,10 @@ vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
-vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky }) => <button data-open-sparky onClick={onSparky}>Sparky</button> }))
+vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky, onProjectSettings }) => <>
+  <button data-open-sparky onClick={onSparky}>Sparky</button>
+  {onProjectSettings && <button data-project-menu-settings onClick={onProjectSettings}>Project settings</button>}
+</> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, onOpenProjectSettings, firstDay, lacksModel }) => <><button data-recap-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button data-recap-limit onClick={() => onOpenProjectSettings('p', 'perkos')}>Change the limit</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
@@ -725,7 +728,6 @@ it('passes the recap’s Review limit target to the selected project', async () 
   expect(container.querySelector('[data-board="p"]').dataset.setting).toBe('reviewLimit')
 })
 
-
 it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {
   const theme = document.documentElement.dataset
   let go
@@ -760,4 +762,14 @@ it('applies the open project palette and restores the app palette on Home, Nodes
     delete window.runtimeLifecycle
     delete theme.theme
   }
+})
+
+it('routes the project menu to the current project’s settings', async () => {
+  await start()
+  expect(container.querySelector('[data-project-menu-settings]')).toBeNull()
+  await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+  const board = container.querySelector('[data-board="p"]')
+  await act(async () => container.querySelector('[data-project-menu-settings]').click())
+  expect(container.querySelector('[data-board="p"]')).toBe(board)
+  expect(board.dataset.setting).toBe('workspace')
 })

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { act, useState } from 'react'
+import { act, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { TopBar } from '../src/renderer/src/nav/TopBar'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { AppShell } from '../src/renderer/src/AppShell'
 import { ProjectBoard, readChatHidden } from '../src/renderer/src/work/ProjectBoard'
 import { useBoardMaximized } from '../src/renderer/src/work/useBoardMaximized'
@@ -22,17 +24,21 @@ const chatKey = 'perkos.projectChat.hidden'
 const project = { id: 'project', name: 'Project', goal: 'The full project description' }
 let host, root
 
-function Workspace({ focusSetting, onFocused }) {
+function Workspace({ focusSetting, onFocused, paired = false, project: shown = project, tasks = [], showMenu = false, onNavigate = noop }) {
+  const [menuRequest, setMenuRequest] = useState()
+  const leaveSettings = useRef()
   const [maximized, setMaximized] = useBoardMaximized()
   const [knowledge, setKnowledge] = useState(false)
   const [chatHidden] = useState(readChatHidden)
   const [railMinimized] = useState(() => localStorage.getItem(railKey) === '1')
-  return <AppShell boardMaximized={maximized} railExpanded={!railMinimized} railMinimized={railMinimized} onRailExpanded={noop} onRailMinimized={noop} tab="projects" onNavigate={noop} agentCount={0} projectCount={1} nodeCount={0} onlineNodeCount={0}>
-    <ProjectBoard project={project} tasks={[]} agents={[]} crews={[]} work={[]} onEdit={noop}
-      focusSetting={focusSetting} onFocused={onFocused}
+  return <OnDevice.Provider value={paired}><AppShell boardMaximized={maximized} railExpanded={!railMinimized} railMinimized={railMinimized} onRailExpanded={noop} onRailMinimized={noop} tab="projects" onNavigate={to => leaveSettings.current ? leaveSettings.current(() => onNavigate(to)) : onNavigate(to)} agentCount={0} projectCount={1} nodeCount={0} onlineNodeCount={0}>
+    {showMenu && <TopBar place="project" orgs={[]} projects={[shown]} project={shown} agents={[]}
+      onProjectSettings={() => setMenuRequest('workspace')} />}
+    <ProjectBoard project={shown} tasks={tasks} agents={[]} crews={[]} work={[]} onEdit={noop}
+      focusSetting={focusSetting ?? menuRequest} onFocused={() => { setMenuRequest(undefined); onFocused?.() }} leaveSettings={leaveSettings}
       maximized={maximized} onMaximized={setMaximized} knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
       chatHidden={chatHidden} chat={<div>Project chat</div>} />
-  </AppShell>
+  </AppShell></OnDevice.Provider>
 }
 
 const render = () => act(async () => root.render(<Workspace />))
@@ -49,7 +55,7 @@ const shortcut = () => press('M', { shiftKey: true, ...(navigator.userAgent.incl
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true, addEventListener: noop, removeEventListener: noop })))
-  vi.stubGlobal('perkos', { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => noop })
+  vi.stubGlobal('perkos', { brakes: { get: async () => ({ stopped: false }) }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => noop })
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -154,54 +160,131 @@ it('opens Knowledge and Terminal from the maximized header with the columns stil
   expect(button('Restore')).toBeDefined()
 })
 
-it.each(['close button', 'Escape', 'outside click'])('confirms discarding project settings via %s', async method => {
+const settings = () => host.querySelector('main[aria-label="Project settings"]:not([hidden])')
+const settingButton = label => [...settings().querySelectorAll('button')].find(node => node.textContent === label)
+const reviewLimit = () => settings().querySelector('[data-review-limit]')
+const changeLimit = value => act(async () => {
+  const input = reviewLimit()
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+})
+
+it.each(['Back to board', 'Escape', 'navigation'])('confirms discarding project settings via %s', async method => {
   const { showModal } = HTMLDialogElement.prototype
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
   try {
-    await render()
+    const navigate = vi.fn()
+    await act(async () => root.render(<Workspace onNavigate={navigate} />))
     const toggle = button('Project settings')
-    const panel = document.getElementById(toggle.getAttribute('popovertarget'))
     await click(toggle)
-    const limit = panel.querySelector('[data-review-limit]')
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '3')
-      limit.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const attemptClose = () => method === 'Escape' ? press('Escape', {}, limit)
-      : click(method === 'close button' ? panel.querySelector('[aria-label="Close project settings"]') : goal())
+    await click(settingButton('Board'))
+    await changeLimit('3')
+    const attemptClose = () => method === 'Escape' ? press('Escape', {}, reviewLimit())
+      : method === 'navigation' ? click(sidebar().querySelector('button[title="Back to Home"]'))
+      : click(settingButton('Back to board'))
     await attemptClose()
-    expect(host.querySelectorAll('dialog[open]')).toHaveLength(1)
-    expect(host.querySelector('dialog h2').textContent).toBe('Discard your changes?')
-    await click(button('Keep editing'))
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(limit.value).toBe('3')
+    expect(host.querySelector('dialog[open] h2').textContent).toBe('Discard your changes?')
+    expect(navigate).not.toHaveBeenCalled()
+    await click(settingButton('Keep editing'))
+    expect(reviewLimit().value).toBe('3')
     await attemptClose()
-    await click(button('Discard'))
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(host.querySelector('dialog')).toBeNull()
+    await click(settingButton('Discard'))
+    expect(settings()).toBeNull()
+    expect(navigate.mock.calls).toEqual(method === 'navigation' ? [['home']] : [])
     await click(toggle)
-    expect(limit.value).toBe('5')
+    expect(reviewLimit().value).toBe('5')
   } finally {
     HTMLDialogElement.prototype.showModal = showModal
   }
 })
 
+it('opens Project settings from the project menu and keeps the draft across sections', async () => {
+  const setReviewLimit = vi.fn().mockResolvedValue(undefined)
+  window.perkos.projects = { setReviewLimit }
+  await act(async () => root.render(<Workspace showMenu />))
+  await click(host.querySelector('.crumb-button[data-current="true"]'))
+  const action = [...host.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Project settings')
+  await click(action)
+  expect(settings().hasAttribute('popover')).toBe(false)
+  expect([...settings().querySelectorAll('nav button')].map(item => item.textContent)).toEqual([
+    'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal',
+  ])
+  expect(settingButton('Workspace').getAttribute('aria-current')).toBe('true')
+  await click(settingButton('Board'))
+  await changeLimit('0.5')
+  await click(settingButton('Routing'))
+  expect(reviewLimit().closest('section').hidden).toBe(true)
+  await click(settingButton('Save'))
+  expect(setReviewLimit).not.toHaveBeenCalled()
+  expect(reviewLimit().closest('section').hidden).toBe(false)
+  expect(settings().querySelector('[role="alert"]').textContent).toContain('whole number')
+  expect(reviewLimit().closest('.project-setting').textContent).toContain('Changed')
+  const actions = settings().querySelectorAll('.project-settings-actions')
+  expect([...actions].map(row => [...row.querySelectorAll('button')].map(item => item.textContent))).toEqual([
+    ['Save', 'Cancel'], ['Save', 'Cancel'],
+  ])
+  await click(actions[1].querySelector('button:last-of-type'))
+  expect(reviewLimit().value).toBe('5')
+  await changeLimit('3')
+  await click(settingButton('Review and merge'))
+  await click(actions[1].querySelector('button'))
+  expect(setReviewLimit).toHaveBeenCalledWith(project.id, 3)
+  await click(settingButton('Back to board'))
+  expect(settings()).toBeNull()
+  await click(button('Project settings'))
+  await click(settingButton('Board'))
+  expect(reviewLimit().value).toBe('3')
+})
+
+it('returns to the same scroll position, card and cycle filter', async () => {
+  const shown = { ...project, currentCycleId: 'current', cycles: [
+    { id: 'old', number: 1, closedAt: 100 }, { id: 'current', number: 2 },
+  ] }
+  const tasks = [{ id: 'card', projectId: project.id, cycleId: 'old', code: 'TASK-1', name: 'Past task', status: 'Done', updatedAt: 0, createdAt: 0 }]
+  await act(async () => root.render(<Workspace project={shown} tasks={tasks} />))
+  const cycle = host.querySelector('[aria-label="Cycle"]')
+  await act(async () => {
+    cycle.value = 'old'
+    cycle.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await click(host.querySelector('.board-card'))
+  const card = host.querySelector('[aria-label="Past cycle task"]')
+  expect(card.textContent).toContain('Past task')
+  const columns = host.querySelector('.board-columns')
+  const list = host.querySelector('[data-status="Done"] .board-cards')
+  columns.scrollLeft = 150
+  list.scrollTop = 240
+  await click(button('Project settings'))
+  expect(host.querySelector('.board').hasAttribute('inert')).toBe(true)
+  await click(settingButton('Back to board'))
+  expect(host.querySelector('.board').hasAttribute('inert')).toBe(false)
+  expect(host.querySelector('[aria-label="Past cycle task"]')).toBe(card)
+  expect(host.querySelector('.board-columns')).toBe(columns)
+  expect(columns.scrollLeft).toBe(150)
+  expect(list.scrollTop).toBe(240)
+  expect(cycle.value).toBe('old')
+})
+
+it('shows read-only Project settings on a paired device', async () => {
+  await act(async () => root.render(<Workspace paired />))
+  await click(button('Project settings'))
+  await click(settingButton('Board'))
+  expect(reviewLimit().disabled).toBe(true)
+  expect(settingButton('Save')).toBeUndefined()
+  expect(settingButton('Cancel')).toBeUndefined()
+  expect(settingButton('Audit')).toBeUndefined()
+  await click(settingButton('Name and goal'))
+  expect(settings().textContent).toContain(project.goal)
+  expect(settingButton('Edit name and goal')).toBeUndefined()
+  await click(settingButton('Back to board'))
+  expect(settings()).toBeNull()
+})
+
 it('opens Project settings and focuses Review limit when requested by Home', async () => {
   const onFocused = vi.fn()
-  // jsdom applies the closed popover style without implementing showPopover.
-  const style = document.createElement('style')
-  style.textContent = '[aria-label="Project settings"] { display: block; }'
-  document.head.append(style)
-  try {
-    await act(async () => root.render(<Workspace focusSetting="reviewLimit" onFocused={onFocused} />))
-    const toggle = button('Project settings')
-    const panel = document.getElementById(toggle.getAttribute('popovertarget'))
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(document.activeElement).toBe(panel.querySelector('[data-review-limit]'))
-    expect(onFocused).toHaveBeenCalledOnce()
-    await press('Escape', {}, document.activeElement)
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-  } finally {
-    style.remove()
-  }
+  await act(async () => root.render(<Workspace focusSetting="reviewLimit" onFocused={onFocused} />))
+  expect(document.activeElement).toBe(reviewLimit())
+  expect(onFocused).toHaveBeenCalledOnce()
+  await press('Escape', {}, document.activeElement)
+  expect(settings()).toBeNull()
 })

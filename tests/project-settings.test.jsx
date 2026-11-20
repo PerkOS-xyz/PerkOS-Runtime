@@ -56,7 +56,7 @@ it.each([
 })
 it('groups controls, shows every sensitive glob and removes versions from the merger', async () => {
   await render()
-  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Appearance', 'Workspace', 'Review and merge', 'Board', 'How this cycle is going'])
+  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'How this cycle is going', 'Name and goal'])
   expect(field('Sensitive paths').rows).toBe(5)
   expect(field('Who merges').textContent).toContain('Codex on Mac Studio')
   expect(field('Who merges').textContent).not.toContain('fba0101')
@@ -339,6 +339,9 @@ it('saves built-in and custom project themes and clears them with None', async (
   try {
     await render()
     const picker = field('Project theme')
+    expect(picker.closest('section').hidden).toBe(true)
+    await click('Appearance')
+    expect(picker.closest('section').hidden).toBe(false)
     expect([...picker.options].map(option => option.textContent)).toEqual(['None', 'Copper', 'Studio'])
     for (const [index, theme] of ['copper', custom, null].entries()) {
       await change(picker, JSON.stringify(theme))

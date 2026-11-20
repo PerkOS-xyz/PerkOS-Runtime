@@ -80,7 +80,7 @@ export interface DeskSparky {
 }
 
 /** Optional Home cards. Needs you and project rings are part of every Home. */
-export const HOME_COMPONENTS = ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] as const
+export const HOME_COMPONENTS = ['flow', 'problems', 'load', 'open-tasks-by-computer', 'open-tasks', 'pull-requests', 'merges'] as const
 export type HomeComponent = typeof HOME_COMPONENTS[number]
 
 export function repositoryComponent(component: HomeComponent): boolean {

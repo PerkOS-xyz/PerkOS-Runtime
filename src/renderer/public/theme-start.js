@@ -3,7 +3,7 @@ import { builtInThemes, colorTokens, maxBytes, parseColor, parseTheme, themeName
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
   const themes = { ...builtInThemes }
-  const defaultTheme = 'ember-night'
+  const defaultTheme = 'perkos'
   const storageKey = 'perkos.theme'
   const projectThemesKey = `${storageKey}.projects`
   const customKey = `${storageKey}.custom`
@@ -28,7 +28,8 @@ import { builtInThemes, colorTokens, maxBytes, parseColor, parseTheme, themeName
 
   const appearance = window.matchMedia('(prefers-color-scheme: dark)')
   const normalize = value => value === 'system' || Object.hasOwn(themes, value) ? value : defaultTheme
-  const systemDefaults = { dark: defaultTheme, light: 'ember-day' }
+  // Preserve the original appearance of saved system preferences without a palette pair.
+  const systemDefaults = { dark: 'ember-night', light: 'ember-day' }
   const systemThemes = {}
   const systemKey = scheme => `${storageKey}.${scheme}`
   const matchesScheme = (scheme, id) => Object.hasOwn(themes, id) && themes[id].scheme === scheme

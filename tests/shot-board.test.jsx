@@ -51,6 +51,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('[aria-label="Compact view"]').getAttribute('aria-pressed')).toBe(String(density === 'compact'))
     if (density) {
       expect(host.querySelector('.board-progress').textContent).toContain('of 45 done')
+      expect(host.querySelector('.board-card-waits button').textContent.trim()).toBe('Move to Codex on Development workstation')
       expect(host.querySelectorAll('.board-compact-task')).toHaveLength(density === 'compact' ? 34 : 0)
       if (density === 'compact') expect(host.querySelector('.board-columns').textContent).toContain('Show all 21')
     }
