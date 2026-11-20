@@ -110,14 +110,16 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     })
   }, [project.id])
   // The desk the project came from says how Sparky greets and which decisions its work has; one made by hand has the defaults.
-  const deskId = project.desk?.id
+  const { id: deskId, version: deskVersion, descriptor } = project.desk ?? {}
   useEffect(() => {
-    setDesk(deskSparky(undefined))
-    if (deskId === undefined) return
+    setDesk(deskSparky(descriptor))
+    if (deskId === undefined || descriptor !== undefined) return
     let alive = true
-    window.perkos.desks.get(deskId).then(found => { if (alive) setDesk(deskSparky(found)) }, () => undefined)
+    window.perkos.desks.get(deskId, deskVersion).then(found => {
+      if (alive && found.version === deskVersion) setDesk(deskSparky(found))
+    }, () => undefined)
     return () => { alive = false }
-  }, [deskId])
+  }, [deskId, deskVersion, descriptor])
 
   // Read while it shows: the count in the sidebar stays at what arrived while the person looked elsewhere.
   const latest = history.at(-1)?.at ?? 0

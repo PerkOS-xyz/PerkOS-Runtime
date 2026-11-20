@@ -15,7 +15,7 @@ import { isActivityTab } from './activity/ActivityView'
 import { ShotSettings, shotSettingsTab } from './ShotSettings'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
-import { ShotDeskWizard } from './ShotDeskWizard'
+import { ShotDeskPicker, ShotDeskWizard } from './ShotDeskWizard'
 import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
@@ -60,7 +60,7 @@ if (root !== null) {
                     details: ['Current: Ember', 'Proposed: Matrix'], theme: { current: 'ember-night', proposed: 'matrix' } }],
                 }} />
               </main>
-            ) : shot === 'desk-wizard' ? <ShotDeskWizard /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+            ) : shot === 'desk-wizard' ? <ShotDeskWizard /> : shot === 'desk-picker' ? <ShotDeskPicker /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
           </CrashBoundary>
         )}
     </StrictMode>,
