@@ -79,6 +79,15 @@ export class CheckLine {
   }
   private pending: Entry[] = []
 
+  private readonly finished = new Set<() => void>()
+
+  onFinished(listener: () => void): () => void {
+    this.finished.add(listener)
+    return () => { this.finished.delete(listener) }
+  }
+
+  runningCodes(): string[] { return this.active.map(turn => turn.code) }
+
   get running(): number { return this.active.length }
   get depth(): number { return this.pending.length }
 
@@ -164,6 +173,7 @@ export class CheckLine {
       this.active = this.active.filter(item => item !== turn)
       this.pump()
       this.tell()
+      for (const listener of this.finished) notice(listener)
     }
   }
 
