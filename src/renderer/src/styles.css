@@ -3929,3 +3929,16 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 @media (max-width: 600px) {
   .project-head .project-control-needsYou { order: 2; }
 }
+
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 200ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 0s;
+  }
+}
