@@ -56,7 +56,7 @@ it('gives each Home card one working quick action and keeps details behind Maxim
     { onOpenProject, onOpenChat },
   )
   const cards = [...container.querySelectorAll('.home-card:has([data-home-quick])')]
-  expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Recap', 'Projects', 'Conversations', 'Self-repair'])
+  expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Project rings', 'Recap', 'Projects', 'Conversations', 'Self-repair'])
   expect(container.querySelector('.home-pick').textContent).not.toContain(raw)
   const needsYou = container.querySelector('.recap-wait')
   expect(needsYou.textContent).toContain('Needs your attention · Mac mini')
@@ -66,10 +66,10 @@ it('gives each Home card one working quick action and keeps details behind Maxim
   expect([...waitingDialog.querySelectorAll('dd')].map(reason => reason.textContent)).toContain(raw)
   await act(async () => { waitingDialog.querySelector('header button').click() })
   expect(needsYou.textContent).not.toContain(raw)
-  const detailText = ['Since you looked', 'Cafe site', raw, raw]
+  const detailText = ['2 of 4 tasks done', 'Since you looked', 'Cafe site', raw, raw]
   for (const [index, card] of cards.entries()) {
     const title = card.querySelector('h2').textContent
-    expect(card.querySelectorAll('button')).toHaveLength(2)
+    expect(card.querySelectorAll('.home-card-actions button')).toHaveLength(2)
     expect(card.querySelectorAll('button[data-home-quick]:enabled')).toHaveLength(1)
     expect(card.textContent).not.toContain(detailText[index])
     expect(card.querySelector('dialog')).toBeNull()
@@ -84,7 +84,7 @@ it('gives each Home card one working quick action and keeps details behind Maxim
     await act(async () => { card.querySelector('[data-home-quick]').click() })
   }
   expect(markSeen).toHaveBeenCalledOnce()
-  expect(onOpenProject).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+  expect(onOpenProject.mock.calls).toEqual([['p1', 'o1'], ['p1', 'o1']])
   expect(onOpenChat).toHaveBeenCalledExactlyOnceWith('scout', 'o1')
   expect(get.mock.calls.length).toBeGreaterThan(readsBeforeRefresh + 1)
 })

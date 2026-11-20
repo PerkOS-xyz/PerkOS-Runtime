@@ -2041,14 +2041,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-card h3 { margin: 0; font-size: 14px; font-weight: 650; }
 .home-card p { margin: 0; color: var(--text-muted); }
 .home-project-charts { display: grid; gap: 10px; }
-.home-project-charts header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
 .home-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; }
 .home-rings, .home-chart-legend, .home-load { margin: 0; padding: 0; list-style: none; }
 .home-rings { display: flex; flex-wrap: wrap; gap: 8px; }
 .home-rings li { min-width: 0; max-width: 100%; }
 .home-rings button { display: flex; align-items: center; gap: 8px; padding: 6px 9px; text-align: left; overflow-wrap: anywhere; }
 .home-rings button[aria-pressed='true'] { border-color: var(--ember-soft); }
-.home-rings small { display: block; color: var(--text-muted); }
+.home-ring-details { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
 .home-circle { display: grid; flex: none; place-items: center; width: 64px; aspect-ratio: 1; border-radius: 50%; }
 .home-circle > span { display: grid; place-items: center; width: 75%; aspect-ratio: 1; border-radius: 50%; background: var(--surface); font-size: 15px; font-weight: 650; }
 .home-rings .home-circle { width: 42px; }

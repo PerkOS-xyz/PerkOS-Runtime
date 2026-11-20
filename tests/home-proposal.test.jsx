@@ -52,8 +52,9 @@ it('shows the dashboard beside Sparky and opens the talk with the first word', a
   expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
-  expect(container.querySelector('.home-card p').textContent).toBe('1 recent project')
-  await act(async () => { container.querySelector('.home-card [data-home-quick]').click() })
+  const recent = container.querySelector('.home-card:has([aria-label="Maximize Projects"])')
+  expect(recent.querySelector('p').textContent).toBe('1 recent project')
+  await act(async () => { recent.querySelector('[data-home-quick]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
 
   await act(async () => { container.querySelector('[data-say]').click() })
@@ -252,9 +253,10 @@ it('always shows Needs you and project rings, and switches cards with the select
     merges: 2,
   }
   const projects = [
-    { ...baseline, name: 'Development', home: development },
-    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, flow: undefined, components: ['flow', 'open-tasks'] } },
-    { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
+    { ...baseline, name: 'Development', done: 0, home: development },
+    { ...baseline, projectId: 'p2', name: 'Research', total: 3, done: 2, home: { ...development, flow: undefined, components: ['flow', 'open-tasks'] } },
+    { ...baseline, projectId: 'p3', orgId: 'o2', name: 'Folder only', done: 4, home: { ...development, repository: false } },
+    { ...baseline, projectId: 'p4', name: 'No desk', total: 0, done: 0 },
   ]
   const computers = [
     { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
@@ -273,13 +275,19 @@ it('always shows Needs you and project rings, and switches cards with the select
   window.perkos.home = { workload }
   await home([], undefined, { summary: { ...summary, projects } })
   const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.querySelector('h2, h3').textContent)
-  const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
+  const ringCard = () => container.querySelector('.home-card:has([aria-label="Maximize Project rings"])')
+  const rings = () => [...ringCard().querySelectorAll('.home-rings button')]
   const always = () => {
     expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
-    expect(container.querySelector('[aria-label="Project rings"]')).not.toBeNull()
+    expect(ringCard().querySelector('h2').textContent).toBe('Project rings')
   }
 
   always()
+  expect(rings().map(ring => ring.getAttribute('aria-label'))).toEqual([
+    'Development, 0% done', 'Research, 67% done', 'Folder only, 100% done', 'No desk, 0% done',
+  ])
+  expect(ringCard().querySelectorAll('[data-home-quick]')).toHaveLength(1)
+  expect(ringCard().textContent).not.toContain('of 3 tasks done')
   expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
   const flow = container.querySelector('.home-chart-grid > section')
   expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
@@ -293,6 +301,15 @@ it('always shows Needs you and project rings, and switches cards with the select
   const originalShowModal = dialogPrototype.showModal
   dialogPrototype.showModal = function () { this.open = true }
   try {
+    await act(async () => { ringCard().querySelector('[aria-label="Maximize Project rings"]').click() })
+    const ringDialog = ringCard().querySelector('dialog[open]')
+    expect([...ringDialog.querySelectorAll('li')].map(row => [row.querySelector('h3').textContent, row.querySelector('p').textContent])).toEqual([
+      ['Development', '0 of 4 tasks done · 4 remaining'],
+      ['Research', '2 of 3 tasks done · 1 remaining'],
+      ['Folder only', '4 of 4 tasks done · 0 remaining'],
+      ['No desk', '0 of 0 tasks done · 0 remaining'],
+    ])
+    await act(async () => { ringDialog.dispatchEvent(new Event('close')) })
     await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
     const groups = [...flow.querySelectorAll('dialog section')].map(group => [
       group.querySelector('h3').textContent,
@@ -331,10 +348,15 @@ it('always shows Needs you and project rings, and switches cards with the select
   expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks'])
   expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
-  await act(async () => { container.querySelector('.home-project-charts button').click() })
-  expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')
+  expect(rings()[2].getAttribute('aria-pressed')).toBe('true')
+  await act(async () => { ringCard().querySelector('[data-home-quick]').click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o2')
+  await act(async () => { rings()[3].click() })
+  expect(cards()).toEqual([])
+  expect(rings()).toHaveLength(projects.length)
 
   await home([], undefined, { summary: undefined })
   always()
   expect(rings()).toHaveLength(0)
+  expect(ringCard().querySelector('[data-home-quick]').disabled).toBe(true)
 })

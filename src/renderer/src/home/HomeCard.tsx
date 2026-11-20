@@ -5,6 +5,7 @@ import { Maximize2 } from 'lucide-react'
 const headlines = {
   load: { title: 'Load per core', summary: (n: number) => `${n} ${n === 1 ? 'computer' : 'computers'}` },
   recap: { title: 'Recap', summary: (n: number) => n === 0 ? 'Nothing waiting for you' : `${n} waiting for you` },
+  rings: { title: 'Project rings', summary: (n: number) => n === 0 ? 'No projects yet' : `${n} ${n === 1 ? 'project' : 'projects'}` },
   projects: { title: 'Projects', summary: (n: number) => `${n} recent ${n === 1 ? 'project' : 'projects'}` },
   conversations: { title: 'Conversations', summary: (n: number) => `${n} recent ${n === 1 ? 'conversation' : 'conversations'}` },
   repair: { title: 'Self-repair', summary: (n: number) => n === 0 ? 'No repair or size activity reported' : `Activity in ${n} ${n === 1 ? 'project' : 'projects'} this week` },

@@ -114,21 +114,38 @@ export function HomeCharts({ projects, onOpenProject }: {
   const project = projects.find(item => item.projectId === selected) ?? projects[0]
   const components = project?.home?.components.filter(component => project.home?.repository || !repositoryComponent(component)) ?? []
   const open = () => { if (project !== undefined) onOpenProject(project.projectId, project.orgId) }
-  return <>
-    <section className="home-card" aria-label="Project rings">
-      <h2>Projects</h2>
-      {projects.length === 0 ? <p>No projects yet.</p> : <ul className="home-rings">{projects.map(item => {
+  const rings = projects.length === 0 ? null : (
+    <ul className="home-rings">
+      {projects.map(item => {
         const percent = item.total === 0 ? 0 : Math.round(item.done / item.total * 100)
+        const parts = [
+          { label: 'Done', count: item.done, color: done },
+          { label: 'Remaining', count: item.total - item.done, color: 'var(--line)' },
+        ]
         return <li key={item.projectId}>
-          <button type="button" className="ghost" aria-pressed={project?.projectId === item.projectId} onClick={() => setSelected(item.projectId)}>
-            <Circle ring parts={[{ label: 'Done', count: item.done, color: done }, { label: 'Remaining', count: item.total - item.done, color: 'var(--line)' }]}>{percent}%</Circle>
-            <span>{item.name}<small>{item.done} of {item.total} done</small></span>
+          <button type="button" className="ghost" aria-label={`${item.name}, ${percent}% done`} aria-pressed={project?.projectId === item.projectId} onClick={() => setSelected(item.projectId)}>
+            <Circle ring parts={parts}>{percent}%</Circle>
+            <span>{item.name}</span>
           </button>
         </li>
-      })}</ul>}
-    </section>
+      })}
+    </ul>
+  )
+  return <>
+    <HomeCard kind="rings" count={projects.length} preview={rings} action={{ label: 'Open project', run: open, disabled: project === undefined }}>
+      {projects.length === 0 ? <p>No projects yet.</p> : (
+        <ul className="home-ring-details">
+          {projects.map(item => (
+            <li key={item.projectId}>
+              <h3>{item.name}</h3>
+              <p>{item.done} of {item.total} tasks done · {item.total - item.done} remaining</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </HomeCard>
     {project !== undefined && <section className="home-project-charts" aria-label={project.name}>
-      <header><h2>{project.name}</h2><button type="button" className="link-button" onClick={open}>Open project</button></header>
+      <h2>{project.name}</h2>
       {components.length > 0 && <div className="home-chart-grid">{components.map(component => <ProjectChart key={component} component={component} project={project} onOpen={open} />)}</div>}
     </section>}
   </>
