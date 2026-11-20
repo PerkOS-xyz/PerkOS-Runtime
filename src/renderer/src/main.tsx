@@ -11,6 +11,7 @@ import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
 import { ShotLogs } from './ShotLogs'
+import { ShotSettings, shotSettingsTab } from './ShotSettings'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ShotDeskWizard } from './ShotDeskWizard'
@@ -21,6 +22,7 @@ import { Welcome } from './welcome/Welcome'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
 import { reportLongTasks } from './long-tasks'
+import { watchDecorativeMotion } from './decorative-motion'
 import { listenToWindowErrors, reportWindowError, viewNow } from './ViewBoundary'
 import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
@@ -28,6 +30,7 @@ const root = document.getElementById('root')
 if (root !== null) {
   const shot = new URLSearchParams(location.search).get('shot')
   const start = windowStart()
+  watchDecorativeMotion(window)
   // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
   listenToWindowErrors()
   if ('perkos' in window) reportLongTasks(viewNow, report => window.perkos.diagnostics.report(report))
@@ -48,7 +51,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
+            ) : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>

@@ -1873,7 +1873,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps both agent and computer proposals off the merger and busy builders', async () => {
+  it('keeps assignments off the merger and busy builders and creates unassigned if the confirmed builder becomes busy', async () => {
     const ctx = await core(true)
     try {
       const { project } = stuck(ctx)
@@ -1908,8 +1908,11 @@ describe('Sparky proposals', () => {
       const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
       ctx.projects.createTask({ projectId: project.id, name: 'Second build', ownerNode: peer.id, agentId: 'free', status: 'In progress' })
       await stale.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The board or assignment changed.')
-      expect(ctx.projects.board(project.id).some(task => task.name === 'Stale assignment')).toBe(false)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content)
+        .toContain('Done: Create Stale assignment. The confirmed assignment is no longer available. Created unassigned.')
+      const created = ctx.projects.board(project.id).find(task => task.name === 'Stale assignment')
+      expect(created?.status).toBe('Backlog')
+      expect(created?.agentId).toBeUndefined()
 
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
       const invalidIntro = 'Laptop builder will build Menu.'
@@ -1921,6 +1924,40 @@ describe('Sparky proposals', () => {
         .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
       expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
         .toContain('The only free fitting builders are on ' + self.name)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['project', 'Home'])('creates tasks after other tasks and the open cycle changed in %s chat', async chat => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const actions = [{ kind: 'create', name: 'Menu' }, { kind: 'create', name: 'Prices', waits: [task.code] }]
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, actions.map(action => ({ ...action, project: project.id })))
+        : await offer(ctx, project.id, actions)
+      ctx.projects.updateTask(task.id, { name: 'Renamed checkout', status: 'Backlog' })
+      ctx.projects.createTask({ projectId: project.id, name: 'Other work' })
+      ctx.projects.closeCycle(project.id, ctx.projects.currentCycleId(project.id)!)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      const cycleId = ctx.projects.currentCycleId(project.id)
+      expect(board.find(each => each.name === 'Menu')).toMatchObject({ cycleId })
+      expect(board.find(each => each.name === 'Prices')).toMatchObject({ cycleId, parents: [task.id] })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['update', 'start'])('refuses to %s a task whose state changed after the proposal', async kind => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      const action = kind === 'update' ? { kind, task: task.code, prompt: 'Proposed text' } : { kind, task: task.code }
+      const proposal = await offer(ctx, project.id, [action])
+      ctx.projects.updateTask(task.id, { status: 'In progress', prompt: 'New text' })
+      await proposal.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The task ' + task.code + ' changed.')
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
     } finally { await ctx.fiber.dispose() }
   })
 
