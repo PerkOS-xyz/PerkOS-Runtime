@@ -86,6 +86,23 @@ async function type(element, value) {
   })
 }
 
+it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
+  await mount()
+  const field = container.querySelector('.project-composer textarea')
+  const pressEnter = async (shiftKey) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey, bubbles: true, cancelable: true })
+    await act(async () => { field.dispatchEvent(event) })
+    return event.defaultPrevented
+  }
+  await type(field, 'First line')
+  expect(await pressEnter(true)).toBe(false)
+  expect(api.projects.sparky.send).not.toHaveBeenCalled()
+  await type(field, 'First line\nSecond line')
+  expect(await pressEnter(false)).toBe(true)
+  expect(api.projects.sparky.send).toHaveBeenCalledWith(project.id, 'First line\nSecond line')
+  expect(field.value).toBe('')
+})
+
 it('renders the local main-thread warning once in the status card', async () => {
   const mainThreadWarning = 'This computer · task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).'
   api.projects.sparky.history.mockResolvedValue([{ ...card, card: { kind: 'status', status: { ...status, mainThreadWarning } } }])
@@ -281,9 +298,9 @@ it('reviews again and drops a wait through Sparky\'s own actions when he asked, 
 })
 
 it('shows only the groups of the project\'s desk, and its greeting', async () => {
-  api.desks.get.mockResolvedValue({ id: 'research', sparky: { greeting: 'I keep track of the research for you.', groups: ['look', 'decide', 'waiting', 'running'] } })
+  api.desks.get.mockResolvedValue({ id: 'research', version: 1, sparky: { greeting: 'I keep track of the research for you.', groups: ['look', 'decide', 'waiting', 'running'] } })
   await mount({ shown: { ...project, desk: { id: 'research', version: 1, name: 'Research' } } })
-  expect(api.desks.get).toHaveBeenCalledWith('research')
+  expect(api.desks.get).toHaveBeenCalledWith('research', 1)
   expect([...container.querySelectorAll('.sparky-group')].map(each => each.dataset.decision)).toEqual(['look', 'decide', 'waiting'])
   // What needs the person in a group the desk leaves out still shows, under Decide.
   expect([...group('decide').querySelectorAll('.sparky-code')].map(code => code.textContent)).toEqual(['TASK-5', 'TASK-6', 'TASK-7', 'TASK-8', 'TASK-9'])

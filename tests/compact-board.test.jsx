@@ -18,9 +18,9 @@ vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: ({ taskI
 } }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({
   STATUSES: ['Backlog', 'In progress', 'Review', 'Done'],
-  TaskDialog: ({ task, run }) => {
+  TaskDialog: ({ task, run, initiallyShowTerminal, onClose }) => {
     renderDialog(task.id)
-    return <div role="dialog">{task.name}{run?.activity}</div>
+    return <div role="dialog">{task.name}{run?.activity}{initiallyShowTerminal && 'Terminal opened'}{task.reviewNotice?.startsWith('The builder could not run:') && <button onClick={onClose}>Close test dialog</button>}</div>
   },
 }))
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
@@ -62,6 +62,31 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+it('filters the board cards by the selected builder idle group', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const waitingGroups = [
+    { kind: 'merge', count: 1, taskIds: ['merge'] },
+    { kind: 'parent', count: 1, taskIds: ['child'], parents: ['TASK-42'] },
+  ]
+  window.perkos = {
+    home: { workload: async () => ({ idleReason: 'Nothing is ready to build.', waitingGroups }) },
+    coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {},
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const tasks = [
+    { ...task, id: 'merge', status: 'Review', dispatchState: 'awaiting_merge' },
+    { ...task, id: 'child', name: 'Dependent work', parents: ['merge'] },
+  ]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = host.querySelector('.board-builder-idle')
+  expect(line.textContent).toBe('Nothing is ready to build. 1 waits for its merge, 1 waits for TASK-42.')
+  await act(async () => line.querySelector('button').click())
+  expect(host.querySelectorAll('.board-card')).toHaveLength(1)
+  expect(host.querySelector('.board-card').textContent).toContain(task.name)
+  await act(async () => [...line.querySelectorAll('button')].find(button => button.textContent === 'Show all cards').click())
+  expect(host.querySelectorAll('.board-card')).toHaveLength(2)
+})
+
 it('shows one state pill on each full card and highlights tasks waiting for the person', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -87,6 +112,46 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
     expect(pill.querySelector('i').getAttribute('aria-hidden')).toBe('true')
     expect(pill.closest('.board-card').dataset.needsYou).toBe(String(kind === 'attention' || kind === 'stopped'))
   }
+})
+
+it('shows missing captures separately on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const checked = { ...task, status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }], proof: [
+    { label: 'Tests', status: 'passed' },
+    { label: 'Screenshot 1', status: 'skipped', captureToolFailure: 'Render frame disposed' },
+    { label: 'Screenshot 2', status: 'failed' },
+  ] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[checked]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const checks = () => [...host.querySelectorAll('.board-card-checks')].map(line => line.textContent)
+  expect(checks()).toEqual(['1 of 2 checks failed', '1 capture could not be taken'])
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(checks()).toEqual(['1 of 2 checks failed', '1 capture could not be taken'])
+})
+
+it('offers all three blocked-proof actions on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const approve = vi.fn(async () => {})
+  window.perkos = { tasks: { approve }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const notice = 'The builder could not run: npm run desktop-proof. Run it here, approve without it, or change the task.'
+  const tasks = [{ ...task, status: 'Review', result: 'Handed in', reviewNotice: notice }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const selector of ['.board-card', '.board-compact-task']) {
+    if (selector === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    const card = host.querySelector(selector)
+    const action = label => [...card.querySelectorAll('button')].find(button => button.textContent === label)
+    expect(card.textContent).toContain(notice)
+    await act(async () => action('Run it here').click())
+    expect(host.querySelector('[role="dialog"]').textContent).toContain('Terminal opened')
+    await act(async () => host.querySelector('[role="dialog"] button').click())
+    await act(async () => action('Change the task').click())
+    expect(host.querySelector('[role="dialog"]').textContent).not.toContain('Terminal opened')
+    await act(async () => host.querySelector('[role="dialog"] button').click())
+    await act(async () => action('Approve without it').click())
+  }
+  expect(approve.mock.calls).toEqual([[task.id], [task.id]])
 })
 
 it('pulses only moving pills and only when reduced motion is off', () => {
@@ -621,7 +686,7 @@ it('updates the details when a linked agent starts or finishes work', async () =
 
 it('shows the zero-slot notice and offers a move in both board layouts', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const waiting = { ...task, ownerNode: 'local' }
+  const waiting = { ...task, ownerNode: 'local', status: 'In progress', dispatchState: 'queued' }
   const move = { ownerNode: 'mini', ownerName: 'Mac mini', agentId: 'b', agentName: 'Builder' }
   const moveWaitingBuild = vi.fn().mockResolvedValue(undefined)
   window.perkos = {
@@ -643,5 +708,22 @@ it('shows the zero-slot notice and offers a move in both board layouts', async (
     await act(async () => offer.click())
     expect(moveWaitingBuild).toHaveBeenLastCalledWith(waiting.id, 'mini', 'b')
     expect(host.querySelector('[role="dialog"]')).toBeNull()
+  }
+})
+
+it('shows a moved build’s destination wait in both board layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const render = async patch => act(async () => root.render(<ProjectBoard project={project}
+    tasks={[{ ...task, ownerNode: 'mini', status: 'In progress', ...patch }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const card of ['.board-card', '.board-compact-task']) {
+    await render({ dispatchState: 'after_update' })
+    if (card === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    expect(host.querySelector(card).textContent).toContain('Starts after the update')
+    for (const waitNotice of ['Paused by the emergency stop.', 'Waits for a free builder slot on this computer.']) {
+      await render({ dispatchState: 'queued', waitNotice })
+      expect(host.querySelector(card).textContent).toContain(waitNotice)
+    }
   }
 })

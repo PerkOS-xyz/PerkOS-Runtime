@@ -9,6 +9,7 @@ import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 import { serializeDeskForPublish } from '../shared/desks'
+import { canRetryOwnerMerge } from '../shared/merges'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -174,7 +175,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
-  'desks.list', 'desks.get',
+  'desks.list', 'desks.picker', 'desks.get',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
@@ -566,16 +567,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
-    'desks.list': () => ctx.desks.list(),
+    'desks.list': async () => (await ctx.desks.picker()).desks,
+    'desks.picker': () => ctx.desks.picker(),
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': id => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk')))),
+    'desks.get': (id, version) => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
-    'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
+    'desks.create': value => {
+      const version = field(value, 'version')
+      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local })
+    },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const audit = await projectAudit(ctx, text(id, 'project'))
@@ -811,11 +816,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const taskId = text(id, 'task')
       const request = text(requestId, 'request')
       const task = ctx.projects.task(taskId)
-      const merger = task && ctx.projects.project(task.projectId)?.merger
-      if (task && merger && merger.nodeId !== ctx.nodes.self().id) {
+      const mergeNode = task && (request === taskId && canRetryOwnerMerge(task)
+        ? task.ownerNode : ctx.projects.project(task.projectId)?.merger?.nodeId)
+      if (task && mergeNode && mergeNode !== ctx.nodes.self().id) {
         return (async () => {
-          await ctx.get('oplogSync')?.sync(merger.nodeId, [projectScope(task.projectId)])
-          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
+          await ctx.get('oplogSync')?.sync(mergeNode, [projectScope(task.projectId)])
+          return ctx.nodes.call(mergeNode, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
         })()
       }
       return ctx.work.mergeDecision(taskId, request, accept === true, by)
@@ -945,6 +951,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return {
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,
+        ...(result.idleReason === undefined ? {} : { idleReason: result.idleReason, waitingGroups: result.waitingGroups }),
       }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
@@ -1313,6 +1320,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
     },
+    'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
+    'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))

@@ -1,7 +1,7 @@
 import { SettingRow, SettingSwitch } from '../settings/SettingControls'
 import { useEffect, useState } from 'react'
 import { formatBuildVersion } from '../../../shared/build-version'
-import { computerUpdateLine } from './nodeLine'
+import { computerUpdateLine } from '../../../shared/build-version'
 import type { ComputerVersion } from '../../../shared/contract'
 
 export function computerLabel(name: string, computer: ComputerVersion): string {
@@ -23,23 +23,28 @@ export function useComputer() {
   return computer
 }
 
+const latestVersion = 'Keep this computer on the latest version'
+const updateWhenBusy = 'Update even when busy'
+export const computerUpdateNames = [latestVersion, updateWhenBusy] as const
+
 export function ComputerUpdateSetting() {
   const computer = useComputer()
   const [error, setError] = useState('')
   if (!computer.updatesSupported) return null
   return (
-    <section className="setting-stack">
-      <SettingRow label="Keep this computer on the latest main" help="Install available updates automatically.">
-        <SettingSwitch label="Keep this computer on the latest main" checked={computer.keepLatest === true} onChange={on => {
+    <section className="settings-card" aria-labelledby="updates-title">
+      <header><h3 id="updates-title">Updates</h3></header>
+      <SettingRow label={latestVersion} help="Install available updates automatically.">
+        <SettingSwitch label={latestVersion} checked={computer.keepLatest === true} onChange={on => {
           void window.perkos.nodes.keepLatest(on).catch(failure => setError(String(failure)))
         }} />
       </SettingRow>
-      <SettingRow label="Update even when busy" help="Allow updates while the computer is working.">
-        <SettingSwitch label="Update even when busy" checked={computer.updateEvenWhenBusy !== false} onChange={on => {
+      <SettingRow label={updateWhenBusy} help="Allow updates while the computer is working.">
+        <SettingSwitch label={updateWhenBusy} checked={computer.updateEvenWhenBusy !== false} onChange={on => {
           void window.perkos.nodes.updateEvenWhenBusy(on).catch(failure => setError(String(failure)))
         }} />
       </SettingRow>
-      {error && <p role="alert">{error}</p>}
+      {error && <p className="hint" role="alert">{error}</p>}
     </section>
   )
 }

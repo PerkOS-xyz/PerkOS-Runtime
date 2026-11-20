@@ -458,6 +458,84 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it('includes the idle reason and groups in the status card and answer', async () => {
+    const ctx = await core(true)
+    try {
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 3, queued: 0 })
+      const { project, task } = stuck(ctx)
+      ctx.projects.setSelfRepair(project.id, false)
+      const child = ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)).toMatchObject({
+        content: expect.stringContaining(`Nothing is ready to build. 1 waits for ${task.code}, 1 waits for you.`),
+        card: { status: {
+          idleReason: 'Nothing is ready to build.',
+          waitingGroups: [
+            { kind: 'parent', count: 1, taskIds: [child.id], parents: [task.code] },
+            { kind: 'person', count: 1, taskIds: [task.id] },
+          ],
+        } },
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('reports the local build lag and pending wait in status until the update is current', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.80', latestBuild: 82, updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'settling',
+      }
+      const line = 'This computer is 2 builds behind · Update waiting 12 min · Waiting for merges to settle'
+      await ctx.sparkyDesk.status(project.id)
+      const behind = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(behind?.content.split('\n')).toContain(line)
+      expect(behind?.card).toMatchObject({ status: { localUpdate: line } })
+
+      ctx.nodes.version.version = '1.4.82'
+      await ctx.sparkyDesk.status(project.id)
+      const current = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(current?.content).not.toContain('Update waiting')
+      expect(current?.card).not.toHaveProperty('status.localUpdate')
+
+      ctx.nodes.version = { version: '1.4.80', latestBuild: 82 }
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).not.toContain('builds behind')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('adds the pending update to builder, merge and computer replies', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.81', updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'merge check',
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'studio', name: 'Mac Studio', url: 'http://studio', state: 'offline', linkedAt: 0, queued: [], latestBuild: 82 },
+      ])
+      const line = 'This computer is 1 build behind · Update waiting 12 min · Waiting for a running merge check'
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      for (const question of ['Which builders are free?', 'What merged today?', 'Is the Mac Studio online?', 'What is the project goal?']) {
+        const { turnId } = ctx.sparkyDesk.send(project.id, question)
+        await until(() => replies.has(turnId))
+        const updateLines = replies.get(turnId)!.content.split('\n').filter(text => text.includes('Update waiting'))
+        expect(updateLines).toEqual(question === 'What is the project goal?' ? [] : [line])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps the thread across a restart, and counts what the person has not read', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
@@ -1376,19 +1454,21 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('moves an unstarted task to a linked builder missing from its roster announcement after confirmation', async () => {
+  it.each(['Backlog', 'In progress'] as const)('moves a waiting task in %s to a linked builder after confirmation', async status => {
     const ctx = await core(true)
     try {
       const { project, task: started } = stuck(ctx)
       const builder = ctx.bots.create({ name: 'Studio builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      if (status === 'In progress') ctx.projects.record(task.id, { status, dispatchState: 'queued' })
       linkPeer(ctx)
       const update = { kind: 'update' as const, task: task.code!, computer: peer.id, agent: 'codex' }
       expect(() => checkActions(project, ctx.projects.board(project.id), assignments(ctx, project), [{ ...update, task: started.id }])).toThrow('already started')
       const proposal = await offer(ctx, project.id, [update])
       expect(ctx.projects.task(task.id)?.agentId).toBe(builder.id)
       await proposal.decide(true)
-      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex', agentName: 'Codex', status: 'Backlog' })
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex', agentName: 'Codex', status })
+      if (status === 'In progress') expect(ctx.projects.task(task.id)?.dispatchState).toBe('queued')
       expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Move ' + task.code + ' Menu to Codex on Omarchy.')
     } finally { await ctx.fiber.dispose() }
   })
@@ -2103,13 +2183,13 @@ describe('Sparky proposals', () => {
   })
 })
 
-it('rechecks linked memory pressure and builder preference for proposals and waiting moves', async () => {
+it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: true as const }])('rechecks linked builder pressure ($reason) for proposals and waiting moves', async ({ reason, thermalPressure }) => {
   const ctx = await core(true)
   const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
   try {
     const { project } = stuck(ctx)
-    const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true }
-    const mini = { ...studio, id: 'mini', name: 'Mini', pressure: false }
+    const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true, ...(thermalPressure ? { thermalPressure } : {}) }
+    const mini = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [], pressure: false }
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
     const announced = [
       { nodeId: studio.id, name: studio.name, busy: 0, agents: [
@@ -2128,20 +2208,23 @@ it('rechecks linked memory pressure and builder preference for proposals and wai
     for (const agent of ['local', 'named', 'reviewer']) {
       expect(check(agent)?.call).toMatchObject(['tasks.create', { ownerNode: mini.id, agentId: 'builder' }])
     }
-    expect(check('local')?.assignmentReason).toContain('Studio is short of memory')
+    expect(check('local')?.assignmentReason).toContain(`Studio is ${reason}`)
 
     const waiting = ['One', 'Two'].map(name => ctx.projects.createTask({
-      projectId: project.id, name, ownerNode: studio.id, pin: name === 'One',
+      projectId: project.id, name, ownerNode: studio.id, agentId: 'local', pin: name === 'One', status: 'In progress',
     }))
+    for (const task of waiting) {
+      ctx.oplog.write('project:' + project.id, 'task', task.id, { dispatchState: 'queued' })
+    }
     const waits = await api.handlers['tasks.buildWaits']!(project.id)
     for (const task of waiting) {
       expect(waits).toMatchObject({ [task.id]: {
-        notice: 'Studio has no build slots available because it is short of memory.',
+        notice: `Studio has no build slots available because it is ${reason}.`,
         move: { ownerNode: mini.id, agentId: 'builder' },
       } })
     }
     await api.handlers['tasks.moveWaitingBuild']!(waiting[0]!.id, mini.id, 'builder')
-    expect(ctx.projects.task(waiting[0]!.id)).toMatchObject({ ownerNode: mini.id, agentId: 'builder' })
+    expect(ctx.projects.task(waiting[0]!.id)).toMatchObject({ ownerNode: mini.id, agentId: 'builder', dispatchState: 'queued' })
 
     ctx.projects.createTask({ projectId: project.id, name: 'Building', ownerNode: mini.id, agentId: 'builder', status: 'In progress' })
     expect(() => api.handlers['tasks.moveWaitingBuild']!(waiting[1]!.id, mini.id, 'builder')).toThrow('This move is no longer available')
@@ -2150,7 +2233,9 @@ it('rechecks linked memory pressure and builder preference for proposals and wai
     expect(await api.handlers['tasks.buildWaits']!(project.id)).toMatchObject({ [waiting[1]!.id]: { move: undefined } })
 
     studio.pressure = false
-    expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
+    delete studio.thermalPressure
     expect(await api.handlers['tasks.buildWaits']!(project.id)).toEqual({})
+    ctx.oplog.write('project:' + project.id, 'task', waiting[1]!.id, { status: 'Done', dispatchState: null })
+    expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
   } finally { api.dispose(); await ctx.fiber.dispose() }
 })

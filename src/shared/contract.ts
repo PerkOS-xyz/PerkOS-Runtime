@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -248,6 +248,12 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
+export interface BlockedProof {
+  command: string
+  reason: string
+  path: 'app' | 'person'
+}
+
 export interface ProofShot {
   size: string
   view: string
@@ -266,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -417,6 +425,7 @@ export interface Task {
   acceptance?: string
   /** The checks run on the work, and links that show it. */
   proof?: TaskProof[]
+  blockedProof?: BlockedProof[]
   /** While the owner computer runs it. */
   dispatchState?: DispatchState
   /** The pull request the work went to. */
@@ -464,6 +473,8 @@ export interface Task {
   firstStartedAt?: number
   rebalanceNotice?: string
   reviewNotice?: string
+  /** When the current retryable merge notice was recorded. */
+  reviewNoticeAt?: number
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Captured diff size displayed while waiting for review. */
@@ -828,6 +839,8 @@ export interface HomeWorkload {
   openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
+  idleReason?: string
+  waitingGroups?: import('./builder-idle').WaitingGroup[]
 }
 
 export interface ProjectHome {
@@ -1057,7 +1070,7 @@ export interface UsageRow {
   turns: number
 }
 
-/** How one of the person's computers is doing, as Settings shows it under Health. */
+/** How one of the person's computers is doing, as Activity shows it under Health. */
 export interface HealthComputer {
   nodeId: string
   name: string
@@ -1164,7 +1177,7 @@ export interface WindowErrorReport {
   components: string[]
 }
 
-/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1198,6 +1211,24 @@ export interface UsageReport {
  */
 export type DeviceScope = 'view' | 'act' | 'coordinate'
 
+export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
+export type LinkAction = typeof LINK_ACTIONS[number]
+
+export interface LinkPermissionDraft {
+  agents: 'all' | string[]
+  projects: 'all' | string[]
+  may: LinkAction[]
+  until?: number
+  taskLimit?: number
+}
+
+export interface LinkPermission extends LinkPermissionDraft {
+  givenAt: number
+  givenBy: string
+  completed: number
+  endedAt?: number
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   id: string
@@ -1214,6 +1245,7 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  permission?: LinkPermission
 }
 
 /** A message written for an agent on a linked computer, kept on this computer until that one has it. */
@@ -1245,6 +1277,7 @@ export interface CheckSlots {
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1258,7 +1291,7 @@ export interface ComputerVersion {
   updateDraining?: boolean
   updatePending?: boolean
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }
@@ -1275,6 +1308,7 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  permissionEnded?: number
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1315,6 +1349,7 @@ export interface ToolView {
   name: string
   /** One line: the command, the file or the pattern. */
   title: string
+  command?: string
   state: 'running' | 'done' | 'failed'
   /** The end of what the tool returned, kept short. */
   output?: string
@@ -1437,7 +1472,11 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  /** Available space on the volume holding the app data. */
+  diskFreeBytes?: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
@@ -1449,6 +1488,14 @@ export interface NodeLoad {
   memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
+}
+
+/** A sharing computer replaces its previous view of this link with this one. */
+export interface LinkShare {
+  agents: LinkPermission['agents']
+  projects: LinkPermission['projects']
+  roster?: RosterNode
+  syncWrites: boolean
 }
 
 export type CoreEvent =
@@ -1501,7 +1548,8 @@ export type CoreEvent =
   | { type: 'activity/link'; online: boolean }
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
-  | { type: 'node/reset'; nodeId: string }
+  | { type: 'node/reset'; nodeId: string; sharingChanged?: true }
+  | { type: 'link/share'; share: LinkShare }
 
 /** How a device chooses a folder on the computer that owns it. */
 export interface FolderInfo {
@@ -1539,13 +1587,14 @@ export interface PerkosApi {
   /** Desks: the templates a project starts from. Each is a file of data; the core reads it and applies the answers. */
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
-    get(id: string): Promise<import('./desks').Desk>
+    picker(): Promise<import('./desks').DeskPickerCatalogue>
+    get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>
@@ -1809,6 +1858,8 @@ export interface PerkosApi {
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
+    endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }

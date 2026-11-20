@@ -48,7 +48,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     desks: {
       list: () => call('desks.list'),
-      get: async id => parseDownloadedDesk(JSON.stringify(await call('desks.get', id))),
+      picker: () => call('desks.picker'),
+      get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
@@ -226,6 +227,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
       setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
+      setLinkPermission: (deviceId, permission) => call('remote.setLinkPermission', deviceId, permission),
+      endLinkPermission: deviceId => call('remote.endLinkPermission', deviceId),
       me: () => call('remote.me'),
     },
     knowledge: {

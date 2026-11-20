@@ -201,36 +201,43 @@ export async function* cliLines(binary: string, args: readonly string[], options
   const isolated = agentEnvironment(envFor(binary, options.cwd), options.keep)
   try {
     const invocation = commandFor(binary, args)
-    const child = trackedLaunch(binary, args, () => spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal }))
-    if (options.input !== undefined && child.stdin !== null) {
-      // A CLI that exits before reading its input closes the pipe; its exit code says why.
-      child.stdin.on('error', () => undefined)
-      child.stdin.end(options.input)
-    }
-    const { stdout, stderr: errors } = child
-    // Both are pipes by the stdio option above; the check only narrows the type.
-    if (stdout === null || errors === null) throw new Error('The command has no output to read.')
-    let stderr = ''
-    errors.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000) })
+    const child = trackedLaunch(binary, args, () => spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal, killSignal: 'SIGKILL' }))
+    let closed = false
+    let launchError: Error | undefined
+    child.on('error', error => { launchError = error })
     const exited = new Promise<number | null>(resolve => {
-      child.on('error', () => resolve(null))
-      child.on('close', code => resolve(code))
+      child.once('close', code => { closed = true; resolve(code) })
     })
-    let buffer = ''
-    for await (const chunk of stdout) {
-      buffer += (chunk as Buffer).toString('utf8')
-      let newline = buffer.indexOf('\n')
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).trim()
-        buffer = buffer.slice(newline + 1)
-        if (line !== '') yield parse(line)
-        newline = buffer.indexOf('\n')
+    try {
+      if (options.input !== undefined && child.stdin !== null) {
+        // A CLI that exits before reading its input closes the pipe; its exit code says why.
+        child.stdin.on('error', () => undefined)
+        child.stdin.end(options.input)
       }
+      const { stdout, stderr: errors } = child
+      // Both are pipes by the stdio option above; the check only narrows the type.
+      if (stdout === null || errors === null) throw new Error('The command has no output to read.')
+      let stderr = ''
+      errors.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000) })
+      let buffer = ''
+      for await (const chunk of stdout) {
+        buffer += (chunk as Buffer).toString('utf8')
+        let newline = buffer.indexOf('\n')
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline).trim()
+          buffer = buffer.slice(newline + 1)
+          if (line !== '') yield parse(line)
+          newline = buffer.indexOf('\n')
+        }
+      }
+      if (buffer.trim() !== '') yield parse(buffer.trim())
+      const code = await exited
+      if (options.signal.aborted) return
+      if (code !== 0) throw new Error(lastLine(stderr) ?? launchError?.message ?? `The command stopped with code ${code ?? 'unknown'}.`)
+    } finally {
+      if (!closed) child.kill('SIGKILL')
+      await exited
     }
-    if (buffer.trim() !== '') yield parse(buffer.trim())
-    const code = await exited
-    if (options.signal.aborted) return
-    if (code !== 0) throw new Error(lastLine(stderr) ?? `The command stopped with code ${code ?? 'unknown'}.`)
   } finally { isolated.dispose() }
 }
 

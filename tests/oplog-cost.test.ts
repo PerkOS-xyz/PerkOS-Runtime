@@ -3,6 +3,11 @@ import { openDatabase, transactor } from '../src/main/core/db'
 import { MAX_BATCH, OpLog, type Vector } from '../src/main/core/oplog'
 import { BeforeApply } from './fixtures/oplog-before-apply'
 
+// Run timing samples with OPLOG_BENCHMARK=1 npm test -- tests/oplog-cost.test.ts.
+const benchmark = process.env.OPLOG_BENCHMARK === '1'
+// Seeding 200,000 rows can take longer on a busy check runner.
+const largeLogTest = { timeout: 30_000 }
+
 function seed(database: ReturnType<typeof openDatabase>) {
   database.exec(`
     WITH RECURSIVE sequence(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 100000)
@@ -17,7 +22,7 @@ function medianMs(samples: number[]) {
   return samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)]!.toFixed(3)
 }
 
-it('seeks past each recent cursor in a 200,000-operation log, including writers without versions', () => {
+it('seeks past each recent cursor in a 200,000-operation log, including writers without versions', largeLogTest, () => {
   using database = openDatabase(':memory:')
   seed(database)
   const prepare = vi.spyOn(database, 'prepare')
@@ -51,6 +56,8 @@ it('seeks past each recent cursor in a 200,000-operation log, including writers 
   for (const vector of vectors) {
     expect(log.since('global', vector, 2)).toEqual(before(vector, 2))
   }
+  if (!benchmark) return
+
   const measure = (read: () => unknown) =>
     medianMs(Array.from({ length: 11 }, () => {
       const started = performance.now()
@@ -60,8 +67,7 @@ it('seeks past each recent cursor in a 200,000-operation log, including writers 
   console.info(`oplog.since, 200,000 operations and 3 unseen, median of 11 calls: ${measure(before)} ms before, ${measure(after)} ms after`)
 })
 
-// Bulk seeding and repeated full batches can exceed the default timeout under suite load.
-it('measures applying a 1,000-operation batch to a 200,000-operation log', { timeout: 15_000 }, () => {
+it('applies a 1,000-operation batch to a 200,000-operation log', largeLogTest, () => {
   using database = openDatabase(':memory:')
   seed(database)
   // Each sample runs inside a transaction that the benchmark rolls back.
@@ -90,6 +96,8 @@ it('measures applying a 1,000-operation batch to a 200,000-operation log', { tim
   }
   measure(before)
   measure(after)
+  if (!benchmark) return
+
   const beforeSamples: number[] = []
   const afterSamples: number[] = []
   const sampleCount = 3

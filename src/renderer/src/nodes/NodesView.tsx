@@ -1,5 +1,5 @@
 import { CommandStatus } from './CommandStatus'
-import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
+import { buildStatus, latestKnownBuild, updateWaitLine } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
@@ -16,21 +16,13 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { computerUpdateLine, nodeLine } from './nodeLine'
+import { nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
+import { useBuilderIdle } from './useBuilderIdle'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
-
-const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
-  settling: 'Waiting for merges to settle',
-  'merge check': 'Waiting for a running merge check',
-  'current work': 'Waiting for current work to finish',
-  sparky: 'Waiting for Sparky’s chat',
-  retry: 'Waiting to retry',
-  installing: 'Installing update',
-}
 
 function UpdateWait({ computer }: { computer: ComputerVersion }) {
   const since = computer.updatePendingSince
@@ -41,11 +33,8 @@ function UpdateWait({ computer }: { computer: ComputerVersion }) {
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     return () => clearInterval(timer)
   }, [since])
-  if (!computer.updatingTo) return null
-  const minutes = since === undefined ? undefined : Math.max(0, Math.floor((now - since) / 60_000))
-  const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
-  return <p>{minutes === undefined ? '' : `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · `}{waiting}</p>
+  const line = updateWaitLine(computer, now)
+  return line === undefined ? null : <p>{line}</p>
 }
 
 interface SavedAgent {
@@ -157,6 +146,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const computer = useComputer()
   const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
+  const workload = useBuilderIdle()
+  const routing = (id: string | undefined, online: boolean) => id === undefined ? null :
+    <ComputerRouting overview={overview} id={id} computer={online ? workload?.computers.find(node => node.id === id) : undefined} />
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
   const localUpdate = <>
@@ -278,7 +270,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 today={<>
                   {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
-                  {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
+                  {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
@@ -303,7 +295,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               {localUpdate}
             </div>
             {loadPanel()}
-            {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
+            {routing(overview?.computer.id ?? local?.id, true)}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
           <div className="computer-empty">
@@ -326,12 +318,16 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
               {loadPanel(node.id, node.state !== 'online')}
-              {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
+              {routing(node.id, node.state === 'online')}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
-              <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
-              {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
+              <button type="button" className="ghost" disabled={node.state !== 'online' || node.permissionEnded !== undefined}
+                aria-describedby={node.state !== 'online' || node.permissionEnded !== undefined ? `add-agent-${node.id}` : undefined}
+                onClick={() => setDialog({ node })}>Add an agent</button>
+              {node.permissionEnded !== undefined
+                ? <p id={`add-agent-${node.id}`}>This link’s permission ended on {new Date(node.permissionEnded).toLocaleString()}.</p>
+                : node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
             <AgentList stats={statsFor(node)} node={node} team={shownTeams[node.id]} agents={linkedComputers[index]!.agents} showTaskCounts={activity?.[node.id] !== undefined} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>
