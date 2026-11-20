@@ -27,9 +27,9 @@ export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEv
  */
 export function forOthers(event: CoreEvent): CoreEvent | undefined {
   if (WINDOW_ONLY_EVENTS.has(event.type)) return undefined
-  if (event.type !== 'remote' || event.remote.pairing === undefined) return event
+  if (event.type !== 'remote') return event
   const { pairing: _code, ...remote } = event.remote
-  return { ...event, remote }
+  return { ...event, remote: { ...remote, devices: remote.devices.map(({ permission: _permission, ...device }) => device) } }
 }
 
 /**
