@@ -186,6 +186,8 @@ export const journalEvents = {
   'window.unresponsive': ['version', 'commit'],
   'work.dispatch_failed': [],
   'work.run_failed': [],
+  'work.builder_limit_loaded': ['setting'],
+  'work.builder_limit_changed': ['before', 'after'],
   'work.slot_wait': ['working', 'limit', 'loadPerCore'],
   'work.start_time_not_saved': [],
 } as const satisfies Record<string, readonly string[]>

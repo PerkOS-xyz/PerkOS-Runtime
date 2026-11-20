@@ -27,7 +27,7 @@ function fixture(remoteError?: string, offline = false) {
   const run = (agentId: string, taskId: string, projectId = 'project') => ({ agentId, taskId, projectId, state: 'working', text: 'private run output' })
   const stats = {
     'nodes.load': { latest: { cores: 8, loadAverage: [12.345, 4.55, 3.125], cpuBusy: 91.23, memoryFreePercent: 18.28, swapUsedPercent: 2.77 }, series: [{ private: 'older sample' }] },
-    'nodes.builderStatus': { cores: 8, running: 1, limit: 3 },
+    'nodes.builderStatus': { cores: 8, running: 1, limit: 3, setting: 'auto' },
     'router.status': { working: 2, limit: 4 },
   }
   const localReads: Record<string, unknown> = {
@@ -41,7 +41,7 @@ function fixture(remoteError?: string, offline = false) {
   const peerReads: Record<string, unknown> = {
     ...stats,
     'nodes.load': { latest: null, series: [] },
-    'router.status': { working: 0, limit: 2, load: { cpuBusy: 22.27 } },
+    'router.status': { working: 0, limit: 2, builderSetting: 2, load: { cpuBusy: 22.27 } },
     'bots.list': [reviewer],
     'tasks.work': [{ ...run(reviewer.id, 'review-round'), phase: 'review' }],
   }
@@ -107,7 +107,7 @@ it('returns compact project counts, live work, rounded load, and chart series', 
         ...local, online: true, lastSeenAt: expect.any(Number), cores: 8,
         loadAverage: [12.3, 4.6, 3.1], loadPerCorePercent: [154.3, 56.9, 39.1],
         cpuBusyPercent: 91.2, memoryFreePercent: 18.3, swapUsedPercent: 2.8,
-        builderSlots: { used: 1, allowed: 3 },
+        builderSlots: { used: 1, allowed: 3, setting: 'auto' },
         agents: [
           { ...agent, activity: 'building', task: { code: 'TASK-1', name: 'Build it', column: 'In progress' } },
           { ...checker, activity: 'checking', task: { code: 'TASK-5', name: 'Check it', column: 'In progress' } },
@@ -116,7 +116,7 @@ it('returns compact project counts, live work, rounded load, and chart series', 
       },
       {
         id: remote.id, online: true, lastSeenAt: expect.any(Number), cpuBusyPercent: 22.3, loadAverage: null, swapUsedPercent: null,
-        builderSlots: { used: 0, allowed: 2 },
+        builderSlots: { used: 0, allowed: 2, setting: 2 },
         agents: [{ ...reviewer, model: 'default', activity: 'reviewing', task: { code: 'TASK-2', name: 'Review it', column: 'Review' } }],
       },
     ],
@@ -170,7 +170,7 @@ it('keeps a computer that stops answering and includes its board counts', async 
       { id: local.id, online: true },
       { id: remote.id, online: false, lastSeenAt: 123, version: remote.version,
         reason: 'The linked computer did not answer.', cpuBusyPercent: null,
-        builderSlots: { used: null, allowed: null }, agents: [] },
+        builderSlots: { used: null, allowed: null, setting: null }, agents: [] },
     ],
     tasks: [
       { computerId: local.id, byColumn: { Backlog: 1, 'In progress': 2 } },

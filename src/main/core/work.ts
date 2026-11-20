@@ -446,6 +446,7 @@ export class Work extends Service {
     const builderSettings = readJson(this.builderSettings, {})
     const setting = field(builderSettings, 'limit')
     this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= 8 ? setting : 'auto'
+    ctx.get('log')?.write('info', 'work.builder_limit_loaded', { data: { setting: this.builderLimit } })
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart
     this.github = config.github ?? hostGithub
@@ -949,12 +950,12 @@ export class Work extends Service {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
   }
 
-  builderStatus(): { cores: number; limit: number; running: number; queued: number } {
+  builderStatus(): { cores: number; limit: number; running: number; queued: number; setting?: BuilderLimit } {
     const cores = cpus().length
     // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
     const { agents: running, queued } = this.load()
     const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
-    return { cores, limit, running, queued }
+    return { cores, limit, running, queued, setting: this.builderLimit }
   }
 
   builderSlots(cores: number, load: number): number {
@@ -3592,8 +3593,10 @@ export class Work extends Service {
   }
 
   setBuilderLimit(limit: BuilderLimit): BuilderLimit {
+    const before = this.builderLimit
     writeJson(this.builderSettings, { limit, lastStart: this.lastBuilderStart })
     this.builderLimit = limit
+    this.ctx.get('log')?.write('info', 'work.builder_limit_changed', { data: { before, after: limit } })
     this.next()
     return limit
   }

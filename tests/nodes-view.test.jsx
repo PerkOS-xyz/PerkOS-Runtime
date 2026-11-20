@@ -67,7 +67,7 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
 
 function routerOverview() {
   const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
-    id, { name, limit: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
+    id, { name, limit: 3, builderSetting: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
   ]))
   return {
     computer: { id: 'here', name: 'Here' },
@@ -89,6 +89,7 @@ it('shows builders and routing on every computer and summarizes the last look', 
   expect(computers).toHaveLength(3)
   for (const computer of computers) {
     expect(computer.textContent).toContain('2 of 3 builders working, 4 agents free')
+    expect(computer.textContent).toContain('3 allowed (set here)')
     expect(computer.textContent).toContain('Takes moved tasks')
   }
   const summary = container.querySelector('[aria-label="Router"]')

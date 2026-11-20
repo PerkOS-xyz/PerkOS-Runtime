@@ -1,10 +1,10 @@
-import type { Bot, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
+import type { Bot, BuilderLimit, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
 import type { RouterStatus } from '../shared/routing'
 import type { Coordinator } from './client'
 
 type Computer = Pick<NodeView, 'id' | 'name' | 'state' | 'lastSeenAt' | 'problem' | 'version'>
 type Agent = Pick<Bot, 'id' | 'name' | 'runtime'> & { model?: string }
-type BuilderStatus = { cores: number; running: number; limit: number }
+type BuilderStatus = { cores: number; running: number; limit: number; setting?: BuilderLimit }
 
 const columns = ['Backlog', 'In progress', 'Review', 'Done'] as const satisfies readonly TaskStatus[]
 const counts = (): Record<TaskStatus, number> => ({ Backlog: 0, 'In progress': 0, Review: 0, Done: 0 })
@@ -67,7 +67,11 @@ async function readComputer(client: Pick<Coordinator, 'call'>, computer: Compute
     cpuBusyPercent: rounded(latest?.cpuBusy ?? routing?.load?.cpuBusy),
     memoryFreePercent: rounded(latest?.memoryFreePercent),
     swapUsedPercent: rounded(latest?.swapUsedPercent),
-    builderSlots: { used: slots?.running ?? routing?.working ?? null, allowed: slots?.limit ?? routing?.limit ?? null },
+    builderSlots: {
+      used: slots?.running ?? routing?.working ?? null,
+      allowed: slots?.limit ?? routing?.limit ?? null,
+      setting: slots?.setting ?? routing?.builderSetting ?? latest?.limits?.builderSetting ?? null,
+    },
     agents: bots ?? routing?.builders ?? [],
     work,
   }

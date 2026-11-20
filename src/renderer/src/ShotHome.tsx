@@ -43,7 +43,7 @@ const workload: HomeWorkload = {
   computers: computers.map((computer, index) => ({
     ...computer, online: index < 2, lastSeenAt: null, version: null, cores: index < 2 ? 8 : null,
     loadAverage: null, loadPerCorePercent: [loads[index] ?? null], cpuBusyPercent: null, memoryFreePercent: null, swapUsedPercent: null,
-    builderSlots: { used: index < 2 ? 2 - index : null, allowed: index < 2 ? 3 : null }, agents: [],
+    builderSlots: { used: index < 2 ? 2 - index : null, allowed: index < 2 ? 3 : null, setting: index === 0 ? 'auto' : index === 1 ? 3 : null }, agents: [],
     ...(index === 2 && { reason: 'This computer is offline.' }),
   })),
   tasks: [],

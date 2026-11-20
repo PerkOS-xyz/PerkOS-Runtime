@@ -301,7 +301,7 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   ]
   const computers = [69, 70, 99, 100, null].map((load, index) => ({
     id: 'c' + index, name: 'Computer ' + index, loadPerCorePercent: [load],
-    ...(load === null && { reason: 'Link closed' }), builderSlots: { used: 1, allowed: 3 },
+    ...(load === null && { reason: 'Link closed' }), builderSlots: { used: 1, allowed: index === 3 ? 0 : 3, setting: index === 0 ? 'auto' : 3 },
   }))
   const workload = vi.fn(async () => ({ computers }))
   window.perkos.home = { workload }
@@ -318,7 +318,9 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(query('.home-focus-meta').textContent).toBe('38%3/8 done2 done todayNo problems')
   expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
   expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
-  expect(query('.home-slots').textContent).toBe('1/3 builder slots')
+  expect(query('.home-slots').textContent).toBe('1/3 builder slots · 3 allowed (Auto)')
+  expect(rows('.home-slots')[1].textContent).toContain('3 allowed (set here)')
+  expect(rows('.home-slots')[3].textContent).toContain('0 allowed (3 set here)')
   expect(rows('.home-computer:first-child .home-slots i').map(slot => slot.dataset.used)).toEqual(['true', 'false', 'false'])
   expect(query('[data-load="unknown"]').textContent).toContain('Link closed')
   expect(query('[data-load="unknown"] .home-gauge-fill')).toBeNull()

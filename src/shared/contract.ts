@@ -1409,7 +1409,7 @@ export interface NodeLoadSample {
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
-  limits?: { builders?: number; checks: number }
+  limits?: { builders?: number; builderSetting?: BuilderLimit; checks: number }
 }
 
 export interface NodeLoad {
@@ -1788,7 +1788,7 @@ export interface PerkosApi {
     updateNow(): Promise<void>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
-    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
+    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number; setting?: BuilderLimit }>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>

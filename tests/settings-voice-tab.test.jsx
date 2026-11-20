@@ -85,6 +85,22 @@ it('shows Auto and the eight computer-wide builder limits and saves the selected
   })
   expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(3)
   expect(select.value).toBe('3')
+  expect(container.querySelector('[role="status"]').textContent).toBe('Saved. This computer now runs up to 3 builders at once.')
+
+  await act(async () => {
+    select.value = 'auto'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(container.querySelector('[role="status"]').textContent).toBe('Saved. This computer now sets its builder limit automatically.')
+
+  setBuilderLimit.mockRejectedValueOnce(new Error('Disk unavailable'))
+  await act(async () => {
+    select.value = '4'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(select.value).toBe('auto')
+  expect(container.querySelector('[role="alert"]').textContent).toContain('Could not save the builder limit.')
+  expect(container.textContent).not.toContain('Saved. This computer')
 })
 
 it('handles a failed model refresh when Settings opens', async () => {
