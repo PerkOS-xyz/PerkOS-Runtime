@@ -48,7 +48,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     desks: {
       list: () => call('desks.list'),
-      get: async id => parseDownloadedDesk(JSON.stringify(await call('desks.get', id))),
+      picker: () => call('desks.picker'),
+      get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),

@@ -1,5 +1,6 @@
-import { readDesk } from '../../shared/desks'
-import { DeskWizard } from './desks/DeskWizard'
+import { deskCard, readDesk } from '../../shared/desks'
+import { DeskPicker, DeskWizard } from './desks/DeskWizard'
+import snapshot from '../../main/plugins/desks/public-snapshot.json'
 import theme from './shot-desk-theme.json'
 
 const descriptor = readDesk({
@@ -17,6 +18,12 @@ const descriptor = readDesk({
   theme,
 })
 const getDesk = async () => descriptor
+
+const getCatalogue = async () => ({ desks: snapshot.desks.map(file => deskCard(readDesk(file))), offlineSince: snapshot.readAt })
+
+export function ShotDeskPicker() {
+  return <main className="stage"><DeskPicker getCatalogue={getCatalogue} onPick={() => {}} onBlank={() => {}} onClose={() => {}} /></main>
+}
 
 export function ShotDeskWizard() {
   return (
