@@ -21,16 +21,23 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
 } else {
   if (process.env.PERKOS_SHOT_DATA) app.setPath('userData', process.env.PERKOS_SHOT_DATA)
   const finish = code => app.exit(code)
+  const toolFailure = reason => { console.error('Capture tool: ' + reason); finish(1) }
+  const checkFailure = reason => { console.error('Capture check: ' + reason); finish(1) }
+  const rendererErrors = []
+  const pageError = () => 'Renderer errors: ' + rendererErrors.join('\n')
+  const waitMs = Math.min(120000, Math.max(30000, Number(process.env.PERKOS_SHOT_WAIT_MS) || 30000))
+  const timeout = setTimeout(() => {
+    if (rendererErrors.length) checkFailure(pageError())
+    else toolFailure('Screenshot timed out waiting for the page or frame')
+  }, waitMs)
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} capture at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
     const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
-    const rendererErrors = []
     window.webContents.on('console-message', details => {
       if (details.level === 'error') rendererErrors.push(details.message)
     })
-    window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
-    const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
+    window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
@@ -233,7 +240,7 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
           contents.invalidate()
         })
         : await contents.capturePage()
-      if (image.isEmpty()) throw new Error('Capture returned an empty image')
+      if (image.isEmpty()) return toolFailure('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)
       const png = image.toPNG()
@@ -241,6 +248,10 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
       await mkdir(dirname(out), { recursive: true }); await writeFile(out, png)
       console.log(`${out} (${size[1]}x${size[2]})`)
       clearTimeout(timeout); finish(0)
-    } catch (error) { console.error(error); finish(1) }
-  })
+    } catch (error) {
+      if (rendererErrors.length) checkFailure(pageError())
+      else if (/render frame (?:was )?disposed\b|object has been destroyed/i.test(String(error))) toolFailure(String(error))
+      else checkFailure(String(error))
+    }
+  }).catch(error => toolFailure('Capture window could not start: ' + error))
 }
