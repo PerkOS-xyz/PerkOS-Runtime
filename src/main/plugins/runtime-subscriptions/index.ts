@@ -7,12 +7,13 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalView, RuntimeAction, RuntimeModel, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
 import { launchCli } from '../../core/perf'
+import { removeRunTemp } from '../../core/run-temp'
 import { computerName } from '../../core/computer'
 import { projectEnvironment } from '../../core/project-env'
 import { describeTool } from '../../engine/tools'
@@ -199,6 +200,7 @@ class SubscriptionRuntime implements BotRuntime {
   private effortLevels: string[] = []
   private cliVersion: string | undefined
   private active = 0
+  private readonly pendingTempCleanup = new Map<string, string>()
   private aliases: Record<string, string> = {}
   private aliasVersion: string | undefined
   private probeAbort: AbortController | undefined
@@ -820,6 +822,10 @@ class SubscriptionRuntime implements BotRuntime {
       const env: NodeJS.ProcessEnv = {}
       if (working?.access === 'ask' && ['codex', 'claude-code'].includes(this.vendor.id) && request.reviewOnly !== true) {
         const temporaryRoot = join(cwd, '.perkos')
+        for (const [path, root] of [...this.pendingTempCleanup]) {
+          if (root !== temporaryRoot || !this.pendingTempCleanup.delete(path)) continue
+          if (!await removeRunTemp(path, { agentId: request.bot.id })) this.pendingTempCleanup.set(path, root)
+        }
         mkdirSync(temporaryRoot, { recursive: true })
         temporary = mkdtempSync(join(temporaryRoot, `.perkos-${this.vendor.id}-tmp-`))
         env.TMPDIR = temporary
@@ -870,7 +876,9 @@ class SubscriptionRuntime implements BotRuntime {
       throw error
     } finally {
       if (this.vendor.id === CLAUDE_CODE.id && state.model !== undefined && round === this.switched) this.remember(request.model, state.model)
-      if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true })
+      if (temporary !== undefined && !await removeRunTemp(temporary, { agentId: request.bot.id })) {
+        this.pendingTempCleanup.set(temporary, join(cwd, '.perkos'))
+      }
       await github?.stop()
       await approvals?.server.stop()
     }
@@ -938,9 +946,10 @@ class SubscriptionRuntime implements BotRuntime {
     }
     // Pump the CLI's lines into the queue in the background; the generator reads from the queue.
     let cliError: Error | undefined
+    const stop = new AbortController()
     const cliTask = (async () => {
       try {
-        for await (const line of this.lines(binary, args, { cwd, signal, env, ...(stdin === undefined ? {} : { input: stdin }) })) {
+        for await (const line of this.lines(binary, args, { cwd, signal: AbortSignal.any([signal, stop.signal]), env, ...(stdin === undefined ? {} : { input: stdin }) })) {
           for (const chunk of this.vendor.read(line, state)) queue.push(chunk)
           if (state.resultError) throw state.resultError
         }
@@ -960,7 +969,9 @@ class SubscriptionRuntime implements BotRuntime {
       await cliTask
       if (cliError !== undefined) throw cliError
     } finally {
+      stop.abort()
       withdrawPending()
+      await cliTask
     }
   }
 }

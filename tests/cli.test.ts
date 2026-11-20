@@ -162,6 +162,20 @@ console.log(JSON.stringify({ runtime: process.env.CLI_NODE, child: execFileSync(
     expect(process.env['PATH']).toBe(userBin)
   })
 
+  it('waits for the CLI to close when the consumer stops reading', async () => {
+    executable(cli, '#!/usr/bin/env node\nconsole.log(process.pid)\nsetInterval(() => {}, 1000)\n')
+    const lines = cliLines(cli, [], { cwd: dir, signal: new AbortController().signal })
+    try {
+      const first = await lines.next()
+      expect(first.done).toBe(false)
+      const pid = first.value as number
+      await lines.return(undefined)
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    } finally {
+      await lines.return(undefined)
+    }
+  })
+
   it('uses the same precedence for streaming commands', async () => {
     const lines = []
     for await (const line of cliLines(cli, ['stream'], { cwd: dir, signal: new AbortController().signal })) lines.push(line)
