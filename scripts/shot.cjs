@@ -96,6 +96,12 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
             const bounds = rect(box)
             const panelBottom = rect(panel).bottom
             const voiceTop = rect(voice).top
+            const panelBounds = rect(panel)
+            for (const element of [transcript, box, voice]) {
+              const bounds = rect(element)
+              check(bounds.left >= panelBounds.left && bounds.right <= panelBounds.right + 1 &&
+                element.scrollWidth <= element.clientWidth + 1, 'The transcript, composer and voice controls must fit the panel width')
+            }
             check(viewport.height >= 3 * lineHeight && viewport.bottom <= voiceTop + 1 && bounds.bottom <= panelBottom + 1,
               'The composer must leave a scrollable transcript above its controls and stay inside the panel' +
               ' (transcript height ' + viewport.height + ', transcript bottom ' + viewport.bottom + ', voice top ' + voiceTop +
