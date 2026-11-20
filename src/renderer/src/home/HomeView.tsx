@@ -114,6 +114,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
     return answer !== undefined && decide(id, answer, 'voice') ? 'result-' + id : undefined
   }
   const [side, setSide] = useState<'map' | 'notes'>('map')
+  const dashboard = useRef<HTMLDivElement>(null)
   // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
   const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
   const showKnowledge = (open: boolean): void => {
@@ -148,6 +149,14 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
     <section className="home-pick" aria-label="At a glance">
       <HomeDataPanel projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
+      {known.length > 0 && (
+        <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}
+          onOpenProject={onOpenProjectKnowledge} onBrowse={() => {
+            setSide('notes')
+            showKnowledge(true)
+            if (dashboard.current !== null) dashboard.current.scrollTop = 0
+          }} />
+      )}
       {latestChat !== undefined && (
         <HomeCard kind="conversations" count={chats.length} action={{ label: 'Resume latest conversation', run: () => onOpenChat(latestChat.botId, latestChat.orgId) }}>
           {chats.map(({ item, agent }) => (
@@ -186,7 +195,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
 
   return (
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
-      <div className="home-dashboard">
+      <div className="home-dashboard" ref={dashboard}>
         {!knowledge && (
           <aside className="home-map-rail" aria-label="What this computer knows">
             <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
@@ -207,7 +216,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               : (
                 <>
                   <header className="home-map-head">
-                    <h2>Knowledge graph</h2>
+                    <h2>System map</h2>
                     <p>Everything on this computer: businesses, agents, projects, the work they finished and the conversations kept.</p>
                   </header>
                   <div className="home-graph">

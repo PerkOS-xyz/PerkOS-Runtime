@@ -3024,7 +3024,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .kn-scope-cats { grid-column: 1; justify-content: flex-start; }
 }
 
-/* Knowledge as a brain: the star beside its card. */
+/* Knowledge as a brain: the sphere beside its card. */
 .kn { container-type: inline-size; }
 .kn-mode { display: flex; padding: 3px; gap: 2px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--bg-raised); }
 .kn-mode button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0; border-radius: 7px; background: var(--transparent); color: var(--text-faint); font-size: 12.5px; }
@@ -3034,7 +3034,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .kn-brain { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 320px); gap: 14px; }
 .brain { position: relative; min-height: 260px; border-radius: 18px; border: 1px solid var(--line); background: radial-gradient(circle at 50% 48%, var(--ember-08), var(--transparent) 60%), var(--bg-raised); overflow: hidden; opacity: 0; transition: opacity 360ms ease; }
 .brain[data-shown='true'] { opacity: 1; }
-.brain canvas { display: block; }
+.brain canvas { position: absolute; inset: 0; display: block; touch-action: none; }
+.home-card > .home-knowledge { flex: none; width: 100%; padding: 0; }
+.home-knowledge .kn-brain { display: block; }
+.home-knowledge-detail { display: flex; min-height: min(550px, 70vh); }
 .kn-card { min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 18px; border: 1px solid var(--line-strong); background: linear-gradient(170deg, var(--surface), var(--bg-raised) 60%); box-shadow: 0 24px 48px -30px var(--shadow-90); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
 .kn-card-head { display: flex; align-items: center; gap: 12px; }
 .kn-card-head h3 { margin: 0; font-size: 19px; letter-spacing: -0.02em; line-height: 1.15; }

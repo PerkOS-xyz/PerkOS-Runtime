@@ -5,6 +5,7 @@ import { handbookForReading } from '../../../shared/handbook'
 import { HANDBOOK_VERSION } from '../../../shared/handbook-text'
 import { AnswerText } from '../chat/Conversation'
 import { BrainGraph, type BrainScope } from './BrainGraph'
+import { HomeCardFrame } from '../home/HomeCard'
 import { categoryHue } from './categories'
 
 export { categoryHue }
@@ -42,20 +43,22 @@ function sourceLabel(source: string | undefined): string {
 }
 
 /**
- * A knowledge scope, as a brain or as a list. The brain is a star: the scope
- * at the center, its categories as spokes and its notes as leaves (on Home,
- * every project around the global center), beside a card with the categories
+ * A knowledge scope, as a brain or as a list. The brain places the scope at
+ * the center of a sphere with its categories, notes and, on Home, projects.
+ * A card beside it shows the categories
  * as chips, the notes as facts, and the whole brain to copy for an agent. The
  * list shows the notes newest first. A note opens to read or edit; notes are
  * Markdown files in this computer's knowledge folder.
  */
-export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
+export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onBrowse }: {
   scope: Pick<KnowledgeScope, 'id' | 'kind' | 'label'>
   /** What sits above the notes in the list, such as the projects on Home. */
   lead?: ReactNode
   compact?: boolean
   /** On Home: open a project's knowledge from its hub in the brain. */
   onOpenProject?: (projectId: string, orgId: string) => void
+  /** Show the graph in the Home card and open the knowledge panel on request. */
+  onBrowse?: () => void
 }) {
   const [mode, setMode] = useState<'brain' | 'list'>('brain')
   const [satellites, setSatellites] = useState<BrainScope[]>([])
@@ -135,20 +138,21 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
     setError(undefined)
     setConfirmDelete(false)
     setAbout(false)
-    window.perkos.knowledge.read(scope.id, note.id).then(setOpen, (failure: unknown) => setError(reason(failure)))
+    window.perkos.knowledge.read(note.scopeId, note.id).then(setOpen, (failure: unknown) => setError(reason(failure)))
   }
   const save = (): void => {
     if (draft === undefined) return
     setError(undefined)
-    window.perkos.knowledge.write(scope.id, { ...(draft.id === undefined ? {} : { id: draft.id }), title: draft.title, category: draft.category, body: draft.body })
+    const targetScope = open?.scopeId ?? scope.id
+    window.perkos.knowledge.write(targetScope, { ...(draft.id === undefined ? {} : { id: draft.id }), title: draft.title, category: draft.category, body: draft.body })
       .then(async saved => {
         setDraft(undefined)
-        setOpen(await window.perkos.knowledge.read(scope.id, saved.id))
+        setOpen(await window.perkos.knowledge.read(targetScope, saved.id))
         load()
       }, (failure: unknown) => setError(reason(failure)))
   }
   const remove = (note: KnowledgeNote): void => {
-    window.perkos.knowledge.remove(scope.id, note.id).then(() => {
+    window.perkos.knowledge.remove(note.scopeId, note.id).then(() => {
       setOpen(undefined)
       setConfirmDelete(false)
       load()
@@ -168,9 +172,9 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
     </button>
   )
 
-  return (
-    <div className="kn" data-compact={compact}>
-      <header className="kn-head">
+  const content = (
+    <div className={onBrowse === undefined ? 'kn' : 'kn home-knowledge'} data-compact={compact}>
+      {onBrowse === undefined && <header className="kn-head">
         <div>
           <h2>{scope.kind === 'global' ? 'Global knowledge' : `${scope.label} knowledge`}</h2>
           <p>{scope.kind === 'global'
@@ -195,7 +199,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
             <Plus aria-hidden="true" />New note
           </button>
         </div>
-      </header>
+      </header>}
       {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
 
       {/* About PerkOS shows over whatever is open and gives it back: a note being written is not thrown away. */}
@@ -270,19 +274,15 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
                 }
               }}
               onNote={(scopeId, noteId) => {
-                if (scopeId === scope.id) {
-                  const note = notes.find(item => item.id === noteId)
-                  if (note !== undefined) read(note)
-                } else {
-                  const hub = satellites.find(item => item.scope.id === scopeId)?.scope
-                  if (hub?.projectId !== undefined && hub.orgId !== undefined) onOpenProject?.(hub.projectId, hub.orgId)
-                }
+                const source = scopeId === scope.id ? notes : satellites.find(item => item.scope.id === scopeId)?.notes
+                const note = source?.find(item => item.id === noteId)
+                if (note !== undefined) read(note)
               }}
               onScope={hub => {
                 if (hub.projectId !== undefined && hub.orgId !== undefined) onOpenProject?.(hub.projectId, hub.orgId)
               }}
             />
-            <aside className="kn-card" aria-label={`${scope.label} brain`}>
+            {onBrowse === undefined && <aside className="kn-card" aria-label={`${scope.label} brain`}>
               <div className="kn-card-head">
                 <span className="kn-card-mark" data-kind={scope.kind} aria-hidden="true" />
                 <div>
@@ -320,7 +320,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
                     {copied ? <><Check aria-hidden="true" />Copied</> : <><Copy aria-hidden="true" />Copy brain for your agent</>}
                   </button>
                 )}
-            </aside>
+            </aside>}
           </div>
         )
         : (
@@ -362,5 +362,16 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
           </div>
         )}
     </div>
+  )
+  if (onBrowse === undefined) return content
+  const total = (notes?.length ?? 0) + satellites.reduce((sum, item) => sum + item.notes.length, 0)
+  return (
+    <HomeCardFrame
+      title="Knowledge graph"
+      summary={notes === undefined ? undefined : `${total} ${total === 1 ? 'note' : 'notes'}`}
+      overview={content}
+      action={<button type="button" className="ghost" onClick={onBrowse}>Browse knowledge</button>}
+      details={<div className="home-knowledge-detail"><KnowledgeView scope={scope} {...(onOpenProject === undefined ? {} : { onOpenProject })} /></div>}
+    />
   )
 }
