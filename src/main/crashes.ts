@@ -4,7 +4,7 @@ import { type JournalEvent } from '../shared/journal-events'
  * under the data folder and never uploads them, and every window or helper
  * process that goes, every window that stops answering and every error the
  * main process did not expect gets a line in the journal. The health service
- * reads those lines into the crash list of Settings, Health.
+ * reads those lines into the crash list of Activity, Health.
  *
  * A window whose process went is reloaded, at most three times a minute; a
  * fourth time shows a page with a Reload button instead of a loop.

@@ -95,6 +95,7 @@ it.each([
   await render()
   for (const [limit, hold, line] of [
     [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
+    [0, { kind: 'pressure', reason: 'temperature' }, 'Temperature pressure · Computer is too hot'],
     [0, { kind: 'limit', limit: 0 }, 'Builder limit set to 0'],
     [3, { kind: 'installing' }, 'Installing an update'],
     [3, undefined, undefined],

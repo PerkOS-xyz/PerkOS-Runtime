@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -1070,7 +1070,7 @@ export interface UsageRow {
   turns: number
 }
 
-/** How one of the person's computers is doing, as Settings shows it under Health. */
+/** How one of the person's computers is doing, as Activity shows it under Health. */
 export interface HealthComputer {
   nodeId: string
   name: string
@@ -1177,7 +1177,7 @@ export interface WindowErrorReport {
   components: string[]
 }
 
-/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1277,6 +1277,7 @@ export interface CheckSlots {
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1474,6 +1475,8 @@ export interface NodeLoadSample {
   /** Available space on the volume holding the app data. */
   diskFreeBytes?: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }

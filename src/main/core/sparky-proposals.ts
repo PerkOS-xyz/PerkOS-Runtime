@@ -16,7 +16,7 @@ import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string>; free?: boolean }
-type Assignment = { id: string; name: string; pressure?: boolean; reason?: DestinationReason; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
+type Assignment = { id: string; name: string; pressure?: boolean; thermalPressure?: true; reason?: DestinationReason; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
   const announced = peer?.agents ?? []
@@ -138,7 +138,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
       })), project.orgId)
       return {
         ...node, agents, agentNames: allAgents.map(bot => bot.name), canCopy: node.state === 'online',
-        candidates: node.state === 'online' && !node.updateDraining && !node.updatingTo
+        candidates: node.state === 'online' && !node.thermalPressure && !node.updateDraining && !node.updatingTo
           ? buildCandidates(candidates, node.pressure).filter(agent =>
             !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
@@ -175,7 +175,7 @@ export function buildWaits(ctx: Context, project: Project): Record<string, Build
   if (ctx.get('nodeLoad')?.pressure !== true && !ctx.nodes.list().some(node => node.pressure)) return {}
   const tasks = ctx.projects.board(project.id)
   const computers = assignments(ctx, project)
-  const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node.name]))
+  const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node]))
   const free = buildCandidates(computers.flatMap(node => node.pressure || isMergingComputer(project, node.id) ? []
     : node.candidates.filter(agent => freeFor(agent)).map(agent => ({
       ...agent, ownerNode: node.id, ownerName: node.name, agentId: agent.id, agentName: agent.name,
@@ -185,14 +185,17 @@ export function buildWaits(ctx: Context, project: Project): Record<string, Build
     const computer = ownerNode === undefined ? undefined : pressured.get(ownerNode)
     if (ownerNode === undefined || computer === undefined || !(task.status === 'Backlog' || task.dispatchState === 'queued')
       || task.dispatchState === 'working') return []
-    const target = task.status === 'Backlog' && task.dispatchState === undefined
-      && neverStarted(task) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
+    const waiting = task.status === 'In progress' && task.dispatchState === 'queued'
+    const unstarted = task.status === 'Backlog' && task.dispatchState === undefined && neverStarted(task)
+    const target = (waiting || unstarted) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
     const move = target === undefined ? undefined : {
       ownerNode: target.ownerNode, ownerName: target.ownerName, agentId: target.agentId, agentName: target.agentName,
     }
-    return [[task.id, { ownerNode, notice: computer + ' has no build slots available because it is short of memory.', move }]]
+    return [[task.id, { ownerNode, notice: `${computer.name} has no build slots available because it is ${pressureReason(computer)}.`, move }]]
   }))
 }
+
+const pressureReason = (computer: Assignment): string => computer.thermalPressure ? 'too hot' : 'short of memory'
 
 const switchLabel = (value: boolean): string => value ? 'On' : 'Off'
 const reviewLabel = (value: Project['review']): string => value === 'reviewer' ? 'Reviewer agent' : 'Person'
@@ -382,7 +385,8 @@ export function checkActions(
             if (replacement !== undefined && destination !== undefined) {
               if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
                 const original = tasks.find(each => each.id === (created.get(task.id) ?? task.id))
-                if (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original))) {
+                const queued = original?.status === 'In progress' && (original.dispatchState === 'queued' || original.dispatchState === 'after_update')
+                if (!queued && (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original)))) {
                   throw new Error(label + ' has already started and cannot be moved to another computer.')
                 }
                 moveLabel = 'Move ' + label + ' to ' + replacement.name + ' on ' + destination.name
@@ -396,9 +400,10 @@ export function checkActions(
               details.push('Assignment: router (' + router.name + ')')
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
+              : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
-              : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? chosen.name + ' is short of memory'
+              : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? `${chosen.name} is ${pressureReason(chosen)}`
               : bot.free === false ? bot.name + ' is busy with another task'
               : eligible === undefined ? bot.name + ' cannot build this task at the project’s access level'
               : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task'
@@ -469,9 +474,10 @@ export function checkActions(
           task!.parents = parents
           return { label: 'Drop the wait for ' + taskLabel(parent) + ' from ' + label, details: [], taskId: task!.id, call: ['tasks.update', task!.id, { parents }, project.id] }
         }
-        case 'start':
+        case 'start': {
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
-          if (computers.some(node => node.id === task!.ownerNode && node.pressure)) throw new Error(label + ' is on a computer that is short of memory.')
+          const pressured = computers.find(node => node.id === task!.ownerNode && node.pressure)
+          if (pressured) throw new Error(`${label} is on a computer that is ${pressureReason(pressured)}.`)
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
           if (home) {
             const node = task!.ownerNode === undefined ? computers[0] : computers.find(each => each.id === task!.ownerNode)
@@ -482,6 +488,7 @@ export function checkActions(
           }
           if (task!.parents?.some(id => board.some(parent => parent.id === id && parent.status !== 'Done'))) throw new Error(label + ' still waits for another task.')
           return { label: 'Start ' + label, details: [], taskId: task!.id, call: ['tasks.start', task!.id] }
+        }
         case 'stop':
           return { label: 'Stop ' + label, details: [], taskId: task!.id, call: ['tasks.stop', task!.id] }
         case 'review-again':
