@@ -12,6 +12,11 @@ it.each([
   expect(noticeLine(notice)).toBe(line)
 })
 
+it('hands exhausted multipart review to the person even when the part timed out', () => {
+  const notice = 'Multipart review failed. The person needs to review this task.\nReviewer timed out.'
+  expect(reviewExit(notice)).toEqual({ kind: 'person', reason: 'a review part could not be completed' })
+})
+
 it('gives the wait before an approved task is merged again by itself', () => {
   const minute = 60_000
   for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',
@@ -56,6 +61,7 @@ it.each([
   ['the reviewer did not confirm reading the whole diff (0 of 89000 characters)', 'another reviewer', 'the reviewer did not confirm it read the whole diff', 0],
   ['the change is larger than what the reviewer read (89000 of 86999 characters)', 'retry', 'the change grew after the review', 0],
   ['reviewer approval missing', 'retry', 'the review must run again before merging', REVIEW_EXIT_WAIT_MS],
+  ['multipart review approval incomplete', 'retry', 'the review must run again before merging', 0],
   ['diff too large for the reviewer', 'retry', 'the review must run again to record what the reviewer read', 0],
   ['the diff has 89000 characters, over the 60000-character limit for automatic merge', 'person', 'it is larger than the merge limit', 0],
 ])('routes merge notice %s', (notice, kind, reason, waitMs) => {

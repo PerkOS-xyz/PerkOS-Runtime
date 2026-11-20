@@ -94,7 +94,8 @@ const MAX_NAME = 200
 export const MAX_VALUE = 64 * 1024
 /** Review evidence can fill a CLI model's reading window; other fields stay small. */
 export const MAX_REVIEW_VALUE = 2 * 1024 * 1024
-const valueLimit = (entity: string, field: string): number => entity === 'review' && (field === 'prompt' || field === 'diff') ? MAX_REVIEW_VALUE : MAX_VALUE
+const valueLimit = (entity: string, field: string): number =>
+  entity === 'review' && (field === 'prompt' || field === 'diff' || field === 'alternate') ? MAX_REVIEW_VALUE : MAX_VALUE
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
@@ -330,7 +331,7 @@ export class OpLog {
 
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
-    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims')" : "AND field IN ('prompt', 'diff', 'promptTrims')"
+    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
     const rows = this.database.prepare(`SELECT field, value FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
