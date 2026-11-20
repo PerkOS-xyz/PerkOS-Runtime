@@ -65,7 +65,7 @@ if (shotSettingsTab !== undefined && !window.perkos) {
   }
   const api = {
     reports: { dailyHour: async () => 17 },
-    notices: { prefs: async () => DEFAULT_NOTICE_PREFS },
+    notices: { prefs: async () => ({ ...DEFAULT_NOTICE_PREFS, conflicts: false }) },
     nodes: {
       self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
       builderLimit: async () => 2,
