@@ -286,7 +286,7 @@ it('still lets the person go on when the computer\'s name cannot be read', async
 })
 
 const settings = async (onDevice = false) => {
-  await act(async () => { root.render(<OnDevice.Provider value={onDevice}><SettingsView tab="profile" onTab={() => {}} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={onDevice}><SettingsView tab="account" onTab={() => {}} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 

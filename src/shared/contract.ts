@@ -1168,6 +1168,7 @@ export interface WindowErrorReport {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]
   day?: HealthDay
