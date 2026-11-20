@@ -26,6 +26,7 @@ import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsTex
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { isMergingComputer } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
+import { projectScope, TASK } from './board'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
@@ -174,7 +175,7 @@ type PendingProposal = { id: string; actions: ProposedAction[]; checked: Checked
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
 
   private readonly readFile: string
   private readonly proposalsFile: string
@@ -565,13 +566,21 @@ export class SparkyDesk extends Service {
 
   /** Show where the project stands without waiting for Sparky's model. */
   async status(projectId: string, asking: Asking | null = AT_THE_WINDOW): Promise<void> {
-    const failures = await sparkyFailures(this.ctx, this.projectOf(projectId), asking, this.messages(projectId))
-    const status = this.statusWithFailures(this.projectOf(projectId), failures)
+    const status = await this.latestStatus(projectId, asking)
     this.post(projectId, status, `status-${randomUUID()}`)
   }
 
-  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>): SparkyStatus {
-    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries)), failures: text }
+  async latestStatus(projectId: string, asking: Asking | null, signal?: AbortSignal, overview = false): Promise<SparkyStatus> {
+    const project = this.projectOf(projectId)
+    const failures = await sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal).catch(error => {
+      if (!overview || !signal?.aborted) throw error
+      return { text: 'Recent failure evidence could not be read in time.', entries: [] }
+    })
+    return this.statusWithFailures(this.projectOf(projectId), failures, overview)
+  }
+
+  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false): SparkyStatus {
+    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete }), failures: text }
   }
 
   /**
@@ -681,7 +690,7 @@ export class SparkyDesk extends Service {
   }
 
   /** Where the project stands now, with the groups its desk shows. */
-  snapshot(project: Project, messages = this.messages(project.id)): SparkyStatus {
+  snapshot(project: Project, messages = this.messages(project.id), details?: { complete: boolean }): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
     const local = this.ctx.nodes.self()
     const linked = this.ctx.nodes.list()
@@ -716,7 +725,20 @@ export class SparkyDesk extends Service {
       agentName: id => this.ctx.bots.get(id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now,
-      ...(groups === undefined ? {} : { groups }),
+      ...(details?.complete || groups === undefined ? {} : { groups }),
+      ...(details && {
+        details: {
+          complete: details.complete,
+          changedAt: (field: string, id: string) => {
+            const dates = field === 'mergeRequest'
+              ? this.ctx.oplog.changedAt(projectScope(project.id), 'merge-request', 'reason')
+              : this.ctx.oplog.changedAt(projectScope(project.id), TASK, field)
+            return Date.parse(dates.get(id) ?? '') || undefined
+          },
+          computers: new Map([...byId].map(([id, node]) => [id, node.name])),
+          offline: new Map([...byId].filter(([, node]) => node.state === 'offline')),
+        },
+      }),
     }), computers: [...byId.values()] }
   }
 

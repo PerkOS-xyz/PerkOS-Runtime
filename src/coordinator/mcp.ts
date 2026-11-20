@@ -3,6 +3,12 @@ import { createInterface } from 'node:readline'
 import { Coordinator } from './client'
 import { callTool, tools } from './tools'
 
+const instructions = [
+  'Call overview first. PerkOS Runtime organizes tasks on project boards. Builders and reviewers are agents that run on this computer or linked computers. Sparky watches the boards, helps recover stuck work, and asks the person when a decision is needed.',
+  'A task starts in Backlog. When it starts, it moves to In progress and a builder does the work. In Review, a reviewer or the person checks the result. Work can be sent back for changes. Once approved, the app handles the pull request and merge according to the project settings. The task moves to Done when it is finished.',
+  'Use the coordinator tools to read boards and results, create or update tasks, start or stop work, and send notes or return work for changes. Create or edit agents only if the person has enabled it for this device. Never approve work, merge it, or change access or permissions. Tell the person what they can do when a decision is theirs. Use workload for charts.',
+].join('\n\n')
+
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 
 export function startMcp(client: Coordinator, input: Readable, output: Writable): ReturnType<typeof createInterface> {
@@ -17,7 +23,7 @@ export function startMcp(client: Coordinator, input: Readable, output: Writable)
     if (msg.method === 'initialize') {
       const requested = msg.params?.protocolVersion
       const protocolVersion = requested !== undefined && versions.includes(requested) ? requested : versions[0]
-      reply(msg.id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'perkos-coordinator', version: '1' } })
+      reply(msg.id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'perkos-coordinator', version: '1' }, instructions })
     } else if (msg.method === 'ping') reply(msg.id, {})
     else if (msg.method === 'tools/list') reply(msg.id, { tools })
     else if (msg.method === 'tools/call') {
