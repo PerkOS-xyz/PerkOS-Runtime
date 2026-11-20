@@ -81,7 +81,10 @@ export function ShotHome() {
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
+        bots={[sparky]} orgs={[]} runtimes={[]} history={[
+          { role: 'user', content: 'What needs me today?', at: 1 },
+          { role: 'assistant', content: 'Three items need your attention. Would you like to start with the coordinator’s question?', at: 2 },
+        ]} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />

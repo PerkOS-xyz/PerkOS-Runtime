@@ -147,6 +147,7 @@ describe('home', () => {
     await until(() => ctx.chats.history(sparky.id).length === 2)
     expect(told(0)).toContain('The person you are talking to is called Ana.\nWhat can answer on it now: Echo.\nWhat you think with now: Echo.')
     expect(told(0).indexOf('called Ana')).toBeLessThan(told(0).indexOf('You are on Home'))
+    expect(told(0)).toContain('End your spoken reply with a relevant question they can answer with yes or no, in their language. If you include an ACTION line, put it after that question.')
     // A new name is what he hears from the next message on.
     ctx.profile.update({ name: 'Maria' })
     ctx.chats.send(sparky.id, 'hello again')

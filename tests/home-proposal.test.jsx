@@ -196,12 +196,29 @@ it('says when Sparky has no model yet: how far it is, or the way to give him one
   expect(container.querySelector('.home-model button')).toBeNull()
 })
 
+it('displays the latest exchange in the voice panel and omits proposal metadata', async () => {
+  const reply = 'The Cafe site is halfway done. Would you like to open it?'
+  await home([{ role: 'user', content: 'Hello', at: 0 }, ...said(reply + '\nACTION: open Cafe site')])
+  const panel = container.querySelector('.home-sparky-voice')
+  expect(panel.querySelector('.home-sparky-reply').textContent).toBe(reply)
+  expect(panel.querySelector('.home-sparky-heard').textContent).toBe('You said What next?')
+
+  await home(said(reply), { chatId: 'sparky', turnId: 't', source: 'fake', text: 'Would you like to see the board?\nACT', tools: [], approvals: [] })
+  expect(panel.querySelector('.home-sparky-reply').textContent).toBe('Would you like to see the board?')
+
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.home-sparky-reply \{[^}]*font-size: clamp\(22px, 2.5vw, 34px\)/)
+  expect(css).toMatch(/\[data-talk='listening'\] \.home-sparky-glow \{[^}]*animation-duration: 2.4s/)
+  expect(css).toMatch(/\[data-talk='speaking'\] \.home-sparky-glow \{[^}]*var\(--sparky-75\)/)
+  expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.home-sparky-glow, \.home-sparky-wave i \{ animation: none/)
+})
+
 it('offers the first day its own starts until there is a project', async () => {
   const empty = { ...summary, projects: [] }
-  const question = () => container.querySelector('.home-sparky-head p').textContent
+  const question = () => container.querySelector('.home-sparky-reply').textContent
   const project = vi.fn(); const agent = vi.fn()
   await home([], undefined, { summary: empty, firstDay: true, onNewProject: project, onNewAgent: agent })
-  expect(question()).toBe('What should we work on first?')
+  expect(question()).toBe('Would you like to start your first project?')
   // "What needs me today?" has nothing to say before any work exists: an agent can be made instead.
   expect(buttons()).toEqual(['Start a project', 'Add an agent', 'What can you do?', 'Map and notes'])
   expect(container.querySelector('.home-start[data-primary="true"]').textContent).toBe('Start a project')
@@ -227,7 +244,7 @@ it('offers the first day its own starts until there is a project', async () => {
     const before = [question(), ...buttons()]
     await home([], undefined, { summary: firstDay ? empty : summary, firstDay })
     expect([question(), ...buttons()]).toEqual(before)
-    expect(before.slice(0, 3)).toEqual(firstDay ? ['What should we work on first?', 'Start a project', 'Add an agent'] : ['What should we work on?', 'Start a new project', 'What needs me today?'])
+    expect(before.slice(0, 3)).toEqual(firstDay ? ['Would you like to start your first project?', 'Start a project', 'Add an agent'] : ['Would you like to see what needs your attention?', 'Start a new project', 'What needs me today?'])
   }
   // A summary with no project of this computer is not a first day by itself: the work may be on a linked computer.
   act(() => root.unmount()); root = createRoot(container)

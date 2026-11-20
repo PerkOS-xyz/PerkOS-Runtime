@@ -2055,13 +2055,33 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-sparky { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: radial-gradient(ellipse at 15% 0%, var(--sparky-10), var(--transparent) 55%), var(--bg-55); }
 .home-sparky-head { display: flex; align-items: center; gap: 14px; padding: 20px 24px 14px; }
 .home-sparky-face { flex: none; display: grid; place-items: center; width: 92px; height: 92px; border-radius: 50%; background: radial-gradient(circle, var(--sparky-24), var(--ember-06) 55%, var(--transparent) 70%); animation: hero-breathe 5s ease-in-out infinite; }
-.home-sparky-face[data-live='true'] { background: radial-gradient(circle, var(--sparky-36), var(--ember-10) 55%, var(--transparent) 72%); }
 .home-sparky-head h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.15; }
 .home-sparky-head p { margin: 4px 0 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; color: var(--transparent); background: linear-gradient(100deg, var(--ember-light), var(--sparky) 70%); -webkit-background-clip: text; background-clip: text; }
 .home-sparky .transcript { padding: 4px 20px 14px; gap: 14px; }
 .home-sparky .msg, .home-sparky .msg-row { max-width: 100%; font-size: 14.5px; }
 .home-sparky .composer { padding: 6px 18px 18px; }
 .home-sparky > .home-empty { padding: 0 24px; }
+.home .home-sparky { overflow-y: auto; }
+.home-sparky-voice { display: flex; flex: none; flex-direction: column; align-items: center; gap: 8px; padding: 20px 24px 14px; text-align: center; }
+.home-sparky-voice .home-sparky-face { position: relative; width: clamp(120px, 22vh, 192px); height: auto; aspect-ratio: 1; background: none; animation: none; filter: none; }
+.home-sparky-face img { position: relative; width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 0 12px var(--sparky-55)); }
+.home-sparky-glow { position: absolute; inset: -24%; border-radius: 50%; background: radial-gradient(circle, var(--sparky-45), var(--sparky-16) 45%, var(--transparent) 70%); animation: hero-breathe 5s ease-in-out infinite; }
+.home-sparky-face[data-live='true'] .home-sparky-glow { animation-duration: 1.4s; }
+.home-sparky-words { position: relative; max-width: 100%; overflow-wrap: anywhere; }
+.home-sparky-words h1 { margin: 0; font-size: 15px; font-weight: 650; color: var(--text-muted); }
+.home-sparky-reply { margin: 6px 0 0; font-size: clamp(22px, 2.5vw, 34px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; white-space: pre-wrap; }
+.home-sparky-heard { margin: 12px 0 0; font-size: 14px; line-height: 1.45; color: var(--text-muted); white-space: pre-wrap; }
+.home-sparky-heard strong { color: var(--text); }
+.home:not([data-alone='true']) .home-sparky .transcript { min-height: 8rem; }
+.home-sparky-wave-slot { position: relative; height: 24px; }
+.home-sparky-wave { display: flex; align-items: center; gap: 4px; height: 100%; color: var(--sparky); }
+.home-sparky-wave i { width: 4px; height: 8px; border-radius: 4px; background: currentColor; animation: home-voice-wave 0.75s ease-in-out infinite alternate; }
+.home-sparky-wave i:nth-child(2n) { height: 14px; animation-delay: -0.4s; }
+.home-sparky-wave i:nth-child(3n) { height: 19px; animation-delay: -0.2s; }
+@keyframes home-voice-wave { from { transform: scaleY(0.55); } to { transform: scaleY(1.25); } }
+@media (prefers-reduced-motion: reduce) {
+  .home-sparky-glow, .home-sparky-wave i { animation: none; }
+}
 
 .home-pick { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-72); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
 .home-dashboard { min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 2.5vw, 28px); }
@@ -3490,16 +3510,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .composer-box[data-talk='listening'], .home[data-alone='true'] .composer-box[data-talk='listening'] { border-color: var(--ember-rose-70); box-shadow: 0 0 0 4px var(--sparky-16), 0 0 44px -6px var(--sparky-70); animation: none; }
 .composer-box[data-talk='speaking'], .home[data-alone='true'] .composer-box[data-talk='speaking'] { border-color: var(--ember-soft-70); box-shadow: 0 0 0 4px var(--ember-glow), 0 0 40px -6px var(--ember-70); animation: none; }
 /* His face says what he is doing: a slow pink breath while he listens, a bright beat while he speaks. */
-.home-sparky-face[data-talk='listening'] { background: radial-gradient(circle, var(--voice-glow-40), var(--sparky-14) 55%, var(--transparent) 72%); filter: drop-shadow(0 0 16px var(--voice-glow-60)); animation: talk-listen 1.6s ease-in-out infinite; }
-.home-sparky-face[data-talk='speaking'] { background: radial-gradient(circle, var(--ember-50), var(--sparky-20) 55%, var(--transparent) 76%); filter: drop-shadow(0 0 24px var(--ember-85)) drop-shadow(0 0 60px var(--sparky-55)); animation: talk-speak 0.58s ease-in-out infinite; }
-@keyframes talk-listen { 0%, 100% { filter: drop-shadow(0 0 12px var(--voice-glow-45)); } 50% { filter: drop-shadow(0 0 26px var(--voice-glow-85)); } }
-@keyframes talk-speak {
-  0%, 100% { transform: scale(1); filter: drop-shadow(0 0 18px var(--ember-75)) drop-shadow(0 0 46px var(--sparky-45)); }
-  50% { transform: scale(1.05); filter: drop-shadow(0 0 30px var(--voice-ember)) drop-shadow(0 0 84px var(--sparky-75)); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .home-sparky-face[data-talk='listening'], .home-sparky-face[data-talk='speaking'] { animation: none; }
-}
+.home-sparky-face[data-talk='listening'] .home-sparky-glow { background: radial-gradient(circle, var(--voice-glow-60), var(--sparky-14) 50%, var(--transparent) 72%); animation-duration: 2.4s; }
+.home-sparky-face[data-talk='speaking'] .home-sparky-glow { background: radial-gradient(circle, var(--sparky-75), var(--sparky-30) 50%, var(--transparent) 72%); animation-duration: 0.9s; }
 
 /* What the agent thinks with, inside the box to write in: on this computer or online, and a list to switch. */
 /* The words and the buttons share one row; with a foot the box stacks the row over it. In a narrow column the

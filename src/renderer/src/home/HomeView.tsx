@@ -5,6 +5,7 @@ import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
+import sparkyHead from '../avatars/sparky-head.webp'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
@@ -95,6 +96,12 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   // He said a button would follow: where a desk cannot start, the page says where it can.
   const elsewhere = read?.kind === 'start' && onDevice
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
+  const lastReply = shown.findLast(message => message.role === 'assistant')
+  const reply = completed?.role === 'assistant' && (lastReply === undefined || completed.at >= lastReply.at)
+    ? readAction(completed.content, known, desks).text
+    : lastReply?.content
+  const lastSaid = shown.findLast(message => message.role === 'user')?.content
+  const openingQuestion = firstDay ? 'Would you like to start your first project?' : 'Would you like to see what needs your attention?'
   const [side, setSide] = useState<'map' | 'notes'>('map')
   // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
   const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
@@ -238,15 +245,22 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
         {pickUp}
       </div>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
-        <header className="home-sparky-head">
+        <header className="home-sparky-voice">
           {sparky !== undefined && (
-            <span className="home-sparky-face" data-live={live !== undefined} data-talk={talkPhase}>
-              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 84 : 64} thinking={live !== undefined} />
-            </span>
+            <>
+              <div className="home-sparky-face" data-live={live !== undefined} data-talk={talkPhase}>
+                <span className="home-sparky-glow" aria-hidden="true" />
+                <img src={sparkyHead} alt={sparky.name} draggable={false} />
+              </div>
+              <div className="home-sparky-wave-slot" aria-hidden="true">
+                {talkPhase === 'speaking' && <span className="home-sparky-wave"><i /><i /><i /><i /><i /><i /><i /></span>}
+              </div>
+            </>
           )}
-          <div>
+          <div className="home-sparky-words">
             <h1>{greeting}, {profile.name}.</h1>
-            <p>{firstDay ? 'What should we work on first?' : 'What should we work on?'}</p>
+            {sparky !== undefined && <p className="home-sparky-reply">{arriving?.text.trim() || reply?.trim() || openingQuestion}</p>}
+            {lastSaid !== undefined && <p className="home-sparky-heard"><strong>You said</strong> {lastSaid}</p>}
           </div>
         </header>
         {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
