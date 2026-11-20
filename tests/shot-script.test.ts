@@ -6,6 +6,8 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'full', chat: 'open', measure: true },
+  { view: 'board', density: 'full', chat: 'open', measure: true, missingAnimations: 'before' },
+  { view: 'board', density: 'full', chat: 'open', measure: true, missingAnimations: 'after' },
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'desk-sparky', density: undefined, chat: 'open' },
   { view: 'desk-project-chat', density: undefined, chat: 'open' },
@@ -27,14 +29,23 @@ it.each([
   { view: 'editor', density: undefined, chat: 'closed' },
   { view: 'editor', density: undefined, chat: 'open' },
   { view: 'knowledge', density: undefined, chat: 'open', readySelector: '.brain canvas' },
+  { view: 'home-knowledge', density: undefined, chat: 'closed' },
+  { view: 'home-knowledge-maximized', density: undefined, chat: 'closed' },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density', async ({ view, density, chat, measure, readySelector }) => {
+])('loads the $view fixture with density $density (missing animations: $missingAnimations)', async ({ view, density, chat, measure, missingAnimations, readySelector }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn()
-  if (measure) executeJavaScript.mockResolvedValueOnce(undefined).mockResolvedValueOnce(['tool-pulse', 'card-working'])
+  if (measure) {
+    const running = { foreground: true, names: ['tool-pulse', 'card-working'] }
+    const empty = { foreground: true, names: [] }
+    executeJavaScript.mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(missingAnimations === 'before' ? empty : running)
+      .mockResolvedValueOnce(missingAnimations === 'after' ? empty : running)
+  }
   const log = vi.fn()
+  const error = vi.fn()
   const writeFile = vi.fn()
   const delay = vi.fn()
   const metric = (pid: number, type: string, cumulativeCPUUsage: number) => ({ pid, type, cpu: { cumulativeCPUUsage } })
@@ -47,10 +58,13 @@ it.each([
   const once = vi.fn((_event, listener) => { paint = () => listener({}, {}, image) })
   const invalidate = vi.fn(() => paint?.())
   const windowOptions = vi.fn()
+  const focus = vi.fn()
+  const debuggerApi = { attach: vi.fn(), sendCommand: vi.fn() }
   class BrowserWindow {
     constructor(options: unknown) { windowOptions(options) }
     loadFile = loadFile
-    webContents = { on: vi.fn(), once, invalidate, executeJavaScript, capturePage, getOSProcessId: () => 2 }
+    focus = focus
+    webContents = { debugger: debuggerApi, on: vi.fn(), once, invalidate, executeJavaScript, capturePage, getOSProcessId: () => 2 }
   }
   const modules = {
     electron: { app: { exit, getAppMetrics, commandLine: { appendSwitch: vi.fn() }, whenReady: () => ({ then: (fn: () => Promise<void>) => ready.push(fn) }) }, BrowserWindow },
@@ -61,19 +75,30 @@ it.each([
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
     process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : [])], env: {} },
-    console: { log, error: vi.fn() }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
+    console: { log, error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
     performance: { now: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(10_000) },
   })
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
   if (measure) {
     expect(windowOptions).toHaveBeenCalledWith(expect.objectContaining({
-      show: false, webPreferences: expect.objectContaining({ offscreen: true, backgroundThrottling: false }),
+      show: true, webPreferences: expect.objectContaining({ offscreen: false, backgroundThrottling: false }),
     }))
     expect(query).toEqual({ shot: 'board', chat: 'open', team: 'closed', density: 'full', active: 'true' })
+    expect(focus).toHaveBeenCalledOnce()
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+    })
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('document.getAnimations()')
+    if (missingAnimations) {
+      expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Running animations: []') }))
+      expect(delay).toHaveBeenCalledTimes(missingAnimations === 'before' ? 0 : 1)
+      expect(log).not.toHaveBeenCalledWith(expect.stringContaining('CPU over'))
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1)
+      return
+    }
     expect(delay).toHaveBeenCalledWith(10_000)
     expect(getAppMetrics).toHaveBeenCalledTimes(2)
-    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('document.getAnimations()')
     expect(log).toHaveBeenCalledWith('CPU over 10.00s: renderer 85.00% of one core, GPU 5.00% of one core')
     expect(log).toHaveBeenCalledWith('Running animations:', '["tool-pulse","card-working"]')
     expect(writeFile).not.toHaveBeenCalled()
@@ -81,17 +106,24 @@ it.each([
     expect(exit).toHaveBeenCalledWith(0)
     return
   }
+  expect(windowOptions).toHaveBeenCalledWith(expect.objectContaining({
+    show: false, webPreferences: expect.objectContaining({ offscreen: true }),
+  }))
+  expect(debuggerApi.attach).not.toHaveBeenCalled()
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
+  const homeKnowledge = view.startsWith('home-knowledge')
   const painted = settings || view === 'nodes-map'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
+  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' ? 2 : 1) + Number(deskLayout))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge))
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
+  if (homeKnowledge) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.home-card .home-knowledge .brain canvas')
+  if (view === 'home-knowledge-maximized') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('dialog[open] .brain canvas')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
@@ -117,7 +149,7 @@ it.each([undefined, 'NaN', '0', '-1', '3601'])('rejects invalid CPU durations (%
   expect(whenReady).not.toHaveBeenCalled()
 })
 
-it('lists the Settings and Knowledge views in usage', async () => {
+it('lists the Settings, Knowledge, and Home graph views in usage', async () => {
   const error = vi.fn()
   const exit = vi.fn()
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
@@ -126,6 +158,6 @@ it('lists the Settings and Knowledge views in usage', async () => {
     console: { error },
   })
   const views = error.mock.calls[0]?.[0].match(/--view (\S+)/)?.[1].split('|')
-  expect(views).toEqual(expect.arrayContaining(['settings-models', 'settings-voice', 'settings-profile', 'knowledge']))
+  expect(views).toEqual(expect.arrayContaining(['settings-models', 'settings-voice', 'settings-profile', 'knowledge', 'home-knowledge', 'home-knowledge-maximized']))
   expect(exit).toHaveBeenCalledWith(1)
 })

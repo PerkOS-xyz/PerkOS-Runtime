@@ -11,10 +11,13 @@ const measuring = args.includes('--measure-cpu')
 const seconds = Number(option('--measure-cpu'))
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
+const activeBoard = measuring && (view === 'board' || maximized)
+const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
+const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|welcome|desk-wizard'
+const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds)`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -25,7 +28,7 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: measuring, webPreferences: { offscreen: !measuring, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
     const rendererErrors = []
     window.webContents.on('console-message', details => {
       if (details.level === 'error') rendererErrors.push(details.message)
@@ -33,7 +36,16 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Shot timed out'); finish(1) }, 30000 + (measuring ? seconds * 1000 : 0))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(measuring && (view === 'board' || maximized) ? { active: 'true' } : {}) } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(activeBoard ? { active: 'true' } : {}) } })
+      if (measuring) {
+        const { debugger: devtools } = window.webContents
+        devtools.attach()
+        await devtools.sendCommand('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+        })
+        if (process.platform === 'darwin') app.focus({ steal: true })
+        window.focus()
+      }
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
         : view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
@@ -43,6 +55,29 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (homeKnowledge) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const waitFor = async selector => {
+            let element = document.querySelector(selector)
+            while (!element) {
+              await new Promise(resolve => setTimeout(resolve, 50))
+              element = document.querySelector(selector)
+            }
+            return element
+          }
+          document.querySelector('[aria-label="Minimize the knowledge graph and notes"]')?.click()
+          const graph = await waitFor('.home-card .home-knowledge .brain canvas')
+          const card = graph.closest('.home-card')
+          if (${homeKnowledgeMaximized}) {
+            card.querySelector('[aria-label="Maximize Knowledge graph"]').click()
+            await waitFor('dialog[open] .brain canvas')
+          } else {
+            card.scrollIntoView({ block: 'center', behavior: 'instant' })
+          }
+          await document.fonts.ready
+          await new Promise(resolve => setTimeout(resolve, 450))
+        })()`)
+      }
       if (view === 'editor') {
         await window.webContents.executeJavaScript(`(() => {
           const pane = document.querySelector('.board-area')
@@ -164,6 +199,20 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
       }
       if (measuring) {
         const contents = window.webContents
+        const runningAnimations = async () => {
+          const { foreground, names } = await contents.executeJavaScript(`({
+            foreground: !document.hidden && document.hasFocus(),
+            names: document.getAnimations()
+              .filter(animation => animation.playState === 'running')
+              .map(animation => animation.animationName || animation.transitionProperty || animation.id || '(unnamed)'),
+          })`)
+          if (activeBoard && names.length === 0) {
+            throw new Error('Running animations: []; the active board must animate during CPU measurement. Keep the shot window visible and focused.')
+          }
+          if (!foreground) throw new Error('Keep the shot window visible and focused for CPU measurement.')
+          return names
+        }
+        await runningAnimations()
         const rendererPid = contents.getOSProcessId()
         const before = app.getAppMetrics()
         const start = performance.now()
@@ -178,9 +227,7 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
           return Number.isFinite(from) && Number.isFinite(to) && to >= from
             ? `${((to - from) * 100 / elapsed).toFixed(2)}% of one core` : 'unavailable'
         }
-        const animations = await contents.executeJavaScript(`document.getAnimations()
-          .filter(animation => animation.playState === 'running')
-          .map(animation => animation.animationName || animation.transitionProperty || animation.id || '(unnamed)')`)
+        const animations = await runningAnimations()
         if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
         console.log(`CPU over ${elapsed.toFixed(2)}s: renderer ${cpu(metric => metric.pid === rendererPid)}, GPU ${cpu(metric => metric.type === 'GPU')}`)
         console.log('Running animations:', JSON.stringify(animations))
@@ -237,6 +284,6 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
       await mkdir(dirname(out), { recursive: true }); await writeFile(out, png)
       console.log(`${out} (${size[1]}x${size[2]})`)
       clearTimeout(timeout); finish(0)
-    } catch (error) { console.error(error); finish(1) }
+    } catch (error) { clearTimeout(timeout); console.error(error); finish(1) }
   })
 }
