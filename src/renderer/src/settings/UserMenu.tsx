@@ -21,7 +21,7 @@ function hue(name: string): number {
 
 /**
  * The person at the bottom of the left column, with the settings menu above it.
- * The menu opens Settings on a tab, or runs the setup again.
+ * The menu opens Settings on a section, or runs the setup again.
  */
 export function UserMenu({ profile, active, onSettings, onRunSetup }: {
   profile: Profile
@@ -66,11 +66,12 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
       {open && (
         <div className="user-pop" role="menu" aria-label="Settings menu">
           <div className="user-pop-title"><Settings aria-hidden="true" />Settings</div>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('general'))}><Settings aria-hidden="true" />General</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
           {hasVoice() && <button type="button" role="menuitem" onClick={() => pick(() => onSettings('voice'))}><Mic aria-hidden="true" />Voice</button>}
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('health'))}><Activity aria-hidden="true" />Health</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('devices'))}><Smartphone aria-hidden="true" />Devices</button>
-          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('profile'))}><UserRound aria-hidden="true" />Profile</button>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('account'))}><UserRound aria-hidden="true" />Account</button>
           <div className="user-pop-line" />
           <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
         </div>

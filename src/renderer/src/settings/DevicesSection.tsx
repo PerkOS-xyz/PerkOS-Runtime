@@ -1,3 +1,4 @@
+import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
@@ -82,16 +83,11 @@ export function DevicesSection() {
           {status.enabled ? 'Turn off' : 'Turn on'}
         </button>
       </div>
-      <label className="devices-switch">
-        <b>Who can reach it</b>
-        <select aria-label="Who can reach it" value={status.reach ?? 'network'} onChange={event => {
-          const reach = event.target.value === 'local' ? 'local' : 'network'
-          run(() => window.perkos.remote.setReach(reach))
-        }}>
-          <option value="local">Only this computer</option>
-          <option value="network">This computer and your network</option>
-        </select>
-      </label>
+      <SettingRow label="Who can reach it" help="Choose where remote access listens.">
+        <SettingSelect label="Who can reach it" value={status.reach ?? 'network'}
+          onChange={value => run(() => window.perkos.remote.setReach(value === 'local' ? 'local' : 'network'))}
+          options={[{ value: 'local', label: 'Only this computer' }, { value: 'network', label: 'This computer and your network' }]} />
+      </SettingRow>
       {status.problem !== undefined && <div className="notice error" role="alert">{status.problem}</div>}
       {error !== undefined && <div className="notice error" role="alert">{error}</div>}
 
@@ -136,13 +132,11 @@ export function DevicesSection() {
                 </div>
               )}
               {device.scope === 'coordinate' && (
-                <label className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
-                  <input type="checkbox" role="switch" checked={device.manageAgents === true} onChange={event => {
-                    const on = event.target.checked
-                    run(async () => window.perkos.remote.setManageAgents(device.id, on))
-                  }} />
-                  May create and edit agents
-                </label>
+                <div className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
+                  <span>May create and edit agents</span>
+                  <SettingSwitch label="May create and edit agents" checked={device.manageAgents === true}
+                    onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
+                </div>
               )}
               <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
             </li>
