@@ -1,9 +1,23 @@
 import { execFile } from 'node:child_process'
 import { expect, it, vi } from 'vitest'
-import { gitPullRequestAt } from '../src/main/core/git'
+import { githubPullRequestAccess, gitPullRequestAt } from '../src/main/core/git'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 vi.mock('../src/main/core/cli', () => ({ findCli: (name: string) => `/fake/${name}` }))
+
+it.each([
+  ['', 'GitHub CLI sign-in works.', 'The CLI reached GitHub over trusted HTTPS.'],
+  ['tls: failed to verify certificate: x509: OSStatus -26276', 'I could not verify GitHub CLI sign-in.', 'The CLI failed to verify GitHub’s certificate.'],
+  ['HTTP 401: Bad credentials', 'I could not verify GitHub CLI sign-in.', 'The CLI reached GitHub over trusted HTTPS.'],
+])('checks GitHub sign-in and reports certificate access separately (%s)', async (error, signIn, certificate) => {
+  vi.mocked(execFile).mockClear()
+  vi.mocked(execFile).mockImplementation(((_binary: unknown, _args: unknown, _options: unknown, callback: Function) => {
+    callback(error ? { code: 1 } : null, '', error)
+  }) as typeof execFile)
+  expect(await githubPullRequestAccess()).toEqual({ signIn, certificate })
+  expect(execFile).toHaveBeenCalledWith('/fake/gh', ['auth', 'status', '--hostname', 'github.com'], expect.any(Object), expect.any(Function))
+  expect(execFile).toHaveBeenCalledWith('/fake/gh', ['api', '--hostname', 'github.com', 'graphql', '-f', 'query={ viewer { login } }'], expect.any(Object), expect.any(Function))
+})
 
 it('reads the merge time and GitHub account when viewing a pull request', async () => {
   const mergedAt = '2026-11-16T12:00:00Z'

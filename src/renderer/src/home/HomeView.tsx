@@ -1,11 +1,13 @@
-import { type CSSProperties, useEffect, useMemo, useState } from 'react'
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ProposalCard } from '../chat/ProposalCard'
 import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
@@ -94,7 +96,27 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const proposal = read?.kind === 'start' && onDevice ? undefined : read
   // He said a button would follow: where a desk cannot start, the page says where it can.
   const elsewhere = read?.kind === 'start' && onDevice
-  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
+  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
+  const deciding = useRef(false)
+  const [decided, setDecided] = useState<string>()
+  const [decisionError, setDecisionError] = useState<string>()
+  const taskProposalId = !onDevice && lastMessage?.card?.kind === 'proposal'
+    && lastMessage.card.available && lastMessage.id !== decided ? lastMessage.id : undefined
+  const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
+  const decide = (id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
+    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
+    deciding.current = true
+    setDecided(id)
+    setDecisionError(undefined)
+    void window.perkos.home.decideProposal(id, accept, via)
+      .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
+      .finally(() => { deciding.current = false })
+    return true
+  }
+  const spokenSend = (text: string, id: string): string | undefined => {
+    const answer = spokenProposalDecision(text)
+    return answer !== undefined && decide(id, answer, 'voice') ? 'result-' + id : undefined
+  }
   const [side, setSide] = useState<'map' | 'notes'>('map')
   // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
   const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
@@ -104,9 +126,9 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   }
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
-  useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
+  useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
   const alone = sparky !== undefined && !talking && live === undefined
-  const say = (text: string): void => { setTalking(true); onSend(text) }
+  const say = (text: string): void => { setTalking(true); setDecisionError(undefined); onSend(text) }
   // Where a live conversation stands, so his face shows that he listens or speaks.
   const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
@@ -267,7 +289,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               history={alone ? [] : shown}
               live={arriving}
               completed={completed}
-              notice={alone ? undefined : notice}
+              notice={alone ? undefined : decisionError ?? notice}
               placeholder="Ask Sparky anything, about any project or none"
               startAtTop
               empty={null}
@@ -275,7 +297,14 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               voiceFirst
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
+              card={message => {
+                const id = message.id
+                if (message.card?.kind !== 'proposal') return undefined
+                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
+              }}
               onSend={say}
+              {...(onDevice ? {} : { onSpokenSend: spokenSend })}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}
             />
