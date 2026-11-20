@@ -1,4 +1,4 @@
-import type { Bot, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, HomeSummary, HomeWorkload, KnowledgeNoteView, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -59,10 +59,28 @@ const facts = ({ from, to }: { from: number; to: number }): StatFacts => ({
   held: [{ projectId: project.projectId, ms: 35 * 60_000, limit: 5 }],
 })
 
+const noteSamples = [
+  ['Decisions', 'Keep context within the model window'],
+  ['Decisions', 'Review changes in small pull requests'],
+  ['Learned', 'Check the agent’s working folder'],
+  ['Learned', 'Verify local model task completion'],
+  ['Stack', 'Use the built-in local model'],
+  ['Goal', 'Finish small tasks reliably'],
+]
+const notes: KnowledgeNoteView[] = noteSamples.map(([category = '', title = ''], index) => ({
+  id: String(index), scopeId: 'project:runtime', category, title, path: `runtime/${index}.md`, updatedAt: 0, excerpt: title,
+}))
+
 if (new URLSearchParams(location.search).get('shot') === 'home') {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
+    knowledge: {
+      scopes: async () => [{ id: 'project:runtime', kind: 'project', label: project.name, projectId: project.projectId, orgId: project.orgId }],
+      notes: async (id: string) => id === 'project:runtime' ? notes : [],
+      overview: async () => '',
+    },
+    onEvent: () => noop,
     home: { workload: async () => workload },
     desks: { list: async () => [] },
     recap: { seen: async () => Date.now() - 6 * hour, markSeen: async () => Date.now() },
