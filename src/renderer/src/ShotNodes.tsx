@@ -3,6 +3,7 @@ import { shotActivity } from './shotActivity'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
+import { builderIdleLine } from '../../shared/builder-idle'
 import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
 import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../shared/routing'
 
@@ -62,6 +63,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
   try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
   window.perkos = {
     router: { overview: async () => routerOverview() },
+    home: { workload: async () => ({ computers: [{ id: 'studio', idleReason: builderIdleLine(3) }] }) },
     stats: { get: async () => shotActivity(10) },
     nodes: {
       self: async () => ({

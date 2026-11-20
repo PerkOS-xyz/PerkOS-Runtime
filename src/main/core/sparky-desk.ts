@@ -12,8 +12,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
 import { isTaskStopProposal, projectChatId, sparkyChatId } from '../../shared/chats'
-import type { ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
+import type { BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { needsYou } from '../../shared/needs-you'
@@ -185,7 +186,7 @@ function taskSnapshot(task: Task | undefined): string | null {
   return task === undefined ? null : createHash('sha256').update(JSON.stringify(task)).digest('hex')
 }
 type StopProposal = { taskId: string; key: string }
-type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; unavailable: string[] }
+type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; slots?: BuilderStatus | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
   static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
@@ -313,13 +314,16 @@ export class SparkyDesk extends Service {
         const reply = splitWorkload(message.content)
         const builders = message.partial !== true && (wantsBuilders || reply.builders)
         if (builders && !readsRouting) peers = await this.peerStatus(asking, { routing: true })
-        const content = builders ? this.liveBuilderAnswer(this.projectOf(projectId), peers) : reply.text
+        const idle = snapshot?.idleReason === undefined || snapshot.waitingGroups === undefined
+          ? undefined : builderIdleText({ idleReason: snapshot.idleReason, waitingGroups: snapshot.waitingGroups })
+        const content = builders ? [this.liveBuilderAnswer(this.projectOf(projectId), peers), idle].filter(Boolean).join('\n') : reply.text
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
         if (readWorkload !== undefined && showWorkload && message.partial !== true) {
           try {
             const charts = await readWorkload()
             signal.throwIfAborted()
-            return { ...message, id, content: content || 'Here is the current workload.', card: { kind: 'workload', charts } }
+            const intro = content || 'Here is the current workload.'
+            return { ...message, id, content: !builders && idle ? intro + '\n' + idle : intro, card: { kind: 'workload', charts } }
           } catch {
             if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
             const unavailable = 'The workload dashboard is unavailable. Please try again.'
@@ -475,15 +479,18 @@ export class SparkyDesk extends Service {
           unavailable.push(label)
           return undefined
         })
-      const [, work, load, status] = await Promise.all([
+      const [, work, load, status, slots] = await Promise.all([
         read('agent list', 'bots.list'), read('current work', 'tasks.work'),
         memory ? read('memory', 'nodes.load', [Date.now() - 30_000]) : undefined,
         routing ? read('builder availability', 'router.status') as Promise<RouterStatus | undefined> : undefined,
+        // Silent: Older peers may lack slot readings. Their router status still supplies capacity.
+        routing ? nodes.call(node.id, 'nodes.builderStatus', [], asking).catch(() => undefined) as Promise<BuilderStatus | undefined> : undefined,
       ])
       return [node.id, {
         work: Array.isArray(work) ? work as WorkState[] : undefined,
         memory: (load as NodeLoad | undefined)?.memoryPressure,
         routing: status?.nodeId === node.id ? status : undefined,
+        slots,
         unavailable: unavailable.sort(),
       }] as const
     })))
@@ -532,7 +539,7 @@ export class SparkyDesk extends Service {
     if (previous?.card?.kind !== 'status' || status.summary?.mergedCount || board(previous.card.status) !== board(status)) this.post(projectId, status, id)
   }
 
-  private statusPeriod(project: Project, peers: ReadonlyMap<string, PeerStatus>): { since?: number; freeComputers: string[] } {
+  private statusPeriod(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
     const card = this.ctx.chats.history(sparkyChatId(project.id)).findLast(message => message.card?.kind === 'status')?.card
     const since = card?.kind === 'status' ? card.status.at : undefined
     const local = this.ctx.nodes.self().id
@@ -540,7 +547,24 @@ export class SparkyDesk extends Service {
       .filter(node => (node.id === local || peers.get(node.id)?.routing !== undefined)
         && !isMergingComputer(project, node.id) && node.candidates.some(bot => bot.busyOn === undefined))
       .map(node => node.name)
-    return { ...(since === undefined ? {} : { since }), freeComputers }
+    const localWork = this.ctx.get('work')
+    const localSlots = localWork?.builderStatus()
+    const routing = this.ctx.get('router')?.status()
+    const capacity = [{ id: local, online: localSlots?.hold === undefined && !routing?.stopped && !routing?.updating,
+      used: localSlots?.running ?? null, allowed: localSlots?.limit ?? null, queued: localSlots?.queued }]
+    for (const [id, { routing, slots, work }] of peers) {
+      capacity.push({ id, online: (slots === undefined ? routing?.hold : slots.hold) === undefined && !routing?.stopped && !routing?.updating,
+        used: slots?.running ?? routing?.working ?? null, allowed: slots?.limit ?? routing?.limit ?? null,
+        queued: work?.some(run => run.state === 'queued' && run.phase === undefined) ? 1 : slots?.queued ?? routing?.queued })
+    }
+    const idle = capacity.some(computer => freeBuilderSlots(computer) > 0) ? explainBuilderIdle(
+      [project, ...this.ctx.projects.list().filter(each => each.id !== project.id)].map(each => ({
+        project: each, tasks: this.ctx.projects.board(each.id),
+        ...(each.id === project.id ? { messages: this.messages(project.id) } : {}),
+      })), capacity, local, project.id,
+    ) : undefined
+    const builderIdle: BuilderIdleReason | undefined = idle && { idleReason: idle.idleReason, waitingGroups: idle.waitingGroups }
+    return { ...(since === undefined ? {} : { since }), freeComputers, builderIdle }
   }
 
   private actionContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
@@ -729,15 +753,17 @@ export class SparkyDesk extends Service {
 
   async latestStatus(projectId: string, asking: Asking | null, signal?: AbortSignal, overview = false): Promise<SparkyStatus> {
     const project = this.projectOf(projectId)
-    const failures = await sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal).catch(error => {
+    const [failures, peers] = await Promise.all([sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal).catch(error => {
       if (!overview || !signal?.aborted) throw error
       return { text: 'Recent failure evidence could not be read in time.', entries: [] }
-    })
-    return this.statusWithFailures(this.projectOf(projectId), failures, overview)
+    }), this.peerStatus(asking, { routing: true })])
+    const current = this.projectOf(projectId)
+    const { builderIdle } = this.statusPeriod(current, peers)
+    return this.statusWithFailures(current, failures, overview, { builderIdle })
   }
 
   private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false,
-    period?: { since?: number; freeComputers: string[] }): SparkyStatus {
+    period?: { since?: number; freeComputers?: string[]; builderIdle?: BuilderIdleReason | undefined }): SparkyStatus {
     return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete, ...period }), failures: text }
   }
 
@@ -857,7 +883,7 @@ export class SparkyDesk extends Service {
   }
 
   /** Where the project stands now, with the groups its desk shows. */
-  snapshot(project: Project, messages = this.messages(project.id), details?: { complete: boolean; since?: number; freeComputers?: string[] }): SparkyStatus {
+  snapshot(project: Project, messages = this.messages(project.id), details?: { complete: boolean; since?: number; freeComputers?: string[]; builderIdle?: BuilderIdleReason | undefined }): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
     const local = this.ctx.nodes.self()
     const linked = this.ctx.nodes.list()
@@ -884,7 +910,7 @@ export class SparkyDesk extends Service {
     } catch {
       // A desk this computer does not have: every group, as for a project made by hand.
     }
-    return { ...sparkyStatus({
+    return { ...details?.builderIdle, ...sparkyStatus({
       project,
       tasks,
       messages: messages.flatMap(message => verifyNotice(message, tasks, linked, local.name, now) ?? []),

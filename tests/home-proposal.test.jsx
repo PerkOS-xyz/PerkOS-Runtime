@@ -297,9 +297,11 @@ it('shows each reported reason beside the computer’s builder count', async () 
     [0, { kind: 'limit', limit: 0 }, 'Builder limit set to 0'],
     [3, { kind: 'installing' }, 'Installing an update'],
     [3, undefined, undefined],
+    [3, undefined, '3 builders free: no task is ready to build'],
   ]
-  window.perkos.home = { workload: async () => ({ computers: cases.map(([allowed, builderHold], index) => ({
+  window.perkos.home = { workload: async () => ({ computers: cases.map(([allowed, builderHold, line], index) => ({
     id: `c${index}`, name: `Computer ${index}`, loadPerCorePercent: [22], builderSlots: { used: 0, allowed }, builderHold,
+    ...(index === 4 && { idleReason: line }),
   })) }) }
   await home([], undefined, { summary })
   expect([...container.querySelectorAll('.home-computer')].map(card =>

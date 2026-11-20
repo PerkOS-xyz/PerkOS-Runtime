@@ -4,6 +4,7 @@ import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
 import { HomeView } from './home/HomeView'
 import { SPARKY_AVATAR } from '../../shared/avatars'
+import { builderIdleLine } from '../../shared/builder-idle'
 
 const hour = 3_600_000
 const project: ProjectProgress = {
@@ -45,6 +46,7 @@ const workload: HomeWorkload = {
     loadAverage: null, loadPerCorePercent: [loads[index] ?? null], cpuBusyPercent: null, memoryFreePercent: null, swapUsedPercent: null,
     builderSlots: { used: index === 0 ? 0 : index === 1 ? 1 : null, allowed: index === 0 ? 0 : index === 1 ? 3 : null }, agents: [],
     ...(index === 0 && { builderHold: { kind: 'pressure' as const, memoryFreePercent: 7, swapUsedPercent: 89 } }),
+    ...(index === 1 && { idleReason: builderIdleLine(2) }),
     ...(index === 2 && { reason: 'This computer is offline.' }),
   })),
   tasks: [],

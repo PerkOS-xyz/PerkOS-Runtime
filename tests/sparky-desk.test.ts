@@ -441,6 +441,29 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it('includes the idle reason and groups in the status card and answer', async () => {
+    const ctx = await core(true)
+    try {
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 3, queued: 0 })
+      const { project, task } = stuck(ctx)
+      ctx.projects.setSelfRepair(project.id, false)
+      const child = ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)).toMatchObject({
+        content: expect.stringContaining(`Nothing is ready to build. 1 waits for ${task.code}, 1 waits for you.`),
+        card: { status: {
+          idleReason: 'Nothing is ready to build.',
+          waitingGroups: [
+            { kind: 'parent', count: 1, taskIds: [child.id], parents: [task.code] },
+            { kind: 'person', count: 1, taskIds: [task.id] },
+          ],
+        } },
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps the thread across a restart, and counts what the person has not read', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)

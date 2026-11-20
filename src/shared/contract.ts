@@ -446,6 +446,8 @@ export interface Task {
   firstStartedAt?: number
   rebalanceNotice?: string
   reviewNotice?: string
+  /** When the current retryable merge notice was recorded. */
+  reviewNoticeAt?: number
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Captured diff size displayed while waiting for review. */
@@ -810,6 +812,8 @@ export interface HomeWorkload {
   openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
+  idleReason?: string
+  waitingGroups?: import('./builder-idle').WaitingGroup[]
 }
 
 export interface ProjectHome {

@@ -170,6 +170,7 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
     <section className="sparky-card sparky-status" aria-label="Where the project stands">
       <header className="sparky-card-head"><span>Where it stands</span><time dateTime={new Date(status.at).toISOString()}>{time}</time></header>
       {lines !== undefined && <div className="sparky-block"><div>{lines.counts}</div><div>{lines.needs}</div></div>}
+      {lines?.idle !== undefined && <div className="sparky-block">{lines.idle}</div>}
       {running.length > 0 && (
         <div className="sparky-block" data-block="running">
           <h3>Running now <span className="sparky-count">{running.length}</span></h3>

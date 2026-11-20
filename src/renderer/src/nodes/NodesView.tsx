@@ -20,6 +20,7 @@ import { computerUpdateLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
+import { useBuilderIdle } from './useBuilderIdle'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -157,6 +158,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const computer = useComputer()
   const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
+  const workload = useBuilderIdle()
+  const routing = (id: string | undefined, online: boolean) => id === undefined ? null :
+    <ComputerRouting overview={overview} id={id} computer={online ? workload?.computers.find(node => node.id === id) : undefined} />
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
   const localUpdate = <>
@@ -278,7 +282,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 today={<>
                   {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
-                  {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
+                  {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
@@ -303,7 +307,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               {localUpdate}
             </div>
             {loadPanel()}
-            {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
+            {routing(overview?.computer.id ?? local?.id, true)}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
           <div className="computer-empty">
@@ -326,7 +330,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
               {loadPanel(node.id, node.state !== 'online')}
-              {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
+              {routing(node.id, node.state === 'online')}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">

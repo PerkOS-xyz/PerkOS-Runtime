@@ -12,6 +12,32 @@ const reviewer = { id: 'reviewer', name: 'Reviewer', runtime: 'claude', model: '
 const checker = { id: 'checker', name: 'Checker', runtime: 'local', model: 'model-b' }
 const idle = { ...agent, id: 'idle', name: 'Idle' }
 
+it('reports idle builder slots and the groups of cards that are waiting', async () => {
+  const client = new Coordinator()
+  const tasks = [
+    { id: 'merge', projectId: 'project', code: 'TASK-309', status: 'Review', dispatchState: 'awaiting_merge' },
+    { id: 'child', projectId: 'project', status: 'Backlog', parents: ['merge'] },
+  ]
+  const otherTasks: { id: string; status: string }[] = []
+  vi.spyOn(client, 'call').mockImplementation(async (method, args) => ({
+    'nodes.self': local, 'nodes.list': [], 'nodes.builderStatus': { running: 3, limit: 8, queued: 0 },
+    'tasks.list': args?.[0] === 'other' ? otherTasks : tasks, 'tasks.work': [],
+    'projects.list': [{ id: 'project' }, { id: 'other' }],
+  } as Record<string, unknown>)[method])
+  const answer = await callTool(client, 'workload', { project: 'project' })
+  expect(answer).toMatchObject({
+    idleReason: 'Nothing is ready to build.',
+    idleSummary: 'Nothing is ready to build. 1 waits for its merge, 1 waits for TASK-309.',
+    computers: [{ id: local.id, idleReason: '5 builders free: no task is ready to build' }],
+    waitingGroups: [
+      { kind: 'merge', count: 1, taskIds: ['merge'] },
+      { kind: 'parent', count: 1, parents: ['TASK-309'], taskIds: ['child'] },
+    ],
+  })
+  otherTasks.push({ id: 'ready', status: 'Backlog' })
+  expect(await callTool(client, 'workload', { project: 'project' })).not.toHaveProperty('idleReason')
+})
+
 function fixture(remoteError?: string, offline = false) {
   const client = new Coordinator()
   const now = Date.now()
