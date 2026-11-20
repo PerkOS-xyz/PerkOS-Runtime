@@ -1,103 +1,15 @@
+import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
+
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
-  const themes = {
-    perkos: { label: 'PerkOS', scheme: 'dark' },
-    'ember-night': { label: 'Ember', scheme: 'dark' },
-    matrix: { label: 'Matrix', scheme: 'dark' },
-    'ember-day': { label: 'Ember day', scheme: 'light' },
-    'high-contrast': { label: 'High contrast', scheme: 'dark' },
-    copper: { label: 'Copper', scheme: 'dark' },
-    rosewood: { label: 'Rosewood', scheme: 'dark' },
-    'golden-hour': { label: 'Golden hour', scheme: 'light' },
-  }
+  const themes = { ...builtInThemes }
   const defaultTheme = 'perkos'
   const storageKey = 'perkos.theme'
+  const projectThemesKey = `${storageKey}.projects`
   const customKey = `${storageKey}.custom`
-  const maxBytes = 32 * 1024
-  // Palette inputs. CSS derives the other aliases and opacity variants.
-  const colorTokens = `
-    --bg-rgb --bg-raised-rgb --surface-rgb --surface-hover-rgb --text --text-muted --text-faint
-    --ember-rgb --ember-soft-rgb --ok-rgb --warn-rgb --off --danger-rgb --priority-high
-    --logo-start-rgb --logo-end-rgb
-    --black-rgb --white-rgb --line-ink-rgb --sparky-rgb --info-rgb --waiting-rgb --terminal-bg
-    --popover-bg --primary-ink --team-picker-ink --stop-ink --changes-selection --waiting-text
-    --blue-rgb --diff-add-text --info-soft --dictation-error --ember-light-rgb --sparky-light
-    --usage-warm --danger-soft --welcome-button-hover --code-text --learned-rgb --text-strong
-    --lavender --welcome-glow-rgb --voice-glow-rgb --voice-ember --ember-rose-rgb --scrim-rgb
-    --graph-ink-rgb --task-done-border-rgb --graph-text --graph-business-text --graph-brain-text
-    --graph-tooltip-text --terminal-magenta --terminal-cyan --terminal-bright-red --terminal-bright-green
-    --terminal-bright-yellow --terminal-bright-blue --terminal-bright-magenta --terminal-bright-cyan
-    --code-keyword --code-string --code-number --code-name --code-type --code-search-match --line --line-strong
-  `.trim().split(/\s+/)
-  const allowedTokens = new Set([...colorTokens, '--radius', '--font-display', '--font-mono'])
   const customThemes = Object.create(null)
   let draft
   let revision = 0
-
-  function parseColor(value) {
-    if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value)) {
-      const digits = value.slice(1)
-      const channels = digits.length === 3 ? [...digits].map(digit => digit.repeat(2)) : digits.match(/../g)
-      return { channels: channels.map(digits => parseInt(digits, 16)) }
-    }
-    const match = /^(rgb|rgba)\( *(\d{1,3}) *, *(\d{1,3}) *, *(\d{1,3})(?: *, *(0(?:\.\d+)?|\.\d+|1(?:\.0+)?))? *\)$/i.exec(value)
-    if (!match || (match[1].toLowerCase() === 'rgba') !== (match[5] !== undefined)) return
-    const channels = match.slice(2, 5).map(Number)
-    if (channels.some(channel => channel > 255)) return
-    return { channels, alpha: match[5] }
-  }
-
-  function validValue(token, value) {
-    if (typeof value !== 'string' || value.length > 160 || value !== value.trim()) return false
-    if (token === '--radius') return /^(?:0|\d{1,3}(?:\.\d{1,3})?(?:px|rem|em))$/.test(value)
-    if (token.startsWith('--font-')) {
-      const family = /^[a-zA-Z][a-zA-Z0-9-]*(?: [a-zA-Z0-9-]+)*$/
-      return value.split(',').every(part => {
-        const name = part.trim()
-        const quoted = (name.startsWith("'") && name.endsWith("'")) || (name.startsWith('"') && name.endsWith('"'))
-        return family.test(quoted ? name.slice(1, -1) : name)
-      }) && !/[\r\n\t]/.test(value)
-    }
-    const color = parseColor(value)
-    return Boolean(color && (!token.endsWith('-rgb') || color.alpha === undefined))
-  }
-
-  function themeName(name) {
-    if (typeof name !== 'string' || !name.trim() || name.trim().length > 80 || /[\x00-\x1f\x7f]/.test(name)) {
-      throw new Error('Enter a theme name of 1 to 80 characters.')
-    }
-    return name.trim()
-  }
-
-  function validateTheme(value) {
-    if (!value || value.version !== 1) throw new Error('Unsupported theme format version.')
-    const name = themeName(value.name)
-    const { scheme, tokens } = value
-    if (scheme !== 'dark' && scheme !== 'light') throw new Error('Choose a dark or light color scheme.')
-    if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) throw new Error('The file needs a token object.')
-    for (const [token, color] of Object.entries(tokens)) {
-      if (!allowedTokens.has(token)) throw new Error(`Unknown theme token: ${token.slice(0, 80)}.`)
-      if (!validValue(token, color)) throw new Error(`Invalid value for ${token}.`)
-    }
-    return { name, version: 1, scheme, tokens }
-  }
-
-  function parseTheme(text, bytes) {
-    if (bytes > maxBytes) throw new Error('Theme files must be 32 KB or smaller.')
-    let data
-    try {
-      data = JSON.parse(text)
-    } catch {
-      throw new Error('The theme file is not valid JSON.')
-    }
-    return validateTheme(data)
-  }
-
-  function cssTokens(theme) {
-    return Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
-      token, token.endsWith('-rgb') ? parseColor(value).channels.join(', ') : value,
-    ]))
-  }
 
   function pickerColor(value) {
     return '#' + parseColor(value).channels.map(channel => channel.toString(16).padStart(2, '0')).join('')
@@ -116,6 +28,8 @@
   const systemKey = scheme => `${storageKey}.${scheme}`
   const matchesScheme = (scheme, id) => Object.hasOwn(themes, id) && themes[id].scheme === scheme
   let preference = defaultTheme
+  let useProjectThemes = true
+  let projectTheme
   try {
     let stored
     try {
@@ -134,6 +48,7 @@
       }
     }
     preference = normalize(localStorage.getItem(storageKey))
+    useProjectThemes = localStorage.getItem(projectThemesKey) !== 'false'
     for (const scheme of Object.keys(systemDefaults)) {
       const id = localStorage.getItem(systemKey(scheme))
       if (matchesScheme(scheme, id)) systemThemes[scheme] = id
@@ -159,12 +74,17 @@
     save(systemKey(scheme), id)
   }
 
+  function projectOverride() {
+    if (useProjectThemes && preference !== 'system' && preference !== 'high-contrast') return projectTheme
+  }
+
   let appliedTheme
   let appliedTokens = []
   function apply() {
-    const active = preference === 'system' ? getSystemTheme(appearance.matches ? 'dark' : 'light') : preference
-    const theme = draft ?? customThemes[active]
-    const id = draft ? 'preview' : active
+    const preferred = preference === 'system' ? getSystemTheme(appearance.matches ? 'dark' : 'light') : preference
+    const active = projectOverride() ?? preferred
+    const theme = draft ?? (typeof active === 'string' ? customThemes[active] : active)
+    const id = draft ? 'preview' : typeof active === 'string' ? active : 'project-custom'
     const root = document.documentElement
     if (root.dataset.theme === id && appliedTheme === theme) return
     for (const token of appliedTokens) root.style.removeProperty(token)
@@ -184,7 +104,30 @@
   }
 
   function syncNative() {
-    window.runtimeAppearance?.setSource(draft?.scheme ?? (preference === 'system' ? 'system' : themes[preference].scheme))
+    const project = projectOverride()
+    const scheme = typeof project === 'string' ? builtInThemes[project].scheme : project?.scheme
+    window.runtimeAppearance?.setSource(draft?.scheme ?? scheme ?? (preference === 'system' ? 'system' : themes[preference].scheme))
+  }
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  let transition
+  function applyProjectTheme(animate) {
+    transition?.skipTransition()
+    transition = undefined
+    const update = () => {
+      apply()
+      syncNative()
+    }
+    if (!animate || reducedMotion.matches || !document.startViewTransition) {
+      update()
+      return
+    }
+    const next = document.startViewTransition(() => {
+      if (transition === next) update()
+    })
+    transition = next
+    const clear = () => { if (transition === next) transition = undefined }
+    next.finished.then(clear, clear)
   }
 
   function storeTheme(theme, id) {
@@ -238,6 +181,19 @@
       api.choose(preference)
     },
     getPreference: () => preference,
+    getUseProjectThemes: () => useProjectThemes,
+    setUseProjectThemes(enabled) {
+      useProjectThemes = enabled
+      save(projectThemesKey, String(enabled))
+      applyProjectTheme(false)
+    },
+    setProjectTheme(value, animate = true) {
+      const theme = validateProjectTheme(value) ?? undefined
+      if (JSON.stringify(theme) === JSON.stringify(projectTheme)) return
+      const previous = projectOverride()
+      projectTheme = theme
+      if (projectOverride() !== previous) applyProjectTheme(animate)
+    },
     getSystemTheme,
     chooseSystemTheme(scheme, id) {
       if (!matchesScheme(scheme, id)) return

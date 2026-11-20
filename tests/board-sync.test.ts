@@ -100,6 +100,29 @@ describe('one board across linked computers', () => {
     expect(boardTask(second)).toBeUndefined()
   }, 20_000)
 
+  it('syncs project themes and clearing them to a linked computer', async () => {
+    const source = await machine(true)
+    const target = await machine(false)
+    const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Studio' })
+    target.ctx.projects.adopt({ id: project.id, name: project.name })
+    const node = await target.ctx.nodes.link(`127.0.0.1:${source.port}`, source.remote!.pair().pairing!.code)
+    await until(() => target.ctx.nodes.list()[0]?.state === 'online')
+    const update = createApi(source.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers['projects.update']
+    const published: unknown[] = []
+    target.ctx.on('projects/changed', projects => { published.push(projects.find(each => each.id === project.id)?.theme) })
+    const custom = { name: 'Studio colors', version: 1, scheme: 'light', tokens: { '--text': '#123456' } }
+
+    for (const theme of ['copper', custom, null]) {
+      await update?.(project.id, { theme })
+      await target.ctx.oplogSync.sync(node.id)
+      expect(target.ctx.projects.project(project.id)?.theme).toEqual(theme ?? undefined)
+      expect(published.at(-1)).toEqual(theme ?? undefined)
+    }
+    expect(() => update?.(project.id, { theme: { ...custom, tokens: { '--text': 'url(example)' } } })).toThrow('Invalid value for --text.')
+    expect(() => update?.(project.id, { theme: 'custom-local-id' })).toThrow('Choose a built-in theme or a custom palette.')
+    expect(source.ctx.projects.project(project.id)?.theme).toBeUndefined()
+  }, 20_000)
+
   it('shows a task made on the laptop on the studio, runs it there, and brings the work back', async () => {
     const studio = await machine(true)
     const laptop = await machine(false)

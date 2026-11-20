@@ -13,6 +13,7 @@ import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
+import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
@@ -36,6 +37,14 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
   }) ?? announced
 }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
+export type SettingCall =
+  | ['projects.setReview', string, NonNullable<Project['review']>]
+  | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
+  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
+  | ['projects.setRouter', string, true | null | { moves: boolean }]
+  | ['projects.setMerger', string, Project['merger']]
+  | ['projects.setMergePolicy', string, string[], number, number?, number?]
+
 type WindowCall =
   | [typeof PR_RETRY, string, string, string]
   | ['tasks.create', TaskDraft]
@@ -43,13 +52,8 @@ type WindowCall =
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
   | ['tasks.note' | 'tasks.sendBack', string, string]
   | ['projects.closeCycle', string, string]
-  | ['projects.update', string, { goal: string }]
-  | ['projects.setReview', string, NonNullable<Project['review']>]
-  | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
-  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
-  | ['projects.setRouter', string, true | null | { moves: boolean }]
-  | ['projects.setMerger', string, Project['merger']]
-  | ['projects.setMergePolicy', string, string[], number, number?, number?]
+  | ['projects.update', string, { goal: string } | { theme: Project['theme'] | null }]
+  | SettingCall
   | ['bots.copy', string, string[]]
   | ['nodes.call', string, 'bots.copy', [string, string[]]]
 
@@ -173,13 +177,15 @@ const routerLabel = (router: Project['router']): string => router === undefined 
 const mergerLabel = (merger: Project['merger']): string => merger?.name ?? 'You, on GitHub'
 const numberLabel = (value: number, unit: string): string => value.toLocaleString('en-US') + unit
 
-function checkSetting(project: Project, computers: readonly Assignment[], action: SettingAction): CheckedAction {
+export function checkSetting(project: Project, computers: readonly Assignment[], action: SettingAction): CheckedAction & { call: SettingCall } {
   const { id } = project
   const { field, value } = action
   const queueLimit = (limit: number) => limit === 0 ? '0 (no limit)' : String(limit)
-  const row = (label: string, current: string, proposed: string, call: WindowCall, before?: unknown): CheckedAction =>
+  const row = (label: string, current: string, proposed: string, call: SettingCall, before?: unknown): CheckedAction & { call: SettingCall } =>
     ({ label: 'Change ' + label, details: ['Current: ' + current, 'Proposed: ' + proposed], setting: true, call, before })
   switch (field) {
+    case 'theme':
+      throw new Error('Propose project theme changes in Sparky chat for confirmation.')
     case 'review':
       return row('who reviews', reviewLabel(project.review), reviewLabel(value), ['projects.setReview', id, value])
     case 'reviewLimit':
@@ -239,6 +245,16 @@ function checkSetting(project: Project, computers: readonly Assignment[], action
     case 'rebalanceWaiting':
       return row('moving waiting tasks', switchLabel(project.rebalanceWaiting !== false), switchLabel(value), ['projects.setRebalanceWaiting', id, value])
   }
+}
+
+export function currentOpenCycle(project: Project) {
+  return project.cycles?.find(cycle => cycle.id === project.currentCycleId && cycle.closedAt === undefined)
+}
+
+export function checkCycleClose(project: Project, number: unknown): CheckedAction & { call: ['projects.closeCycle', string, string] } {
+  const cycle = currentOpenCycle(project)
+  if (cycle === undefined || cycle.number !== number) throw new Error('Choose the current open cycle to close.')
+  return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
 }
 
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
@@ -386,14 +402,25 @@ export function checkActions(
           return { label: moveLabel ?? 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }
         case 'close-cycle': {
-          const cycle = project.cycles?.find(each => each.id === project.currentCycleId && each.number === action.cycle && each.closedAt === undefined)
-          if (closed || cycle === undefined) throw new Error('Choose the current open cycle to close.')
+          if (closed) throw new Error('Choose the current open cycle to close.')
           closed = true
-          return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
+          return checkCycleClose(project, action.cycle)
         }
         case 'setting':
           if (settings.has(action.field)) throw new Error('Propose only one change per setting.')
           settings.add(action.field)
+          if (action.field === 'theme') {
+            const current = project.theme ?? null
+            const proposed = action.value
+            const label = (theme: typeof proposed) => typeof theme === 'string' ? builtInThemes[theme]!.label : theme?.name ?? 'No project theme'
+            return {
+              label: 'Change the project theme',
+              details: ['Current: ' + label(current), 'Proposed: ' + label(proposed)],
+              setting: true,
+              call: ['projects.update', project.id, { theme: proposed }],
+              theme: { current, proposed },
+            }
+          }
           return checkSetting(project, computers, action)
         case 'goal':
           return { label: 'Change the project goal', details: [action.goal || 'Clear the goal'], call: ['projects.update', project.id, { goal: action.goal }] }
@@ -443,7 +470,11 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
       while (actions[end]?.call[0] === 'tasks.create' && actions[end]?.group === first.group) end++
     }
     const batch = actions.slice(index, end)
-    rows.push(batch.length === 1 ? { label: first.label, details: first.details, ...(first.setting ? { setting: true } : {}) } : {
+    rows.push(batch.length === 1 ? {
+      label: first.label, details: first.details,
+      ...(first.setting ? { setting: true } : {}),
+      ...(first.theme === undefined ? {} : { theme: first.theme }),
+    } : {
       label: 'Create ' + batch.length + ' tasks' + (first.group === undefined ? '' : ' ' + first.group),
       details: batch.map(each => [each.label, ...each.details].join('\n')),
     })

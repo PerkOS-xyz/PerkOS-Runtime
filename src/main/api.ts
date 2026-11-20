@@ -1,3 +1,6 @@
+import { parseSetting, personOnlySettings } from '../shared/sparky-settings'
+import { REVIEW_LIMIT } from '../shared/review-limit'
+import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../shared/review'
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
@@ -32,7 +35,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import type {} from './core/sparky-desk'
-import { buildWaits } from './core/sparky-proposals'
+import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
@@ -170,7 +173,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
-  'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
+  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
@@ -213,11 +216,12 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
-  return { ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  const theme = field(value, 'theme')
+  return { theme, ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -241,6 +245,27 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
     ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
     ...(typeof acceptance === 'string' ? { acceptance } : {}),
+  }
+}
+
+function projectSettings(project: Project) {
+  const router = project.router
+  return {
+    project: project.id,
+    currentCycle: currentOpenCycle(project)?.number ?? null,
+    review: project.review ?? 'person',
+    reviewLimit: project.reviewLimit ?? REVIEW_LIMIT,
+    reviewRoundLimit: project.reviewRoundLimit ?? REVIEW_ROUND_CAP,
+    router: router === undefined ? null : { nodeId: router.nodeId, name: router.name },
+    routerMoves: router?.moves === true,
+    merger: project.merger ?? null,
+    mergeAfterApproval: project.mergeAfterApproval === true,
+    autoRun: project.autoRun === true,
+    mergeMaxLines: project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES,
+    mergeMaxDiff: project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF,
+    checkMinutes: project.checkMinutes ?? DEFAULT_CHECK_MINUTES,
+    selfRepair: project.selfRepair !== false,
+    rebalanceWaiting: project.rebalanceWaiting !== false,
   }
 }
 
@@ -427,6 +452,74 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   }
   /** The window's own errors: at most 20 a minute, each cut short, journalled as `error.caught`. */
   const reportWindowError = windowErrors(() => ctx.get('log'))
+  // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
+  const projectActions: Record<SettingCall[0] | 'projects.closeCycle', (...args: unknown[]) => Project> = {
+    'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
+    'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
+    'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff, checkMinutes) => {
+      const projectId = text(id, 'project')
+      const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
+      const lines = typeof maxLines === 'number' ? maxLines : 600
+      if (checkMinutes !== undefined) return ctx.projects.setMergePolicy(projectId, globs, lines,
+        maxDiff == null || typeof maxDiff === 'number' ? maxDiff ?? undefined : Number.NaN,
+        typeof checkMinutes === 'number' ? checkMinutes : Number.NaN)
+      return maxDiff === undefined
+        ? ctx.projects.setMergePolicy(projectId, globs, lines)
+        : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
+    },
+    'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
+    'projects.setReviewRoundLimit': (id, limit) => {
+      return ctx.projects.setReviewRoundLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN)
+    },
+    'projects.setSelfRepair': (id, on) => {
+      return ctx.projects.setSelfRepair(text(id, 'project'), on === true)
+    },
+    'projects.setMergeAfterApproval': (id, on) => {
+      return ctx.projects.setMergeAfterApproval(text(id, 'project'), on === true)
+    },
+    'projects.setMerger': (id, value) => {
+      const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
+      return ctx.projects.setMerger(text(id, 'project'), merger)
+    },
+    'projects.setRouter': (id, value) => {
+      const projectId = text(id, 'project')
+      const current = ctx.projects.router(projectId)
+      const moves = field(value, 'moves')
+      const settings = field(value, 'settings')
+      if (moves !== undefined || settings !== undefined) {
+        if (current === undefined) throw new Error('Choose a routing computer first.')
+        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
+        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
+          throw new Error('Choose valid routing settings.')
+        }
+        return ctx.projects.setRouter(projectId, {
+          ...current,
+          ...(typeof moves === 'boolean' ? { moves } : {}),
+          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
+        })
+      }
+      const self = ctx.nodes.self()
+      return ctx.projects.setRouter(projectId, value == null ? null : {
+        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+        ...(current?.settings === undefined ? {} : { settings: current.settings }),
+      })
+    },
+    'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
+  }
+  const projectForAction = (id: unknown): Project => {
+    const project = ctx.projects.project(text(id, 'project'))
+    if (project === undefined) throw new Error('That project no longer exists.')
+    return project
+  }
+  const requireCoordinator = (): void => {
+    if (!coordinate) throw new Error(NOT_FROM_A_DEVICE)
+  }
+  const localSetting = (handler: Handler): Handler => (...args) => {
+    onThisComputer()
+    return handler(...args)
+  }
+
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -525,63 +618,38 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.pull': id => gitPull(folderOf(id)),
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
     'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
-    'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
-    'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
-    'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines, maxDiff, checkMinutes) => {
+    ...projectActions,
+    'projects.setMergePolicy': (...args) => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
-      const projectId = text(id, 'project')
-      const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
-      const lines = typeof maxLines === 'number' ? maxLines : 600
-      if (checkMinutes !== undefined) return ctx.projects.setMergePolicy(projectId, globs, lines,
-        maxDiff == null || typeof maxDiff === 'number' ? maxDiff ?? undefined : Number.NaN,
-        typeof checkMinutes === 'number' ? checkMinutes : Number.NaN)
-      return maxDiff === undefined
-        ? ctx.projects.setMergePolicy(projectId, globs, lines)
-        : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
+      return projectActions['projects.setMergePolicy'](...args)
     },
-    'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
-    'projects.setReviewRoundLimit': (id, limit) => {
-      onThisComputer()
-      return ctx.projects.setReviewRoundLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN)
-    },
-    'projects.setSelfRepair': (id, on) => {
-      onThisComputer()
-      return ctx.projects.setSelfRepair(text(id, 'project'), on === true)
-    },
-    'projects.setMergeAfterApproval': (id, on) => {
-      onThisComputer()
-      return ctx.projects.setMergeAfterApproval(text(id, 'project'), on === true)
-    },
-    'projects.setMerger': (id, value) => {
-      onThisComputer()
-      const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
-      return ctx.projects.setMerger(text(id, 'project'), merger)
-    },
-    'projects.setRouter': (id, value) => {
-      const projectId = text(id, 'project')
-      const current = ctx.projects.router(projectId)
-      const moves = field(value, 'moves')
-      const settings = field(value, 'settings')
-      if (moves !== undefined || settings !== undefined) {
-        if (current === undefined) throw new Error('Choose a routing computer first.')
-        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
-        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
-          throw new Error('Choose valid routing settings.')
-        }
-        return ctx.projects.setRouter(projectId, {
-          ...current,
-          ...(typeof moves === 'boolean' ? { moves } : {}),
-          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
-        })
-      }
-      const self = ctx.nodes.self()
-      return ctx.projects.setRouter(projectId, value == null ? null : {
-        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
-        ...(current?.settings === undefined ? {} : { settings: current.settings }),
+    'projects.setReviewRoundLimit': localSetting(projectActions['projects.setReviewRoundLimit']),
+    'projects.setSelfRepair': localSetting(projectActions['projects.setSelfRepair']),
+    'projects.setMergeAfterApproval': localSetting(projectActions['projects.setMergeAfterApproval']),
+    'projects.setMerger': localSetting(projectActions['projects.setMerger']),
+    'projects.getSettings': id => projectSettings(projectForAction(id)),
+    'projects.changeSetting': (id, change) => {
+      requireCoordinator()
+      if (change === null || typeof change !== 'object' || Array.isArray(change)) throw new Error('Provide a setting and value.')
+      if (Object.keys(change).some(key => key !== 'field' && key !== 'value')) throw new Error(personOnlySettings)
+      const action = parseSetting(field(change, 'field'), field(change, 'value'))
+      const project = projectForAction(id)
+      const computers = action.field === 'merger' || action.field === 'router' ? assignments(ctx, project) : []
+      const [method, ...args] = checkSetting({ ...project }, computers, action).call
+      const updated = projectActions[method](...args)
+      ctx.get('log')?.write('info', 'project.setting_changed', {
+        projectId: project.id, by, data: { field: action.field, value: action.value },
       })
+      return projectSettings(updated)
     },
-    'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
+    'projects.closeCurrentCycle': (id, number) => {
+      requireCoordinator()
+      const project = projectForAction(id)
+      const [method, ...args] = checkCycleClose(project, number).call
+      const updated = projectActions[method](...args)
+      ctx.get('log')?.write('info', 'project.cycle_closed', { projectId: project.id, by, data: { cycle: number } })
+      return { closedCycle: number, currentCycle: currentOpenCycle(updated)?.number ?? null }
+    },
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
       ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')

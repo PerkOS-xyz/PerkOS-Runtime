@@ -7,6 +7,7 @@ import type { Desk, DeskCard, DeskLook, DeskQuestion, DeskSeat } from '../../../
 import { supportsReview } from '../../../shared/review'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder } from '../chat/FolderPath'
+import { ThemePreview } from '../ThemePreview'
 import { useOnDevice } from '../remote/device'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -106,8 +107,11 @@ export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: stri
  * where the desk's file allows, and the core checks them again before making anything.
  * @param seed - a name and a goal already talked through with Sparky.
  */
-export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClose }: {
+const loadDesk = (id: string): Promise<Desk> => window.perkos.desks.get(id)
+
+export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, seed, onCreated, onClose }: {
   deskId: string
+  getDesk?: (id: string) => Promise<Desk>
   org: Org
   bots: Bot[]
   runtimes: RuntimeStatus[]
@@ -133,7 +137,7 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
 
   useEffect(() => {
     let live = true
-    window.perkos.desks.get(deskId).then(found => {
+    getDesk(deskId).then(found => {
       if (!live) return
       setDesk(found)
       setState(startState(found, bots, runtimes, org.id, seed))
@@ -141,7 +145,7 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
     return () => { live = false }
     // Read once: the answers the person gives must not be replaced when the lists behind them refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deskId])
+  }, [deskId, getDesk])
 
   const last = desk === undefined ? 0 : desk.steps.length
   // A step's button goes when the step does, and the focus with it: each step starts with the focus back in the dialog.
@@ -266,6 +270,12 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
             <p className="desk-makes">{lines.makes}</p>
             {blocked !== undefined && <p className="error-line" role="alert">{blocked.problem}</p>}
           </div>
+        )}
+        {desk?.theme !== undefined && (
+          <section className="desk-theme" aria-label="Project theme preview">
+            <p>Project theme · {desk.theme.name}</p>
+            <ThemePreview theme={desk.theme} />
+          </section>
         )}
         <div className="dialog-actions">
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
