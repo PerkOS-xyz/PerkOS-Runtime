@@ -60,6 +60,8 @@ interface Promised {
   agents: readonly string[]
 }
 
+type AvailabilityInput = Pick<RouteInput, 'project' | 'settings' | 'statuses' | 'now' | 'board' | 'promised'>
+
 export interface RouteInput {
   project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined }
   board: readonly Task[]
@@ -151,7 +153,7 @@ export function isMergingComputer(project: { merger?: { nodeId: string } }, node
   return nodeId === project.merger?.nodeId
 }
 
-function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: RouteInput): DestinationReason | undefined {
+function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: AvailabilityInput): DestinationReason | undefined {
   const status = Object.hasOwn(statuses, nodeId) ? statuses[nodeId] : undefined
   const blocked = statusBlock(status, now)
   if (status === undefined || blocked !== undefined) return blocked
@@ -167,15 +169,19 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   return undefined
 }
 
-export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
+export function buildAvailability(nodeId: string, input: AvailabilityInput):
+  { reason: DestinationReason; builders?: undefined } | { reason?: undefined; builders: RouterStatus['builders'] } {
   const blocked = destinationBlock(nodeId, input)
-  if (blocked !== undefined) return blocked
+  if (blocked !== undefined) return { reason: blocked }
   const status = input.statuses[nodeId]!
-  const builders = projectBuilders(input, status)
   const promised = input.promised[nodeId]
-  if (freeSlots(status, promised) <= 0) return 'no free slot'
-  if (freeBuilders(builders, promised).length === 0) return 'no free builder'
-  return undefined
+  if (freeSlots(status, promised) <= 0) return { reason: 'no free slot' }
+  const builders = freeBuilders(projectBuilders(input, status), promised)
+  return builders.length === 0 ? { reason: 'no free builder' } : { builders }
+}
+
+export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
+  return buildAvailability(nodeId, input).reason
 }
 
 export function neverStarted(task: Task): boolean {
@@ -276,7 +282,10 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       continue
     }
 
-    const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId) && whyNot(nodeId, current) === undefined)
+    const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId)).flatMap(nodeId => {
+      const { builders } = buildAvailability(nodeId, current)
+      return builders === undefined ? [] : [{ nodeId, builders }]
+    })
     const full = owner.working + owner.queued >= owner.limit
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     if (!owner.updating && !owner.stopped && !full && !freeMerger) {
@@ -294,10 +303,9 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
     }
 
     const runtime = task.route?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
-    const candidates: Candidate[] = eligible.map(nodeId => {
+    const candidates: Candidate[] = eligible.map(({ nodeId, builders }) => {
       const status = input.statuses[nodeId]!
-      const builder = pickBuilder(freeBuilders(projectBuilders(input, status), promised[nodeId]),
-        runtime === undefined ? {} : { runtime })!.builder
+      const builder = pickBuilder(builders, runtime === undefined ? {} : { runtime })!.builder
       return {
         to: { nodeId, name: status.name, agentId: builder.id, agentName: builder.name },
         preference: buildPreference(builder),

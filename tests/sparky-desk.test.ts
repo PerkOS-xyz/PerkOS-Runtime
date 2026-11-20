@@ -8,6 +8,7 @@ import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
+import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
@@ -840,6 +841,47 @@ describe('Sparky proposals', () => {
       throw new Error('Unavailable in test')
     })
   }
+
+  it('shows all seven free Mac Studio builders and explains full and offline computers', async () => {
+    const ctx = await core(true)
+    try {
+      const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
+      const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
+      const mini = { ...peer, id: 'mini', name: 'Mac mini' }
+      const offline = { ...peer, state: 'offline' as const }
+      const builders = Array.from({ length: 8 }, (_, index) => ({
+        id: 'codex-' + (index + 1), name: 'Codex ' + (index + 1), runtime: 'codex',
+        role: 'builder', accessLevels: ['full' as const], free: index !== 0,
+      }))
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, offline])
+      // The stale announcement lacks the project's access setting and the newer builders.
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([studio, mini, offline].map(node => ({
+        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 4),
+      })))
+      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'bots.list') return builders
+        if (method === 'tasks.work') return []
+        if (method === 'nodes.load') return { memoryPressure: false }
+        if (method === 'router.status') return {
+          version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
+          stopped: false, updating: false, updatePending: false, takes: true,
+          limit: 8, working: nodeId === studio.id ? 1 : 8, queued: 0, builders,
+          projects: { [project.id]: { folder: true, held: false, builders: builders.map(bot => bot.id) } },
+        } satisfies RouterStatus
+        throw new Error('Unavailable in test')
+      })
+
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }])
+      const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
+      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(1).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
+      expect(brief).toContain('Mac mini [mini]: no free slot')
+      expect(brief).toContain('Omarchy [omarchy]: not answering')
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
+        name: 'Menu', ownerNode: studio.id, agentId: 'codex-4',
+      }))
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('copies agents on a linked computer only after confirmation and can assign a copy in the next turn', async () => {
     const ctx = await core(true)

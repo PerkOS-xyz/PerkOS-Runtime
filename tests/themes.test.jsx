@@ -208,6 +208,11 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
       for (const fill of ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
         expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
       }
+      for (const ink of ['--ember-soft', '--danger-soft']) {
+        for (const surface of ['--surface-rgb', '--surface-hover-rgb']) {
+          expect(contrast(token(ink), token(surface)), `${id} card pill ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+        }
+      }
     }
   } finally {
     style.remove()

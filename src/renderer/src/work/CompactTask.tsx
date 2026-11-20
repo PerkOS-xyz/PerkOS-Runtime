@@ -6,9 +6,15 @@ import { pullNumber } from '../../../shared/proof'
 import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
-/** Shared state vocabulary for compact rows and column counts. */
-export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number): { kind: string; label: string } {
+const pillLabels = {
+  ready: 'Ready', done: 'Done', working: 'Working', queued: 'Queued', waiting: 'Waiting',
+  reviewing: 'Reviewing', merging: 'Merging', attention: 'Needs you', stopped: 'Stopped',
+} as const
+
+/** Shared state vocabulary for cards and column counts. */
+export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number): { kind: keyof typeof pillLabels; label: string } {
   attention ??= needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []), repairsToday: today }).length > 0
+  if (task.dispatchState === 'failed') return { kind: 'stopped', label: 'stopped' }
   if (attention) return { kind: 'attention', label: 'needs you' }
   if (task.reviewClosed) return { kind: 'done', label: 'done' }
   const pr = task.pr ?? task.mergeRequest?.pr
@@ -22,15 +28,22 @@ export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfR
     const computer = crewOf(crews, task)?.short ?? task.ownerName ?? 'This computer'
     return { kind: queued ? 'queued' : 'working', label: queued ? `queued · ${agent}` : `${agent} · ${computer}` }
   }
-  if (blockers.length) return { kind: 'waiting', label: `waiting ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
+  if (blockers.length) return { kind: 'waiting', label: `Waiting for ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
   if (task.status === 'Review') {
     if (task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
     if (pending) return { kind: 'reviewing', label: pending.state === 'queued' ? 'review queued' : 'reviewing' }
     if (merge === 'merging' || merge === 'retry' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }
-    return { kind: 'waiting', label: 'waits for a reviewer' }
+    return { kind: 'waiting', label: 'Waiting for a reviewer' }
   }
   return { kind: task.status === 'In progress' ? 'queued' : 'ready', label: task.status === 'In progress' ? 'queued' : 'ready' }
+}
+
+export function TaskStatePill({ state }: { state: ReturnType<typeof compactTaskState> }) {
+  return <span className="board-state-pill" data-state={state.kind}>
+    <i aria-hidden="true" />
+    {state.kind === 'waiting' ? state.label : pillLabels[state.kind]}
+  </span>
 }
 
 /** The full card made shorter: one-line title, the stage bar, one status line and the footer, all built by the board. */
