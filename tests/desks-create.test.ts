@@ -4,17 +4,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { readDesk } from '../src/shared/desks'
+import { type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Log } from '../src/main/core/log'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import { sharedData } from './shared-data'
 
 const folders: string[] = []
@@ -40,16 +42,21 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(): Promise<Context> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-desks-'))
-  folders.push(dataDir)
+function catalogueFolder(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-desks-'))
+  folders.push(dir)
+  return dir
+}
+
+async function core(dataDir = catalogueFolder(), fetcher?: typeof fetch): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Desks)
+  await ctx.plugin(Log, { dataDir })
+  await ctx.plugin(Desks, { dataDir, fetcher })
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }
@@ -120,11 +127,126 @@ describe('the desks this computer has', () => {
   })
 
   it('is read by anyone who may look, and made from only at a computer', () => {
-    for (const call of ['desks.list', 'desks.get']) expect(VIEW_CALLS.has(call), call).toBe(true)
+    for (const call of ['desks.list', 'desks.picker', 'desks.get']) expect(VIEW_CALLS.has(call), call).toBe(true)
     // Making a project from a desk makes agents and sets a folder; looking at a folder reads this computer's disk.
     for (const call of ['desks.create', 'desks.pickFolder', 'desks.look']) {
       expect(COMPUTER_ONLY.has(call), call).toBe(true)
       expect(VIEW_CALLS.has(call), call).toBe(false)
+    }
+  })
+})
+
+const development = readDesk(snapshot.desks.find(desk => desk.id === 'development'))
+const failedFetch = () => Promise.reject(new Error('Offline'))
+const interval = 300_000
+
+function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find(desk => desk.id === id)) {
+  return vi.fn<typeof fetch>(async url => {
+    const id = String(url).split('/').at(-1)!
+    return id === 'desk-templates'
+      ? Response.json({ ok: true, format: 1, desks: list.map(deskCard) })
+      : Response.json({ ok: true, desk: detail(id) })
+  })
+}
+
+describe('reading the PerkOS catalogue', () => {
+  it('validates full descriptors, journals exclusions and uses only anonymous GET requests', async () => {
+    const invalid = { ...development, id: 'invalid' }
+    const fetcher = deskApi([development, invalid], id => id === invalid.id ? { ...invalid, seats: [] } : development)
+    const ctx = await core(undefined, fetcher)
+    const journal = vi.spyOn(ctx.log, 'write')
+    try {
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development)] })
+      expect(ctx.desks.get(development.id)).toEqual(development)
+      expect(() => ctx.desks.get(invalid.id)).toThrow()
+      expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('seats') } })
+      expect(journal).toHaveBeenCalledWith('info', 'desks.read', { data: { count: 1, from: 'api' } })
+      expect(fetcher.mock.calls).toEqual(['', '/development', '/invalid'].map(path => [
+        'https://api.perkos.xyz/desk-templates' + path,
+        { method: 'GET', credentials: 'omit', redirect: 'error', signal: expect.any(AbortSignal) },
+      ]))
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('uses the shipped snapshot and journals the failure on an offline first run', async () => {
+    const ctx = await core(undefined, failedFetch)
+    const journal = vi.spyOn(ctx.log, 'write')
+    try {
+      expect(await ctx.desks.picker()).toEqual({ desks: snapshot.desks.map(desk => deskCard(readDesk(desk))), offlineSince: snapshot.readAt })
+      expect(journal).toHaveBeenCalledWith('warn', 'desks.read_failed', { data: { reason: 'Offline' } })
+      expect(journal).toHaveBeenCalledWith('info', 'desks.read', { data: { count: snapshot.desks.length, from: 'kept' } })
+      expect((await make(ctx, answers(repository()))).project.desk?.descriptor).toEqual(development)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('replaces the first catalogue, keeps the project version, and reads the saved update after restart', async () => {
+    const dataDir = catalogueFolder()
+    const first = { ...development, version: development.version + 1 }
+    const second = { ...first, version: first.version + 1, name: 'New Development', home: ['flow'] as Desk['home'] }
+    const clock = vi.spyOn(Date, 'now')
+    const readAt = Date.now()
+    clock.mockReturnValue(readAt)
+    const active = [first]
+    const fetcher = deskApi(active)
+    const ctx = await core(dataDir, fetcher)
+    try {
+      const legacy = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Existing project' })
+      ctx.projects.setDesk(legacy.id, { id: development.id, name: development.name, version: development.version }, [])
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first)] })
+      expect(ctx.desks.forProject(ctx.projects.project(legacy.id)?.desk)).toEqual(development)
+      const { project } = await make(ctx, answers(repository()))
+      active[0] = second
+      clock.mockReturnValue(readAt + interval - 1)
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first)] })
+      expect(fetcher).toHaveBeenCalledTimes(2)
+      clock.mockReturnValue(readAt + interval)
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(second)] })
+      expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(first)
+      expect(ctx.desks.get(first.id, first.version)).toEqual(first)
+    } finally {
+      await ctx.fiber.dispose()
+      clock.mockRestore()
+    }
+    const now = vi.spyOn(Date, 'now').mockReturnValue(readAt + 2 * interval)
+    const restarted = await core(dataDir, failedFetch)
+    try {
+      expect(await restarted.desks.picker()).toEqual({ desks: [deskCard(second)], offlineSince: readAt + interval })
+    } finally {
+      await restarted.fiber.dispose()
+      now.mockRestore()
+    }
+  })
+
+  it('waits for Retry-After and keeps the picker usable during the retry', async () => {
+    const fetcher = deskApi([development])
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '600' } }))
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir, fetcher)
+    try {
+      expect((await ctx.desks.picker()).offlineSince).toBe(snapshot.readAt)
+      clock.mockReturnValue(now + 599_999)
+      expect((await ctx.desks.picker()).offlineSince).toBe(snapshot.readAt)
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      const restarted = await core(dataDir, fetcher)
+      try {
+        expect((await restarted.desks.picker()).offlineSince).toBe(snapshot.readAt)
+        expect(fetcher).toHaveBeenCalledTimes(1)
+      } finally {
+        await restarted.fiber.dispose()
+      }
+      clock.mockReturnValue(now + 600_000)
+      await ctx.desks.picker()
+      expect(fetcher).toHaveBeenCalledTimes(2)
+      await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development)] }))
+    } finally {
+      await ctx.fiber.dispose()
+      clock.mockRestore()
     }
   })
 })
@@ -203,7 +325,7 @@ describe('making a project from the Development desk', () => {
     expect(agents.map(bot => [bot.name, bot.role, bot.runtime, bot.orgId])).toEqual([['Builder', 'builder', 'fake', project.orgId], ['Reviewer', 'reviewer', 'fake', project.orgId]])
     expect(ctx.bots.list()).toHaveLength(before + 2)
     // The project remembers its desk and who sits where; the empty seat is not in it.
-    expect(project.desk).toEqual({ id: 'development', version: 1, name: 'Development' })
+    expect(project.desk).toEqual({ id: 'development', version: 1, name: 'Development', descriptor: ctx.desks.get('development') })
     expect(project.team?.map(seat => [seat.seat, seat.role, seat.agentName])).toEqual([['builder', 'builder', 'Builder'], ['reviewer', 'reviewer', 'Reviewer']])
     expect(project.team?.every(seat => seat.nodeId === ctx.nodes.self().id)).toBe(true)
     expect(ctx.projects.project(project.id)?.desk?.id).toBe('development')
