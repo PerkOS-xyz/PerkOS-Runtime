@@ -197,7 +197,8 @@ const NAMES: Array<[string, string, string?]> = [
   ['Our conversation', 'src/renderer/src/home/HomeView.tsx'],
   ['Map and notes', 'src/renderer/src/home/HomeView.tsx'],
   ['Needs you', 'src/renderer/src/home/NeedsYouCard.tsx'],
-  ['Talk to Sparky', 'src/renderer/src/chat/Conversation.tsx', 'Talk to ${speaker.name}'],
+  ['Live', 'src/renderer/src/chat/Conversation.tsx', '<span>Live</span>'],
+  ['Mute', 'src/renderer/src/chat/Conversation.tsx', "showVoiceLabels ? 'Mute'"],
   // Written with the agent's name: Sparky's.
   ['Ask Sparky', 'src/renderer/src/nav/TopBar.tsx', 'Ask {sparky.name}'],
   ['Ask Sparky', 'src/main/menu.ts'],

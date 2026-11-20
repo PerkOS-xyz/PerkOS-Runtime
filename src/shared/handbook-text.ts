@@ -61,7 +61,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
 - While nothing can answer for you, Home says so under the greeting: what you wait for or how far a model's download is, and, at the computer, the button Choose how I think.
 - The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model. After that, speech becomes text on this computer and the audio stays on it. With 16 GB of memory or more it is a large model, about 671 MB, for English, Spanish and 23 more languages. Otherwise, or where the small one was already downloaded, it is a small one, about 104 MB, that misses more words. Settings, Voice shows which is in use, changes it, tests the microphone, plays your voice.
-- On Home, Talk to Sparky starts a live conversation: you listen, answer out loud with the computer's own voice, and listen again. While it is on, a button reading Voice on or Voice off turns your voice on and off.
+- On Home, Live in the message box starts or stops listening and spoken replies. Mute turns your voice off or back on. In the project panel, that button reads Voice on or Voice off.
 - Dictation and the live conversation work in the app's window on the computer itself.
 - The Knowledge button opens the map and notes on the dashboard. When Home has just opened, Map and notes opens it too. Map shows everything on this computer. Notes shows the Global knowledge.
 

@@ -89,7 +89,7 @@ export function VoiceSample() {
         ))}
       </div>
       {voice !== '' && !error && <p className="hint" role="status">{voice === 'the system picks' ? 'The system chose the voice.' : `Voice: ${voice}.`}</p>}
-      {voiceMuted() && <p className="hint">In live conversations the voice is off now, so answers come in text. The Voice off button there turns it on.</p>}
+      {voiceMuted() && <p className="hint">In live conversations the voice is off now, so answers come in text. Press Mute on Home or Voice off in the project panel to hear Sparky again.</p>}
       {error && <p role="alert">{error}</p>}
     </>}
   </section>
