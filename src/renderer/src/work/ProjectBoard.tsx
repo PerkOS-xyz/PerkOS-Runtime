@@ -866,6 +866,8 @@ const TaskCard = memo(function TaskCard({
   const agent = agentOf(crews, task)
   const agentName = agent?.name ?? task.agentName
   const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
+  const working = (run?.state ?? task.dispatchState) === 'working'
+  const model = working && task.observedRuntime !== undefined ? identityLabel(task.observedRuntime) : agent?.model
   const afterUpdate = task.dispatchState === 'after_update'
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
@@ -896,7 +898,7 @@ const TaskCard = memo(function TaskCard({
           <span className="board-card-agent">
             <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
             {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-            {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
+            {agentName}{task.status === 'In progress' && model ? ` · ${model}` : ''}
           </span>
         )}
     </span>
