@@ -141,7 +141,7 @@ it('keeps the transcript and status cards out of the typing path on a 230-task b
   const formatTime = vi.spyOn(timestamps, 'messageTime')
   const panel = { project, sparky, tasks: boardTasks, computers: 2, onNotice: vi.fn(), onRead: vi.fn() }
   const render = live => root.render(
-    <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: onCollapse => <SparkyPanel {...panel} live={live} onCollapse={onCollapse} /> }} />,
+    <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: <SparkyPanel {...panel} live={live} /> }} />,
   )
   container = document.createElement('div')
   document.body.append(container)

@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
+  ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
+  ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
-])('renders the board fixture with team %s, density %s and view %s', async (team, density, view = 'board') => {
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false) => {
   history.replaceState({}, '', `/?shot=${view}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -15,7 +17,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
   const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   vi.stubGlobal('matchMedia', vi.fn(query => ({
-    matches: false, media: query, onchange: null,
+    matches: narrow && query === '(max-width: 1279px)', media: query, onchange: null,
     addListener: vi.fn(), removeListener: vi.fn(),
     addEventListener: vi.fn(), removeEventListener: vi.fn(),
     dispatchEvent: vi.fn(() => true),
@@ -34,6 +36,17 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (view.startsWith('desk-')) {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      const projectChat = view === 'desk-project-chat'
+      expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky')
+      expect(panel.querySelector('.room') !== null).toBe(projectChat)
+      expect(panel.querySelector('.sparky-panel') !== null).toBe(!projectChat)
+      const files = host.querySelector('.desk-left .desk-files')
+      if (narrow) expect(files).toBeNull()
+      else expect(files.textContent).toContain('README.md')
+      return
+    }
     if (view === 'sparky-task-stop') {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')

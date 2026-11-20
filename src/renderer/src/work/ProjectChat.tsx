@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Activity, Users } from 'lucide-react'
 import { REVIEW_ROUND_CAP } from '../../../shared/review'
-import { isActivity } from '../../../shared/chats'
+import { isActivity, projectChatId } from '../../../shared/chats'
 import type { Bot, ChatMessage, Project, Task } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
@@ -143,6 +143,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
             {/* Conversation renders transcript and composer as sibling DOM nodes. */}
             <Conversation
               key={speaker ?? 'team'}
+              draftKey={'team:' + projectChatId(project.id, speaker)}
               compact
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}

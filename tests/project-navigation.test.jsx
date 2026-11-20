@@ -26,10 +26,10 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, lacksModel }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden, desk, focusSetting }) => {
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting }) => {
   boardRenders++
-  return <div data-board={project.id} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{!chatHidden && chat}{desk?.ask?.open === 'sparky' && desk.sparky(() => {})}</div>
-}, readChatHidden: () => true, saveChatHidden: () => null }))
+  return <div data-board={project.id} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
+} }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
   <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
   <output data-live={live?.text} data-status={live?.status} data-tool={live?.tools?.[0]?.state} data-approval={live?.approvals?.[0]?.state} />
@@ -613,6 +613,27 @@ const projectNotice = () => container.querySelector('[data-project-notice]').tex
 async function openProjectChat() {
   await act(async () => { container.querySelector('.rail-tab[title="Project chat"]').click() })
 }
+
+it('counts team and agent replies until Project chat opens from the sidebar', async () => {
+  await start({ id: 'p', orgId: 'perkos' })
+  const board = () => container.querySelector('[data-board="p"]')
+  expect(board().dataset.chatView).toBe('sparky')
+  await publish(
+    projectTurn('done', { message: said('Team update')[0] }),
+    projectTurn('done', { chatId: projectChatId('p', 'codex'), message: said('Agent update')[0] }),
+    projectTurn('done', { chatId: sparkyChatId('p'), message: said('Private update')[0] }),
+  )
+  expect(board().dataset.unread).toBe('2')
+  await openProjectChat()
+  expect(board().dataset.chatView).toBe('chat')
+  expect(board().dataset.unread).toBe('0')
+  await publish(projectTurn('done', { message: said('Visible update')[0] }))
+  expect(board().dataset.unread).toBe('0')
+  window.perkos.projects.sparky = { history: vi.fn(async () => []), read: vi.fn(async () => {}) }
+  window.perkos.coordination = { get: vi.fn(async () => ({ messages: [] })) }
+  await act(async () => container.querySelector('.rail-project-body [title="Sparky"]').click())
+  expect(board().dataset.chatView).toBe('sparky')
+})
 
 it('keeps a project reply streaming when another turn posts a note or fails', async () => {
   await start({ id: 'p', orgId: 'perkos' })
