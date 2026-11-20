@@ -1,10 +1,9 @@
-import type { Bot, BuilderLimit, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
+import type { Bot, BuilderStatus, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
 import type { RouterStatus } from '../shared/routing'
 import type { Coordinator } from './client'
 
 type Computer = Pick<NodeView, 'id' | 'name' | 'state' | 'lastSeenAt' | 'problem' | 'version'>
 type Agent = Pick<Bot, 'id' | 'name' | 'runtime'> & { model?: string }
-type BuilderStatus = { cores: number; running: number; limit: number; setting?: BuilderLimit }
 
 const columns = ['Backlog', 'In progress', 'Review', 'Done'] as const satisfies readonly TaskStatus[]
 const counts = (): Record<TaskStatus, number> => ({ Backlog: 0, 'In progress': 0, Review: 0, Done: 0 })
@@ -52,6 +51,7 @@ async function readComputer(client: Pick<Coordinator, 'call'>, computer: Compute
   const latest = load?.latest
   const cores = latest?.cores ?? slots?.cores
   const loadPerCore = latest && cores ? latest.loadAverage.map(value => rounded(100 * value / cores)) : null
+  const builderHold = slots == null ? routing?.hold : slots.hold
 
   return {
     id: computer.id,
@@ -72,6 +72,7 @@ async function readComputer(client: Pick<Coordinator, 'call'>, computer: Compute
       allowed: slots?.limit ?? routing?.limit ?? null,
       setting: slots?.setting ?? routing?.builderSetting ?? latest?.limits?.builderSetting ?? null,
     },
+    ...(builderHold === undefined ? {} : { builderHold }),
     agents: bots ?? routing?.builders ?? [],
     work,
   }

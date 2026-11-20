@@ -82,6 +82,30 @@ function routerOverview() {
   }
 }
 
+it.each([
+  ['list', '#node-studio'],
+  ['map', '.netmap-panel'],
+])('shows the reported builder hold in the %s', async (mode, selector) => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  const overview = routerOverview()
+  const status = overview.statuses[mode === 'list' ? 'studio' : 'here']
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(overview) }
+  vi.useFakeTimers()
+  await render()
+  for (const [limit, hold, line] of [
+    [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
+    [0, { kind: 'limit', limit: 0 }, 'Builder limit set to 0'],
+    [3, { kind: 'installing' }, 'Installing an update'],
+    [3, undefined, undefined],
+  ]) {
+    Object.assign(status, { limit, hold })
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    const lines = [...container.querySelector(`${selector} .computer-routing`).children].map(item => item.textContent)
+    expect(lines).toEqual([`2 of ${limit} builders working, 4 agents free`, ...(line === undefined ? [] : [line]), 'Takes moved tasks'])
+  }
+})
+
 it('shows builders and routing on every computer and summarizes the last look', async () => {
   window.perkos.router = { overview: vi.fn().mockResolvedValue(routerOverview()) }
   await render()

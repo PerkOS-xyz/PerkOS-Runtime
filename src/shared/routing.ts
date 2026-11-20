@@ -1,5 +1,5 @@
 import { buildCandidates, buildPreference, runtimeAccess } from './setup'
-import type { AccessMode, BuilderLimit, Project, Task } from './contract'
+import type { AccessMode, BuilderHold, BuilderLimit, Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
 export const ROUTING_VERSION = 1
@@ -16,6 +16,7 @@ export interface RouterStatus {
   takes: boolean
   limit: number
   builderSetting?: BuilderLimit
+  hold?: BuilderHold
   working: number
   queued: number
   load?: { cpuBusy: number; at: number }

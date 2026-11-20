@@ -37,7 +37,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, CommandOutcome, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -950,12 +950,25 @@ export class Work extends Service {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
   }
 
-  builderStatus(): { cores: number; limit: number; running: number; queued: number; setting?: BuilderLimit } {
+  builderStatus(): BuilderStatus {
     const cores = cpus().length
-    // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
     const { agents: running, queued } = this.load()
-    const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
-    return { cores, limit, running, queued, setting: this.builderLimit }
+    const nodeLoad = this.ctx.get('nodeLoad')
+    const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, nodeLoad?.pressure)
+    let hold: BuilderStatus['hold']
+    if (this.ctx.nodes.updater?.applying) {
+      hold = { kind: 'installing' }
+    } else if (nodeLoad?.pressure) {
+      const latest = nodeLoad.read(Date.now()).latest
+      hold = {
+        kind: 'pressure',
+        ...(latest == null ? {} : { memoryFreePercent: latest.memoryFreePercent }),
+        ...(latest?.swapUsedPercent === undefined ? {} : { swapUsedPercent: latest.swapUsedPercent }),
+      }
+    } else if (limit === 0 && this.builderLimit === 0) {
+      hold = { kind: 'limit', limit: this.builderLimit }
+    }
+    return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
