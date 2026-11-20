@@ -2639,7 +2639,7 @@ it.each(['claude-code'])('gives %s read-only context access to the task folder',
     id: runtime, contextWindow: () => 60000,
     async *chat(input: RuntimeChatRequest) {
       request = input
-      yield { type: 'tool', tool: {} } as never
+      yield { type: 'tool', tool: { name: 'read' } } as never
       yield { type: 'text', delta: 'Checked definitions.\nVERDICT: approve' }
     },
   } } as unknown as Awaited<ReturnType<typeof ctx.chats.pick>>)
