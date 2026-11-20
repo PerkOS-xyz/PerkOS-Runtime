@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, statfs } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { reviewHold } from '../../../shared/review-limit'
@@ -28,6 +28,7 @@ export type AppLoad = NonNullable<NodeLoadSample['app']>
 /** Electron process metrics, with CPU expressed as a percentage of one core. */
 export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
 export interface SamplerOptions {
+  dataDir?: string
   appLoad: ((cores: number) => AppLoad) | undefined
   electronMetrics?: (() => ElectronMetrics) | undefined
 }
@@ -154,10 +155,26 @@ export class NodeLoadSampler extends Service {
     })
   }
 
+  private diskFreeBytes: number | undefined
+  private diskReadAt = -Infinity
+  private diskReading = false
+
+  private refreshDisk(folder: string | undefined, now: number): void {
+    if (folder === undefined || this.diskReading || now - this.diskReadAt < 30_000) return
+    this.diskReadAt = now
+    this.diskReading = true
+    void statfs(folder).then(disk => {
+      this.diskFreeBytes = disk.bavail * (disk.frsize || disk.bsize)
+    }, () => {
+      this.diskFreeBytes = undefined
+    }).finally(() => { this.diskReading = false })
+  }
+
   constructor(ctx: Context, options: SamplerOptions) {
     super(ctx, 'nodeLoad')
     this.refreshMemory(Date.now())
     this.refreshSwap(Date.now())
+    this.refreshDisk(options.dataDir, Date.now())
     const timer = setInterval(() => {
       const current = cpus()
       const busy = cpuBusy(this.previous, current)
@@ -166,6 +183,7 @@ export class NodeLoadSampler extends Service {
       const at = Date.now()
       this.refreshMemory(at)
       this.refreshSwap(at)
+      this.refreshDisk(options.dataDir, at)
       const total = totalmem()
       const free = freemem()
       const memoryFreePercent = process.platform === 'darwin' && this.memoryLevel !== undefined
@@ -176,6 +194,7 @@ export class NodeLoadSampler extends Service {
       const sample: NodeLoadSample = {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
+        ...(this.diskFreeBytes === undefined ? {} : { diskFreeBytes: this.diskFreeBytes }),
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad(current.length) }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
