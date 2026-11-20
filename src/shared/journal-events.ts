@@ -149,6 +149,8 @@ export const journalEvents = {
   'task.merge_finished': ['kind', 'files'],
   'task.merge_main_unavailable': [],
   'task.merged_main': ['kind', 'reason', 'files', 'kept'],
+  'task.moved': ['id', 'from', 'to', 'state'],
+  'task.move_wait': ['reason'],
   'task.push_repaired': ['from', 'to'],
   'task.needs_person': ['reasonKind', 'notice'],
   'task.person_decided': ['decision', 'waitedMs', 'by'],

@@ -1,4 +1,6 @@
 [
+  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
+  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
   {"chat":"closed","size":"1440x1050","view":"home"},
@@ -13,7 +15,6 @@
   {"size":"520x900","team":"minimized","view":"desk-project-chat"},
   {"size":"1280x800","view":"nodes"},
   {"size":"520x900","view":"nodes"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x1000","view":"home"},
   {"chat":"open","size":"520x1100","view":"home"},
   {"size":"1280x800","view":"desk-wizard"},
@@ -28,7 +29,6 @@
   {"size":"420x900","view":"home"},
   {"chat":"open","size":"1280x1400","view":"sparky-workload"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
-  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"1440x960","view":"settings-voice"},
