@@ -3,7 +3,7 @@ import { createContext, useContext, useId, useRef, useState, type ReactNode } fr
 
 const SettingHelp = createContext<string | undefined>(undefined)
 
-export function SettingRow({ label, help, children }: { label: string; help: ReactNode; children: ReactNode }) {
+export function SettingRow({ label, help, children }: { label: ReactNode; help: ReactNode; children: ReactNode }) {
   const helpId = useId()
   return <div className="setting-row">
     <div><strong>{label}</strong><span id={helpId} className="setting-help">{help}</span></div>
