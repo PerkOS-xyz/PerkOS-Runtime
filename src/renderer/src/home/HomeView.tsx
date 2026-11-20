@@ -4,6 +4,7 @@ import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScop
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
 import sparkyHead from '../avatars/sparky-head.webp'
@@ -119,6 +120,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
     ? readAction(completed.content, known, desks).text
     : lastReply?.content
   const lastSaid = shown.findLast(message => message.role === 'user')?.content
+  // Next to his face goes a headline, never a page: the whole answer is in the conversation.
+  const headline = sparkyHeadline(arriving?.text.trim() || reply?.trim() || '')
   const openingQuestion = firstDay ? 'Would you like to start your first project?' : 'Would you like to see what needs your attention?'
   const [side, setSide] = useState<'map' | 'notes'>('map')
   const dashboard = useRef<HTMLDivElement>(null)
@@ -271,7 +274,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           )}
           <div className="home-sparky-words">
             <h1>{greeting}, {profile.name}.</h1>
-            {sparky !== undefined && <p className="home-sparky-reply">{arriving?.text.trim() || reply?.trim() || openingQuestion}</p>}
+            {sparky !== undefined && <p className="home-sparky-reply">{headline.line || openingQuestion}</p>}
+            {sparky !== undefined && headline.more && alone && <button type="button" className="link-button home-sparky-more" onClick={() => setTalking(true)}>Read the whole answer</button>}
             {lastSaid !== undefined && <p className="home-sparky-heard"><strong>You said</strong> {lastSaid}</p>}
           </div>
         </header>
