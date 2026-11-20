@@ -1,4 +1,5 @@
 import type { ComputerVersion, CoordinationAction, NodeLoadSample, NodeView, Task } from './contract'
+import { NODE_LOAD_CPU_UNIT } from './logs'
 
 export interface WatchedComputer extends ComputerVersion { id: string; name: string; behindSince?: number }
 export interface ComputerProblem {
@@ -15,11 +16,20 @@ export function computerWork(boards: ComputerBoards, nodeId: string): Task[] {
   return boards.flatMap(board => board.filter(task => task.ownerNode === nodeId && (task.status === 'In progress' || task.status === 'Review' || (task.status === 'Backlog' && (task.parents ?? []).every(id => board.some(parent => parent.id === id && parent.status === 'Done'))))))
 }
 
+function appCpuPercent(sample: NodeLoadSample): number | undefined {
+  const { app, cores } = sample
+  if (app === undefined) return undefined
+  return app.cpuUnit === NODE_LOAD_CPU_UNIT ? app.cpuPercent : app.cpuPercent * Math.max(1, cores)
+}
+
 /** Missing or stale samples cannot prove continuous CPU use. */
 export function cpuWindow(samples: readonly NodeLoadSample[], now: number, minutes: number, test: (cpu: number) => boolean): boolean {
   const window = samples.filter(sample => sample.at >= now - minutes * 60_000 && sample.at <= now).sort((a, b) => a.at - b.at)
   return window.length > 1 && window[0]!.at <= now - minutes * 60_000 + 2_000 && window.at(-1)!.at >= now - 4_000
-    && window.every((sample, index) => sample.app !== undefined && test(sample.app.cpuPercent) && (index === 0 || sample.at - window[index - 1]!.at <= 4_000))
+    && window.every((sample, index) => {
+      const cpu = appCpuPercent(sample)
+      return cpu !== undefined && test(cpu) && (index === 0 || sample.at - window[index - 1]!.at <= 4_000)
+    })
 }
 
 export function computerProblems(self: WatchedComputer, nodes: readonly NodeView[], boards: ComputerBoards, samples: Readonly<Record<string, readonly NodeLoadSample[]>>, now: number): ComputerProblem[] {
@@ -41,7 +51,7 @@ export function computerProblems(self: WatchedComputer, nodes: readonly NodeView
     const series = samples[node.id] ?? []
     if (!cpuWindow(series, now, 10, cpu => cpu > 80)) continue
     const last = [...series].sort((a, b) => a.at - b.at).at(-1)!
-    problems.push({ kind: 'busy', nodeId: node.id, cause: 'busy', text: `${node.name}'s app has used ${Math.round(last.app!.cpuPercent)} percent of one core for 10 minutes. Work: ${last.work.agents} agents, ${last.work.checks} checks, ${last.work.reviews} reviews, ${last.work.merges} merges, ${last.work.queued} queued. If it does not pass, restart the app on it.` })
+    problems.push({ kind: 'busy', nodeId: node.id, cause: 'busy', text: `${node.name}'s app has used ${Math.round(appCpuPercent(last)!)} percent of one core for 10 minutes. Work: ${last.work.agents} agents, ${last.work.checks} checks, ${last.work.reviews} reviews, ${last.work.merges} merges, ${last.work.queued} queued. If it does not pass, restart the app on it.` })
   }
   return problems
 }

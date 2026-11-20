@@ -29,6 +29,7 @@ import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork }
 import { noteStopping, startCore } from './core/app'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
+import { electronLoad } from './electron-load'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -74,30 +75,9 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
-  let electronMetrics = {
-    window: { cpuPct: 0, memoryMb: 0 },
-    gpu: { cpuPct: 0, memoryMb: 0 },
-  }
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
-    appLoad: () => {
-      let cpuPercent = 0
-      let memoryBytes = 0
-      const window = { cpuPct: 0, memoryMb: 0 }
-      const gpu = { cpuPct: 0, memoryMb: 0 }
-      for (const metric of app.getAppMetrics()) {
-        cpuPercent += metric.cpu.percentCPUUsage
-        memoryBytes += metric.memory.workingSetSize * 1024
-        const target = metric.type === 'Tab' ? window : metric.type === 'GPU' ? gpu : undefined
-        if (target !== undefined) {
-          target.cpuPct += metric.cpu.percentCPUUsage
-          target.memoryMb += metric.memory.workingSetSize / 1024
-        }
-      }
-      electronMetrics = { window, gpu }
-      return { cpuPercent, memoryBytes }
-    },
-    electronMetrics: () => electronMetrics,
+    ...electronLoad(() => app.getAppMetrics()),
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })

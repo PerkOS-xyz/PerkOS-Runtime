@@ -4,6 +4,7 @@ import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject 
 import type { Bot, GraphLink, GraphNode } from '../../../shared/contract'
 import { archetypeOf, defaultAvatar, SPARKY_AVATAR } from '../../../shared/avatars'
 import { avatarImage } from '../avatars/AgentOrb'
+import { drawGraphDiamond, drawGraphDot, drawGraphFace, drawGraphLabel, drawGraphSquare, graphColor } from '../graphDrawing'
 import sparkyHead from '../avatars/sparky-head.webp'
 
 type Node = NodeObject<GraphNode & { degree: number }>
@@ -11,11 +12,11 @@ type Link = LinkObject<Node, { kind: GraphLink['kind'] }>
 
 /** Colours per kind of node, in the app's ember night. */
 const COLOR: Record<GraphNode['type'], string> = {
-  sparky: '--sparky',
-  business: '--ember-soft',
+  sparky: graphColor.sparky,
+  business: graphColor.business,
   agent: '--info',
-  project: '--ember',
-  task: '--text-muted',
+  project: graphColor.project,
+  task: graphColor.task,
   model: '--ok',
   chat: '--lavender',
 }
@@ -178,16 +179,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
     const face = faceOf(node)
     const image = face === undefined ? undefined : images.get(face)
     if (image !== undefined) {
-      // Faces: a soft glow in the agent's colour, then the 3D companion or Sparky's head.
-      ctx.shadowColor = color
-      ctx.shadowBlur = node.type === 'sparky' ? 36 : hover === node.id ? 20 : 10
-      ctx.beginPath()
-      ctx.arc(x, y, r * 0.82, 0, Math.PI * 2)
-      ctx.fillStyle = withAlpha(color, 0x22 / 255)
-      ctx.fill()
-      ctx.shadowBlur = 0
-      const size = r * 2.4
-      ctx.drawImage(image, x - size / 2, y - size / 2, size, size)
+      drawGraphFace(ctx, x, y, r, color, image, node.type === 'sparky' ? 36 : hover === node.id ? 20 : 10)
       if (node.type === 'agent' && node.state !== 'ready') {
         ctx.beginPath()
         ctx.arc(x + r * 0.8, y + r * 0.8, Math.max(2, r * 0.22), 0, Math.PI * 2)
@@ -195,33 +187,9 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
         ctx.fill()
       }
     } else if (node.type === 'business') {
-      const side = r * 1.8
-      ctx.shadowColor = color
-      ctx.shadowBlur = hover === node.id ? 18 : 8
-      ctx.beginPath()
-      ctx.roundRect(x - side / 2, y - side / 2, side, side, side * 0.28)
-      const gradient = ctx.createLinearGradient(x - side / 2, y - side / 2, x + side / 2, y + side / 2)
-      gradient.addColorStop(0, theme('--ember-soft'))
-      gradient.addColorStop(1, theme('--sparky'))
-      ctx.fillStyle = gradient
-      ctx.fill()
-      ctx.shadowBlur = 0
-      ctx.fillStyle = theme('--white-95')
-      ctx.font = `700 ${side * 0.55}px 'Bricolage Grotesque', sans-serif`
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      ctx.fillText(node.label.trim()[0]?.toUpperCase() ?? 'B', x, y + side * 0.03)
+      drawGraphSquare(ctx, x, y, r, color, node.label, theme, hover === node.id)
     } else if (node.type === 'project') {
-      ctx.shadowColor = color
-      ctx.shadowBlur = 10
-      ctx.beginPath()
-      ctx.moveTo(x, y - r)
-      ctx.lineTo(x + r, y)
-      ctx.lineTo(x, y + r)
-      ctx.lineTo(x - r, y)
-      ctx.closePath()
-      ctx.fillStyle = color
-      ctx.fill()
+      drawGraphDiamond(ctx, x, y, r, color)
     } else if (node.learned === true) {
       // Finished work: a small page with a folded corner and a warm glow.
       const w = r * 1.5
@@ -260,26 +228,13 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.fillStyle = node.state === 'ready' ? theme(COLOR.model) : theme('--text-faint')
       ctx.fill()
     } else {
-      ctx.beginPath()
-      ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fillStyle = color
-      ctx.fill()
+      drawGraphDot(ctx, x, y, r, color)
     }
     const label = (node.type !== 'task' && node.type !== 'chat') || hover === node.id || scale > 2.4
     if (label && node.type !== 'sparky') {
       ctx.globalAlpha = on ? 0.95 : 0.25
-      ctx.font = `${node.type === 'business' ? 600 : 500} ${Math.max(3, (node.type === 'task' || node.type === 'chat' ? 9 : 11) / scale)}px 'IBM Plex Mono', monospace`
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'top'
-      const text = node.label.length > 26 ? `${node.label.slice(0, 25)}…` : node.label
       const top = y + r * (face === undefined ? 1.25 : 1.35) + 2 / scale
-      // A dark edge keeps a label readable where it crosses a face or a line.
-      ctx.lineJoin = 'round'
-      ctx.lineWidth = 3.2 / scale
-      ctx.strokeStyle = theme('--graph-label-outline')
-      ctx.strokeText(text, x, top)
-      ctx.fillStyle = node.type === 'business' ? theme('--graph-business-text') : theme('--graph-text')
-      ctx.fillText(text, x, top)
+      drawGraphLabel(ctx, x, top, node.label, scale, node.type === 'task' || node.type === 'chat' ? 9 : 11, node.type === 'business', theme)
     }
     ctx.restore()
   }, [faceOf, hover, images, lit, theme])
