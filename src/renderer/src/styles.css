@@ -3088,6 +3088,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .kn-brain { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 320px); gap: 14px; }
 .brain { position: relative; min-height: 260px; border-radius: 18px; border: 1px solid var(--line); background: radial-gradient(circle at 50% 48%, var(--ember-08), var(--transparent) 60%), var(--bg-raised); overflow: hidden; opacity: 0; transition: opacity 360ms ease; }
 .brain[data-shown='true'] { opacity: 1; }
+.home-map .brain .home-legend { top: 20px; }
+.brain .home-legend [data-kind='sparky']::before { background: var(--sparky); box-shadow: 0 0 6px var(--sparky-40); }
+.brain .home-map-stats { white-space: nowrap; }
 .brain canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 .home-card > .home-knowledge { flex: none; width: 100%; padding: 0; }
 .home-knowledge .kn-brain { display: block; }
@@ -3172,6 +3175,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 /* The latest action on In progress cards. */
 .board-card-current { color: var(--text-muted); -webkit-line-clamp: 2; overflow-wrap: anywhere; word-break: normal; }
+.board-card-current[data-builder-wait] { display: block; }
 .board-card-activity-tail { white-space: nowrap; }
 /* One small opacity layer. Activity's existing 60 s clock removes the effect
    and its layer promotion when quiet; queued and offline cards stay still. */
@@ -3992,6 +3996,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-block h3, .sparky-group h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 12px; font-weight: 650; letter-spacing: 0; }
 .sparky-count { padding: 0 6px; border-radius: 999px; background: var(--white-05); font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; color: var(--text-faint); }
 .sparky-block li { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 2px 0; font-size: 12.5px; }
+.sparky-block li.sparky-builder-wait { flex-wrap: wrap; row-gap: 2px; }
+.sparky-builder-wait-line { flex: 0 0 100%; padding-left: 14px; color: var(--text-muted); overflow-wrap: anywhere; }
 .sparky-block li svg { flex: none; width: 13px; height: 13px; color: var(--ok); }
 .sparky-block .sparky-proposal-row { display: block; padding: 4px 0; }
 .sparky-proposal-text { white-space: pre-wrap; overflow-wrap: anywhere; }

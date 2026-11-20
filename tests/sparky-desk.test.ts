@@ -833,10 +833,10 @@ describe('Sparky proposals', () => {
       await ctx.fiber.dispose()
     }
   })
-  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.') => {
+  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.', request = 'Please make these changes.') => {
     answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
-    const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
+    const { turnId } = api['projects.sparky.send']!(projectId, request) as { turnId: string }
     await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
     expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
@@ -1818,7 +1818,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps both agent and computer proposals off the merger and busy builders', async () => {
+  it('keeps assignments off the merger and busy builders and creates unassigned if the confirmed builder becomes busy', async () => {
     const ctx = await core(true)
     try {
       const { project } = stuck(ctx)
@@ -1853,8 +1853,11 @@ describe('Sparky proposals', () => {
       const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
       ctx.projects.createTask({ projectId: project.id, name: 'Second build', ownerNode: peer.id, agentId: 'free', status: 'In progress' })
       await stale.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The board or assignment changed.')
-      expect(ctx.projects.board(project.id).some(task => task.name === 'Stale assignment')).toBe(false)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content)
+        .toContain('Done: Create Stale assignment. The confirmed assignment is no longer available. Created unassigned.')
+      const created = ctx.projects.board(project.id).find(task => task.name === 'Stale assignment')
+      expect(created?.status).toBe('Backlog')
+      expect(created?.agentId).toBeUndefined()
 
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
       const invalidIntro = 'Laptop builder will build Menu.'
@@ -1866,6 +1869,40 @@ describe('Sparky proposals', () => {
         .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
       expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
         .toContain('The only free fitting builders are on ' + self.name)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['project', 'Home'])('creates tasks after other tasks and the open cycle changed in %s chat', async chat => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const actions = [{ kind: 'create', name: 'Menu' }, { kind: 'create', name: 'Prices', waits: [task.code] }]
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, actions.map(action => ({ ...action, project: project.id })))
+        : await offer(ctx, project.id, actions)
+      ctx.projects.updateTask(task.id, { name: 'Renamed checkout', status: 'Backlog' })
+      ctx.projects.createTask({ projectId: project.id, name: 'Other work' })
+      ctx.projects.closeCycle(project.id, ctx.projects.currentCycleId(project.id)!)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      const cycleId = ctx.projects.currentCycleId(project.id)
+      expect(board.find(each => each.name === 'Menu')).toMatchObject({ cycleId })
+      expect(board.find(each => each.name === 'Prices')).toMatchObject({ cycleId, parents: [task.id] })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['update', 'start'])('refuses to %s a task whose state changed after the proposal', async kind => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      const action = kind === 'update' ? { kind, task: task.code, prompt: 'Proposed text' } : { kind, task: task.code }
+      const proposal = await offer(ctx, project.id, [action])
+      ctx.projects.updateTask(task.id, { status: 'In progress', prompt: 'New text' })
+      await proposal.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The task ' + task.code + ' changed.')
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -1889,6 +1926,39 @@ describe('Sparky proposals', () => {
       expect(charts).toMatchObject({ code: expect.any(String), acceptance: 'Pie charts show totals' })
       expect(exports.parents).toEqual([charts.id])
       expect(ctx.projects.task(task.id)?.parents).toEqual([charts.id, exports.id])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('checks the length of proposal acceptance after trimming outer whitespace', () => {
+    const acceptance = 'A'.repeat(4000)
+    const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
+    expect(parseProposal(proposal(' ' + acceptance + ' '))).toMatchObject([{ acceptance }])
+    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('Invalid acceptance')
+  })
+
+  const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
+  const menuCriteria = 'All prices are shown.'
+  const menuAcceptance = menuCriteria + '\n\n' + approvalSentence
+  const longCriteria = 'A'.repeat(3999) + '.'
+  it.each([
+    { scenario: 'verbatim proposal acceptance', request: 'Show menu prices.', proposed: menuAcceptance, expected: menuAcceptance },
+    { scenario: 'omitted final sentence', request: 'Done when: ' + menuAcceptance, proposed: menuCriteria, expected: menuAcceptance },
+    { scenario: 'instructions after the acceptance section', request: 'Done when: ' + menuAcceptance + '\n\nAssign it to the router and make it High priority.', proposed: menuCriteria, expected: menuAcceptance },
+    { scenario: 'an adjacent labeled section', request: 'Acceptance criteria:  ' + menuAcceptance + '\nPriority: High', proposed: menuCriteria, expected: menuAcceptance },
+    { scenario: 'a Done means label', request: 'Done means:\r\n' + menuCriteria + ' ' + approvalSentence + '  ', proposed: menuCriteria, expected: menuCriteria + ' ' + approvalSentence },
+    { scenario: 'acceptance resolved by Sparky', request: 'Acceptance: Same as TASK-3 but also show discounts.\n\n' + approvalSentence, proposed: 'Show all prices and discounts in dollars.', expected: 'Show all prices and discounts in dollars.' },
+    { scenario: 'a recovered sentence that exceeds the limit', request: 'Done when: ' + longCriteria + ' ' + approvalSentence, proposed: longCriteria, expected: longCriteria },
+  ])('stores acceptance and prompt from a confirmed create proposal with $scenario', async ({ request, proposed, expected }) => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const prompt = 'Show menu prices. ' + approvalSentence
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', prompt, acceptance: proposed }],
+        undefined, 'Create a task to show menu prices.\n\n' + request)
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task?.acceptance).toBe(expected)
+      expect(task?.prompt).toBe(prompt)
     } finally { await ctx.fiber.dispose() }
   })
 

@@ -136,3 +136,22 @@ it('the coordinator validates fields and reads each computer through nodes.call'
   expect(call).toHaveBeenCalledWith('nodes.call', ['remote', 'logs.query', [{ eventPrefix: 'task.', limit: 10 }]])
   expect(result).toMatchObject({ computers: [{ answered: true }, { answered: true }] })
 })
+
+it('serves historical and current process CPU in one-core units in Settings and coordinator logs', async () => {
+  const current = { ...entry(4), event: 'node.load', data: {
+    cores: 12, processCpuUnit: 'percentOfOneCore', main: { cpuPct: 105 }, window: { cpuPct: 84.96, memoryMb: 4 }, gpu: { cpuPct: 30 },
+  } }
+  const historical = { ...entry(3), event: 'node.load', data: {
+    cores: 12, main: { cpuPct: 105 }, window: { cpuPct: 7.08, memoryMb: 4 }, gpu: { cpuPct: 2.5 },
+  } }
+  const { ctx } = fixture([current, historical], [historical])
+  const expected = { ...current.data, window: { cpuPct: expect.closeTo(85, 1), memoryMb: 4 } }
+  expect((await localJournal(ctx)).entries.map(line => line.data)).toEqual([expected, expected])
+  expect((await queryAll(ctx)).entries.map(line => line.data)).toEqual([expected, expected, expected])
+  const call = vi.fn(async (method: string) => method === 'nodes.self' ? { id: 'local' }
+    : method === 'nodes.list' ? [{ id: 'remote' }] : { entries: [historical], truncated: false })
+  const client = { call } as unknown as Coordinator
+  await expect(callTool(client, 'logs_query', { computer: 'remote' })).resolves.toMatchObject({
+    entries: [{ data: expected }],
+  })
+})

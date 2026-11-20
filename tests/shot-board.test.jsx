@@ -58,6 +58,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       } else {
         expect(host.querySelector('.desk-left')).toBeNull()
         expect(host.querySelector('.brain canvas')).toBeTruthy()
+        expect(host.querySelector('.kn-card-overview').textContent).toContain('several computers')
+        expect(host.querySelector('.kn-facts').textContent).toContain('Test small tasks on the built-in model.')
       }
       return
     }
