@@ -316,7 +316,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   const remote = reviewer(c, 'Studio reviewer')
   c.runtimes.get('builtin')!.contextWindow = () => 262_144
   await c.roster.announce()
-  reviewer(b, 'Unsupported reviewer', 'codex')
+  reviewer(b, 'Codex reviewer', 'codex')
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
@@ -765,7 +765,7 @@ it('a pre-aborted review never reaches the runtime', async () => {
   expect(pick).not.toHaveBeenCalled()
 })
 it('unsupported command-capable reviewers explain why', async () => {
-  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Unsupported reviewer', 'codex')
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Codex reviewer', 'codex')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('cannot guarantee')

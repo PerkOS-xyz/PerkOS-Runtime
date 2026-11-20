@@ -45,7 +45,7 @@ describe('what the wizard starts with', () => {
     // sits in no seat until the person picks it, so every seat it could take offers it.
     expect(names('builder')).toEqual(['ada', 'free'])
     expect(names('second-builder')).toEqual(['free'])
-    // The reviewer's seat offers runtimes that support review.
+    // The reviewer's seat: the role reviewer, on something that can review. Codex cannot.
     expect(names('reviewer')).toEqual(['rev'])
     // A reviewer builds nothing: it is offered no other seat, and nobody else is offered the reviewer's.
     const open = { ...state, seats: { builder: { kind: 'empty' }, reviewer: { kind: 'empty' }, 'second-builder': { kind: 'empty' } } }

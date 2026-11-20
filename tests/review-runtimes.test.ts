@@ -6,7 +6,7 @@ it('keeps one list of what can review, for the work service and for the check be
   // The same function: the check in the window and the work service never disagree about which runtimes can review.
   expect(inTheWorkService).toBe(supportsReview)
   expect(['builtin', 'free', 'ollama', 'claude-code', 'grok'].every(supportsReview)).toBe(true)
-  // Unknown runtimes cannot guarantee read-only review.
+  // Codex has no mode without commands or writes; an unknown runtime is not trusted with a review.
   expect(['codex', 'hermes', 'openclaw', '', 'Claude-Code'].some(supportsReview)).toBe(false)
 })
 
