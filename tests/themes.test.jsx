@@ -47,10 +47,10 @@ function openThemes() {
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
   const cards = [...document.querySelectorAll('.theme-card')]
-  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember night', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour'])
+  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember', 'Matrix', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour'])
   expect(cards[0].getAttribute('aria-pressed')).toBe('true')
   expect(localStorage.getItem('perkos.theme')).toBeNull()
-  const day = cards[2]
+  const day = cards.find(card => card.textContent === 'Ember day')
   act(() => day.click())
   expect(day.getAttribute('aria-pressed')).toBe('true')
   expect(document.documentElement.dataset.theme).toBe('ember-day')
@@ -64,6 +64,7 @@ it.each([
   [null, true, 'perkos'],
   [null, false, 'perkos'],
   ['ember-night', false, 'ember-night'],
+  ['matrix', false, 'matrix'],
   ['rosewood', true, 'rosewood'],
   ['system', false, 'ember-day'],
   ['system', true, 'ember-night'],
@@ -121,7 +122,7 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   const [darkPicker, lightPicker] = document.querySelectorAll('.theme-system-pickers select')
-  expect([...darkPicker.options].map(option => option.value)).toEqual(['perkos', 'ember-night', 'high-contrast', 'copper', 'rosewood'])
+  expect([...darkPicker.options].map(option => option.value)).toEqual(['perkos', 'ember-night', 'matrix', 'high-contrast', 'copper', 'rosewood'])
   expect([...lightPicker.options].map(option => option.value)).toEqual(['ember-day', 'golden-hour'])
   for (const [picker, id] of [[darkPicker, 'copper'], [lightPicker, 'golden-hour']]) {
     act(() => {
@@ -205,11 +206,11 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
   }
 })
 
-it('keeps PerkOS text and status colors at 4.5:1 or more on each base surface', () => {
+it.each(['perkos', 'matrix'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
   const style = document.head.appendChild(document.createElement('style'))
   style.textContent = css
   try {
-    const token = themeTokens(style, 'perkos')
+    const token = themeTokens(style, id)
     const foregrounds = [
       '--text', '--text-strong', '--text-muted', '--text-faint', '--white',
       '--ok', '--warn', '--danger', '--danger-soft', '--info', '--info-soft',
@@ -265,7 +266,7 @@ it.each([
   expect(document.documentElement.dataset.theme).toBe('perkos')
 })
 
-it('exports every built-in palette and round-trips one through the import preview', async () => {
+it('exports every built-in palette and re-imports Ember, Matrix and Ember day', async () => {
   const stylesheet = document.head.appendChild(document.createElement('style'))
   stylesheet.textContent = css
   const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:theme')
@@ -275,7 +276,7 @@ it('exports every built-in palette and round-trips one through the import previe
     openThemes()
     const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
     for (const button of exports) act(() => button.click())
-    expect(createUrl).toHaveBeenCalledTimes(7)
+    expect(createUrl).toHaveBeenCalledTimes(8)
     const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
       const text = await blob.text()
       return window.perkosTheme.parseTheme(text, blob.size)
@@ -289,22 +290,32 @@ it('exports every built-in palette and round-trips one through the import previe
         '--ember-rgb': '#fd8f50', '--ember-soft-rgb': '#fab46c', '--text': '#ffffff',
       },
     })
-    const day = palettes[2]
-    expect(day).toMatchObject({ name: 'Ember day', version: 1, scheme: 'light', tokens: { '--bg-rgb': '#fff8ef' } })
-    expect(click.mock.contexts[2].download).toBe('ember-day.perkos-theme.json')
-    const file = await createUrl.mock.calls[2][0].text()
-    await importFile(file)
-    expect(document.querySelector('.theme-form .theme-preview').dataset.themeScheme).toBe('light')
-    expect(document.documentElement.dataset.theme).toBe('perkos')
-    act(() => action('Cancel').click())
-    expect(Object.keys(window.perkosTheme.themes)).toHaveLength(7)
-    await importFile(file)
-    act(() => action('Use').click())
-    const id = window.perkosTheme.getPreference()
-    expect(window.perkosTheme.getCustomTheme(id)).toEqual(day)
-    expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('255, 248, 239')
-    expect(document.documentElement.dataset.themeScheme).toBe('light')
-    expect(native.setSource).toHaveBeenLastCalledWith('light')
+    const ember = palettes.find(palette => palette.name === 'Ember')
+    expect(ember.tokens).toMatchSnapshot('original Ember palette tokens')
+
+    for (const [name, slug, scheme, background] of [
+      ['Ember', 'ember', 'dark', '13, 10, 9'],
+      ['Matrix', 'matrix', 'dark', '5, 10, 7'],
+      ['Ember day', 'ember-day', 'light', '255, 248, 239'],
+    ]) {
+      const index = palettes.findIndex(palette => palette.name === name)
+      expect(click.mock.contexts[index].download).toBe(slug + '.perkos-theme.json')
+      const file = await createUrl.mock.calls[index][0].text()
+      act(() => document.querySelector('.theme-preview[data-theme=perkos]').closest('button').click())
+      const themeCount = Object.keys(window.perkosTheme.themes).length
+      await importFile(file)
+      expect(document.querySelector('.theme-form .theme-preview').dataset.themeScheme).toBe(scheme)
+      expect(document.documentElement.dataset.theme).toBe('perkos')
+      act(() => action('Cancel').click())
+      expect(Object.keys(window.perkosTheme.themes)).toHaveLength(themeCount)
+      await importFile(file)
+      act(() => action('Use').click())
+      const id = window.perkosTheme.getPreference()
+      expect(window.perkosTheme.getCustomTheme(id)).toEqual(palettes[index])
+      expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe(background)
+      expect(document.documentElement.dataset.themeScheme).toBe(scheme)
+      expect(native.setSource).toHaveBeenLastCalledWith(scheme)
+    }
     await new Promise(resolve => setTimeout(resolve, 0))
   } finally {
     stylesheet.remove()

@@ -33,6 +33,19 @@ export function sparkyOf<T extends Pick<Bot, 'avatar' | 'name'>>(bots: readonly 
   return bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 }
 
+type BuildAgent = { name?: string; role?: string | undefined; runtime?: string | undefined }
+
+export function buildPreference(agent: BuildAgent): number {
+  if (/\breviewer\b/i.test(agent.name ?? '')) return 2
+  return agent.role?.trim().toLowerCase() === 'builder' ? 0 : 1
+}
+
+export function buildCandidates<T extends BuildAgent>(agents: readonly T[], pressure?: boolean): T[] {
+  return agents.filter(agent => agent.role?.trim().toLowerCase() !== 'reviewer'
+    && !(pressure === true && agent.runtime !== undefined && isLocal(agent.runtime)))
+    .sort((a, b) => buildPreference(a) - buildPreference(b))
+}
+
 export const NO_BUILDER = 'No agent on this computer can build it: add a builder here or choose another computer.'
 export const NO_ACCESS_BUILDER = 'No builder on this computer supports the project’s access level.'
 export const NO_ACCESS_REVIEWER = 'No reachable reviewer supports the project’s access level.'
