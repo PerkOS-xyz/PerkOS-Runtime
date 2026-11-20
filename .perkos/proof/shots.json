@@ -1,4 +1,6 @@
 [
+  {"size":"1280x800","view":"desk-picker"},
+  {"size":"420x900","view":"desk-picker"},
   {"size":"1280x800","view":"usage"},
   {"size":"1280x800","view":"health"},
   {"size":"1280x800","view":"logs"},

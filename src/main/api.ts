@@ -174,7 +174,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
-  'desks.list', 'desks.get',
+  'desks.list', 'desks.picker', 'desks.get',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
@@ -566,16 +566,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
-    'desks.list': () => ctx.desks.list(),
+    'desks.list': async () => (await ctx.desks.picker()).desks,
+    'desks.picker': () => ctx.desks.picker(),
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': id => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk')))),
+    'desks.get': (id, version) => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
-    'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
+    'desks.create': value => {
+      const version = field(value, 'version')
+      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local })
+    },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const audit = await projectAudit(ctx, text(id, 'project'))

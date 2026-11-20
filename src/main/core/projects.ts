@@ -13,6 +13,7 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
+import { type DeskOrigin, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
@@ -372,9 +373,18 @@ export class Projects extends Service {
   private desk(id: string): Pick<Project, 'desk' | 'team'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const desk = saved?.['desk']
-    const origin = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
+    const origin: DeskOrigin | undefined = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
       ? { id: (desk as { id: string }).id, version: (desk as { version: number }).version, name: (desk as { name: string }).name }
       : undefined
+    const descriptor = field(desk, 'descriptor')
+    if (origin !== undefined && descriptor !== undefined) {
+      try {
+        const checked = readDesk(descriptor)
+        if (checked.id === origin.id && checked.version === origin.version) origin.descriptor = checked
+      } catch {
+        // A project with an unreadable descriptor can still use its original catalogue version.
+      }
+    }
     const team = Array.isArray(saved?.['team'])
       ? saved['team'].flatMap((seat): import('../../shared/desks').ProjectSeat[] => {
         const each = seat as Record<string, unknown> | null
@@ -392,7 +402,7 @@ export class Projects extends Service {
    */
   setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name, ...(origin.descriptor === undefined ? {} : { descriptor: origin.descriptor }) }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
     return this.project(id)!
   }
 

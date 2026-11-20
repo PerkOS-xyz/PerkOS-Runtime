@@ -281,9 +281,9 @@ it('reviews again and drops a wait through Sparky\'s own actions when he asked, 
 })
 
 it('shows only the groups of the project\'s desk, and its greeting', async () => {
-  api.desks.get.mockResolvedValue({ id: 'research', sparky: { greeting: 'I keep track of the research for you.', groups: ['look', 'decide', 'waiting', 'running'] } })
+  api.desks.get.mockResolvedValue({ id: 'research', version: 1, sparky: { greeting: 'I keep track of the research for you.', groups: ['look', 'decide', 'waiting', 'running'] } })
   await mount({ shown: { ...project, desk: { id: 'research', version: 1, name: 'Research' } } })
-  expect(api.desks.get).toHaveBeenCalledWith('research')
+  expect(api.desks.get).toHaveBeenCalledWith('research', 1)
   expect([...container.querySelectorAll('.sparky-group')].map(each => each.dataset.decision)).toEqual(['look', 'decide', 'waiting'])
   // What needs the person in a group the desk leaves out still shows, under Decide.
   expect([...group('decide').querySelectorAll('.sparky-code')].map(code => code.textContent)).toEqual(['TASK-5', 'TASK-6', 'TASK-7', 'TASK-8', 'TASK-9'])
