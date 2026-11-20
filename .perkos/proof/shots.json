@@ -1,4 +1,8 @@
 [
+  {"size":"1440x900","view":"desk-sparky"},
+  {"size":"1440x900","view":"desk-project-chat"},
+  {"size":"520x900","team":"minimized","view":"desk-sparky"},
+  {"size":"520x900","team":"minimized","view":"desk-project-chat"},
   {"size":"1280x800","view":"nodes"},
   {"size":"520x900","view":"nodes"},
   {"chat":"closed","size":"1440x1050","view":"home"},

@@ -181,7 +181,7 @@ async function main(): Promise<void> {
   const drafts = new SparkyDrafts(join(dataDir, 'sparky-drafts.json'))
   const sparkyDraft = (event: Electron.IpcMainEvent, key: unknown, text?: unknown): void => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-      || !ownUrl(event.senderFrame.url) || typeof key !== 'string' || !/^(home|project:[\w-]+)$/.test(key)) {
+      || !ownUrl(event.senderFrame.url) || typeof key !== 'string' || !/^(home|(?:project|team):[\w-]+)$/.test(key)) {
       event.returnValue = null
       return
     }

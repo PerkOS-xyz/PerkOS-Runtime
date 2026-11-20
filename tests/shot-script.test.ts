@@ -6,6 +6,8 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'compact', chat: 'closed' },
+  { view: 'desk-sparky', density: undefined, chat: 'open' },
+  { view: 'desk-project-chat', density: undefined, chat: 'open' },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },

@@ -9,7 +9,7 @@ import type { WorkloadCharts } from '../../shared/sparky-workload'
 import type { Bot, ChatMessage, Org, PerkosApi, Project, Task } from '../../shared/contract'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
-const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
+const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
 const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `agent-${i}`, name, role: i ? 'builder' : 'assistant', runtime: 'builtin', model: '', instructions: '', createdAt: 0 }))
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }, { nodeId: 'away', name: 'The team’s linked development workstation', short: 'Development workstation', local: false, offline: true, agents: [{ ...agents[1]!, id: 'away-codex', name: 'Codex with a long agent name' }] }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
@@ -70,10 +70,15 @@ const shot = new URLSearchParams(location.search).get('shot')
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const sparkyShot = workloadShot || stopShot
+const projectChatShot = shot === 'desk-project-chat'
+const deskShot = sparkyShot || projectChatShot || shot === 'desk-sparky'
 // The isolated screenshot page has no connection to real data or agents.
-if (shot === 'board' || sparkyShot) {
+if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
-  if (sparkyShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({ files: false, sparky: true, width: shot === 'sparky-workload-light' ? 320 : 360 }))
+  if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
+    files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
+    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: shot === 'sparky-workload-light' ? 320 : 360,
+  }))
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
     folders: { info: async () => ({ home: '/demo', picker: false }) },
@@ -94,7 +99,15 @@ if (shot === 'board' || sparkyShot) {
       },
     } : {} },
     coordination: { get: async () => ({ messages }) },
-    projects: { sparky: { history: async () => [stopShot ? stopMessage : workloadMessage], workload: async () => workloadCharts } },
+    projects: {
+      folder: async () => [
+        { name: 'src', path: 'src', kind: 'folder', size: 0 },
+        { name: 'tests', path: 'tests', kind: 'folder', size: 0 },
+        { name: 'README.md', path: 'README.md', kind: 'file', size: 614 },
+      ],
+      git: { status: async () => ({ repo: false, files: [] }) },
+      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : [], workload: async () => workloadCharts },
+    },
     onEvent: () => () => {},
   } as unknown as PerkosApi
 }
@@ -108,11 +121,14 @@ export function ShotBoard() {
   else localStorage.removeItem('perkos.projectComputers.open.demo')
   const joined = { projectId: project.id, orgId: org.id, name: project.name, working: true, waiting: attention.length, waitingSince: attention[0]?.since, updatedAt: 0, threads: [], nodes: [{ nodeId: undefined, short: crews[0]!.short, name: crews[0]!.name, state: 'working' as const, offline: false, orgId: org.id }] }
 
-  return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
+  return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard {...(sparkyShot ? { desk: {
-        sparky: collapse => <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
-          notice={undefined} onNotice={noop} onRead={noop} onCollapse={collapse} />,
-      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
+      <ProjectBoard {...(deskShot ? { desk: {
+        sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
+          notice={undefined} onNotice={noop} onRead={noop} />,
+      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
+        { role: 'user', content: 'What should we finish before the release?', at: 0 },
+        { role: 'assistant', content: 'Codex is connecting the team’s computers. Claude has the screenshot proof ready for review.', at: 1 },
+      ] : Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
   </AppShell>
 }

@@ -30,7 +30,7 @@ import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../sha
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -149,15 +149,15 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   onEdit: () => void
   onOpenNodes?: () => void
   /**
-   * The project's desk around the board: its files on the left (with the team's chat as a second tab), the board,
-   * the code editor or the project's knowledge in the middle, and Sparky on the right. Each side folds away and the
+   * The project's desk around the board: its files on the left, the board,
+   * the code editor or the project's knowledge in the middle, and its chats on the right. Each side folds away and the
    * desk remembers how it was left, per project. Without it the board shows as it always did.
    */
   desk?: {
-    /** Sparky's panel, given the way to fold it away. */
-    sparky: (collapse: () => void) => ReactNode
-    /** Sparky's messages the person did not read yet, shown on the folded panel. */
+    sparky: ReactNode
+    /** Unread messages on each side of the chat switch. */
     unread?: number
+    chatUnread?: number
     /** Something asked for the team's chat or for Sparky beside this project: each ask opens its panel once. */
     ask?: DeskAsk
   }
@@ -220,10 +220,17 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   useEffect(() => {
     if (ask === undefined || ask.projectId !== project.id || ANSWERED.has(ask)) return
     ANSWERED.add(ask)
-    setLayout(ask.open === 'chat' ? { files: true, left: 'chat' } : { sparky: true })
-  }, [ask, project.id, setLayout])
-  const showChat = chat !== undefined && !maximized && (desk === undefined ? !chatHidden : layout.files && layout.left === 'chat')
+    if (maximized) onMaximized?.(false)
+    setLayout({ sparky: true, conversation: ask.open })
+  }, [ask, maximized, onMaximized, project.id, setLayout])
+  const showChat = chat !== undefined && !maximized && (desk === undefined ? !chatHidden : layout.sparky && layout.conversation === 'chat')
   const legacyChat = desk === undefined && showChat
+  const chatView = chat === undefined ? 'sparky' : layout.conversation
+  const chatChoices = [
+    { view: 'sparky', label: 'Sparky', unread: desk?.unread ?? 0 },
+    { view: 'chat', label: 'Project chat', unread: desk?.chatUnread ?? 0 },
+  ] as const
+  const unread = (desk?.unread ?? 0) + (desk?.chatUnread ?? 0)
   const maximizeRef = useRef<HTMLButtonElement>(null)
   const toggleMaximized = useCallback((): void => {
     onMaximized?.(!maximized)
@@ -545,7 +552,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-label="Runs on its own" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" /><span className="auto-run-label">Runs on its own</span><span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
-    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={desk === undefined ? onToggleChat : () => setLayout(showChat ? { left: 'files' } : { files: true, left: 'chat' })}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={desk === undefined ? showChat : undefined} onClick={desk === undefined ? onToggleChat : () => { if (maximized) onMaximized?.(false); setLayout({ sparky: true, conversation: 'chat' }) }}><MessageSquare aria-hidden="true" />{legacyChat ? 'Hide chat' : 'Chat'}</button>,
     maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
     settings: <button type="button" className="ghost" onClick={event => showSettings(event.currentTarget)}>Project settings</button>,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
@@ -582,14 +589,11 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           <aside className="desk-side desk-left" data-open={layout.files} aria-label="Project files">
             {layout.files
               ? <>
-                <div className="desk-side-tabs" role="tablist" aria-label="Left panel">
-                  <button type="button" role="tab" aria-selected={!showChat} onClick={() => setLayout({ left: 'files' })}>Files</button>
-                  {chat !== undefined && <button type="button" role="tab" aria-selected={showChat} onClick={() => setLayout({ left: 'chat' })}>Team chat</button>}
+                <div className="desk-side-tabs">
+                  <span className="desk-side-title">Files</span>
                   <button type="button" className="ghost desk-side-close" aria-label="Hide the left panel" title="Hide the left panel" onClick={() => setLayout({ files: false })}><PanelLeftClose aria-hidden="true" /></button>
                 </div>
-                {showChat
-                  ? <div className="desk-side-body desk-team-chat">{chat}</div>
-                  : <div className="desk-side-body"><ProjectFiles projectId={project.id} folder={project.folder} picked={layout.picked} onPick={path => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ picked: path, center: 'editor' }) }} /></div>}
+                <div className="desk-side-body"><ProjectFiles projectId={project.id} folder={project.folder} picked={layout.picked} onPick={path => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ picked: path, center: 'editor' }) }} /></div>
               </>
               : <button type="button" className="desk-rail" aria-label="Show the project's files" title="Files" onClick={() => setLayout({ files: true })}><PanelLeftOpen aria-hidden="true" /><span>Files</span></button>}
           </aside>
@@ -679,10 +683,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
         {desk !== undefined && !maximized && (
-          <aside className="desk-side desk-right" data-open={layout.sparky} aria-label="Sparky">
+          <aside className="desk-side desk-right" data-open={layout.sparky} aria-label="Project conversations">
             {layout.sparky
               ? <>
-                <div className="desk-resize" role="separator" aria-orientation="vertical" aria-label="Width of Sparky's panel" aria-valuemin={SPARKY_WIDTH.least} aria-valuemax={SPARKY_WIDTH.most} aria-valuenow={layout.width} tabIndex={0}
+                <div className="desk-resize" role="separator" aria-orientation="vertical" aria-label="Width of the chat panel" aria-valuemin={SPARKY_WIDTH.least} aria-valuemax={SPARKY_WIDTH.most} aria-valuenow={layout.width} tabIndex={0}
                   onKeyDown={event => {
                     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
                     event.preventDefault()
@@ -704,11 +708,21 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     handle.addEventListener('pointermove', move)
                     handle.addEventListener('pointerup', up)
                   }} />
-                {desk.sparky(() => setLayout({ sparky: false }))}
+                <div className="desk-side-tabs">
+                  <div className="desk-chat-switch" role="group" aria-label="Chat view">
+                    {chatChoices.filter(choice => choice.view === 'sparky' || chat !== undefined).map(({ view, label, unread }) => (
+                      <button key={view} type="button" aria-pressed={chatView === view} onClick={() => setLayout({ conversation: view })}>
+                        {label}{chatView !== view && unread > 0 && <span className="rail-count" aria-label={`${unread} unread`}>{unread}</span>}
+                      </button>
+                    ))}
+                  </div>
+                  <button type="button" className="ghost desk-side-close" aria-label="Hide the chat panel" title="Hide the chat panel" onClick={() => setLayout({ sparky: false })}><PanelRightClose aria-hidden="true" /></button>
+                </div>
+                {chatView === 'chat' ? <div className="desk-side-body desk-team-chat">{chat}</div> : desk.sparky}
               </>
-              : <button type="button" className="desk-rail desk-rail-sparky" aria-label={`Show Sparky${(desk.unread ?? 0) > 0 ? `, ${desk.unread} new` : ''}`} title="Sparky" onClick={() => setLayout({ sparky: true })}>
+              : <button type="button" className="desk-rail desk-rail-sparky" aria-label={`Show chat${unread > 0 ? `, ${unread} new` : ''}`} title="Chat" onClick={() => setLayout({ sparky: true })}>
                 <span className="desk-rail-orb" aria-hidden="true" />
-                {(desk.unread ?? 0) > 0 && <b className="desk-rail-count">{desk.unread}</b>}
+                {unread > 0 && <b className="desk-rail-count">{unread}</b>}
               </button>}
           </aside>
         )}

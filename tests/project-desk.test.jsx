@@ -4,6 +4,8 @@ import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { OnDevice } from '../src/renderer/src/remote/device'
+import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
+import { ProjectChat } from '../src/renderer/src/work/ProjectChat'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
@@ -14,14 +16,20 @@ vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In p
 
 const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
+const sparky = { id: 'sparky', name: 'Sparky', role: 'assistant', avatar: 'sparky' }
+const agent = { id: 'codex', name: 'Codex', role: 'builder' }
 let host, root, api
 
-function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened, maximized = false, onDevice = false }) {
+function Desk({ shown = project, ask, unread = 0, chatUnread = 0, realChats = false, tasks = [], open, onOpened, maximized = false, onDevice = false }) {
   const [knowledge, setKnowledge] = useState(false)
+  const [speaker, setSpeaker] = useState()
   return <OnDevice.Provider value={onDevice}><ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
     knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
-    chat={<div className="room">Team chat here</div>}
-    desk={{ ask, unread, sparky: collapse => <section className="sparky-panel"><button type="button" onClick={collapse}>Hide Sparky</button>Sparky here</section> }} /></OnDevice.Provider>
+    chat={realChats ? <ProjectChat project={shown} sparky={sparky} team={[agent]} tasks={[]} work={[]} speaker={speaker}
+      answering={() => false} history={[]} onSpeaker={setSpeaker} onSend={noop} onCleared={noop} /> : <div className="room">Team chat here</div>}
+    desk={{ ask, unread, chatUnread, sparky: realChats
+      ? <SparkyPanel project={shown} sparky={sparky} tasks={[]} computers={1} onNotice={noop} onRead={noop} />
+      : <section className="sparky-panel">Sparky here</section> }} /></OnDevice.Provider>
 }
 
 const render = props => act(async () => root.render(<Desk {...props} />))
@@ -30,14 +38,17 @@ const tab = (label, within = host) => [...within.querySelectorAll('[role="tab"]'
 const button = label => [...host.querySelectorAll('button')].find(node => node.textContent === label || node.getAttribute('aria-label') === label)
 const left = () => host.querySelector('.desk-left')
 const right = () => host.querySelector('.desk-right')
+const switchTo = label => [...right().querySelectorAll('.desk-chat-switch button')].find(node => node.firstChild.textContent === label)
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: noop, removeEventListener: noop })))
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   api = {
     coordination: { get: async () => ({ messages: [] }) },
     onEvent: () => noop,
     projects: {
+      sparky: { history: async () => [] },
       git: { status: vi.fn().mockRejectedValue(new Error('not a repository')) },
       folder: vi.fn(async (_id, path) => (path === '' ? [{ name: 'src', path: 'src', kind: 'folder', size: 0 }, { name: 'README.md', path: 'README.md', kind: 'file', size: 7 }] : [{ name: 'app.ts', path: 'src/app.ts', kind: 'file', size: 9 }])),
       file: vi.fn(async (_id, path) => ({ path, text: `# ${path}` })),
@@ -58,7 +69,7 @@ afterEach(async () => {
 
 it('lays the project out as a desk: its files, the board in the middle, Sparky on the right', async () => {
   await render()
-  expect(tab('Files', left()).getAttribute('aria-selected')).toBe('true')
+  expect(left().querySelector('.desk-side-title').textContent).toBe('Files')
   expect([...left().querySelectorAll('.desk-file')].map(node => node.textContent)).toEqual(['src', 'README.md'])
   expect(api.projects.folder).toHaveBeenCalledWith('shop', '')
   expect(tab('Board').getAttribute('aria-selected')).toBe('true')
@@ -84,9 +95,9 @@ it('lays the project out as a desk: its files, the board in the middle, Sparky o
 
 it('folds each side away and remembers it per project; Sparky folded shows what is new', async () => {
   await render({ unread: 3 })
-  await click(button('Hide Sparky'))
+  await click(button('Hide the chat panel'))
   expect(host.querySelector('.sparky-panel')).toBeNull()
-  expect(button('Show Sparky, 3 new').textContent).toBe('3')
+  expect(button('Show chat, 3 new').textContent).toBe('3')
   await click(button('Hide the left panel'))
   expect(host.querySelector('.desk-files')).toBeNull()
 
@@ -100,7 +111,7 @@ it('folds each side away and remembers it per project; Sparky folded shows what 
   expect(host.querySelector('.sparky-panel')).not.toBeNull()
   expect(host.querySelector('.desk-files')).not.toBeNull()
   await render({ unread: 3 })
-  await click(button('Show Sparky, 3 new'))
+  await click(button('Show chat, 3 new'))
   expect(host.querySelector('.sparky-panel')).not.toBeNull()
 })
 
@@ -108,20 +119,63 @@ it("opens the team's chat, or Sparky, when something asks for it, once per ask",
   const ask = { projectId: 'shop', open: 'chat' }
   // The ask that opened the project is answered as the board shows.
   await render({ ask })
-  expect(tab('Team chat', left()).getAttribute('aria-selected')).toBe('true')
-  expect(left().textContent).toContain('Team chat here')
-  await click(tab('Files', left()))
-  expect(left().textContent).not.toContain('Team chat here')
-  // The same ask, when the board shows again, is not answered twice; an ask for another project is not this one's.
+  expect(switchTo('Project chat').getAttribute('aria-pressed')).toBe('true')
+  expect(right().textContent).toContain('Team chat here')
+  expect(right().querySelector('.sparky-panel')).toBeNull()
+  await click(switchTo('Sparky'))
+  expect(right().querySelector('.room')).toBeNull()
+  // A consumed ask cannot override a later choice.
   await act(async () => root.unmount())
   root = createRoot(host)
   await render({ ask })
-  expect(left().textContent).not.toContain('Team chat here')
+  expect(switchTo('Sparky').getAttribute('aria-pressed')).toBe('true')
   await render({ ask: { projectId: 'bakery', open: 'chat' } })
-  expect(left().textContent).not.toContain('Team chat here')
-  await click(button('Hide Sparky'))
+  expect(right().querySelector('.room')).toBeNull()
+  await click(button('Hide the chat panel'))
+  await click(button('Chat'))
+  expect(right().querySelector('.room')).not.toBeNull()
   await render({ ask: { projectId: 'shop', open: 'sparky' } })
-  expect(host.querySelector('.sparky-panel')).not.toBeNull()
+  expect(right().querySelector('.sparky-panel')).not.toBeNull()
+})
+
+it('remembers the last chat per project and shows unread counts on the inactive choice', async () => {
+  await render({ unread: 3, chatUnread: 2 })
+  expect(switchTo('Sparky').getAttribute('aria-pressed')).toBe('true')
+  expect(switchTo('Project chat').querySelector('[aria-label="2 unread"]')).not.toBeNull()
+  await click(switchTo('Project chat'))
+  expect(switchTo('Sparky').querySelector('[aria-label="3 unread"]')).not.toBeNull()
+  expect(switchTo('Project chat').querySelector('.rail-count')).toBeNull()
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  await render()
+  expect(switchTo('Project chat').getAttribute('aria-pressed')).toBe('true')
+  await render({ shown: { ...project, id: 'bakery' } })
+  expect(switchTo('Sparky').getAttribute('aria-pressed')).toBe('true')
+  await render()
+  expect(switchTo('Project chat').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('restores separate drafts for Sparky, the team, and an agent when switching chats', async () => {
+  await render({ realChats: true })
+  const composer = () => right().querySelector('textarea')
+  const type = value => act(async () => {
+    const input = composer()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await type('Ask Sparky about status')
+  await click(switchTo('Project chat'))
+  expect(composer().value).toBe('')
+  await type('Ask the team about reviews')
+  await click(right().querySelector('.room-pick:nth-child(2)'))
+  expect(composer().value).toBe('')
+  await type('Ask Codex about the build')
+  await click(switchTo('Sparky'))
+  expect(composer().value).toBe('Ask Sparky about status')
+  await click(switchTo('Project chat'))
+  expect(composer().value).toBe('Ask Codex about the build')
+  await click(right().querySelector('.room-pick:first-child'))
+  expect(composer().value).toBe('Ask the team about reviews')
 })
 
 it('shows the board, not the editor kept for the project, when a clicked notice marks several tasks', async () => {
@@ -172,7 +226,7 @@ it('shows no files on a paired phone or browser: one line says where they show, 
   // Even when the desk was left on the editor with a file picked.
   localStorage.setItem('perkos.desk.shop', JSON.stringify({ center: 'editor', picked: 'README.md' }))
   await render({ onDevice: true })
-  expect(tab('Files', left()).getAttribute('aria-selected')).toBe('true')
+  expect(left().querySelector('.desk-side-title').textContent).toBe('Files')
   expect(left().querySelector('.desk-side-body').textContent).toBe('Files show only on the computer itself.')
   expect(left().querySelector('.desk-file')).toBeNull()
   expect(tab('Editor')).toBeUndefined()
@@ -182,7 +236,7 @@ it('shows no files on a paired phone or browser: one line says where they show, 
   expect(api.projects.folder).not.toHaveBeenCalled()
   expect(api.projects.file).not.toHaveBeenCalled()
   // The team's chat and Sparky are there as on the computer.
-  await click(tab('Team chat', left()))
-  expect(left().textContent).toContain('Team chat here')
-  expect(right().textContent).toContain('Sparky here')
+  await click(switchTo('Project chat'))
+  expect(right().textContent).toContain('Team chat here')
+  expect(right().querySelector('.sparky-panel')).toBeNull()
 })

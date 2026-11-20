@@ -35,7 +35,7 @@ import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
 import { type ChatRow, chatGroups, findChat, isLocalKey, localKey, nodeKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
-import { type DeskAsk, ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
+import { type DeskAsk, ProjectBoard } from './work/ProjectBoard'
 import { useBoardMaximized } from './work/useBoardMaximized'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
@@ -117,12 +117,28 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [orgs, setOrgs] = useState<Org[]>([])
   const [activeOrgId, setActiveOrgId] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
+  const projectsRef = useRef(projects)
+  projectsRef.current = projects
   const [projectId, setProjectId] = useState<string | undefined>()
   const [tasks, setTasks] = useState<Task[]>([])
   // Beside a project's board: the project chat (no agent) or one agent's chat inside the project.
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
-  const [chatHidden, setChatHidden] = useState(readChatHidden)
+  const [projectChatUnread, setProjectChatUnread] = useState<Record<string, number>>({})
+  const visibleProjectChat = useRef<string | undefined>(undefined)
+  const showProjectChat = useCallback((id: string): (() => void) => {
+    visibleProjectChat.current = id
+    const markRead = (): void => {
+      if (document.visibilityState !== 'visible') return
+      setProjectChatUnread(current => current[id] ? { ...current, [id]: 0 } : current)
+    }
+    markRead()
+    document.addEventListener('visibilitychange', markRead)
+    return () => {
+      visibleProjectChat.current = undefined
+      document.removeEventListener('visibilitychange', markRead)
+    }
+  }, [])
   // The latest ask for the team's chat, or for Sparky, beside a project's board.
   const [deskAsk, setDeskAsk] = useState<DeskAsk | undefined>()
   const [work, setWork] = useState<RunAssignment[]>(() => workStore.assignments)
@@ -324,6 +340,15 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           if (event.type === 'turn/done') {
             if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
             if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
+            if (event.chatId.startsWith('project-')) {
+              const id = projectsRef.current.find(project => {
+                const base = projectChatId(project.id)
+                return event.chatId === base || event.chatId.startsWith(base + '-')
+              })?.id
+              if (id !== undefined && (visibleProjectChat.current !== id || document.visibilityState !== 'visible')) {
+                setProjectChatUnread(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))
+              }
+            }
           }
           // Preflight can fail before the core emits turn/start.
           if (event.type === 'turn/error' && (changed || !hadTurn)) setNotice({ chatId: event.chatId, text: event.error })
@@ -512,10 +537,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       setProjectId(id)
       setProjectKnowledge(false)
     }
-    if (chatHidden) {
-      setChatHidden(false)
-      saveChatHidden(false)
-    }
     setDeskAsk({ projectId: id, open: 'chat' })
     setView('project')
   })
@@ -616,10 +637,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** Inside a project, an agent opens beside the board: Sparky opens the project chat, which it coordinates. */
   const talkInProject = (botId: string | undefined): void => {
     setProjectSpeaker(botId === sparky?.id ? undefined : botId)
-    if (chatHidden) {
-      setChatHidden(false)
-      saveChatHidden(false)
-    }
     if (project !== undefined) setDeskAsk({ projectId: project.id, open: 'chat' })
   }
   /** Open a project with Sparky's panel showing beside its board. */
@@ -965,17 +982,13 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onEdit={() => setProjectDialog({ project })}
             maximized={boardMaximized}
             onMaximized={setBoardMaximized}
-            chatHidden={chatHidden}
             knowledge={projectKnowledge}
             onToggleKnowledge={() => setProjectKnowledge(open => !open)}
-            onToggleChat={() => {
-              setChatHidden(!chatHidden)
-              saveChatHidden(!chatHidden)
-            }}
             desk={{
               ...(deskAsk === undefined ? {} : { ask: deskAsk }),
               unread: sparkyUnread[project.id] ?? 0,
-              sparky: collapse => (
+              chatUnread: projectChatUnread[project.id] ?? 0,
+              sparky: (
                 <LiveSparkyPanel
                   key={project.id}
                   project={project}
@@ -986,12 +999,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
                   onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}
                   onRead={() => markSparkyRead(project.id)}
-                  onCollapse={collapse}
                 />
               ),
             }}
             chat={(
               <LiveProjectChat
+                onVisible={showProjectChat}
                 project={project}
                 sparky={sparky}
                 team={agents.filter(item => item.id !== sparky?.id)}
@@ -1072,7 +1085,10 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   return <HomeView {...props} live={live} completed={completed} />
 }
 
-function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>) {
+function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live'> & {
+  onVisible: (projectId: string) => () => void
+}) {
+  useLayoutEffect(() => onVisible(props.project.id), [onVisible, props.project.id])
   const live = useLiveTurn(projectChatId(props.project.id, props.speaker))
   return <ProjectChat {...props} live={live} />
 }

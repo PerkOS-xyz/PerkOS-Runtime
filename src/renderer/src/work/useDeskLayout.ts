@@ -1,5 +1,5 @@
 /**
- * How the person left a project's desk: which side panels are open, what the left one and the middle show, the
+ * How the person left a project's desk: which side panels are open, what the right one and the middle show, the
  * file picked, and how wide Sparky is. Kept per project in this window's storage, as a convenience: when storage
  * cannot be read the desk opens as it does the first time.
  */
@@ -8,9 +8,9 @@ import { useCallback, useEffect, useState } from 'react'
 export interface DeskLayout {
   /** The left panel shows. */
   files: boolean
-  /** What the left panel shows: the project's files, or the team's chat. */
-  left: 'files' | 'chat'
-  /** Sparky's panel shows. */
+  /** Which conversation the right panel shows. */
+  conversation: 'sparky' | 'chat'
+  /** The right panel shows. */
   sparky: boolean
   /** What the middle shows when it is not the project's knowledge. */
   center: 'board' | 'editor'
@@ -30,7 +30,7 @@ export const SPARKY_WIDTH = { least: 320, default: 360, most: 480 } as const
 export function firstLayout(): DeskLayout {
   let narrow = false
   try { narrow = window.matchMedia('(max-width: 1279px)').matches } catch { /* Opens as on a wide window. */ }
-  return { files: !narrow, left: 'files', sparky: !narrow, center: 'board', width: SPARKY_WIDTH.default }
+  return { files: !narrow, conversation: 'sparky', sparky: !narrow, center: 'board', width: SPARKY_WIDTH.default }
 }
 
 const keyOf = (projectId: string): string => `perkos.desk.${projectId}`
@@ -46,7 +46,7 @@ export function readDeskLayout(projectId: string): DeskLayout {
     if (saved === null || typeof saved !== 'object') return first
     return {
       files: typeof saved.files === 'boolean' ? saved.files : first.files,
-      left: saved.left === 'chat' ? 'chat' : 'files',
+      conversation: saved.conversation === 'chat' ? 'chat' : 'sparky',
       sparky: typeof saved.sparky === 'boolean' ? saved.sparky : first.sparky,
       center: saved.center === 'editor' ? 'editor' : 'board',
       width: clampWidth(typeof saved.width === 'number' ? saved.width : SPARKY_WIDTH.default),
