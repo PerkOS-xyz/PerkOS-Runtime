@@ -71,7 +71,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
-  onSend: (text: string) => void
+  onSend: (text: string) => void | Promise<boolean>
   onNewProject: () => void
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
@@ -128,7 +128,11 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
   const alone = sparky !== undefined && !talking && live === undefined
-  const say = (text: string): void => { setTalking(true); setDecisionError(undefined); onSend(text) }
+  const say = (text: string): void | Promise<boolean> => {
+    setTalking(true)
+    setDecisionError(undefined)
+    return onSend(text)
+  }
   // Where a live conversation stands, so his face shows that he listens or speaks.
   const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
@@ -285,6 +289,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           : (
             <Conversation
               key={sparky.id}
+              draftKey="home"
               speaker={sparky}
               history={alone ? [] : shown}
               live={arriving}
