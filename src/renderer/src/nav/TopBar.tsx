@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react'
-import { Globe, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
+import { Activity, Globe, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { EmergencyStopButton, useEmergencyStop } from './EmergencyStop'
@@ -23,7 +23,7 @@ export function BusinessTile({ org, size }: { org: Org | undefined; size: number
   )
 }
 
-export type Place = 'home' | 'projects' | 'project' | 'agents' | 'chat' | 'chats' | 'settings' | 'nodes' | 'node-chat'
+export type Place = 'home' | 'projects' | 'project' | 'agents' | 'chat' | 'chats' | 'settings' | 'activity' | 'nodes' | 'node-chat'
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`
@@ -93,6 +93,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
           <span className="crumb-global"><Globe aria-hidden="true" />All businesses<span className="crumb-global-meta">{plural(orgs.length, 'business', 'businesses')}</span></span>
         )}
         {place === 'settings' && <span className="crumb-global"><Settings aria-hidden="true" />Settings</span>}
+        {place === 'activity' && <span className="crumb-global"><Activity aria-hidden="true" />Activity</span>}
         {place === 'chats' && <span className="crumb-global"><MessagesSquare aria-hidden="true" />Chat<span className="crumb-global-meta">every agent, here and on your other computers</span></span>}
         {(place === 'nodes' || place === 'node-chat') && (
           <span className="crumb-global"><MonitorSmartphone aria-hidden="true" />Nodes{computer !== undefined && <span className="crumb-global-meta">{computer}</span>}</span>
