@@ -24,7 +24,10 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
+const settleOverview = () => act(async () => { await vi.advanceTimersByTimeAsync(450) })
+
 async function mount(onRender) {
+  vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   localStorage.setItem('perkos.nodes.mode', 'list')
   listeners = new Set()
@@ -41,7 +44,7 @@ async function mount(onRender) {
   const container = document.createElement('div')
   root = createRoot(container)
   await act(async () => root.render(<Chip onRender={onRender} />))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  await settleOverview()
   return container
 }
 function listener(event) { for (const callback of listeners) callback(event) }
@@ -70,15 +73,15 @@ it('reads a linked computer\'s projects again when it comes online', async () =>
   const before = asked()
   expect(before).toBeGreaterThan(0)
   act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: false } }))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  await settleOverview()
   expect(asked()).toBe(before)
   // It was off when the window read it, or its projects were made since: they are read once it is back.
   act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: true } }))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  await settleOverview()
   expect(asked()).toBe(before + 1)
   // A computer that links into this one, and is not linked from here, cannot be asked: it is not.
   act(() => listener({ type: 'node/event', nodeId: 'laptop', event: { type: 'activity/link', online: true } }))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  await settleOverview()
   expect(window.perkos.nodes.call.mock.calls.some(([id]) => id === 'laptop')).toBe(false)
   expect(asked()).toBe(before + 1)
 })
@@ -92,7 +95,6 @@ it('reloads the linked version when its event stream resets after restart', asyn
 it('reads only when local and linked assignments change and skips equal overview updates', async () => {
   const renders = vi.fn()
   await mount(renders)
-  vi.useFakeTimers()
   const local = window.perkos.projects.overview
   const remote = window.perkos.nodes.call
   const run = { projectId: 'project', taskId: 'task', agentId: 'agent', state: 'working', text: '' }
@@ -139,7 +141,6 @@ it('reads only when local and linked assignments change and skips equal overview
 
 it('ignores an overview reply when a newer read has already completed', async () => {
   const container = await mount()
-  vi.useFakeTimers()
   const call = window.perkos.nodes.call
   let finishOlder
   call.mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))

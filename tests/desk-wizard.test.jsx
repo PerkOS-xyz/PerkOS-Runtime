@@ -137,6 +137,7 @@ describe('the wizard in the window', () => {
   let container
   let create
   beforeEach(() => {
+    vi.useFakeTimers()
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     create = vi.fn(async input => ({ project: { id: 'p9', orgId: input.orgId, name: 'cafe-site', goal: '', createdAt: 1, updatedAt: 1 }, agents: [] }))
     window.perkos = {
@@ -145,12 +146,20 @@ describe('the wizard in the window', () => {
     }
     container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   })
-  afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
+  afterEach(() => {
+    try {
+      act(() => root.unmount())
+      container.remove()
+      delete window.perkos
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   const button = (label) => [...container.querySelectorAll('button')].find(each => each.textContent === label)
   const click = async (label) => { await act(async () => { button(label).click() }) }
   /** The last screen takes a press only a moment after it appears. */
-  const read = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 650)) }) }
+  const read = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(650) }) }
   const type = async (selector, value) => {
     const element = container.querySelector(selector)
     const setter = Object.getOwnPropertyDescriptor(element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype, 'value').set
