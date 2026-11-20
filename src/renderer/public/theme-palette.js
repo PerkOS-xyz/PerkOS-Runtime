@@ -53,7 +53,7 @@ export const builtInThemes = {
   }),
   base: networkTheme('Base', {
     bg: '#0A0B0D', surface: '#32353D', surface2: '#5B616E', text: '#FFFFFF', muted: '#B1B7C3',
-    muted2: '#DEE1E7', border: '#717886', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
+    muted2: '#FFFFFF', border: '#717886', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
     secondary: '#3C8AFF', success: '#66C800', warning: '#FFD12F', danger: '#FC401F',
   }),
   solana: networkTheme('Solana', {
@@ -78,7 +78,7 @@ export const builtInThemes = {
   stacks: networkTheme('Stacks', {
     // Derived from #141414 and #F3F2F0: success #C6C6C4 and danger #E8E7E5.
     bg: '#141414', surface: '#303030', surface2: '#484747', text: '#F3F2F0', muted: '#B7B4B0',
-    muted2: '#D8D6D3', border: '#605D5D', primary: '#FC6432', secondary: '#9985FF',
+    muted2: '#F3F2F0', border: '#605D5D', primary: '#FC6432', secondary: '#9985FF',
     success: '#C6C6C4', warning: '#FD9D41', danger: '#E8E7E5',
   }),
 }

@@ -262,9 +262,9 @@ it.each(networks)('applies the %s colors and keeps text on each surface and acce
 })
 
 it.each([
-  ['base', '#B1B7C3', '#DEE1E7', '91, 97, 110'],
-  ['stacks', '#B7B4B0', '#D8D6D3', '72, 71, 71'],
-])('keeps %s muted labels on their official gray for each surface', (id, muted, muted2, surface2) => {
+  ['base', '#B1B7C3', '#FFFFFF', '91, 97, 110'],
+  ['stacks', '#B7B4B0', '#F3F2F0', '72, 71, 71'],
+])('keeps %s muted labels on their official colors for each surface', (id, muted, muted2, surface2) => {
   window.perkosTheme.choose(id)
   const style = document.documentElement.style
   expect(style.getPropertyValue('--text-muted')).toBe(muted)
