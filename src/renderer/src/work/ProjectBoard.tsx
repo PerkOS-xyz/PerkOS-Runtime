@@ -1,4 +1,5 @@
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
+import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
 import { useProgressClock } from './ColumnProgress'
 import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
@@ -43,6 +44,7 @@ import { waitingFor, waitingLabel } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
 import { useOnDevice } from '../remote/device'
+import { useBuilderIdle } from '../nodes/useBuilderIdle'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
@@ -465,6 +467,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
   const projectTasks = tasks.filter(task => task.projectId === project.id)
+  const workload = useBuilderIdle(project.id, tasks)
+  const [waitingFilter, setWaitingFilter] = useState<{ projectId: string; taskId: string }>()
+  const waitingGroups = workload?.waitingGroups !== undefined && !hasReadyBuild(projectTasks)
+    ? workload.waitingGroups : undefined
+  const selectedGroup = waitingFilter?.projectId === project.id
+    ? waitingGroups?.find(group => group.taskIds.includes(waitingFilter.taskId)) : undefined
+  const cards = selectedGroup === undefined ? visible : projectTasks.filter(task => selectedGroup.taskIds.includes(task.id))
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -478,7 +487,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const today = repairsToday(projectTasks, now)
   const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
   const attentionTasks = new Set(attention.map(item => item.taskId))
-  const states = new Map(visible.map(task => [task.id,
+  const states = new Map((selectedGroup === undefined ? visible : [...new Set([...visible, ...cards])]).map(task => [task.id,
     compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
   const progressInput = { project, tasks: visible, states, needsYou: attention }
   const workProgressInput = { ...progressInput, runs: work,
@@ -609,6 +618,16 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
           {!editing && !gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
+          {!editing && !gitOpen && (!knowledge || maximized) && workload?.idleReason !== undefined && waitingGroups !== undefined &&
+            <p className="board-builder-idle">
+              {workload.idleReason}{waitingGroups.map((group, index) => <span key={group.taskIds[0]}>
+                {index === 0 ? ' ' : ', '}<button type="button" className="link-button" aria-pressed={selectedGroup === group}
+                  onClick={() => setWaitingFilter(selectedGroup === group ? undefined : { projectId: project.id, taskId: group.taskIds[0]! })}>
+                  {waitingGroupText(group)}
+                </button>
+              </span>)}{waitingGroups.length > 0 && '.'}
+              {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>Show all cards</button></>}
+            </p>}
           {editing ? null : gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : (!knowledge || maximized) && (
@@ -616,7 +635,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           <div className="board-columns" data-compact={compact} inert={maximized && knowledge}>
             {STATUSES.map(status => {
               const typicalMs = typical?.[status]
-              const column = visible.filter(task => task.status === status)
+              const column = cards.filter(task => task.status === status)
               const counts = new Map<string, number>()
               if (compact) for (const task of column) {
                 const state = states.get(task.id)!
@@ -659,7 +678,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     renderCard={(task, index) => {
                       const { kind, label } = states.get(task.id)!
                       return <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
-                        compact={compact} readOnly={readOnly} liveWork={liveWork} today={today}
+                        compact={compact} readOnly={readOnly || (task.cycleId ?? cycleId(project.id, 1)) !== current} liveWork={liveWork} today={today}
                         buildWait={buildWaits?.projectId === project.id ? buildWaits.waits[task.id] : undefined}
                         run={suppliedRun(task.id)} stateKind={kind} stateLabel={label}
                         slowLine={compact ? slowCardLine(task, status === 'Backlog' ? undefined : typicalMs, now) : stillCardLine(task, typicalMs, now)}

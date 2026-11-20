@@ -81,6 +81,15 @@ export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the 
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
 export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
+export const BASE_PROBE_MS = 10 * 60_000
+const BASE_HOUR_MS = 60 * 60_000
+
+/** 10, 30 and 60 minutes from the first failure, then on each hour. */
+export function baseCheckDue(since: number, at: number): number {
+  const elapsed = at - since
+  return since + ([BASE_PROBE_MS, 3 * BASE_PROBE_MS].find(wait => elapsed < wait)
+    ?? (Math.floor(elapsed / BASE_HOUR_MS) + 1) * BASE_HOUR_MS)
+}
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_TURN_WAITING = 'Waiting for its merge turn:'
