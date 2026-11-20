@@ -569,6 +569,31 @@ it('shows and refreshes the Backlog slot wait on full and compact cards', async 
   expect(host.querySelector('.board-compact-task .board-card-waits')).toBeNull()
 })
 
+it('shows the configured model until a build reports its model on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const queued = { ...task, status: 'In progress', agentId: 'a', dispatchState: 'queued' }
+  const render = (current, model = 'configured-model') => act(async () => root.render(
+    <ProjectBoard project={project} tasks={[current]} crews={[{ ...crews[0], agents: [{ ...crews[0].agents[0], model }] }]} agents={[]} work={[]} onEdit={() => {}} />
+  ))
+  const label = () => host.querySelector('.board-card-agent').textContent
+  for (const compact of [false, true]) {
+    await render(queued)
+    if (compact) await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    expect(label()).toBe('Codex Four · configured-model')
+    await render({ ...queued, observedRuntime: { model: '' } }, '')
+    expect(label()).toBe('Codex Four')
+    const working = { ...queued, dispatchState: 'working' }
+    await render(working)
+    expect(label()).toBe('Codex Four · configured-model')
+    await render({ ...working, observedRuntime: { model: '' } })
+    expect(label()).toBe('Codex Four · Unknown model')
+    await render({ ...working, observedRuntime: { model: 'reported-model' } })
+    expect(label()).toBe('Codex Four · reported-model')
+  }
+})
+
 
 it('shows and clears the pin beside the agent in full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

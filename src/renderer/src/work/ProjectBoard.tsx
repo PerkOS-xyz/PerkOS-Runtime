@@ -869,6 +869,8 @@ const TaskCard = memo(function TaskCard({
   const afterUpdate = task.dispatchState === 'after_update'
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
+  const observedRuntime = afterUpdate || (run?.state ?? away) === 'queued' ? undefined : task.observedRuntime
+  const modelLabel = observedRuntime === undefined ? agent?.model : identityLabel(observedRuntime)
   const linkedPr = run === undefined ? task.pr : undefined
   const checks = checksOf(task.proof).filter(line => line.status !== 'skipped' || line.timedOut)
   const blockers = task.status === 'Backlog' ? waiting ?? [] : []
@@ -894,7 +896,7 @@ const TaskCard = memo(function TaskCard({
           <span className="board-card-agent">
             <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
             {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-            {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
+            {agentName}{task.status === 'In progress' && modelLabel ? ` · ${modelLabel}` : ''}
           </span>
         )}
     </span>

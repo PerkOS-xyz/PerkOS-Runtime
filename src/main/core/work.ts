@@ -3658,7 +3658,8 @@ export class Work extends Service {
     }
 
     const spacing = first === undefined ? delay : this.builderSpacingMs
-    const text = working >= limit || spacing > 0 ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined
+    const text = working >= limit ? `Waits for a free slot on this computer (${working} of ${limit} working)`
+      : spacing > 0 ? `Starts in about ${Math.ceil(spacing / 1000)} seconds: builders start one at a time` : undefined
     let changed = false
     let logged = false
     for (const { run, task, behindReview } of builders) {
@@ -3719,7 +3720,7 @@ export class Work extends Service {
       run.state.state = 'working'
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, observedRuntime: null })
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)
