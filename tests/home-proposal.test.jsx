@@ -232,8 +232,20 @@ it('displays the latest exchange in the voice panel and omits proposal metadata'
   await home(said(reply), { chatId: 'sparky', turnId: 't', source: 'fake', text: 'Would you like to see the board?\nACT', tools: [], approvals: [] })
   expect(panel.querySelector('.home-sparky-reply').textContent).toBe('Would you like to see the board?')
 
+  // A long answer shows only its opening next to his face; the whole of it opens with the conversation.
+  const long = 'I cannot do that from here, but you can add it in a minute:\n\n1. Open the project.\n2. Press + Task.\n3. Paste the text below and save it.\n\n' + 'More words. '.repeat(40)
+  act(() => root.unmount()); root = createRoot(container)
+  await home(said(long))
+  const voice = () => container.querySelector('.home-sparky-voice')
+  expect(voice().querySelector('.home-sparky-reply').textContent).toBe('I cannot do that from here, but you can add it in a minute:')
+  expect(alone()).toBe('true')
+  await act(async () => { voice().querySelector('.home-sparky-more').click() })
+  expect(alone()).toBe('false')
+  expect(voice().querySelector('.home-sparky-more')).toBeNull()
+  expect(container.querySelector('[data-history]').textContent).toContain('3. Paste the text below and save it.')
+
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
-  expect(css).toMatch(/\.home-sparky-reply \{[^}]*font-size: clamp\(22px, 2.5vw, 34px\)/)
+  expect(css).toMatch(/\.home-sparky-reply \{[^}]*font-size: clamp\(17px, 1.5vw, 21px\)/)
   expect(css).toMatch(/\[data-talk='listening'\] \.home-sparky-glow \{[^}]*animation-duration: 2.4s/)
   expect(css).toMatch(/\[data-talk='speaking'\] \.home-sparky-glow \{[^}]*var\(--sparky-75\)/)
   expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.home-sparky-glow, \.home-sparky-wave i \{ animation: none/)
