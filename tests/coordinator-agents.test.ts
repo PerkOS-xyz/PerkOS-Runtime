@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -297,6 +297,51 @@ describe('the coordinator self-repair score', () => {
     expect(await callTool(client, 'self_repair', { project: projectId, days: 2 })).toMatchObject({
       project: 'Runtime', total: { repaired: 2 }, days: [{ repaired: 0 }, { repaired: 2 }], missing: [],
     })
+  })
+
+  it('shares statistics for the same range and refreshes after journal or board changes', async () => {
+    const now = Date.now()
+    const range = { from: now - 60_000, to: now, projectId }
+    const local = createApi(here, helper(false)).handlers['stats.get']!
+    const peer = createApi(here, { ...helper(false), peer: 'node-studio' }).handlers['stats.get']!
+    const reads = vi.spyOn(here.projects, 'reviews')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const [first, second] = await Promise.all([
+        Promise.resolve().then(() => local(range)),
+        Promise.resolve().then(() => peer({ ...range })),
+      ])
+      expect(second).toBe(first)
+      expect(reads).toHaveBeenCalledTimes(1)
+      expect(first).toMatchObject({ repairs: [expect.objectContaining({ taskId: 'local-task' })] })
+
+      const ts = new Date(now).toISOString()
+      appendFileSync(join(dirs[0]!, 'logs', `${ts.slice(0, 10)}.jsonl`), JSON.stringify({
+        ts, event: 'repair.retried', projectId, taskId: 'another-task',
+      }) + '\n')
+      clock.mockReturnValue(now + 4_999)
+      expect(peer(range)).toBe(first)
+      clock.mockReturnValue(now + 5_000)
+      const updated = peer(range)
+      expect(updated).toMatchObject({ repairs: [
+        expect.objectContaining({ taskId: 'local-task' }),
+        expect.objectContaining({ taskId: 'another-task' }),
+      ] })
+      expect(reads).toHaveBeenCalledTimes(2)
+      expect(local({ ...range, from: now })).not.toBe(updated)
+      expect(reads).toHaveBeenCalledTimes(3)
+
+      clock.mockReturnValue(now + 10_000)
+      expect(local(range)).toBe(updated)
+      expect(reads).toHaveBeenCalledTimes(3)
+      here.projects.create({ orgId: here.orgs.active(), name: 'Another project' })
+      clock.mockReturnValue(now + 15_000)
+      expect(local(range)).toMatchObject({ projects: expect.arrayContaining([expect.objectContaining({ name: 'Another project' })]) })
+      expect(reads).toHaveBeenCalledTimes(4)
+    } finally {
+      clock.mockRestore()
+      reads.mockRestore()
+    }
   })
 
   it.each(['local', 'linked', 'offline'] as const)('reports a %s failure and journals it once', async failure => {

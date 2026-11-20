@@ -39,7 +39,8 @@ function routerOverview(): RouterOverview {
   const computer = { id: 'here', name: 'MacBook Pro' }
   const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
     nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
-    takes: true, limit: 3, working: held ? 2 : 0, queued: 0,
+    takes: true, limit: held ? 0 : 3, working: 0, queued: 0,
+    ...(held ? { hold: { kind: 'pressure', memoryFreePercent: 7, swapUsedPercent: 89 } } : {}),
     builders: [{ id: agent.id, name: agent.name, runtime: agent.runtime, free: true }],
     projects: { runtime: { held, folder: true, builders: [agent.id] } },
   })
