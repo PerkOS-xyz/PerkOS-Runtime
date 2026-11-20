@@ -337,8 +337,18 @@ export class Chats extends Service {
    * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
-    return this.converse({ id: botId, botId, brief: (_speaker, runs) => this.ownBrief(botId, text, runs) }, text, messageId)
+  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief'>): { turnId: string; duplicate?: boolean } {
+    const extraBrief = options?.brief
+    return this.converse({
+      id: botId, botId, ...options,
+      brief: extraBrief === undefined ? (_speaker, runs) => this.ownBrief(botId, text, runs) : async (speaker, runs, signal) => {
+        const extra = await extraBrief(speaker, runs, signal)
+        const own = this.ownBrief(botId, text, runs)
+        return typeof extra === 'string'
+          ? [extra, own].filter(Boolean).join('\n\n')
+          : { ...extra, text: [extra.text, own].filter(Boolean).join('\n\n') }
+      },
+    }, text, messageId)
   }
 
   /**

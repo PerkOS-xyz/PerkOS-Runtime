@@ -1,4 +1,4 @@
-import type { Bot, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, ChatMessage, HomeSummary, HomeWorkload, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -86,12 +86,19 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
 }
 
 export function ShotHome() {
+  const history: ChatMessage[] = new URLSearchParams(location.search).get('chat') === 'open' ? [
+    { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
+    { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
+      kind: 'proposal', available: true, intro: '',
+      rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
+    } },
+  ] : []
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={2} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
+        bots={[sparky]} orgs={[]} runtimes={[]} history={history} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />

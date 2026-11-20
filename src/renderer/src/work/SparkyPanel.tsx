@@ -14,6 +14,7 @@ import { type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { taskLabel } from '../../../shared/tasks'
 import sparkyHead from '../avatars/sparky-head.webp'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ProposalCard } from '../chat/ProposalCard'
 import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
 import { useSparkyThread } from './useSparkyDesk'
 
@@ -145,28 +146,10 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   }, [onNotice, project.id, proposalBlocked, proposalId, setHistory])
   const drawCard = useCallback((message: ChatMessage) => {
     if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })
-    const { intro, rows } = message.card
     const id = message.id
-    return <>
-      {intro !== '' && <div className="sparky-proposal-text">{intro}</div>}
-      <section className="sparky-card" aria-label="Proposed actions">
-        <div className="sparky-card-head">Proposed actions</div>
-        <ul className="sparky-block">
-          {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
-            {row.details.length === 0 ? row.label : <details open={row.setting}>
-              <summary>{row.label}</summary>
-              {row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)}
-            </details>}
-          </li>)}
-        </ul>
-        {id !== undefined && id === proposalId && blockedReason !== undefined && <p className="sparky-proposal-blocked" role="status">{blockedReason}</p>}
-        {id !== undefined && id === proposalId && <div className="sparky-proposal-buttons">
-          <button type="button" className="primary" disabled={proposalBlocked} onClick={() => decide(id, true, 'button')}>Do it</button>
-          <button type="button" className="ghost" disabled={proposalBlocked} onClick={() => decide(id, false, 'button')}>Cancel</button>
-        </div>}
-      </section>
-    </>
-  }, [tasks, desk.groups, proposalId, proposalBlocked, blockedReason, decide])
+    return <ProposalCard proposal={message.card} active={id !== undefined && id === proposalId}
+      blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
+  }, [tasks, desk.groups, proposalId, blockedReason, decide])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }

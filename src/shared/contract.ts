@@ -1658,6 +1658,8 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
+    send(text: string): Promise<{ turnId: string }>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
     workload(projectId: string): Promise<HomeWorkload>
   }
