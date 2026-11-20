@@ -1,7 +1,7 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
@@ -16,7 +16,7 @@ import { git, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished, type CheckRetried } from './proof'
+import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
 import { isSafeSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
@@ -127,6 +127,7 @@ export interface MergeOptions {
   failed?: (checks: { check: TaskProof; output?: string | undefined; files?: Parameters<CheckFinished>[3] }[]) => void
   /** The failed checks were reproduced on the base commit. */
   failedWithout?: (failure: Omit<NonNullable<Task['checksWithout']>, 'at' | 'since'>) => void
+  failedOutsideTest?: (failure: OutsideTestError, notice: string) => void
   /** Failed test files ran without the rest of the suite. */
   filesRetried?: CheckRetried
   /** A try gave way to another: why, and which try it was. */
@@ -144,6 +145,12 @@ function errorLine(output: string): { line: string; priority: number } | undefin
 }
 
 class MergeChecksNeedIdleRetry extends Error {}
+
+class MergeChecksOutsideTest extends Error {
+  constructor(readonly failure: OutsideTestError) {
+    super(CHECKS_OUTSIDE_TEST + ' ' + failure.error + ' in ' + failure.file + ". This is not this task's change.")
+  }
+}
 
 const MERGE_SETTINGS = ['access', 'review', 'merger', 'mergeAfterApproval', 'mergeSensitivePaths', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes'] as const
 const TASK_CHANGED = 'task changed during checks'
@@ -263,6 +270,23 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         await pause(10 * 60_000)
         if (signal?.aborted) return 'Merge stopped by the person.'
         if (!stillApproved()) return `Waiting for you: ${TASK_CHANGED}`
+        attempt += 1
+        continue
+      }
+      if (error instanceof MergeChecksOutsideTest) {
+        if (!stillApproved()) {
+          finished('blocked', TASK_CHANGED)
+          return 'Waiting for you: ' + TASK_CHANGED
+        }
+        if (checksTried || attempt >= limit) {
+          options.failedOutsideTest?.(error.failure, reason)
+          finished('blocked', reason)
+          return reason
+        }
+        checksTried = true
+        finished('blocked', reason, 0)
+        options.waitingToRetry?.(reason)
+        options.retried?.(reason, attempt)
         attempt += 1
         continue
       }
@@ -410,7 +434,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (merged.code !== 0) conflict('conflicts with the default branch')
       const tree = await command(['write-tree'], temporary)
       const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-      const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3] }>()
+      const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
       const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
         await validateChecks()
         const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
@@ -419,16 +443,23 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const checks = await runChecks({
           folder: temporary!, base, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
           ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
-          onFinished: (check, duration, output, files, startLoad) => {
+          onFinished: (check, duration, output, files, startLoad, outsideTest) => {
             onFinished(check, duration, output, files, startLoad)
-            if (check.status === 'failed') failures.set(check, { output, files })
+            if (check.status === 'failed') failures.set(check, { output, files, outsideTest })
           },
         })
         await validateChecks()
         retryTimedOutCheck(checks, 'Merge checks')
         const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
         if (failed.length === 0) return undefined
-        options.failed?.(failed.map(({ index: _index, ...failure }) => failure))
+        const outsideTest = failed[0]?.outsideTest
+        if (outsideTest && failed.every(failure => failure.outsideTest !== undefined)) {
+          throw new MergeChecksOutsideTest({
+            error: String(redact(outsideTest.error)).replace(/[.!?]+$/, ''),
+            file: String(redact(outsideTest.file)),
+          })
+        }
+        options.failed?.(failed.map(({ index: _index, outsideTest: _outsideTest, ...failure }) => failure))
         const labels = failed.map(({ check }) => check.label)
         if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
           const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))

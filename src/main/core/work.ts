@@ -44,7 +44,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
@@ -871,6 +871,29 @@ export class Work extends Service {
           `Merge checks fail without the change on ${this.ctx.nodes.self().name}: ${checks.join(', ')}: ${firstError.replace(/[.!?]$/, '')}. Approved tasks wait for it: ${codes}. Fix main or the checks' setup on that computer so PerkOS can try again.`,
           undefined, key)
       },
+      failedOutsideTest: ({ error, file }, notice) => {
+        if (this.gone()) return
+        this.noteMerge(task.id, notice)
+        const cause = 'merge-check-outside-test:' + createHash('sha256').update(JSON.stringify([error, file])).digest('hex')
+        const repairs = this.ctx.projects.board(task.projectId).filter(candidate => candidate.healthCause === cause)
+        const by = { kind: 'sparky' } as const
+        const lastClosed = repairs.filter(candidate => candidate.status === 'Done')
+          .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0]
+        const repair = repairs.find(candidate => candidate.status !== 'Done') ?? this.ctx.projects.createTask({
+          projectId: task.projectId, priority: 'High', healthCause: cause,
+          name: 'Fix an unhandled merge check error on main',
+          prompt: 'Merge checks reported this unhandled error in ' + file + ': ' + error
+            + '\nReproduce it on main, fix the cause and add regression coverage.',
+          acceptance: 'The check suite completes without the unhandled error.',
+        }, by, createHash('sha256').update(JSON.stringify([task.projectId, cause, lastClosed?.id])).digest('hex').slice(0, 32))
+        const noteId = 'merge-check-blocked:' + task.id
+        if (!repair.notes?.some(note => note.id === noteId)) {
+          this.ctx.oplog.write(projectScope(task.projectId), TASK, repair.id, {
+            [noteId]: { code: task.code ?? task.id, at: Date.now() },
+          })
+        }
+        this.ctx.get('log')?.write('warn', 'merge.checks_outside_test', { ...about, msg: notice, data: { error, file, repairId: repair.id } })
+      },
       failed: checks => {
         if (this.gone()) return
         const output = checks.map(({ check, output }) => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(output || check.note || '').slice(-4_000)}`).join('\n\n').slice(-4_000)
@@ -1507,7 +1530,7 @@ export class Work extends Service {
       const blockedLines = /^Needs a manual merge on GitHub: (\d+) changed lines/.exec(old?.reason ?? '')?.[1]
       const permanentBlock = old?.state === 'blocked' && (
         (blockedLines !== undefined && Number(blockedLines) > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
-        || old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+        || old.reason.startsWith(CHECKS_WITHOUT_CHANGE) || old.reason.startsWith(CHECKS_OUTSIDE_TEST)
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       )
       if (sameHead && !retrying && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
@@ -1580,7 +1603,7 @@ export class Work extends Service {
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
     const log = this.ctx.get('log')
     if (merged) log?.write('info', 'merge.merged', { ...fields, msg: notice, data: history.merged(notice === 'Already merged' ? 'github' : undefined) })
-    else log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
+    else if (!notice.startsWith(CHECKS_OUTSIDE_TEST)) log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
     const current = this.ctx.projects.task(taskId)
     if (current === undefined || current.status === 'Done' || (merged && current.pr !== shipped.pr)) return undefined
     const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, ...(merged ? { mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
