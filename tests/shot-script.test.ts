@@ -18,14 +18,17 @@ it.each([
   { view: 'project-settings', density: undefined, chat: 'closed' },
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
+  { view: 'settings-models', density: undefined, chat: 'closed', readySelector: '.models li' },
+  { view: 'settings-voice', density: undefined, chat: 'closed', readySelector: '.speech-models' },
+  { view: 'settings-profile', density: undefined, chat: 'closed', readySelector: '#computer-name' },
   { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },
   { view: 'editor', density: undefined, chat: 'open' },
-  { view: 'knowledge', density: undefined, chat: 'open' },
+  { view: 'knowledge', density: undefined, chat: 'open', readySelector: '.brain canvas' },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density', async ({ view, density, chat, measure }) => {
+])('loads the $view fixture with density $density', async ({ view, density, chat, measure, readySelector }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
@@ -81,6 +84,7 @@ it.each([
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' ? 2 : 1) + Number(deskLayout))
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
+  if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
@@ -106,4 +110,17 @@ it.each([undefined, 'NaN', '0', '-1', '3601'])('rejects invalid CPU durations (%
   expect(error).toHaveBeenCalledWith(expect.stringContaining('--measure-cpu seconds'))
   expect(exit).toHaveBeenCalledWith(1)
   expect(whenReady).not.toHaveBeenCalled()
+})
+
+it('lists the Settings and Knowledge views in usage', async () => {
+  const error = vi.fn()
+  const exit = vi.fn()
+  runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
+    require: () => ({ app: { exit } }),
+    process: { argv: ['electron', 'shot.cjs'] },
+    console: { error },
+  })
+  const views = error.mock.calls[0]?.[0].match(/--view (\S+)/)?.[1].split('|')
+  expect(views).toEqual(expect.arrayContaining(['settings-models', 'settings-voice', 'settings-profile', 'knowledge']))
+  expect(exit).toHaveBeenCalledWith(1)
 })
