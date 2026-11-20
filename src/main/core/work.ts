@@ -3707,7 +3707,9 @@ export class Work extends Service {
     const full = working >= limit
       ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
       : undefined
-    const slotWait = working >= limit || spacing > 0
+    const slotNotice = full ?? (spacing > 0
+      ? `Starts in about ${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
+      : undefined)
     let changed = false
     let logged = false
     let refreshWait = false
@@ -3716,10 +3718,10 @@ export class Work extends Service {
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
       const text = blocker === undefined
-        ? full ?? (slotWait ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined)
+        ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
-      if (slotWait && !this.slotWaits.has(task.id)) {
+      if (slotNotice !== undefined && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
         logged = true
         this.ctx.get('log')?.write('info', 'work.slot_wait', { taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: run.state.agentId, data: { working, limit, loadPerCore } })
