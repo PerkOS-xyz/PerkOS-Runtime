@@ -71,6 +71,7 @@ export const journalEvents = {
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
   'perf.counters': [],
   'perf.slow': ['op', 'durationMs', 'timeout'],
+  'network.retry': ['op', 'retry', 'pauseMs', 'error'],
   'pressure.held': [],
   'pressure.high': ['memoryFreePercent', 'swapUsedPercent'],
   'pressure.passed': ['durationMs', 'recoveredAfterRestart'],

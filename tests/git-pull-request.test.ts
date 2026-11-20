@@ -30,6 +30,16 @@ it('reads the merge time and GitHub account when viewing a pull request', async 
   expect(execFile).toHaveBeenCalledWith('/fake/gh', ['pr', 'view', url, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], expect.any(Object), expect.any(Function))
 })
 
+it('retries a GitHub CLI process killed by its command timeout', async () => {
+  const command = vi.mocked(execFile)
+  command.mockClear()
+  command.mockImplementation(((_binary: unknown, _args: unknown, _options: unknown, callback: Function) => {
+    callback({ code: null, killed: true, signal: 'SIGTERM' }, '', '')
+  }) as typeof execFile)
+  expect(await gitPullRequestAt(process.cwd(), 'https://github.com/test/repo/pull/13')).toBeUndefined()
+  expect(command).toHaveBeenCalledTimes(4)
+}, 15_000)
+
 it('journals only operation names for Git, including the config subprocess and a timeout', async () => {
   const { git } = await import('../src/main/core/git')
   const { journalPerformance, MINUTE_MS } = await import('../src/main/core/perf')
