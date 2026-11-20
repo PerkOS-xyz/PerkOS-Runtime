@@ -1,3 +1,4 @@
+import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
@@ -165,7 +166,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
-  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
@@ -799,6 +800,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
     'home.summary': () => ctx.home.summary(),
+    'home.workload': async projectId => {
+      // The coordinator tool and Home use the same reads, under the caller's access checks.
+      const result = await workload({
+        async call<T>(method: string, args: unknown[] = []) {
+          return await handlers[method]!(...args) as T
+        },
+      }, text(projectId, 'project'))
+      return { load: result.charts[0], computers: result.computers, tasks: result.tasks }
+    },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
     // A code that waits, the link that carries it and the wallet that approved it are for the person at the

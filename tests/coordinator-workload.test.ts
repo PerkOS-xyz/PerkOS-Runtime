@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
+import { createApi } from '../src/main/api'
 
 const local = { id: 'local', name: 'Laptop', version: '1.2.3' }
 const remote = { id: 'remote', name: 'Studio', state: 'online', version: '1.2.2', lastSeenAt: 123 }
@@ -55,6 +57,28 @@ function fixture(remoteError?: string, offline = false) {
   })
   return { client, call }
 }
+
+it('passes the coordinator tool’s load chart and work data through the Home API', async () => {
+  const { client } = fixture(undefined, true)
+  const ctx = new Context()
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  try {
+    for (const method of ['nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'router.status', 'bots.list', 'tasks.work', 'tasks.list']) {
+      api.handlers[method] = (...args) => client.call(method, args)
+    }
+    const tool = await callTool(client, 'workload', { project: 'project' }) as {
+      charts: unknown[]; computers: Record<string, unknown>[]; tasks: unknown[]
+    }
+    expect(await api.handlers['home.workload']!('project')).toEqual({
+      load: tool.charts[0],
+      computers: tool.computers.map(computer => computer.online ? { ...computer, lastSeenAt: expect.any(Number) } : computer),
+      tasks: tool.tasks,
+    })
+  } finally {
+    api.dispose()
+    await ctx.fiber.dispose()
+  }
+})
 
 it('returns compact project counts, live work, rounded load, and chart series', async () => {
   const { client, call } = fixture()
