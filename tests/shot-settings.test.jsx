@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest'
 it.each([
   ['models', 'Models', '.models li', 'qwen2.5:7b'],
   ['voice', 'Voice', '.speech-models [aria-checked="true"]', 'Large, 620 MB'],
-  ['profile', 'Profile', '#computer-name[value]:not([value=""])', 'Studio Mac'],
+  ['profile', 'Account', '#computer-name[value]:not([value=""])', 'Studio Mac'],
 ])('renders the %s settings fixture', async (view, label, selector, sample) => {
   history.replaceState({}, '', `/?shot=settings-${view}`)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
