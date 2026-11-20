@@ -53,6 +53,7 @@ export const journalEvents = {
   'merge.caught_up': ['from', 'to', 'main'],
   'merge.checks_back': ['key', 'waitedMs', 'tasks'],
   'merge.checks_failed': ['ownFailedFiles', 'untouchedFailedFiles', 'output'],
+  'merge.checks_outside_test': ['error', 'file', 'repairId'],
   'merge.checks_without': ['key', 'base', 'checks'],
   'merge.conflicts_to_builder': ['files', 'round'],
   'merge.conflicts_to_builder_failed': [],

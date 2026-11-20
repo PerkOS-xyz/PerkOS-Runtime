@@ -211,6 +211,39 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it.each([false, true])('keeps an unhandled error separate from failed files (failed file: %s)', async failedFile => {
+  const { project, task, review, stillApproved, github } = failingMerge('tests/own.test.ts')
+  const output = [
+    ...(failedFile ? ['FAIL tests/own.test.ts > fails', 'Test Files 1 failed | 254 passed'] : ['Test Files 254 passed']),
+    'Vitest caught 1 unhandled error during the test run.',
+    'Error: cannot get required service "runtimes" in inactive context',
+    'This error originated in "tests/router-status.test.ts" test file.',
+  ].join('\n')
+  vi.mocked(runShell).mockReset()
+  vi.mocked(runShell).mockImplementationOnce(streamed(output)).mockResolvedValue({
+    code: failedFile ? 1 : 0, signal: null, timedOut: false, output: failedFile ? output : 'Test Files 254 passed',
+  })
+  const readGithub = github.getMockImplementation()!
+  github.mockImplementation(args => args.includes('PUT') ? Promise.resolve('{"merged":true}')
+    : args[1]?.includes('/git/ref/heads/') ? Promise.resolve('{"object":{"sha":"base"}}') : readGithub(args))
+  const failedOutsideTest = vi.fn()
+  const failed = vi.fn()
+  const waitingToRetry = vi.fn()
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined,
+    { failed, failedOutsideTest, waitingToRetry })
+  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(failedOutsideTest).not.toHaveBeenCalled()
+  if (failedFile) {
+    expect(reviewExit(notice).kind).toBe('send back')
+    expect(failed).toHaveBeenCalledWith([expect.objectContaining({ files: { own: ['tests/own.test.ts'], untouched: [] } })])
+    expect(waitingToRetry).not.toHaveBeenCalled()
+  } else {
+    expect(notice).toMatch(/^Merged by/)
+    expect(failed).not.toHaveBeenCalled()
+    expect(waitingToRetry).toHaveBeenCalledWith(expect.stringContaining('Checks failed outside any test:'))
+  }
+})
+
 it('routes a merge failure in a changed file to repair', async () => {
   const { project, task, review, stillApproved, github } = failingMerge('tests/own.test.ts')
   const waitingToRetry = vi.fn()
