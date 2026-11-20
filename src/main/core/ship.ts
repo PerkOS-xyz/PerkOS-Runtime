@@ -8,7 +8,7 @@
  */
 import type { GitPullRequest, Task } from '../../shared/contract'
 import { checksOf } from '../../shared/proof'
-import { git, gitChangesNothing, gitClosePullRequest, gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
+import { git, gitChangesNothing, gitClosePullRequest, gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitFresh, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
 
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
 export interface PullRequests {
@@ -172,7 +172,7 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (beforePublish && status.branch !== branch) throw new Error('The task branch changed.')
   beforePublish?.()
   if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
-  const headResult = await git(folder, ['rev-parse', 'HEAD'])
+  const headResult = await gitFresh(folder, ['rev-parse', 'HEAD'])
   if (headResult.code !== 0) throw new Error('Could not read the approved commit')
   const head = headResult.stdout.trim()
   const repo = task.pushRepo ?? status.github
