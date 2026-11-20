@@ -9,6 +9,7 @@ import { workload } from './workload'
 import { performanceReport } from './performance'
 import { overview } from './overview'
 import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
+import { proofImagesOf, recordedShot } from '../shared/proof'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -40,6 +41,8 @@ export const tools = [
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
+  tool('task_captures', 'List the proof captures shown on the task card, newest attempt first. Use the task ID or code.', { project: string, task: string }, ['project', 'task']),
+  tool('task_capture', 'Read a proof capture as a PNG image. Use the image ID from task_captures.', { project: string, task: string, image: string }, ['project', 'task', 'image']),
   tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
@@ -185,6 +188,23 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
   if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
+  if (name === 'task_captures' || name === 'task_capture') {
+    if (task.projectId !== s('project')) throw new Error('That task was not found in this project.')
+    const images = proofImagesOf(task.proof)
+    if (name === 'task_capture') {
+      const hash = s('image').toLowerCase()
+      if (!images.some(line => line.image.id === hash)) throw new Error('That image is not proof of this task.')
+      return client.call<string>('proof.image', [task.id, hash, task.projectId])
+    }
+    const captures = images
+      .sort((a, b) => (b.capture?.runNumber ?? 0) - (a.capture?.runNumber ?? 0) || b.at - a.at)
+      .map(({ image, capture, status, label, at, command }) => ({
+        ...image, taskId: task.id, taskCode: capture?.taskCode ?? task.code ?? null, label, status, at,
+        attemptId: capture?.attemptId ?? null, runNumber: capture?.runNumber ?? null, computer: capture?.computer ?? null,
+        shot: capture?.shot ?? recordedShot(command) ?? null,
+      }))
+    return captures.length ? { captures } : { captures, note: 'This task has no proof captures.' }
+  }
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')
   await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
