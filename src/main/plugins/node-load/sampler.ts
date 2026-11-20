@@ -7,7 +7,7 @@ import { checkLine } from '../../core/check-line'
 import { cliProcessCounts, MINUTE_MS } from '../../core/perf'
 import type {} from '../../core/db'
 import type {} from '../../core/projects'
-import { pressureOf, swapUsedPercent } from './pressure'
+import { pressureOf, readSwap } from './pressure'
 import { execFile } from 'node:child_process'
 import { cpus, freemem, loadavg, totalmem, type CpuInfo } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -18,6 +18,10 @@ import type { Handler } from '../../api'
 import { nodeLoadEvents } from './events'
 
 export { pressureOf, swapUsedPercent } from './pressure'
+
+const SWAP_READ_INTERVAL = 30_000
+const SWAP_MAX_AGE = SWAP_READ_INTERVAL + 10_000
+const SWAP_GROWTH_BYTES_PER_MINUTE = 128 * 1024 ** 2
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
 export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
@@ -57,16 +61,25 @@ export class NodeLoadSampler extends Service {
   pressure = false
   private pressureSettled = false
   private highAt = 0
-  private swap: number | undefined
+  private swap: (NonNullable<ReturnType<typeof readSwap>> & { at: number; growing: boolean }) | undefined
+  private readonly growingSwap = new WeakSet<NodeLoadSample>()
   private swapReadAt = -Infinity
   private swapReading = false
 
   private refreshSwap(now: number): void {
-    if (this.swapReading || now - this.swapReadAt < 30_000) return
+    if (this.swapReading || now - this.swapReadAt < SWAP_READ_INTERVAL) return
     this.swapReadAt = now
     this.swapReading = true
     const done = (source: string): void => {
-      this.swap = swapUsedPercent(source, process.platform)
+      const reading = readSwap(source, process.platform)
+      const previous = this.swap
+      const elapsed = previous === undefined ? Infinity : now - previous.at
+      this.swap = reading === undefined ? undefined : {
+        ...reading,
+        at: now,
+        growing: previous !== undefined && elapsed > 0 && elapsed <= SWAP_MAX_AGE
+          && (reading.usedBytes - previous.usedBytes) * MINUTE_MS >= SWAP_GROWTH_BYTES_PER_MINUTE * elapsed,
+      }
       this.swapReading = false
     }
     if (process.platform === 'darwin') {
@@ -77,11 +90,11 @@ export class NodeLoadSampler extends Service {
   }
 
   private updatePressure(at: number): void {
-    const high = pressureOf(this.series, this.pressure ? 'high' : 'none') === 'high'
+    const high = pressureOf(this.series, this.pressure ? 'high' : 'none', this.growingSwap) === 'high'
     if (high === this.pressure) {
       // A persisted notice can outlive the process that observed the pressure.
       // Require the same clean window as recovery before closing it on startup.
-      if (this.pressureSettled || high || pressureOf(this.series, 'high') !== 'none') return
+      if (this.pressureSettled || high || pressureOf(this.series, 'high', this.growingSwap) !== 'none') return
       this.pressureSettled = true
       this.ctx.get('log')?.write('info', 'pressure.passed', { data: { recoveredAfterRestart: true } })
       this.ctx.get('health')?.over('pressure', 'memory pressure')
@@ -157,13 +170,15 @@ export class NodeLoadSampler extends Service {
         ? this.memoryLevel : total > 0 ? 100 * free / total : 0
       const [one = 0, five = 0, fifteen = 0] = loadavg()
       const work = ctx.get('work')
+      const swap = this.swap
       const sample: NodeLoadSample = {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
-        ...(this.swap === undefined ? {} : { swapUsedPercent: this.swap }),
+        ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad() }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
       }
+      if (swap?.growing && at - swap.at <= SWAP_MAX_AGE) this.growingSwap.add(sample)
       this.series.push(sample)
       this.trim(at)
       this.updatePressure(at)
