@@ -7,13 +7,14 @@
  */
 import { execFile } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
+import { removeRunTemp, removeRunTempSync } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
@@ -471,7 +472,7 @@ export function setHostFolder(folder: string | undefined): void {
   if (folder === undefined) return
   mkdirSync(folder, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') chmodSync(folder, 0o700)
-  for (const name of readdirSync(folder)) if (name.startsWith('perkos-')) rmSync(join(folder, name), { recursive: true, force: true })
+  for (const name of readdirSync(folder)) if (name.startsWith('perkos-')) removeRunTempSync(join(folder, name))
 }
 
 /** A new folder for one piece of the host's git work. */
@@ -615,7 +616,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
     const second = await bring(`git@github.com:${address.repo}.git`, [])
     return second.code === 0 || refLockFailure(second) || transientNetworkError(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
-  } finally { await rm(clean, { recursive: true, force: true }) }
+  } finally { await removeRunTemp(clean) }
 }
 
 function pushRejection(output: string): RegExpMatchArray | null {
@@ -958,7 +959,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
       const retry = await push(commit)
       if (retry.code !== 0) throw failure(retry, fallback)
     }
-  } finally { await rm(isolated, { recursive: true, force: true }) }
+  } finally { await removeRunTemp(isolated) }
   return gitStatus(folder)
 }
 
