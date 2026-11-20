@@ -1,4 +1,11 @@
 [
+  {"size":"1440x1050","view":"themes"},
+  {"size":"1280x800","view":"board-ethereum","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-base","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-solana","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-robinhood-chain","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-stellar","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-stacks","chat":"closed","density":"full"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-empty"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-draft"},
   {"size":"1440x900","team":"minimized","view":"desk-composer-sparky-480-empty"},
