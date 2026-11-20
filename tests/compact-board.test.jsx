@@ -113,6 +113,18 @@ it('offers all three blocked-proof actions on full and compact cards', async () 
   expect(approve.mock.calls).toEqual([[task.id], [task.id]])
 })
 
+it('shows when a passing check was reused in both card layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const note = 'Reused the passing run from 15:02 (same code)'
+  const tasks = [{ ...task, status: 'Review', proof: [{ label: 'Tests', status: 'passed', command: 'npm test', reusedFrom: 1, note, at: 2 }] }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain(note)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain(note)
+})
+
 it('pulses only moving pills and only when reduced motion is off', () => {
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   const animations = css.split('\n').filter(line => line.includes('.board-state-pill') && line.includes('animation:'))

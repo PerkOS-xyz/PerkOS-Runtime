@@ -805,7 +805,7 @@ const CARD_TASK_FIELDS = [
   'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
   'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
-  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
+  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput', 'mergeCheckReuse',
 ] as const satisfies readonly (keyof Task)[]
 
 function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: BuildWait; readOnly: boolean }) {
@@ -885,6 +885,12 @@ const TaskCard = memo(function TaskCard({
   const failed = checks.filter(line => line.status === 'failed').length
   const stopped = checks.find(line => line.timedOut)
   const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
+  const reuseNotes = [
+    ...(task.mergeRequest?.mergeCheckReuse || task.mergeCheckReuse || '').split('\n').filter(Boolean),
+    ...checks.flatMap(line => line.reusedFrom === undefined || !line.note ? [] : [line.note]),
+  ]
+  const reuseStatus = run === undefined && away === undefined && (task.status === 'Review' || task.status === 'Done') && reuseNotes.length > 0 &&
+    <span className="board-card-checks" title={reuseNotes.join('\n')}>{reuseNotes[0]}</span>
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
@@ -936,7 +942,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{reuseStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -988,6 +994,7 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
         )}
+        {reuseStatus}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}

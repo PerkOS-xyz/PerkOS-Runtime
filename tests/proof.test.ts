@@ -146,6 +146,17 @@ describe('the checks a task goes through', () => {
       await expect.poll(() => ctx.projects.task(task.id)?.proof?.[0]?.status, { timeout: 20_000 }).toBe('passed')
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', result: 'Wrote the menu.' })
       expect(ctx.projects.task(task.id)?.proof).toHaveLength(1)
+
+      const calls = runShell.mock.calls.length
+      ctx.work.sendBack(task.id, 'Keep the same menu.')
+      await expect.poll(() => ctx.projects.task(task.id)?.proof?.[0]?.note, { timeout: 20_000 })
+        .toMatch(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/)
+      expect(runShell).toHaveBeenCalledTimes(calls)
+
+      await ctx.work.runFreshChecks(task.id, { kind: 'person' })
+      expect(runShell).toHaveBeenCalledTimes(calls + 1)
+      expect(ctx.projects.task(task.id)?.proof?.[0]).toMatchObject({ status: 'passed' })
+      expect(ctx.projects.task(task.id)?.proof?.[0]?.note).not.toContain('Reused')
     } finally {
       runShell.mockRestore()
       await ctx.fiber.dispose()

@@ -152,6 +152,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       file: (id, path) => call('tasks.file', id, path),
       writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       finishEditing: id => call('tasks.finishEditing', id),
+      runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
