@@ -25,7 +25,7 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: measuring, webPreferences: { offscreen: !measuring, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
     const rendererErrors = []
     window.webContents.on('console-message', details => {
       if (details.level === 'error') rendererErrors.push(details.message)

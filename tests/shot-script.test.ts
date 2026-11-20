@@ -46,7 +46,9 @@ it.each([
   let paint: (() => void) | undefined
   const once = vi.fn((_event, listener) => { paint = () => listener({}, {}, image) })
   const invalidate = vi.fn(() => paint?.())
+  const windowOptions = vi.fn()
   class BrowserWindow {
+    constructor(options: unknown) { windowOptions(options) }
     loadFile = loadFile
     webContents = { on: vi.fn(), once, invalidate, executeJavaScript, capturePage, getOSProcessId: () => 2 }
   }
@@ -65,6 +67,9 @@ it.each([
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
   if (measure) {
+    expect(windowOptions).toHaveBeenCalledWith(expect.objectContaining({
+      show: false, webPreferences: expect.objectContaining({ offscreen: true, backgroundThrottling: false }),
+    }))
     expect(query).toEqual({ shot: 'board', chat: 'open', team: 'closed', density: 'full', active: 'true' })
     expect(delay).toHaveBeenCalledWith(10_000)
     expect(getAppMetrics).toHaveBeenCalledTimes(2)
