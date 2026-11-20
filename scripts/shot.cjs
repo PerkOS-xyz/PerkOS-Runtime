@@ -71,10 +71,24 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
             Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text)
             field.dispatchEvent(new Event('input', { bubbles: true }))
             await frame()
+            await frame()
           }
           const draft = count => Array.from({ length: count }, (_, i) => 'Draft line ' + (i + 1)).join('\\n')
           check(near(rect(panel).width, ${composer[2]}), 'Chat panel has the wrong width')
           check(!field.value && lines(3), 'An empty field must show three lines')
+          const emptyTranscript = rect(transcript).height
+          const checkClearance = () => {
+            const viewport = rect(transcript)
+            const bounds = rect(box)
+            const panelBottom = rect(panel).bottom
+            const voiceTop = rect(voice).top
+            check(viewport.height >= 3 * lineHeight && viewport.bottom <= voiceTop + 1 && bounds.bottom <= panelBottom + 1,
+              'The composer must leave a scrollable transcript above its controls and stay inside the panel' +
+              ' (transcript height ' + viewport.height + ', transcript bottom ' + viewport.bottom + ', voice top ' + voiceTop +
+              ', composer bottom ' + bounds.bottom + ', panel bottom ' + panelBottom + ')')
+            check(transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 1, 'The last message must stay in view when following the transcript')
+          }
+          checkClearance()
           check(near(rect(field).width, rect(field.parentElement).width), 'The field must use the full row')
           check(near(rect(send).right, rect(field).right) && rect(send).top >= rect(field).bottom, 'Send must sit below the field at the right')
           const buttons = Array.from(voice.querySelectorAll('button'))
@@ -92,11 +106,15 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
           check(lines(3) && field.scrollHeight <= field.clientHeight + 1 && field.scrollWidth <= field.clientWidth + 1, 'The full placeholder must fit')
           await write(draft(5))
           check(lines(5), 'The field must grow to five lines')
+          checkClearance()
           await write(draft(12))
           check(lines(8) && field.scrollHeight > field.clientHeight && getComputedStyle(field).overflowY === 'auto', 'The field must scroll after eight lines')
-          check(rect(transcript).bottom <= rect(box).top && rect(box).bottom <= rect(panel).bottom, 'The growing composer must stay below the transcript and inside the panel')
+          checkClearance()
+          check(near(emptyTranscript - rect(transcript).height, 5 * lineHeight), 'The transcript viewport must make room for every added composer line')
+          await write('')
+          check(lines(3) && near(rect(transcript).height, emptyTranscript), 'The transcript must reclaim the space when the field is cleared')
           await write(${composer[3] === 'draft' ? 'draft(5)' : "''"})
-          await frame()
+          checkClearance()
         })()`)
       }
       if (homeKnowledge) {

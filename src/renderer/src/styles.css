@@ -1980,6 +1980,19 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .room-conversation > .transcript { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .room-conversation > .transcript > * { flex-shrink: 0; }
 .room-conversation > .composer, .room > .room-head, .room > .room-tabs-wrap { flex-shrink: 0; }
+/* The composer reserves its full height below the transcript, including its floating controls. */
+.room-conversation:has(> .composer > .project-composer) {
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+}
+.room-conversation:has(> .composer > .project-composer) > .transcript {
+  padding-block: 0;
+}
+.room-conversation:has(> .composer > .project-composer) > .transcript::before,
+.room-conversation:has(> .composer > .project-composer) > .transcript::after {
+  content: '';
+  flex: 0 0 2px;
+}
 .room-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line); }
 .room-head h2 { margin: 0; font-size: 14px; letter-spacing: -0.01em; }
 .room-head p { margin: 1px 0 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
@@ -4003,6 +4016,20 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-empty p { max-width: 34ch; font-size: 13px; line-height: 1.5; color: var(--text-muted); }
 
 .sparky-orb { --orb-size: 80px; position: relative; display: grid; place-items: center; width: var(--orb-size); height: var(--orb-size); }
+@media (max-height: 760px) {
+  .desk-right .sparky-presence {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 3px 10px;
+    padding-block: 8px;
+    text-align: left;
+  }
+  .desk-right .sparky-presence .sparky-orb { --orb-size: 44px; grid-area: 1 / 1 / 5; }
+  .desk-right .sparky-presence :is(.sparky-presence-name, .sparky-presence-line, .sparky-chips, .sparky-activity) { grid-column: 2; }
+  .desk-right .sparky-presence-name { margin-top: 0; }
+  .desk-right .sparky-presence :is(.sparky-chips, .sparky-activity) { justify-content: flex-start; }
+  .desk-right .sparky-caption { grid-column: 1 / -1; }
+}
 .sparky-orb-halo { position: absolute; inset: -34%; border-radius: 50%; background: radial-gradient(circle, var(--sparky-45) 0%, var(--sparky-16) 40%, var(--transparent) 68%); filter: blur(6px); animation: orb-breathe 5.2s ease-in-out infinite; }
 .sparky-orb-rings { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .sparky-orb-marks { fill: none; stroke: rgba(var(--warn-rgb), 0.35); stroke-width: 1; stroke-dasharray: 1 2; transform-box: fill-box; transform-origin: center; animation: spin 48s linear infinite; }
