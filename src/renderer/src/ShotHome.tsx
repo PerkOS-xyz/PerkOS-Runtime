@@ -10,7 +10,7 @@ const project: ProjectProgress = {
   projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 36, done: 21, doneToday: 21,
   review: 3, working: 5, agentIds: [], at: 0,
   home: {
-    repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    repository: true, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: sampleTasks('Plan runtime follow-up', 7),
       'In progress': sampleTasks('Improve runtime behavior', 5),
@@ -43,6 +43,16 @@ const workload: HomeWorkload = {
     ...(index === 2 && { reason: 'This computer is offline.' }),
   })),
   tasks: [],
+  openTasks: {
+    title: 'Open tasks by computer', kind: 'pie',
+    slices: computers.map((computer, index) => ({
+      label: computer.name, value: [7, 5, 3][index]!, percent: [47, 33, 20][index]!,
+    })),
+  },
+  openTaskGroups: computers.map((computer, index) => {
+    const status = (['Backlog', 'In progress', 'Review'] as const)[index]!
+    return { computerId: computer.id, name: computer.name, tasks: project.home!.flow![status].map(task => ({ ...task, status })) }
+  }),
 }
 const waiting: HomeSummary['review'] = [
   { questionId: 'research-question', name: 'Coordinator question', projectId: research.projectId, orgId: research.orgId, reason: 'Open question', ownerNode: 'here', since: Date.now() - 3 * hour, action: 'open' },

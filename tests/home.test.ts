@@ -354,7 +354,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
 
     const summary = await ctx.home.summary()
     const cards = (id: string) => summary.projects.find(item => item.projectId === id)?.home
-    expect(cards(dev)).toMatchObject({ repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] })
+    expect(cards(dev)).toMatchObject({ repository: true, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'] })
     expect(cards(dev)?.flow).toEqual({
       Backlog: [], 'In progress': [{ id: building.id, name: building.name }], Review: [], Done: [{ id: done.id, name: done.name }],
     })
@@ -362,7 +362,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     expect(cards(notes)?.flow).toBeUndefined()
     expect(cards(withoutDesk.id)?.flow).toBeUndefined()
     expect(cards(noRepo)).toMatchObject({
-      repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
+      repository: false, components: ['flow', 'problems', 'load', 'open-tasks-by-computer'], pullRequests: 0, merges: 0,
       problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
     })
     expect(cards(noRepo)?.flow).toEqual({
