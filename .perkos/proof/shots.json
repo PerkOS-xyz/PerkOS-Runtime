@@ -42,5 +42,8 @@
   {"size":"1280x800","view":"health"},
   {"size":"1280x800","view":"settings"},
   {"size":"1280x800","view":"voice"},
-  {"size":"1280x800","view":"account"}
+  {"size":"1280x800","view":"account"},
+  {"size":"1440x960","view":"settings"},
+  {"size":"1280x800","view":"settings-computer"},
+  {"size":"1280x800","view":"settings-computer-held"}
 ]
