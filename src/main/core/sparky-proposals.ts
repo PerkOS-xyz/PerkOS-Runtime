@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Bot, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
+import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
 import type { ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
@@ -7,14 +7,14 @@ import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES,
 import type { SparkyCard } from '../../shared/sparky-status'
 import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { buildersFor, supportsRemoteAccess } from '../../shared/setup'
+import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
 import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
-type Assignment = { id: string; name: string; agents: Agent[]; candidates: Agent[] }
+type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[] }
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
   const announced = peer?.agents ?? []
@@ -86,6 +86,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
   const computers = [
     {
       ...nodes.self(),
+      pressure: ctx.get('nodeLoad')?.pressure === true,
       agents: ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
       candidates: projectBuilders(ctx, project).candidates,
     },
@@ -98,8 +99,9 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
       })), project.orgId)
       return {
         ...node, agents,
-        candidates: node.state === 'online'
-          ? candidates.filter(agent => !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+        candidates: node.state === 'online' && !node.updateDraining && !node.updatingTo
+          ? buildCandidates(candidates, node.pressure).filter(agent =>
+            !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
     }),
   ]
@@ -114,6 +116,29 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
 
 function freeFor(agent: Agent, taskId?: string): boolean {
   return agent.busyOn === undefined || (taskId !== undefined && agent.busyOn.size === 1 && agent.busyOn.has(taskId))
+}
+
+export function buildWaits(ctx: Context, project: Project): Record<string, BuildWait> {
+  if (ctx.get('nodeLoad')?.pressure !== true && !ctx.nodes.list().some(node => node.pressure)) return {}
+  const tasks = ctx.projects.board(project.id)
+  const computers = assignments(ctx, project)
+  const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node.name]))
+  const free = buildCandidates(computers.flatMap(node => node.pressure || isMergingComputer(project, node.id) ? []
+    : node.candidates.filter(agent => freeFor(agent)).map(agent => ({
+      ...agent, ownerNode: node.id, ownerName: node.name, agentId: agent.id, agentName: agent.name,
+    }))))
+  return Object.fromEntries(tasks.flatMap(task => {
+    const ownerNode = task.ownerNode
+    const computer = ownerNode === undefined ? undefined : pressured.get(ownerNode)
+    if (ownerNode === undefined || computer === undefined || !(task.status === 'Backlog' || task.dispatchState === 'queued')
+      || task.dispatchState === 'working') return []
+    const target = task.status === 'Backlog' && task.dispatchState === undefined
+      && neverStarted(task) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
+    const move = target === undefined ? undefined : {
+      ownerNode: target.ownerNode, ownerName: target.ownerName, agentId: target.agentId, agentName: target.agentName,
+    }
+    return [[task.id, { ownerNode, notice: computer + ' has no build slots available because it is short of memory.', move }]]
+  }))
 }
 
 const switchLabel = (value: boolean): string => value ? 'On' : 'Off'
@@ -256,9 +281,12 @@ export function checkActions(
             const available = (node: Assignment) => isMergingComputer(project, node.id)
               ? [] : node.candidates.filter(each => freeFor(each, task?.id))
             const here = available(chosen)
-            const destination = here.length > 0 ? chosen : computers.find(node => available(node).length > 0)
-            const replacement = here.find(each => each.id === bot?.id)
-              ?? (destination === undefined ? undefined : available(destination)[0])
+            const ranked = buildCandidates([chosen, ...computers.filter(node => node !== chosen)].flatMap(node =>
+              available(node).map(candidate => ({ ...candidate, node }))))
+            const first = ranked[0]
+            const replacement = first === undefined ? undefined : ranked.find(each => each.node === chosen
+              && each.id === bot?.id && buildPreference(each) === buildPreference(first)) ?? first
+            const destination = replacement?.node
             const router = action.kind === 'create' && project.router?.moves === true ? project.router : undefined
             if (replacement !== undefined && destination !== undefined) {
               if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
@@ -278,8 +306,10 @@ export function checkActions(
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
+              : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? chosen.name + ' is short of memory'
               : eligible === undefined ? bot.name + ' cannot build this task at the project’s access level'
-              : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task' : undefined
+              : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task'
+              : replacement?.id !== bot.id ? 'A builder is preferred for this task' : undefined
             if (reason !== undefined) {
               const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
               const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
@@ -334,6 +364,7 @@ export function checkActions(
         }
         case 'start':
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
+          if (computers.some(node => node.id === task!.ownerNode && node.pressure)) throw new Error(label + ' is on a computer that is short of memory.')
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
           if (task!.parents?.some(id => board.some(parent => parent.id === id && parent.status !== 'Done'))) throw new Error(label + ' still waits for another task.')
           return { label: 'Start ' + label, details: [], taskId: task!.id, call: ['tasks.start', task!.id] }
