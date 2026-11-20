@@ -2,6 +2,18 @@ import type { WorkState } from './contract'
 
 export interface Activity { text: string; at: number }
 export const THINKING = 'Thinking...'
+export const AGENT_WAIT = 'Waiting for the agent to finish '
+export const FULL_BUILDER_WAIT = 'This computer is at its builder limit'
+
+type BuilderWait = `${typeof AGENT_WAIT}${string}` | `${typeof FULL_BUILDER_WAIT}${string}`
+
+export function isBuilderWait(text: string | undefined): text is BuilderWait {
+  return text !== undefined && (text.startsWith(AGENT_WAIT) || text.startsWith(FULL_BUILDER_WAIT))
+}
+
+export function activityLimit(text: string): number {
+  return isBuilderWait(text) ? 4096 : 120
+}
 export function cutMiddle(text: string, budget: number): string {
   budget = Math.max(3, Math.floor(budget))
   if (text.length <= budget) return text
@@ -18,7 +30,7 @@ export function activityBudget(width: number, characterWidth: number): number {
 export function incomingActivity(previous: Activity | undefined, text: string | undefined, at: number): Activity | undefined {
   if (text === undefined) return undefined
   if (!Number.isFinite(at) || (previous !== undefined && at < previous.at)) return previous
-  return { text: cutMiddle(text.replace(/[\r\n\t]+/g, ' '), 120), at }
+  return { text: cutMiddle(text.replace(/[\r\n\t]+/g, ' '), activityLimit(text)), at }
 }
 export function cardActivity(input: { run?: WorkState; away?: 'working' | 'queued'; remote?: Activity; online: boolean; now: number; agent: string; computer: string }): { text: string; moving: boolean; quiet: boolean } {
   const { run, away, remote, online, now, agent, computer } = input
@@ -26,7 +38,9 @@ export function cardActivity(input: { run?: WorkState; away?: 'working' | 'queue
     const queuedActivity = run?.activity ?? (online ? remote?.text : undefined)
     return { text: queuedActivity ?? `Waiting for ${agent}${away === 'queued' ? ` on ${computer}` : ' to finish another task'}`, moving: false, quiet: false }
   }
-  const activity = run === undefined ? online ? remote : undefined : { text: run.activity ?? THINKING, at: run.activityAt ?? now }
+  const activity = run === undefined
+    ? online && !isBuilderWait(remote?.text) ? remote : undefined
+    : { text: run.activity ?? THINKING, at: run.activityAt ?? now }
   if (activity === undefined) return { text: `${agent} is working on ${computer}…`, moving: false, quiet: false }
   const minutes = Math.max(1, Math.floor((now - activity.at) / 60_000))
   const quiet = now - activity.at >= 60_000

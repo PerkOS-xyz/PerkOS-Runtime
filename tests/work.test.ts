@@ -20,6 +20,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { cannotRunCommands } from '../src/shared/command-status'
+import { cardActivity } from '../src/shared/activity'
+import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
@@ -471,6 +473,46 @@ describe('builder slots', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  function expectWaitLine(ctx: Context, task: Task, expected: string): void {
+    const work = ctx.work.states()
+    const run = work.find(each => each.taskId === task.id)
+    expect(run?.state).toBe('queued')
+    expect(cardActivity({ run, online: true, agent: 'Scout', computer: 'Studio', now: Date.now() }).text).toBe(expected)
+    const status = sparkyStatus({
+      project: ctx.projects.project(task.projectId)!,
+      tasks: ctx.projects.board(task.projectId),
+      messages: [],
+      work,
+      agentName: () => 'Scout',
+      here: 'Studio',
+      now: Date.now(),
+    })
+    expect(status.running.find(item => item.taskId === task.id)?.activity).toBe(expected)
+    expect(statusText(status)).toContain(expected)
+  }
+
+  it('names the task occupying the same agent and refreshes its elapsed time', async () => {
+    const ctx = await core(undefined, undefined, {})
+    vi.useFakeTimers()
+    try {
+      ctx.work.setBuilderLimit(1)
+      holdBuilders()
+      const { task } = setup(ctx)
+      const running = task('Write the runbook')
+      const queued = task('Review the outline')
+      ctx.work.start(running.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(queued.id)
+      await vi.advanceTimersByTimeAsync(0)
+      expectWaitLine(ctx, queued, 'Waiting for the agent to finish Write the runbook (running for under 1 min)')
+      await vi.advanceTimersByTimeAsync(120_000)
+      expectWaitLine(ctx, queued, 'Waiting for the agent to finish Write the runbook (running for 2 min)')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('spaces starts by 30 seconds, then waits across projects until either slot frees and journals each wait once', async () => {
     const ctx = await core(undefined, undefined, {})
     vi.useFakeTimers()
@@ -490,7 +532,7 @@ describe('builder slots', () => {
       expect(ctx.projects.task(second.id)?.dispatchState).toBe('working')
       ctx.work.start(third.id)
       await vi.advanceTimersByTimeAsync(60_000)
-      expect(ctx.work.states().find(run => run.taskId === third.id)).toMatchObject({ state: 'queued', activity: 'Waits for a free slot on this computer (2 of 2 working)' })
+      expectWaitLine(ctx, third, 'This computer is at its builder limit (2 of 2 slots in use) · First, Second')
       const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
       expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
       release.get(second.agentId!)!()

@@ -21,6 +21,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
+import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
@@ -158,6 +159,11 @@ export class Nodes extends Service {
   static readonly inject = ['secrets']
 
   private readonly incomingOnline = new Set<string>()
+  private readonly builderWaits = new Map<string, Map<string, Activity>>()
+
+  builderWait(nodeId: string, taskId: string): string | undefined {
+    return this.builderWaits.get(nodeId)?.get(taskId)?.text
+  }
 
   /** Online linked computers in either direction. Incoming links share the same log. */
   reachable(): Set<string> {
@@ -227,7 +233,10 @@ export class Nodes extends Service {
     ctx.on('nodes/event', (nodeId, event) => {
       if (event.type !== 'activity/link') return
       if (event.online) this.incomingOnline.add(nodeId)
-      else this.incomingOnline.delete(nodeId)
+      else {
+        this.incomingOnline.delete(nodeId)
+        this.builderWaits.delete(nodeId)
+      }
     })
     ctx.on('work/activity', (taskId, text, ageMs) => {
       for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
@@ -799,7 +808,18 @@ export class Nodes extends Service {
     const e = value as Record<string, unknown>
     if (e['type'] !== 'activity' || typeof e['taskId'] !== 'string' || typeof e['ageMs'] !== 'number' || !Number.isFinite(e['ageMs'])) return
     if (e['text'] !== undefined && typeof e['text'] !== 'string') return
-    this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId: e['taskId'], at: Date.now() - Math.max(0, e['ageMs']), ...(typeof e['text'] === 'string' ? { text: e['text'].slice(0, 120) } : {}) })
+    const taskId = e['taskId']
+    const at = Date.now() - Math.max(0, e['ageMs'])
+    const text = typeof e['text'] === 'string' ? e['text'].slice(0, activityLimit(e['text'])) : undefined
+    let waits = this.builderWaits.get(nodeId)
+    if (isBuilderWait(text)) {
+      if (waits === undefined) this.builderWaits.set(nodeId, waits = new Map())
+      const activity = incomingActivity(waits.get(taskId), text, at)
+      if (activity !== undefined) waits.set(taskId, activity)
+    } else if ((waits?.get(taskId)?.at ?? -Infinity) <= at) {
+      waits?.delete(taskId)
+    }
+    this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId, at, ...(text === undefined ? {} : { text }) })
   }
 
   private receive(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void {
