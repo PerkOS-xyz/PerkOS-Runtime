@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type KnowledgeScope, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
@@ -33,6 +33,18 @@ const syncReads = new Set('oplog.vector oplog.since knowledge.sync.hello knowled
 
 function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined
+}
+
+// RemoteAccess starts before the core services and owns the on-disk grants.
+export const linkGrants = new WeakMap<Context, (nodeId: string) => LinkPermission | undefined>()
+
+function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
+  return bots.filter(bot => includesId(permission.agents, bot.id)).map(bot => {
+    if (permission.projects === 'all' || bot.commandDeniedUntil === undefined) return bot
+    const commandDeniedUntil = Object.fromEntries(Object.entries(bot.commandDeniedUntil)
+      .filter(([id]) => includesId(permission.projects, id)))
+    return { ...bot, commandDeniedUntil }
+  })
 }
 
 export function permissionDraft(value: unknown): LinkPermissionDraft {
@@ -69,7 +81,7 @@ export function taskInPermission(permission: LinkPermission, task: Task): boolea
     && (task.agentId === undefined || includesId(permission.agents, task.agentId))
 }
 
-function turnInPermission(ctx: Context, permission: LinkPermission, { botId, chatId }: LiveTurnView): boolean {
+function turnInPermission(ctx: Context, permission: LinkPermission, { botId, chatId }: Pick<LiveTurnView, 'botId' | 'chatId'>): boolean {
   if (!includesId(permission.agents, botId)) return false
   if (chatId === botId) return true
   const projects = ctx.get('projects')
@@ -83,9 +95,83 @@ function turnInPermission(ctx: Context, permission: LinkPermission, { botId, cha
 
 function showProject(permission: LinkPermission, project: Project): Project {
   if (permission.agents === 'all') return project
-  const { team, merger, ...details } = project
-  return { ...details, team: team?.filter(seat => includesId(permission.agents, seat.agentId)),
+  const { team, merger, router, ...details } = project
+  return { ...details, router: router === undefined ? undefined : { ...router, settings: undefined }, team: team?.filter(seat => includesId(permission.agents, seat.agentId)),
     merger: includesId(permission.agents, merger?.agentId) ? merger : undefined }
+}
+
+function visibleTasks(permission: LinkPermission, tasks: Task[]): Task[] {
+  const selected = tasks.filter(task => taskInPermission(permission, task))
+  if (permission.agents === 'all') return selected
+  return selected.map(task => {
+    const { reviews, attempt, pin, ...details } = task
+    return {
+      ...details,
+      reviews: reviews?.filter(review => includesId(permission.agents, review.agentId)),
+      attempt: includesId(permission.agents, attempt?.agentId) ? attempt : undefined,
+      pin: pin?.agentId === undefined || includesId(permission.agents, pin.agentId) ? pin : undefined,
+    }
+  })
+}
+
+export function fullShare(permission: LinkPermission): boolean {
+  return permission.agents === 'all' && permission.projects === 'all' && permission.may.includes(see)
+    && permissionEnd(permission) === undefined
+}
+
+export function sharesScope(permission: LinkPermission, scope: unknown): boolean {
+  if (!permission.may.includes(see) || permissionEnd(permission) !== undefined || typeof scope !== 'string') return false
+  return scope === 'global' ? fullShare(permission)
+    : scope.startsWith('project:') && includesId(permission.projects, scope.slice('project:'.length))
+}
+
+/** A peer on an older version has no advertised scope. */
+export function readsScope(share: LinkShare | undefined, scope: string): boolean {
+  if (share === undefined) return true
+  return scope === 'global' ? share.agents === 'all' && share.projects === 'all'
+    : includesId(share.projects, scope.slice('project:'.length))
+}
+
+export function workInPermission(permission: LinkPermission, work: WorkState): boolean {
+  return includesId(permission.agents, work.agentId) && includesId(permission.projects, work.projectId)
+}
+
+/** Project log history includes previous assignments and cannot be redacted without changing shared records. */
+export function sharesLog(permission: LinkPermission, scope: unknown): boolean {
+  return permission.agents === 'all' && sharesScope(permission, scope)
+}
+
+export function versionForLink(computer: { version?: string; versionCommit?: string }) {
+  return { version: computer.version, versionCommit: computer.versionCommit }
+}
+
+export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
+  if (fullShare(permission)) return event
+  if (event.type === 'computer-name') return event
+  if (event.type === 'computer') return { ...event, computer: versionForLink(event.computer) }
+  if (!permission.may.includes(see) || permissionEnd(permission) !== undefined) return undefined
+  if ('botId' in event && 'chatId' in event) return turnInPermission(ctx, permission, event) ? event : undefined
+  switch (event.type) {
+    case 'bots': return { ...event, bots: visibleBots(permission, event.bots) }
+    case 'projects': return { ...event, projects: event.projects.filter(project => includesId(permission.projects, project.id))
+      .map(project => showProject(permission, project)) }
+    case 'tasks': return includesId(permission.projects, event.projectId)
+      ? { ...event, tasks: visibleTasks(permission, event.tasks) } : undefined
+    case 'work': return { ...event, work: event.work.filter(work => workInPermission(permission, work)) }
+    case 'plan':
+    case 'coordination': return permission.agents === 'all' && includesId(permission.projects, event.projectId) ? event : undefined
+    case 'knowledge': return sharesScope(permission, event.scopeId) ? event : undefined
+    case 'oplog': return sharesLog(permission, event.scope) ? event : undefined
+    case 'activity':
+    case 'task/milestone': {
+      const task = event.taskId === undefined ? undefined : ctx.get('projects')?.task(event.taskId)
+      if (task === undefined || !includesId(permission.projects, task.projectId)) return undefined
+      if (permission.agents === 'all') return event
+      const agentId = ctx.get('work')?.states().find(run => run.taskId === task.id)?.agentId ?? task.agentId
+      return includesId(permission.agents, agentId) ? event : undefined
+    }
+    default: return undefined
+  }
 }
 
 type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) => unknown }
@@ -100,7 +186,20 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
   if (ended !== undefined || !may(action)) return allow(false)
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
-  if (syncReads.has(method) || unscoped.has(method)) return allow(true)
+  if (method === 'nodes.self' && !allResources) return allow(true, result => {
+    const { id, name } = result as { id: string; name: string }
+    return { id, name, ...versionForLink(result as Parameters<typeof versionForLink>[0]) }
+  })
+  if (method === 'knowledge.sync.hello') return allow(true, allResources ? undefined : result => ({ id: field(result, 'id'), links: [] }))
+  if (method.startsWith('knowledge.sync.') && syncReads.has(method)) return allow(sharesScope(permission, first))
+  if (method === 'oplog.since' || method === 'oplog.vector') {
+    if (first === 'global' && !allResources) return allow(true, () => method === 'oplog.since' ? [] : {})
+    return allow(sharesLog(permission, first))
+  }
+  if (permission.projects !== 'all' && (method === 'runtimes.list' || method === 'bots.creationOptions' || method === 'folders.info')) {
+    return method === 'runtimes.list' ? allow(true, () => []) : allow(false)
+  }
+  if (unscoped.has(method)) return allow(true)
   // Raw sync writes can change assignments, approvals and settings in one batch. Only a full grant can apply them.
   if (!(VIEW_CALLS.has(method) || byMethod.has(method) || PERSON_APPROVALS.has(method))) return allow(false)
   if (method === 'tasks.create' || method === 'tasks.update') {
@@ -119,7 +218,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   const setting = method === 'projects.changeSetting' ? field(second, 'field') : undefined
   if (typeof setting === 'string' && approvalFields.has(setting) && !may(approve)) return { action: approve, allowed: false }
   if (allResources) return allow(true)
-  if (method === 'bots.list') return allow(true, result => (result as { id: string }[]).filter(bot => includesId(permission.agents, bot.id)))
+  if (method === 'bots.list') return allow(true, result => visibleBots(permission, result as Bot[]))
   if (method === 'projects.list') {
     return allow(true, result => (result as Project[]).filter(project => includesId(permission.projects, project.id))
       .map(project => showProject(permission, project)))
@@ -132,8 +231,11 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
         waiting: threads.filter(each => each.state === 'waiting').length, waitingSince: undefined }
     }))
   }
+  if (method === 'tasks.work') return allow(true, result => (result as WorkState[]).filter(work => workInPermission(permission, work)))
+  if (method === 'knowledge.scopes') return allow(true, result => (result as KnowledgeScope[]).filter(scope => sharesScope(permission, scope.id)))
+  if (method === 'knowledge.notes' || method === 'knowledge.read' || method === 'knowledge.overview') return allow(sharesScope(permission, first))
   if (method === 'tasks.list' || method === 'tasks.snapshot') {
-    const visible = (tasks: Task[]) => tasks.filter(task => taskInPermission(permission, task))
+    const visible = (tasks: Task[]) => visibleTasks(permission, tasks)
     return allow(includesId(permission.projects, first), result => {
       if (method === 'tasks.list') return visible(result as Task[])
       const snapshot = result as { tasks: Task[] }
@@ -154,6 +256,8 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     const task = typeof id !== 'string' ? undefined : board === undefined ? projects?.task(id)
       : board.find(each => each.id === id) ?? board.find(each => each.code === id)
     if (task === undefined || !taskInPermission(permission, task)) return allow(false)
+    if (method === 'tasks.reviewEvidence' && permission.agents !== 'all'
+      && !task.reviews?.some(review => review.id === second && includesId(permission.agents, review.agentId))) return allow(false)
     if ((project !== undefined && project !== task.projectId)
       || (method === 'proof.image' && third !== undefined && third !== task.projectId)) return allow(false)
     if (permission.agents !== 'all' && method === 'tasks.start' && !includesId(permission.agents, ctx.get('work')?.assignedAgent(task))) return allow(false)
@@ -176,7 +280,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     return allow(typeof first === 'string' && includesId(permission.agents, first) && ctx.get('bots')?.get(first) !== undefined)
   }
   if (method.startsWith('projects.chat.')) return allow(includesId(permission.projects, first)
-    && includesId(permission.agents, method === 'projects.chat.send' ? third : second))
+    && (permission.agents === 'all' || includesId(permission.agents, method === 'projects.chat.send' ? third : second)))
   if (projectOnly.has(method)) {
     const returnsProject = method === 'projects.update' || method === 'projects.closeCycle'
     return allow(includesId(permission.projects, first), returnsProject ? result => showProject(permission, result as Project) : undefined)

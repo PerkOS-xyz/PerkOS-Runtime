@@ -43,6 +43,8 @@ Event cursors live for this coordinator process; a new process starts with the c
 
 ## Board screenshots
 
+Before a release build, run `npm run build:desk-snapshot` to refresh the bundled public desk catalogue from PerkOS, then run `npm run build`. The generated `public-snapshot.json` seeds offline first runs. Local builds can use the checked-in snapshot when offline.
+
 To capture the board for a layout change, run `npm run build`, then:
 
 ```sh
