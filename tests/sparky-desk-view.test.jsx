@@ -10,12 +10,13 @@ import { joinProjectOverviews } from '../src/shared/projects-across-nodes'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
-import { sparkyStatus } from '../src/shared/sparky-status'
+import { needsYou } from '../src/shared/needs-you'
+import { sparkyStatus, statusLines } from '../src/shared/sparky-status'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const NOW = 1_800_000_000_000
-const project = { id: 'p', orgId: 'o', name: 'Coffee shop', goal: '', review: 'reviewer', createdAt: 0, updatedAt: 0 }
+const project = { id: 'p', orgId: 'o', name: 'Coffee shop', goal: '', review: 'reviewer', selfRepair: false, createdAt: 0, updatedAt: 0 }
 const sparky = { id: 'sparky', name: 'Sparky', role: 'coordinator', runtime: 'echo', model: '', instructions: '' }
 const task = (number, patch = {}) => ({ id: `t${number}`, code: `TASK-${number}`, projectId: 'p', name: `Task ${number}`, prompt: '', status: 'Review', priority: 'Medium', ownerNode: 'self', agentId: 'builder', result: 'Done.', createdAt: 0, updatedAt: NOW, ...patch })
 const tasks = [
@@ -36,6 +37,7 @@ const messages = [
   { id: 'q1', kind: 'question', from: 'self', fromName: 'Studio', to: 'person', taskId: 't1', text: 'TASK-1 waits for your look', ts: NOW },
   { id: 'q4', kind: 'question', from: 'self', fromName: 'Studio', to: 'person', taskId: 't4', text: 'TASK-4 waits for TASK-9, which is stuck', action: { kind: 'drop-wait', label: 'Drop the wait', parentId: 't9' }, ts: NOW },
   { id: 'q5', kind: 'question', from: 'self', fromName: 'Studio', to: 'person', taskId: 't5', text: 'TASK-5 review was cancelled', action: { kind: 'review-again', label: 'Review again' }, ts: NOW },
+  { id: 'q10', kind: 'question', from: 'self', fromName: 'Studio', to: 'person', taskId: 't10', text: 'Check whether TASK-10 still needs this dependency', ts: NOW },
 ]
 const status = sparkyStatus({ project, tasks, messages, work: [], agentName: () => 'Builder', here: 'Studio', now: NOW })
 const card = { id: 'status-1', role: 'assistant', content: 'Where it stands', at: NOW, source: 'PerkOS Runtime', botId: 'sparky', card: { kind: 'status', status } }
@@ -132,7 +134,12 @@ it('shows Sparky’s own head with a glow inside the board panel rings', async (
   expect(orb.querySelectorAll('.sparky-orb-rings circle')).toHaveLength(2)
 })
 
-it('agrees on the current wait in the strip, Sparky status, and Projects badge', async () => {
+it.each(['question', 'failed merge checks'])('agrees on the current wait for %s across the strip, Sparky status, and Projects badge', async kind => {
+  const shown = kind === 'question' ? project : { ...project, mergeAfterApproval: true, merger: { nodeId: 'self', name: 'Studio', agentId: 'builder' } }
+  const pending = kind === 'question' ? task(25) : task(25, {
+    dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.', approvalBy: 'person', approvedHead: 'h',
+    mergeRequest: { id: 'm25', head: 'h', pr: 'https://github.com/shop/site/pull/25', summary: '', state: 'blocked', reason: 'checks: npm test' },
+  })
   const settledTasks = [
     task(21, { status: 'Backlog' }),
     task(22, { status: 'Done', dispatchState: 'failed' }),
@@ -143,30 +150,34 @@ it('agrees on the current wait in the strip, Sparky status, and Projects badge',
     ...messages[0], id: `old-${index}`, taskId: task.id, ok: index === 0,
     ...(index === 0 ? { answer: 'Sparky handled it.', ts: Date.now() } : {}),
   }))
-  const notices = [...settledMessages,
+  const notices = kind === 'failed merge checks' ? settledMessages : [...settledMessages,
     { ...messages[0], id: 'first', taskId: 't25' },
     { ...messages[0], id: 'second', taskId: 't25', text: 'Choose a label' },
   ]
   api.coordination.get.mockResolvedValue({ messages: notices })
-  const render = boardTasks => {
-    const input = { project, tasks: boardTasks, messages: notices,
+  const render = (boardTasks, expected) => {
+    const input = { project: shown, tasks: boardTasks, messages: notices,
       work: [], agentName: () => 'Builder', here: 'Studio', now: NOW }
     const status = sparkyStatus(input)
-    expect(status.summary.needsYou).toEqual(boardTasks.at(-1).status === 'Done' ? [] : ['TASK-25'])
-    const overview = { projectId: 'p', orgId: 'o', name: project.name, needsYou: status.summary.needsYou.length,
+    expect(status.summary.needsYou).toEqual(expected)
+    expect(statusLines(status).needs).toBe(expected.length ? 'Needs you: TASK-25' : 'Nothing needs you now')
+    const decisions = status.groups.filter(group => group.decision !== 'running').flatMap(group => group.items)
+    expect(decisions.map(item => item.code)).toEqual(expected)
+    if (kind === 'failed merge checks' && expected.length) expect(decisions[0].reason).toContain('checks: npm test')
+    const overview = { projectId: 'p', orgId: 'o', name: project.name, needsYou: needsYou(shown, boardTasks, notices).length,
       waiting: 13, working: 0, threads: [], updatedAt: NOW }
     const [joined] = joinProjectOverviews({ local: [overview], localName: 'Studio',
       remote: [{ nodeId: 'mini', nodeName: 'Mini', offline: false, overviews: [overview] }] })
     root.render(<AppShell tab="projects" projectsWaiting={joined.needsYou} onNavigate={vi.fn()}
       railExpanded={false} onRailExpanded={vi.fn()} agentCount={1} nodeCount={0} onlineNodeCount={0}>
-      <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={vi.fn()}
-        desk={{ sparky: <SparkyPanel project={project} sparky={sparky} tasks={boardTasks} computers={1} onNotice={vi.fn()} onRead={vi.fn()} /> }} />
+      <ProjectBoard project={shown} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={vi.fn()}
+        desk={{ sparky: <SparkyPanel project={shown} sparky={sparky} tasks={boardTasks} computers={1} onNotice={vi.fn()} onRead={vi.fn()} /> }} />
     </AppShell>)
   }
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => render([...settledTasks, task(25)]))
+  await act(async () => render([...settledTasks, pending], ['TASK-25']))
   const open = container.querySelector('.desk-rail-sparky')
   if (open !== null) await click(open)
   const badge = () => container.querySelector('.rail-tab[aria-current] .rail-count')
@@ -174,7 +185,7 @@ it('agrees on the current wait in the strip, Sparky status, and Projects badge',
   expect(container.querySelector('.sparky-notes-summary').textContent).toBe('1 task')
   expect(container.querySelector('.sparky-presence-line').textContent).toContain('1 needs you')
   expect(badge().textContent).toBe('1')
-  await act(async () => render([...settledTasks, task(25, { status: 'Done' })]))
+  await act(async () => render([...settledTasks, { ...pending, status: 'Done' }], []))
   expect(container.querySelector('.sparky-notes')).toBeNull()
   expect(container.querySelector('.sparky-presence-line').textContent).toContain('nothing needs you')
   expect(badge()).toBeNull()
@@ -236,8 +247,7 @@ it('draws where the project stands as cards with their buttons, and the presence
   expect(sections.map(section => report.indexOf(section))).toEqual(sections.map(section => report.indexOf(section)).sort((a, b) => a - b))
   expect(sections.every(section => report.includes(section))).toBe(true)
   expect([...container.querySelectorAll('.sparky-group h3')].map(heading => heading.firstChild.textContent.trim())).toEqual(['Look and approve', 'Conflicts with main', 'Stopped after review rounds', 'Checks failed', 'Review cancelled', 'Waiting on another task'])
-  // The count is the board's own rule: what Sparky repairs by itself, or a plain wait, is not the person's.
-  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 6 need you')
+  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 10 need you')
   expect(container.querySelector('.sparky-chip-model').textContent).toBe('Echo · m1')
   expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Listening')
   // Away from the computer's own window there is no Approve, only what that device may do.

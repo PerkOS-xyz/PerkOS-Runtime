@@ -63,7 +63,7 @@ if (shotSettingsTab !== undefined) {
 export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
   return (
     <AppShell railExpanded onRailExpanded={noop} tab="settings" onNavigate={noop} activeOrg={undefined}
-      agentCount={3} projectCount={1} nodeCount={1} onlineNodeCount={1} shotReady>
+      agentCount={3} projectsWaiting={0} nodeCount={1} onlineNodeCount={1} shotReady>
       <SettingsView tab={tab} onTab={noop} runtimes={runtimes} connections={connections} bots={[]}
         profile={profile} onProfile={noop} onRunSetup={noop} />
     </AppShell>

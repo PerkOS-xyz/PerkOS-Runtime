@@ -21,8 +21,9 @@ it('lists a retryable task once the project spends its daily repairs', () => {
     status: 'Done', repair: { version: 'v', count: 1, done: [], times, note: '' },
   })
   const board = [stopped, repaired('first', recent), repaired('second', [earlier, ...recent.slice(1)])]
-  expect(needsYou(project, board)).toEqual([])
-  expect(needsYou(project, [...board, repaired('third', [now])])).toEqual([
+  const reviewerProject = { ...project, review: 'reviewer' as const }
+  expect(needsYou(reviewerProject, board)).toEqual([])
+  expect(needsYou(reviewerProject, [...board, repaired('third', [now])])).toEqual([
     expect.objectContaining({ taskId: stopped.id, reason: 'Reviewer timed out', action: 'open' }),
   ])
 })

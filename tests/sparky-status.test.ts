@@ -18,11 +18,11 @@ function board(): { tasks: Task[]; messages: CoordinationMessage[] } {
   const tasks = [
     task(1, { status: 'Done', pr: 'https://github.com/shop/site/pull/12', mergeRequest: { id: 'm1', head: 'abc', pr: 'https://github.com/shop/site/pull/12', summary: '', state: 'merged', reason: '', mergedBy: 'Merged by PerkOS Runtime on Studio', mergedAt: NOW - 2 * HOUR } }),
     task(2, { status: 'Done', mergeRequest: { id: 'm2', head: 'abc', pr: 'https://github.com/shop/site/pull/3', summary: '', state: 'merged', reason: '', mergedAt: NOW - 3 * 24 * HOUR } }),
-    task(3, { reviewNotice: 'The pull request has conflicts with the default branch.', pr: 'https://github.com/shop/site/pull/14' }),
+    task(3, { agentId: undefined, reviewNotice: 'The pull request has conflicts with the default branch.', pr: 'https://github.com/shop/site/pull/14' }),
     task(4, { reviewNotice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit' }),
     task(5, { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review.' }),
-    task(6, { reviewNotice: 'Waiting for you: checks: npm test' }),
-    task(7, { reviewNotice: 'Review was interrupted when PerkOS Runtime closed.' }),
+    task(6, { agentId: undefined, reviewNotice: 'Waiting for you: checks: npm test' }),
+    task(7, { reviewNotice: 'Review was interrupted when PerkOS Runtime closed.', repair: { count: 2, version: 'v', done: [], times: [], note: '' } }),
     task(8, { reviewNotice: 'Waiting for you: it changes a sensitive path (package.json).' }),
     task(9, { reviewAttempt: 'r9', reviews: [review('r9', 'reviewing')] }),
     task(10, { status: 'In progress', result: undefined, dispatchState: 'working', ownerName: "Julio's Mac mini" }),
@@ -57,7 +57,9 @@ describe("a project's status for its Sparky chat", () => {
       tasks: [], work: [], messages,
       describeNotice: (message: CoordinationMessage) => ({ ...message, text: 'I could not check whether Mini is answering.' }),
     }
-    expect(snapshot(input).summary?.needsYou).toHaveLength(2)
+    const status = snapshot(input)
+    expect(status.summary?.needsYou).toHaveLength(2)
+    expect(group(status, 'decide')?.items).toHaveLength(2)
     expect(snapshot({ ...input, attentionComputers: {
       computers: [{ name: 'Mini', state: 'online' }], here: 'Studio', now: NOW,
     } }).summary?.needsYou).toEqual([])
@@ -68,10 +70,11 @@ describe("a project's status for its Sparky chat", () => {
     const pr = 'https://github.com/shop/site/pull/12'
     const status = snapshot({
       project: { ...project, merger: { nodeId: 'self', agentId: 'reviewer', name: 'Studio' } },
-      tasks: [task(1, { pr, approvalBy: 'person', dispatchState: 'awaiting_merge', mergeRequest: { id: 'm1', head: 'abc', pr, summary: '', state: 'blocked', reason } })],
+      tasks: [task(1, { pr, approvalBy: 'person', approvedHead: 'abc', dispatchState: 'awaiting_merge', mergeRequest: { id: 'm1', head: 'abc', pr, summary: '', state: 'blocked', reason } })],
       messages: [], work: [],
     })
     expect(codes(status, 'decide')).toBeUndefined()
+    expect(status.summary?.needsYou).toEqual([])
     expect(group(status, 'running')?.items[0]?.reason).toContain(reason)
   })
 
@@ -104,7 +107,7 @@ describe("a project's status for its Sparky chat", () => {
     expect(codes(status, 'decide')).toEqual(['TASK-8', 'TASK-12', 'Computer health'])
     // The reason is the line the board's card shows, never the notice as the code wrote it.
     const conflicts = group(status, 'conflicts')!.items[0]!
-    expect(conflicts.reason).toBe(noticeLine('The pull request has conflicts with the default branch.'))
+    expect(conflicts.reason).toBe(noticeLine('The pull request has conflicts with the default branch.', false))
     expect(conflicts.pr).toBe('https://github.com/shop/site/pull/14')
     expect(group(status, 'decide')!.items[1]!.reason).toBe('Stopped trying: the runtime crashed.')
     expect(group(status, 'running')!.items[0]!.reason).toBe('Reviewer is reviewing, round 1 of 3')
@@ -134,7 +137,7 @@ describe("a project's status for its Sparky chat", () => {
     expect(text).toContain('Merged in the last 24 hours: 1. Latest: TASK-1 Task 1 (PR #12)')
     expect(text).toContain('TASK-10 Task 10 · Running npm test · Builder · Mac mini')
     expect(status.summary?.needsYou).toEqual([
-      'TASK-4', 'TASK-5', 'TASK-8', 'TASK-11', 'TASK-12', 'TASK-13', 'Mac mini keeps failing its checks: disk full',
+      'TASK-3', 'TASK-4', 'TASK-5', 'TASK-6', 'TASK-7', 'TASK-8', 'TASK-11', 'TASK-12', 'TASK-13', 'Mac mini keeps failing its checks: disk full',
     ])
   })
 
@@ -173,7 +176,9 @@ describe("a project's status for its Sparky chat", () => {
 
   it('reports current review activity, automatic repairs and the action that settles a question', () => {
     const since = NOW - 2 * HOUR
+    const { tasks } = board()
     const status = snapshot({
+      tasks: tasks.map(item => item.id === 't6' ? { ...item, agentId: 'builder' } : item),
       details: {
         complete: true,
         changedAt: (field, id) => field === 'reviewNotice' && id === 't6' ? since : undefined,
@@ -196,6 +201,7 @@ describe("a project's status for its Sparky chat", () => {
     const status = snapshot({
       tasks: [task(1, { status: 'Backlog' }), task(2, { status: 'In progress', dispatchState: 'working' })],
       messages: [],
+      attentionComputers: { computers: [{ id: 'self', name: 'Studio', state: 'offline', lastSeenAt: since }], here: 'Here', now: NOW },
       details: {
         complete: true,
         changedAt: () => undefined,

@@ -1,4 +1,4 @@
-import { needsYou, openPersonNotices, type AttentionComputers } from './needs-you'
+import { approvedMerge, needsYou, openPersonNotices, repairsReview, type AttentionComputers } from './needs-you'
 /**
  * What a project's Sparky chat shows when the person asks where things stand: what merged lately, what runs now,
  * and what waits on the person, grouped by the kind of decision. Pure and deterministic, for the core (the snapshot
@@ -13,7 +13,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
+import { mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -224,9 +224,7 @@ function classify(input: StatusInput, task: Task, today: number): Classification
   const card = task.mergeRequest
   if (card !== undefined && (merge === 'blocked' || merge === 'retry')) {
     const timedOut = MERGE_CHECK_TIMEOUT.test(card.reason)
-    const retrying = merge === 'retry' || task.approvalBy === 'person' && task.approvedHead === card.head
-      && mergeAgainAfter(card.reason, card.tries ?? 0) !== undefined
-    if (details === undefined ? timedOut : retrying && (timedOut || UNTOUCHED_FAILURES.test(card.reason))) {
+    if (approvedMerge(project, task)) {
       const reason = noticeLine(card.reason, sparky, task.repair, card.tries ?? 0, today)
       return { decision: 'running', reason: timedOut ? reason : `${card.reason}. The merge runs again by itself.`,
         causeCode: timedOut ? 'merge-check-timeout' : 'untouched-tests-failed', repairing: true, sinceField: 'mergeRequest' }
@@ -264,19 +262,16 @@ function classify(input: StatusInput, task: Task, today: number): Classification
     || task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working')) {
     return { decision: 'decide', reason: `Waiting for ${offline.name} to come online.`, causeCode: 'computer-offline', personAction: `Bring ${offline.name} online.`, since: offline.lastSeenAt === undefined ? undefined : Math.max(task.statusAt ?? task.updatedAt, offline.lastSeenAt) }
   }
-  if (owner !== undefined && (details === undefined || owner !== 'Merge stopped by the person.')) return { decision: 'running', reason: owner, activity: merging() }
+  if (owner !== undefined && owner !== task.reviewNotice) return { decision: 'running', reason: owner, activity: merging() }
   if (details !== undefined && review !== undefined) return { decision: 'running', reason: reviewCardLine(project.review, task, review, sparky, today, project.reviewRoundLimit),
     activity: reviewActivity(review) }
   if (task.reviewNotice !== undefined && task.reviewNotice !== '') {
     const exit = reviewExit(task.reviewNotice)
     const decision = decisionForExit(exit)
-    const retrying = isWorkRetryNotice(task.reviewNotice) || /^No reachable reviewer|^Available reviewers cannot guarantee/.test(task.reviewNotice)
-      || mergeAgainTries(task) !== undefined
-    const repairing = retrying || (exit.kind === 'retry' || exit.kind === 'another reviewer' || exit.kind === 'local reviewer' || exit.kind === 'send back' && task.agentId !== undefined)
-      && (project.review === 'reviewer' || exit.reason === 'a test may add a secret') && canRepairTask(sparky, task.repair, today)
-    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, details === undefined ? undefined : mergeAgainTries(task), today),
+    const repairing = repairsReview(project, task, exit, today)
+    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, repairing, task.repair, mergeAgainTries(task), today),
       ...(details !== undefined && exit.reason === 'waiting for a fresh approval' && { decision: 'look' as const }),
-      ...((exit.kind !== 'none' || retrying) && { causeCode: causeCode(exit.reason), sinceField: 'reviewNotice', repairing }),
+      ...((exit.kind !== 'none' || repairing) && { causeCode: causeCode(exit.reason), sinceField: 'reviewNotice', repairing }),
       personAction: personActionFor(exit.reason) }
   }
   if (review !== undefined) return { decision: 'running', reason: reviewCardLine(project.review, task, review, sparky, today, project.reviewRoundLimit),
@@ -392,10 +387,18 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
       return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(activity === undefined ? {} : { activity }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
     })
   const runningIds = new Set(running.map(each => each.taskId))
+  const attention = needsYou(project, board, messages, {
+    repairsToday: today, activeIds: new Set(work.map(run => run.taskId)),
+    ...(input.attentionComputers === undefined ? {} : { computers: input.attentionComputers }),
+  }).sort(byCode)
+  const taskAttention = new Map(attention.map(item => [item.taskId, item]))
+  const standaloneIds = new Set(attention.filter(item => item.taskId === undefined).map(item => item.questionId))
 
   const items = new Map<string, StatusItem & { decision: Decision }>()
   for (const task of board) {
-    if (task.status === 'Done' || wasMerged(task) || runningIds.has(task.id)) continue
+    if (task.status === 'Done' || wasMerged(task)) continue
+    const waiting = taskAttention.get(task.id)
+    if (runningIds.has(task.id) && waiting === undefined) continue
     const found = classify(input, task, today)
     if (found === undefined) continue
     const pr = task.pr ?? task.mergeRequest?.pr
@@ -412,12 +415,13 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
         ?? task.statusAt ?? task.updatedAt
       item.personAction = found.repairing || found.decision === 'running' ? undefined : found.personAction ?? suggestedAction(found.decision, task, item, board)
     }
-    if (item.repairing) item.decision = 'running'
+    if (found.repairing) item.decision = 'running'
     items.set(task.id, item)
   }
 
   // Sparky's open questions join their task's item, so a task shows once; one about a computer stands alone.
   const open = openPersonNotices(project, board, messages, input.attentionComputers)
+    .filter(message => message.taskId !== undefined || standaloneIds.has(message.id))
     .map(message => input.describeNotice?.(message) ?? message)
     .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1))
   const noticeText = new Map(open.map(message => [message.id, message.text]))
@@ -458,8 +462,18 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   }
 
   const taskIds = new Set(tasks.map(task => task.id))
+  for (const item of attention) {
+    if (item.taskId === undefined) continue
+    const existing = items.get(item.taskId)
+    if (existing === undefined || existing.decision === 'running') {
+      const { taskId, code, name, reason, pr } = item
+      items.set(item.taskId, { decision: 'decide', taskId, name, reason,
+        ...(code === undefined ? {} : { code }), ...(pr === undefined ? {} : { pr }) })
+    }
+  }
   const groups: StatusGroup[] = DECISIONS.flatMap(decision => {
-    const all = [...items.values()].filter(item => item.decision === decision && (item.taskId === undefined || taskIds.has(item.taskId)))
+    const all = [...items.values()].filter(item => item.decision === decision && (item.taskId === undefined
+      || (decision === 'running' ? taskIds.has(item.taskId) : taskAttention.has(item.taskId))))
       .map(({ decision: _decision, ...item }) => item).sort(byCode)
     return all.length === 0 ? [] : [{ decision, label: DECISION_LABELS[decision], items: details?.complete ? all : all.slice(0, MOST_ITEMS), more: details?.complete ? 0 : Math.max(0, all.length - MOST_ITEMS) }]
   })
@@ -488,10 +502,7 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     }).length,
     mergedCount: allMerged.filter(item => item.at > since).length,
     ...(input.since === undefined ? {} : { since: input.since }),
-    needsYou: needsYou(project, board, messages, {
-      repairsToday: today, activeIds: new Set(work.map(run => run.taskId)),
-      ...(input.attentionComputers === undefined ? {} : { computers: input.attentionComputers }),
-    }).sort(byCode).map(item => item.taskId === undefined
+    needsYou: attention.map(item => item.taskId === undefined
       ? noticeText.get(item.questionId ?? '') ?? item.reason : item.code ?? item.name),
     open: openTasks, freeComputers: input.freeComputers ?? [],
   }

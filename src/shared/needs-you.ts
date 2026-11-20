@@ -1,5 +1,5 @@
 import type { CoordinationMessage, NodeView, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, repairsToday, reviewExit, type ReviewExit, UNTOUCHED_FAILURES } from './review-exits'
 import { COMPUTER_OFFLINE_MS } from './computer-watch'
 import { wasMerged } from './leftover'
 import { groupNotices, settledBy } from './sparky-notes'
@@ -24,12 +24,13 @@ function finished(task: Task): boolean {
   return task.status === 'Done' || task.mergeRequest?.state === 'merged' || wasMerged(task)
 }
 
-function approvedMerge(project: Pick<Project, 'selfRepair'> & Partial<Pick<Project, 'mergeAfterApproval'>>, task: Task): boolean {
+export function approvedMerge(project: Pick<Project, 'selfRepair'> & Partial<Pick<Project, 'mergeAfterApproval'>>, task: Task): boolean {
   if (task.dispatchState !== 'awaiting_merge') return false
   const merge = task.mergeRequest
   if (merge !== undefined) return merge.state === 'merging' || merge.state === 'retry'
     || (merge.state === 'ready' && project.mergeAfterApproval === true && task.approvalBy === 'person' && task.approvedHead === merge.head)
     || (merge.state === 'blocked' && task.approvalBy === 'person' && task.approvedHead === merge.head
+      && (MERGE_CHECK_TIMEOUT.test(merge.reason) || UNTOUCHED_FAILURES.test(merge.reason))
       && mergeAgainAfter(merge.reason, merge.tries ?? 0) !== undefined)
   return task.reviewNotice === 'Person decided.' || (task.approvalBy === 'person' && Boolean(task.pr)
     && task.reviewNotice !== 'Merge stopped by the person.' && !task.reviewNotice?.startsWith('Waiting for you:')
@@ -39,7 +40,7 @@ function approvedMerge(project: Pick<Project, 'selfRepair'> & Partial<Pick<Proje
 type AttentionProject = Pick<Project, 'id' | 'selfRepair' | 'merger'> & Partial<Pick<Project, 'review' | 'mergeAfterApproval'>>
 
 export interface AttentionComputers {
-  computers: readonly Partial<Pick<NodeView, 'name' | 'lastSeenAt' | 'state'>>[]
+  computers: readonly Partial<Pick<NodeView, 'id' | 'name' | 'lastSeenAt' | 'state'>>[]
   here: string
   now: number
 }
@@ -76,12 +77,27 @@ export function openPersonNotices(project: AttentionProject, tasks: readonly Tas
   })
 }
 
-function taskReason(project: AttentionProject, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+export function repairsReview(project: AttentionProject, task: Task, exit: ReviewExit, today?: number): boolean {
+  if (isWorkRetryNotice(task.reviewNotice) || mergeAgainTries(task) !== undefined) return true
+  if (project.review !== 'reviewer' && exit.reason !== 'a test may add a secret') return false
+  const canSendBack = exit.kind === 'send back' && task.agentId !== undefined
+  return (canSendBack || exit.kind === 'retry' || exit.kind === 'another reviewer' || exit.kind === 'local reviewer')
+    && canRepairTask(project.selfRepair !== false, task.repair, today)
+}
+
+function taskReason(project: AttentionProject, task: Task, waiting: boolean, publicReasons: boolean, today: number, computers?: AttentionComputers): string | undefined {
   if (finished(task) || approvedMerge(project, task)) return undefined
   if (task.conflicts?.length) return 'Changed on two computers'
-  if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
-  // The owner's computer merges it: a stale merge card there waits for no one.
-  if (ownerMergeLine(project, task) !== undefined) return undefined
+  if (task.dispatchState === 'failed' || (task.dispatchState === 'held' && task.error)) return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
+  const review = task.reviews?.find(record => record.id === task.reviewAttempt && (record.state === 'queued' || record.state === 'reviewing'))
+  const nodeId = review?.nodeId ?? (task.dispatchState === 'awaiting_merge' ? project.merger?.nodeId : undefined) ?? task.ownerNode
+  const offline = nodeId === undefined ? undefined : computers?.computers.find(node => node.id === nodeId && node.state === 'offline')
+  if (offline && (review || task.dispatchState === 'awaiting_merge' || task.status === 'In progress'
+    || task.dispatchState === 'queued' || task.dispatchState === 'working')) return publicReasons ? 'Computer offline' : `Waiting for ${offline.name} to come online`
+  // A delegated merge can still stop on the owner's computer.
+  const ownerMerge = ownerMergeLine(project, task)
+  if (ownerMerge !== undefined) return ownerMerge === task.reviewNotice
+    ? (publicReasons ? 'Merge blocked' : ownerMerge) : undefined
   const merge = task.mergeRequest
   if (merge?.state === 'ready') return 'Ready to merge'
   if (merge?.state === 'blocked') return (!publicReasons && merge.reason) || 'Merge blocked'
@@ -94,7 +110,7 @@ function taskReason(project: AttentionProject, task: Task, waiting: boolean, pub
   const notice = task.reviewNotice
   if (waitingForReviewer(notice) || isWorkRetryNotice(notice)) return undefined
   const exit = reviewExit(notice)
-  if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair, today)))) return undefined
+  if (notice && (exit.kind === 'none' || repairsReview(project, task, exit, today))) return undefined
   if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined
   if (exit.reason === 'diff too large for every reviewer') return 'Diff too large for every reviewer'
   if (publicReasons) return notice && exit.reason !== 'unknown' ? exit.reason[0]!.toUpperCase() + exit.reason.slice(1) : 'Ready for your review'
@@ -132,7 +148,7 @@ export function needsYou(project: AttentionProject, tasks: readonly Task[], mess
   }
   for (const task of tasks) {
     const question = questions.get(task.id)
-    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today)
+    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today, options.computers)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue

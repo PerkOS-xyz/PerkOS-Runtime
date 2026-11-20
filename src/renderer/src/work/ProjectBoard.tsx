@@ -476,7 +476,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
-  const attention = needsYou(project, projectTasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
+  const attention = needsYou(project, projectTasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()), computers: attentionComputers })
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const states = new Map(visible.map(task => [task.id,
     compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
