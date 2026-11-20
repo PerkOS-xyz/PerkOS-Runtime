@@ -544,6 +544,25 @@ it('keeps one microphone for the whole conversation, and lets it go however the 
 
 
 
+it('speaks the workload summary when a spoken request finishes with a dashboard card', async () => {
+  const store = new LiveStore()
+  const chatId = 'sparky-p'
+  const question = 'How much is each machine juggling?'
+  const summary = 'Here is the current workload across your computers.'
+  await show([])
+  await press(button('Live conversation'))
+  await hear(question)
+  expect(sent).toHaveBeenCalledExactlyOnceWith(question)
+
+  const start = { chatId, botId: 'sparky', turnId: 'workload', type: 'turn/start', source: 'fake' }
+  const message = { id: start.turnId, role: 'assistant', at: 2, content: summary, card: { kind: 'workload', charts: [] } }
+  store.handle(start)
+  expect(store.handle({ ...start, type: 'turn/done', message })).toBe(true)
+  expect(store.get(chatId)).toBeUndefined()
+  await show([{ role: 'user', content: question, at: 1 }, message], undefined, { completed: store.completed.get(chatId) })
+  expect(voice.said).toEqual([summary])
+})
+
 it('passes the spoken reply with the answer’s id and speaks the direct result without another model turn', async () => {
   const onSpokenSend = vi.fn((text, id) => text === 'Yes.' && id === 'proposal' ? 'result-proposal' : undefined)
   await show([], undefined, { onSpokenSend })

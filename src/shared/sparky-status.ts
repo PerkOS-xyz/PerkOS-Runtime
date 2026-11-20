@@ -105,12 +105,18 @@ export interface NewsItem {
 /** What the app drew as cards in a Sparky chat. The model never reads these. */
 export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
+  | { kind: 'workload'; charts: import('./sparky-workload').WorkloadCharts }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
   | { kind: 'proposal'; intro: string; rows: Array<{
     label: string; details: string[]; setting?: true
     theme?: { current: ProjectTheme | null; proposed: ProjectTheme | null }
   }>; available: boolean }
+
+/** Whether a message completes the running turn. */
+export function isSparkyAnswer(card: SparkyCard | undefined): boolean {
+  return card === undefined || card.kind === 'proposal' || card.kind === 'workload'
+}
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10

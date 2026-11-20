@@ -86,6 +86,42 @@ async function type(element, value) {
   })
 }
 
+it('renders all workload charts and refreshes the dashboard in place', async () => {
+  const charts = [
+    { kind: 'bar', title: 'Load per core', labels: ['Studio'], series: [{ label: '1 minute', values: [125] }] },
+    { kind: 'bar', title: 'CPU busy', labels: ['Studio'], series: [{ label: 'CPU busy', values: [null] }] },
+    { kind: 'stacked bar', title: 'Tasks by column', labels: ['Studio'], series: [{ label: 'Backlog', values: [3] }, { label: 'Review', values: [1] }] },
+    { kind: 'table', title: 'Agents and their current tasks', series: [{ label: 'Builder', values: ['Studio', 'Builder', 'building', 'TASK-1', 'Checkout', 'In progress'] }] },
+    { kind: 'pie', title: 'Open tasks by computer', slices: [{ label: 'Studio', value: 4, percent: 100 }] },
+    { kind: 'pie', title: 'Agent status across computers', slices: [{ label: 'Busy', value: 1, percent: 100 }, { label: 'Idle', value: 0, percent: 0 }] },
+  ]
+  const summary = 'Here is the current load and work across your computers.'
+  api.projects.sparky.history.mockResolvedValue([{ ...card, content: summary, card: { kind: 'workload', charts } }])
+  api.projects.sparky.workload = vi.fn()
+    .mockResolvedValueOnce(charts.map(chart => chart.title !== 'CPU busy' ? chart : {
+      ...chart, series: [{ label: 'CPU busy', values: [42] }],
+    }))
+    .mockRejectedValueOnce(new Error('unavailable'))
+  await mount()
+
+  const dashboard = container.querySelector('.sparky-workload')
+  expect(dashboard.previousElementSibling.textContent).toBe(summary)
+  expect([...dashboard.querySelectorAll('h3')].map(title => title.textContent)).toEqual(charts.map(chart => chart.title))
+  expect(dashboard.querySelector('table').textContent).toContain('TASK-1 Checkout')
+  expect(dashboard.querySelectorAll('.workload-disc')).toHaveLength(2)
+  expect(dashboard.textContent).toContain('125%')
+  expect(dashboard.textContent).toContain('4 (100%)')
+  expect(dashboard.textContent).toContain('Unavailable')
+
+  await click(button('Refresh', dashboard))
+  expect(api.projects.sparky.workload).toHaveBeenCalledExactlyOnceWith('p')
+  expect(dashboard.textContent).toContain('42%')
+  expect(dashboard.textContent).not.toContain('Unavailable')
+  await click(button('Refresh', dashboard))
+  expect(dashboard.textContent).toContain('Could not refresh workload.')
+  expect(dashboard.textContent).toContain('42%')
+})
+
 it('shows Sparky’s own head with a glow inside the board panel rings', async () => {
   await mount()
   const orb = container.querySelector('.sparky-presence .sparky-orb[data-phase="listening"]')

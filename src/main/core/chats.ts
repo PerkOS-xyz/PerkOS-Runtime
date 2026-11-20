@@ -52,7 +52,7 @@ export interface ChatThread {
   brief?: (botId: string, runs?: string, signal?: AbortSignal) => ChatBrief | Promise<ChatBrief>
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
-  finish?: (message: ChatMessage, turnId: string) => ChatMessage
+  finish?: (message: ChatMessage, turnId: string, signal: AbortSignal) => ChatMessage | Promise<ChatMessage>
   /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
@@ -576,7 +576,8 @@ export class Chats extends Service {
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
-      const message = thread.finish?.(raw, turnId) ?? raw
+      const message = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal)
+      if (this.disposed) return ''
       this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
