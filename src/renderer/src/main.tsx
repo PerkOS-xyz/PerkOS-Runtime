@@ -13,6 +13,7 @@ import { ShotAgents } from './ShotAgents'
 import { ShotLogs } from './ShotLogs'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
+import { ShotDeskWizard } from './ShotDeskWizard'
 import { ThemesSection } from './settings/ThemesSection'
 import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
@@ -60,7 +61,7 @@ if (root !== null) {
                     details: ['Current: Ember', 'Proposed: Matrix'], theme: { current: 'ember-night', proposed: 'matrix' } }],
                 }} />
               </main>
-            ) : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+            ) : shot === 'desk-wizard' ? <ShotDeskWizard /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
           </CrashBoundary>
         )}
     </StrictMode>,

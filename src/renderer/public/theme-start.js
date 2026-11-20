@@ -1,4 +1,4 @@
-import { builtInThemes, colorTokens, maxBytes, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
+import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
 
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
@@ -10,12 +10,6 @@ import { builtInThemes, colorTokens, maxBytes, parseColor, parseTheme, themeName
   const customThemes = Object.create(null)
   let draft
   let revision = 0
-
-  function cssTokens(theme) {
-    return Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
-      token, token.endsWith('-rgb') ? parseColor(value).channels.join(', ') : value,
-    ]))
-  }
 
   function pickerColor(value) {
     return '#' + parseColor(value).channels.map(channel => channel.toString(16).padStart(2, '0')).join('')

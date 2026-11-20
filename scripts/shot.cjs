@@ -10,8 +10,8 @@ const maximized = view === 'board-maximized'
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'home', 'welcome'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|home|welcome [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -29,7 +29,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : '[data-shot-ready]'
+      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : view === 'desk-wizard' ? '.desk-theme .theme-preview' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (view === 'editor') {
         await window.webContents.executeJavaScript(`(() => {

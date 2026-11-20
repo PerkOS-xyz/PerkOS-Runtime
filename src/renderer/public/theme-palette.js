@@ -38,6 +38,12 @@ export function parseColor(value) {
   return { channels, alpha: match[5] }
 }
 
+export function cssTokens(theme) {
+  return Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
+    token, token.endsWith('-rgb') ? parseColor(value).channels.join(', ') : value,
+  ]))
+}
+
 function validValue(token, value) {
   if (typeof value !== 'string' || value.length > 160 || value !== value.trim()) return false
   if (token === '--radius') return /^(?:0|\d{1,3}(?:\.\d{1,3})?(?:px|rem|em))$/.test(value)
