@@ -4,7 +4,7 @@ import type { WorkloadCharts } from '../../../shared/sparky-workload'
 type Chart = WorkloadCharts[number]
 
 const colors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--ok)']
-const color = (index: number) => colors[index] ?? 'hsl(' + Math.round(index * 137.508 % 360) + ' 55% 55%)'
+const color = (index: number) => colors[index % colors.length]
 const swatch = (index: number) => <i aria-hidden="true" style={{ background: color(index) }} />
 
 function Bars({ chart }: { chart: Extract<Chart, { kind: 'bar' | 'stacked bar' }> }) {
