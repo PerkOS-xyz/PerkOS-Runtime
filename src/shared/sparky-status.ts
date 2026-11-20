@@ -80,6 +80,7 @@ export interface SparkyStatus {
   running: RunningItem[]
   groups: StatusGroup[]
   computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
+  localUpdate?: string
   failures?: string
   mainThreadWarning?: string
   summary?: {
@@ -547,9 +548,10 @@ export function statusLines(status: SparkyStatus) {
 
 export function statusText(status: SparkyStatus): string {
   const lines = statusLines(status)
-  if (lines === undefined) return status.mainThreadWarning ?? ''
+  if (lines === undefined) return [status.localUpdate, status.mainThreadWarning].filter(Boolean).join('\n')
   const latest = lines.recent.map(item => `${cut(label(item))}${pullOf(item.pr)}`).join(', ')
-  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers, status.mainThreadWarning]
+  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers,
+    status.localUpdate, status.mainThreadWarning]
     .filter(Boolean).join('\n')
 }
 
