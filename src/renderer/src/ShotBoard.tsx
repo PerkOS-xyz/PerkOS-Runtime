@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { needsYou } from '../../shared/needs-you'
+import { connectionRetryNotice } from '../../shared/runtime-exits'
 import { CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
@@ -22,6 +23,12 @@ const shotOptions = new URLSearchParams(location.search)
 const density = shotOptions.get('density')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
+if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
+  Object.assign(tasks[1]!, {
+    dispatchState: 'queued', connectionRetry: { drops: 2, at: now + 120_000 },
+    waitNotice: connectionRetryNotice(now + 120_000, 2),
+  })
+}
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })

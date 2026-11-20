@@ -3,6 +3,8 @@
  * they installed and signed in to them. The app only starts the vendor's
  * binary; it never reads or copies the vendor's login.
  */
+import { connectionDrop } from '../../shared/runtime-exits'
+import { field } from './json'
 import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
 import { launchCli } from './perf'
@@ -217,20 +219,34 @@ export async function* cliLines(binary: string, args: readonly string[], options
       child.on('close', code => resolve(code))
     })
     let buffer = ''
+    let lastOutput: string | undefined
     for await (const chunk of stdout) {
       buffer += (chunk as Buffer).toString('utf8')
       let newline = buffer.indexOf('\n')
       while (newline >= 0) {
         const line = buffer.slice(0, newline).trim()
         buffer = buffer.slice(newline + 1)
-        if (line !== '') yield parse(line)
+        if (line !== '') {
+          lastOutput = line
+          yield parse(line)
+        }
         newline = buffer.indexOf('\n')
       }
     }
-    if (buffer.trim() !== '') yield parse(buffer.trim())
+    if (buffer.trim() !== '') {
+      lastOutput = buffer.trim()
+      yield parse(lastOutput)
+    }
     const code = await exited
     if (options.signal.aborted) return
-    if (code !== 0) throw new Error(lastLine(stderr) ?? `The command stopped with code ${code ?? 'unknown'}.`)
+    if (code !== 0) {
+      const lastError = lastLine(stderr)
+      const output = lastOutput === undefined ? undefined : parse(lastOutput)
+      const message = typeof output === 'string' ? output : field(output, 'type') === 'error' ? field(output, 'message') : undefined
+      const dropped = code !== null && lastError === undefined && typeof message === 'string'
+        && connectionDrop(message) !== undefined ? message : undefined
+      throw new Error(lastError ?? dropped ?? `The command stopped with code ${code ?? 'unknown'}.`)
+    }
   } finally { isolated.dispose() }
 }
 

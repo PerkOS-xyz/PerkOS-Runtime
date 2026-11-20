@@ -344,6 +344,8 @@ export interface Task {
   /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
+  /** Consecutive model connection drops in this build. A null time means retries are exhausted. */
+  connectionRetry?: { drops: number; at: number | null }
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
