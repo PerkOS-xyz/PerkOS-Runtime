@@ -20,7 +20,7 @@ import { Coordinator } from '../src/main/core/coordinator'
 import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { Roster } from '../src/main/core/roster'
-import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import * as git from '../src/main/core/git'
 import * as shipping from '../src/main/core/ship'
@@ -80,6 +80,8 @@ it('waits for an indirectly reached reviewer to stop draining before retrying', 
   await ctx.work.reviewTasks()
   expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ nodeId: 'remote', state: 'queued' })])
 })
+let buildReports: RuntimeChunk[] = []
+let buildResult = 'Author result'
 let runtimeTelemetry = false
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
@@ -90,6 +92,8 @@ afterEach(async () => {
     vi.restoreAllMocks()
     asked = []
     runtimeTelemetry = false
+    buildReports = []
+    buildResult = 'Author result'
     answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
   }
 })
@@ -109,7 +113,7 @@ async function machine(existing = false, useReviewCooldown = false): Promise<Con
   await ctx.plugin(Roster)
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
-      id,
+      id, worksInFolders: true, reportsCommandDenials: true,
       route: async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 60000, maxTokens: 1000 }),
       status: async () => ({ id, label: id, where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
       async *chat(request) {
@@ -119,7 +123,8 @@ async function machine(existing = false, useReviewCooldown = false): Promise<Con
           yield { type: 'identity', identity: { model: 'actual-model-20261118', cliVersion: '1.2.3', effort: 'high' } }
           yield { type: 'usage', prompt: 1200, output: 30, cached: 100, turns: 1 }
         }
-        yield { type: 'text', delta: request.reviewOnly ? await answer(request) : 'Author result' }
+        if (!request.reviewOnly) yield* buildReports
+        yield { type: 'text', delta: request.reviewOnly ? await answer(request) : buildResult }
       },
     }
     ctx.effect(() => ctx.runtimes.add(runtime))
@@ -412,6 +417,60 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
+it.each(['configured check', 'denied command', 'failed launch'])('routes blocked proof from a %s', async kind => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  const dataDir = machines.at(-1)!.dir
+  await ctx.plugin(Log, { dataDir })
+  const folder = join(dataDir, 'project')
+  mkdirSync(folder)
+  ctx.projects.setFolder(project.id, folder)
+  const configured = kind === 'configured check'
+  const command = configured ? 'npm run verify' : kind === 'denied command' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
+  writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { verify: 'echo repeated-proof-output' } }))
+  writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: kind === 'failed launch' ? [] : [{ command, label: 'Repeat test' }] }))
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+  execFileSync('git', ['add', 'package.json', 'perkos.json'], { cwd: folder })
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Proof fixture'], { cwd: folder })
+  ctx.projects.updateTask(t.id, { acceptance: 'Provide the output of ' + command })
+  buildResult = kind === 'failed launch' ? 'The Electron launcher aborted before the script started.' : 'The builder could not run ' + command
+  buildReports = kind === 'failed launch'
+    ? [{ type: 'tool', tool: { id: 'launch', name: 'bash', title: '$ ' + command, state: 'failed', output: 'Electron terminated by SIGABRT; capture did not complete.' } }]
+    : [{ type: 'command', outcome: 'denied', input: { command } }]
+  answer = async () => configured ? 'Checked the app proof.\nVERDICT: approve' : 'The requested evidence is missing.\nREASON: evidence\nVERDICT: send back'
+
+  ctx.work.start(t.id, { kind: 'person' })
+  await expect.poll(() => {
+    const current = ctx.projects.task(t.id)
+    return { status: current?.status, error: current?.error }
+  }).toEqual({ status: 'Review', error: undefined })
+  await expect.poll(() => {
+    const current = ctx.projects.task(t.id)
+    return (configured ? current?.reviewedBy : current?.reviewNotice) ?? ''
+  }).toContain(configured ? 'Reviewer' : 'The builder could not run: ' + command)
+  await ctx.work.reviewTasks()
+  const current = ctx.projects.task(t.id)!
+  const path = configured ? 'app' : 'person'
+  expect(current.blockedProof).toEqual([expect.objectContaining({ command, path, reason: expect.stringContaining(kind === 'failed launch' ? 'SIGABRT' : 'denied') })])
+  const { entries } = await ctx.log.query({ eventPrefix: 'review.blocked_proof' })
+  expect(entries).toEqual([expect.objectContaining({ data: expect.objectContaining({ command, path }) })])
+  expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ round: 1 })])
+  expect(asked.filter(request => !request.reviewOnly)).toHaveLength(1)
+  const review = asked.find(request => request.reviewOnly)?.messages[0]?.content
+  if (configured) {
+    expect(current.proof).toEqual([expect.objectContaining({ command, status: 'passed', note: expect.stringContaining('repeated-proof-output') })])
+    expect(review).toContain('repeated-proof-output')
+  } else {
+    expect(current.reviewAttempt).toBeUndefined()
+    expect(current.reviewRounds).toBe(1)
+    if (kind === 'denied command') expect(current.proof).toEqual([expect.objectContaining({ command, status: 'skipped' })])
+    expect(current.status).toBe('Review')
+    expect(current.reviewNotice).toContain('Run it here, approve without it, or change the task.')
+    expect(review).toContain('The person will decide about the blocked proof.')
+  }
+})
+
 it.each([false, true])('counts review rounds and sends back to an eligible builder (author marked: %s)', async marked => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   const builder = marked ? ctx.bots.create({ name: 'Replacement', role: 'builder', runtime: 'ollama', model: '', instructions: '' }) : author

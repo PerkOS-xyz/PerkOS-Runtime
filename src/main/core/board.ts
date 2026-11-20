@@ -15,7 +15,7 @@ import { readRuntimeIdentity } from '../../shared/model'
  */
 import type { ConflictView } from './oplog'
 import { MAX_VALUE } from './oplog'
-import type { DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
+import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 
 export const TASK = 'task'
 /** A project's board settings, shared like its tasks: one entity per project, named by its id. */
@@ -158,6 +158,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
     && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {
     optional.commandAttempt = { id: commandAttempt.id, denied: commandAttempt.denied, ran: commandAttempt.ran }
+  }
+  if (Array.isArray(fields.blockedProof)) {
+    const blocked = fields.blockedProof.filter((issue): issue is BlockedProof =>
+      issue && typeof issue.command === 'string' && typeof issue.reason === 'string' &&
+      (issue.path === 'app' || issue.path === 'person'))
+    if (blocked.length) optional.blockedProof = blocked
   }
   const identity = readRuntimeIdentity(fields['observedRuntime'])
   if (identity !== undefined) optional.observedRuntime = identity

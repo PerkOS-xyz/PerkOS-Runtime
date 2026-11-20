@@ -1216,6 +1216,15 @@ button { cursor: pointer; }
 .setting-row > :first-child { flex: 1 1 160px; }
 .setting-control { margin-left: auto; min-width: 0; max-width: 100%; }
 .setting-help { display: block; color: var(--text-muted); font-size: 13px; margin-top: 3px; }
+.computer-name-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.computer-name-control input { min-width: 0; max-width: 100%; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+.computer-load-settings { display: grid; gap: 16px; }
+.computer-pressure-notice { display: block; margin-top: 6px; color: var(--warn); }
+.computer-load-card { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
+.computer-load-card h3 { margin: 0 0 12px; }
+.computer-load-card dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 125px), 1fr)); gap: 12px; margin: 0; }
+.computer-load-card dt { color: var(--text-muted); font-size: 13px; }
+.computer-load-card dd { margin: 4px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .setting-switch, .setting-select-trigger { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text); background: var(--bg); font: inherit; }
 .setting-switch-track { width: 26px; padding: 2px; border-radius: 20px; border: 1px solid var(--line-strong); color: var(--text-muted); }
 .setting-switch-track::before { content: ''; display: block; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
@@ -3791,6 +3800,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 }
 
 .board-card-open { background: none; border: 0; padding: 0; color: inherit; text-align: left; cursor: pointer; border-radius: 0; }
+.board-card-proof-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.board-card-proof-actions button { padding: 4px 6px; font-size: 11px; }
 .board-card-footer { display: flex; align-items: center; gap: 8px; }
 .board-card-footer > .board-card-foot { flex: 1; min-width: 0; }
 .board-card-approve { flex: none; margin-left: auto; padding: 5px; display: inline-flex; }
