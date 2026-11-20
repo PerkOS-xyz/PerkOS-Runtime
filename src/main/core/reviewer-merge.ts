@@ -73,7 +73,7 @@ export async function fetchMergeBase(folder: string, repo: string, github: typeo
   const fetch = await git(folder, ['fetch', 'origin'], undefined, signal)
   if (fetch.code !== 0) throw new Error('Could not fetch origin for the base checks')
   const name = await defaultBranch(repo, github)
-  const head = await git(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
+  const head = await gitFresh(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
   if (head.code !== 0) throw new Error('Could not read the default branch for the base checks')
   return head.stdout.trim()
 }
