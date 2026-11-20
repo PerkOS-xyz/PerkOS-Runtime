@@ -113,6 +113,8 @@ export interface MergeAttempt {
 export interface MergeOptions {
   currentProject?: () => Project | undefined
   attemptFinished?: (result: MergeAttempt) => void
+  /** Passing project checks for a successful merge, including verified reuse. */
+  checksMerged?: (passed: number) => void
   checkTurn?: CheckTurn
   /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
   idle?: boolean
@@ -521,6 +523,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     options.checkTurn?.signal?.throwIfAborted()
     const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
     if (result.merged !== true) wait('GitHub refused the merge')
+    options.checksMerged?.(checksToRun.length)
     return `Merged by PerkOS Runtime after ${review.agentName}'s review`
   } finally {
     await Promise.all([temporary, baseWorktree].map(async path => {

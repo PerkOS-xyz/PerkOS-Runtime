@@ -99,6 +99,10 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     if (chat === 'closed') {
       expect(host.querySelector('.board-columns .merge-approval button')?.textContent).toBe('Try the merge again')
+      expect([...host.querySelectorAll('[data-status="Done"] .board-card-checks')].map(line => line.textContent)).toEqual([
+        'All 10 merge checks passed',
+        'Earlier attempt · 1 of 1 check failed',
+      ])
       return
     }
     // Use the real Conversation: its fragment must leave these as direct siblings.

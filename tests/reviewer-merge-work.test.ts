@@ -145,6 +145,7 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
     }
     if (change === 'none') {
       expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.mergeChecks).toEqual({ pr: pr.url, passed: 1 })
       const identity = { taskId: task.id, attemptId: attempt.attemptId, runId: attempt.runId, agentId: author.id, reviewId: record.id, pr: pr.url }
       expect(journal).toHaveBeenCalledWith('info', 'merge.attempt_finished', expect.objectContaining({
         ...identity, data: expect.objectContaining({ attempt: 1, outcome: 'merged', durationMs: expect.any(Number) }),

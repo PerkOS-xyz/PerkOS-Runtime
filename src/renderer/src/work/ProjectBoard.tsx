@@ -801,7 +801,7 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 
 const CARD_TASK_FIELDS = [
   'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
-  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
+  'proof', 'mergeChecks', 'reviewClosed', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
   'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
 ] as const satisfies readonly (keyof Task)[]
@@ -875,6 +875,16 @@ const TaskCard = memo(function TaskCard({
   const failed = checks.filter(line => line.status === 'failed').length
   const stopped = checks.find(line => line.timedOut)
   const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
+  const merged = finished !== undefined && !task.reviewClosed
+  const request = task.mergeRequest
+  const mergePassed = merged
+    ? (request?.state === 'merged' && request.pr === task.pr ? request.checksPassed : undefined)
+      ?? (task.mergeChecks?.pr === task.pr ? task.mergeChecks?.passed : undefined)
+    : undefined
+  const earlierChecks = merged && mergePassed === undefined
+  const doneCheckSummary = mergePassed !== undefined
+    ? (mergePassed === 1 ? 'Merge check passed' : `All ${mergePassed} merge checks passed`)
+    : earlierChecks ? `Earlier attempt · ${checkSummary}` : checkSummary
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
@@ -974,8 +984,8 @@ const TaskCard = memo(function TaskCard({
         {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
         {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
-        {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
-          <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
+        {run === undefined && away === undefined && (checks.length > 0 || mergePassed !== undefined) && (task.status === 'Review' || task.status === 'Done') && (
+          <span className="board-card-checks" data-failed={!merged && failed > 0} data-earlier={earlierChecks || undefined}>{doneCheckSummary}</span>
         )}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}

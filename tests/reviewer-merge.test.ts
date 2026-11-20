@@ -115,9 +115,11 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
   task.reviewTree = tree
   task.attempt = { attemptId: 't:2', runId: 'new-run', runNumber: 2, agentId: 'author' }
   task.mergeApproval = { at: 100, attempt: { ...task.attempt, attemptId: 't:1', runNumber: 1, runId: 'approved-run' } }
+  const checksMerged = vi.fn()
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
-    checkTurn: { code: 'T', log: { write } as never },
+    checksMerged, checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
+  expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
   const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
