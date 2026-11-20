@@ -9,6 +9,7 @@ import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 import { serializeDeskForPublish } from '../shared/desks'
+import { canRetryOwnerMerge } from '../shared/merges'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -815,11 +816,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const taskId = text(id, 'task')
       const request = text(requestId, 'request')
       const task = ctx.projects.task(taskId)
-      const merger = task && ctx.projects.project(task.projectId)?.merger
-      if (task && merger && merger.nodeId !== ctx.nodes.self().id) {
+      const mergeNode = task && (request === taskId && canRetryOwnerMerge(task)
+        ? task.ownerNode : ctx.projects.project(task.projectId)?.merger?.nodeId)
+      if (task && mergeNode && mergeNode !== ctx.nodes.self().id) {
         return (async () => {
-          await ctx.get('oplogSync')?.sync(merger.nodeId, [projectScope(task.projectId)])
-          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
+          await ctx.get('oplogSync')?.sync(mergeNode, [projectScope(task.projectId)])
+          return ctx.nodes.call(mergeNode, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
         })()
       }
       return ctx.work.mergeDecision(taskId, request, accept === true, by)
@@ -949,6 +951,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return {
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,
+        ...(result.idleReason === undefined ? {} : { idleReason: result.idleReason, waitingGroups: result.waitingGroups }),
       }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that

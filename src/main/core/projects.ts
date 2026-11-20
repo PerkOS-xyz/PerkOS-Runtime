@@ -28,7 +28,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
-import { CHECKS_OUTSIDE_TEST, isReviewDecision } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
@@ -766,11 +766,18 @@ export class Projects extends Service {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const creators = this.ctx.oplog.creators(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope, TASK)
+    let noticeDates: Map<string, string> | undefined
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
+        if (task === undefined) return []
+        if (task.reviewNotice && (UNTOUCHED_FAILURES.test(task.reviewNotice) || MERGE_CHECK_TIMEOUT.test(task.reviewNotice))) {
+          noticeDates ??= this.ctx.oplog.changedAt(scope, TASK, 'reviewNotice')
+          const at = Date.parse(noticeDates.get(task.id) ?? '')
+          if (Number.isFinite(at)) task.reviewNoticeAt = at
+        }
         const createdOn = creators.get(each.id)
-        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
+        return [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }

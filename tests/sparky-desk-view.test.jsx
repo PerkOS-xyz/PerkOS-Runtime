@@ -86,6 +86,23 @@ async function type(element, value) {
   })
 }
 
+it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
+  await mount()
+  const field = container.querySelector('.project-composer textarea')
+  const pressEnter = async (shiftKey) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey, bubbles: true, cancelable: true })
+    await act(async () => { field.dispatchEvent(event) })
+    return event.defaultPrevented
+  }
+  await type(field, 'First line')
+  expect(await pressEnter(true)).toBe(false)
+  expect(api.projects.sparky.send).not.toHaveBeenCalled()
+  await type(field, 'First line\nSecond line')
+  expect(await pressEnter(false)).toBe(true)
+  expect(api.projects.sparky.send).toHaveBeenCalledWith(project.id, 'First line\nSecond line')
+  expect(field.value).toBe('')
+})
+
 it('renders the local main-thread warning once in the status card', async () => {
   const mainThreadWarning = 'This computer · task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).'
   api.projects.sparky.history.mockResolvedValue([{ ...card, card: { kind: 'status', status: { ...status, mainThreadWarning } } }])

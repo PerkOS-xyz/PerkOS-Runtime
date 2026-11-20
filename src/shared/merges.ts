@@ -1,9 +1,14 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP } from './review-exits'
 
-export function mergeBlockedOnBase(request: Task['mergeRequest']): boolean {
-  return request?.state === 'blocked' && request.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
+  return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)
+}
+
+export function canRetryOwnerMerge(task: Pick<Task, 'status' | 'dispatchState' | 'approvalBy' | 'reviewNotice'>): boolean {
+  return task.status === 'Review' && task.dispatchState === 'awaiting_merge'
+    && task.approvalBy === 'reviewer' && task.reviewNotice === MERGE_BASE_MOVED_BLOCK
 }
 
 type OwnerMergeTask = Pick<Task, 'dispatchState' | 'approvalBy' | 'ownerNode' | 'ownerName' | 'reviewNotice'>
@@ -16,8 +21,9 @@ type OwnerMergeProject = Pick<Project, 'merger'> & Partial<Pick<Project, 'review
  */
 export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask): string | undefined {
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
-    || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')
-    || /^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
+    || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')) return undefined
+  if (task.reviewNotice === MERGE_BASE_MOVED || isMergeBaseMoved(task.reviewNotice)) return MERGE_BASE_MOVED
+  if (/^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
   if (task.reviewNotice === 'Merge stopped by the person.' || task.reviewNotice?.startsWith(CHECKS_OUTSIDE_TEST)) return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`
 }
