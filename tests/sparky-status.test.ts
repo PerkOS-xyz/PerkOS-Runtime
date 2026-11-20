@@ -115,9 +115,42 @@ describe("a project's status for its Sparky chat", () => {
     expect(status.merged).toEqual([{ taskId: 't1', code: 'TASK-1', name: 'Task 1', pr: 'https://github.com/shop/site/pull/12', by: 'PerkOS Runtime on Studio', at: NOW - 2 * HOUR }])
     expect(status.running).toEqual([{ taskId: 't10', code: 'TASK-10', name: 'Task 10', agent: 'Builder', computer: 'Mac mini', state: 'working', activity: 'Running npm test' }])
     const text = statusText(status)
-    expect(text).toContain('Merged in the last day: TASK-1 Task 1 (PR #12).')
-    expect(text).toContain('Running now: TASK-10 Task 10 · Builder on Mac mini.')
-    expect(text).toContain('Waiting on the person, Conflicts with main:')
+    expect(text).toContain('Merged in the last 24 hours: 1. Latest: TASK-1 Task 1 (PR #12)')
+    expect(text).toContain('TASK-10 Task 10 · Running npm test · Builder · Mac mini')
+    expect(text).toContain('Needs you: TASK-3')
+  })
+
+  it.each(['person', undefined] as const)('keeps a person-approved open PR in the merging group (approvalBy=%s)', approvalBy => {
+    const pr = 'https://github.com/shop/site/pull/552'
+    const status = snapshot({
+      tasks: [task(295, { approvalBy, dispatchState: 'awaiting_merge', pr, reviewNotice: 'Person decided.', ownerName: 'Studio' })],
+      messages: [question('old', { taskId: 't295', text: 'The person stopped it' })],
+    })
+    expect(status.groups.map(group => group.decision)).toEqual(['running'])
+    expect(group(status, 'running')?.items[0]).toMatchObject({ code: 'TASK-295', pr, reason: 'Approved by you, waiting for its merge' })
+    expect(statusText(status)).toContain('Approved by you, waiting for its merge · Builder · Studio (PR #552)')
+    expect(statusText(status)).not.toMatch(/stopped|cancelled/i)
+  })
+
+  it('counts all Done tasks and only names the three latest merges after the previous status', () => {
+    const completed = Array.from({ length: 74 }, (_, index) => task(index + 1, {
+      status: 'Done', statusAt: NOW - 100 + index,
+      reviewNotice: index === 6 ? undefined : 'Merged by Builder.', updatedAt: NOW - 100 + index,
+    }))
+    const status = snapshot({
+      tasks: [...completed, task(75, { status: 'Backlog', agentId: undefined, ownerNode: undefined })],
+      messages: [], since: NOW - 95, freeComputers: ['Studio'],
+    })
+    expect(status.merged).toHaveLength(10)
+    status.computers = [{ name: 'Mini', state: 'offline', waiting: [] }, { name: 'Busy', state: 'online', waiting: [] }]
+    expect(statusText(status).split('\n')).toEqual([
+      'Done 74 (74 in the last 24 hours) · Review 0 · In progress 0 · Backlog 1',
+      'Nothing needs you now',
+      'TASK-75 Task 75 · Backlog · Unassigned · No computer assigned',
+      'Merged since the last status: 67. Latest: TASK-74 Task 74, TASK-73 Task 73, TASK-72 Task 72',
+      'Computers: Mini is offline, Studio can take more work',
+    ])
+    expect(statusText({ ...status, computers: [], summary: { ...status.summary!, freeComputers: [] } }).split('\n')).toHaveLength(4)
   })
 
   it('reports current review activity, automatic repairs and the action that settles a question', () => {
