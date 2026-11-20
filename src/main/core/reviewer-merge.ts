@@ -1,7 +1,7 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -15,7 +15,7 @@ import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract
 import { agentEnvironment } from './agent-env'
 import { removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
-import { git, hostGithub } from './git'
+import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
@@ -75,7 +75,7 @@ export async function fetchMergeBase(folder: string, repo: string, github: typeo
   const fetch = await git(folder, ['fetch', 'origin'], undefined, signal)
   if (fetch.code !== 0) throw new Error('Could not fetch origin for the base checks')
   const name = await defaultBranch(repo, github)
-  const head = await git(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
+  const head = await gitFresh(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
   if (head.code !== 0) throw new Error('Could not read the default branch for the base checks')
   return head.stdout.trim()
 }
@@ -156,6 +156,8 @@ function errorLine(output: string): { line: string; priority: number } | undefin
   return { line, priority: /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line) ? 1 : 0 }
 }
 
+class MergeBaseMoved extends Error {}
+
 class MergeChecksNeedIdleRetry extends Error {}
 
 class MergeChecksOutsideTest extends Error {
@@ -192,8 +194,7 @@ const PASSING: ReadonlyArray<{ match: RegExp; pauseMs: number; once?: true }> = 
 ]
 
 /**
- * Run every merge gate and merge. A stop for a passing reason is tried again, up to three times in all, before
- * anyone is asked.
+ * Run every merge gate and merge. A stop for a passing reason is tried again within its retry budget.
  * @returns the notice for the task: merged, waiting for the person with the reason, or needing a manual merge.
  */
 export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
@@ -208,11 +209,14 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const timer = setTimeout(finish, ms)
     signal?.addEventListener('abort', finish, { once: true })
   }))
-  const limit = options.attempts ?? 3
+  let limit = options.attempts ?? 3
+  let consecutiveBaseMoves = 0
   let checksTried = false
   let idleRetry = options.idle === true
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
+  let retryingBaseMove = isMergeBaseMoved(task.reviewNotice) || task.reviewNotice === MERGE_BASE_MOVED
+    || task.mergeRequest?.reason === MERGE_BASE_MOVED
   let settingsRerun = false
   let branch: { head: string; diff: string } | undefined
   const validate = () => {
@@ -240,7 +244,9 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     try {
       const run = () => {
         startedAt = performance.now()
-        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, options, idleRetry, compared, settingsRerun, observed => {
+        const attemptOptions = retryingBaseMove && options.checkTurn
+          ? { ...options, checkTurn: { ...options.checkTurn, waiting: undefined, ready: undefined } } : options
+        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -255,6 +261,22 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof MergeBaseMoved) {
+        consecutiveBaseMoves += 1
+        const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
+        log?.write('info', 'merge.base_moved', { ...fields, data: { attempt } })
+        if (consecutiveBaseMoves === 5) {
+          finished('blocked', MERGE_BASE_MOVED_STOP)
+          return MERGE_BASE_MOVED_BLOCK
+        }
+        finished('blocked', MERGE_BASE_MOVED, 0)
+        options.waitingToRetry?.(MERGE_BASE_MOVED)
+        retryingBaseMove = true
+        attempt += 1
+        limit += 1 // A host merge race has its own retry budget.
+        continue
+      }
+      consecutiveBaseMoves = 0
       if (error instanceof MergeSettingsChanged) {
         // Keep the approval and retry budget, but discard comparisons made with the old settings.
         finished('blocked', reason, 0)
@@ -329,7 +351,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
   const signal = options.checkTurn?.signal
   const runGit = async (cwd: string, args: string[]) => {
     signal?.throwIfAborted()
-    const result = await git(cwd, args, undefined, signal)
+    const read = args[0] === 'rev-parse' ? gitFresh : git
+    const result = await read(cwd, args, undefined, signal)
     signal?.throwIfAborted()
     return result
   }
@@ -516,7 +539,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     await validateChecks()
     if (current.object.sha !== base) wait('default branch changed during checks')
     options.checkTurn?.signal?.throwIfAborted()
-    const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
+    const raw = await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]).catch(error => {
+      if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
+      throw error
+    })
+    const result = JSON.parse(raw)
+    if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved()
     if (result.merged !== true) wait('GitHub refused the merge')
     return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {

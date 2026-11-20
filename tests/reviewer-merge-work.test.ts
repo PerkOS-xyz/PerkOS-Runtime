@@ -537,6 +537,29 @@ type Inside = { reviewerMerge(...args: unknown[]): Promise<string | undefined>; 
 const inside = (work: Context) => work.work as unknown as Inside
 const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
 
+it('resumes an approved merge with the saved GitHub refusal on the startup pass', async () => {
+  const notice = 'Waiting for you: GitHub could not merge pull request: Gh: Base branch was modified. Review and try the merge again. (HTTP 405)'
+  const { now, puts, runs } = await approved({ notice })
+  expect(now().reviewNotice).toBe(notice)
+  expect(puts).toHaveLength(0)
+  await expect.poll(() => now().reviewNotice, { timeout: 25_000 }).toBe(MERGED)
+  expect(puts).toHaveLength(1)
+  expect(runs()).toBe(1)
+  expect(now().approvalBy).toBe('reviewer')
+  noRepairTry(now())
+}, 30_000)
+
+it('keeps a reviewer-approved merge stopped after five base moves until the person retries', async () => {
+  const notice = 'Waiting for you: Main moved during five merge attempts.'
+  const { ctx: work, task, now, puts } = await approved({ notice })
+  await work.work.checkMerges()
+  expect(now().reviewNotice).toBe(notice)
+  expect(puts).toHaveLength(0)
+  await work.work.mergeDecision(task.id, task.id, true)
+  expect(now().reviewNotice).toBe(MERGED)
+  expect(puts).toHaveLength(1)
+}, 30_000)
+
 it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
   const { ctx: work, now, journal, puts, task, project } = await approved({ notice })
   vi.useFakeTimers({ toFake: ['Date'] })

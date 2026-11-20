@@ -71,6 +71,19 @@ it('offers a merge retry in the open task when checks also fail on main', async 
   expect(mergeDecision).toHaveBeenCalledExactlyOnceWith(board[0].id, 'request', true)
 })
 
+it('offers the owner merge retry after five base moves', async () => {
+  const { node } = await mount({
+    ...board[0], status: 'Review', approvalBy: 'reviewer', dispatchState: 'awaiting_merge',
+    pr: 'https://github.com/a/b/pull/1', reviewNotice: 'Waiting for you: Main moved during five merge attempts.',
+  })
+  const mergeDecision = vi.fn().mockResolvedValue(undefined)
+  window.perkos.tasks.mergeDecision = mergeDecision
+  const retry = [...node.querySelectorAll('button')].find(button => button.textContent === 'Try the merge again')
+  expect(retry).toBeDefined()
+  await act(async () => retry.click())
+  expect(mergeDecision).toHaveBeenCalledExactlyOnceWith(board[0].id, board[0].id, true)
+})
+
 it.each([
   [undefined, 'Nobody yet', 'Sparky picks'],
   [{ nodeId: 'here', name: 'Here', moves: false }, 'Nobody yet', 'Sparky picks'],

@@ -33,7 +33,10 @@ export function useFreeAgents(tasks: readonly Task[], crews: readonly Crew[], wo
       })
     }
     const unsubscribe = api.onEvent(event => {
-      if (event.type === 'node/reset' && ids.has(event.nodeId)) load(event.nodeId)
+      if (event.type === 'node/reset' && ids.has(event.nodeId)) {
+        if (event.sharingChanged) remember(event.nodeId, [])
+        load(event.nodeId)
+      }
       else if (event.type === 'node/event' && event.event.type === 'work' && ids.has(event.nodeId)) {
         pending.delete(event.nodeId)
         remember(event.nodeId, event.event.work)
