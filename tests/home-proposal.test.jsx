@@ -239,7 +239,7 @@ it('offers the first day its own starts until there is a project', async () => {
 it('always shows Needs you and project rings, and switches cards with the selected project', async () => {
   const baseline = summary.projects[0]
   const development = {
-    components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
+    components: ['flow', 'problems', 'load', 'open-tasks', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: [{ id: 't1', name: 'Plan the landing page' }],
       'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
@@ -313,7 +313,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
 
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer', 'Pull requests', 'Merges'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Open tasks by computer', 'Pull requests', 'Merges'])
   const flow = container.querySelector('.home-chart-grid > section')
   expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
     ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
@@ -379,7 +379,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   expect(container.querySelector('dialog')).toBeNull()
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Open tasks by computer'])
   expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })

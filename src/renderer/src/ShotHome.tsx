@@ -10,7 +10,7 @@ const project: ProjectProgress = {
   projectId: 'runtime', orgId: 'perkos', name: 'Runtime changes', total: 36, done: 21, doneToday: 21,
   review: 3, working: 5, agentIds: [], at: 0,
   home: {
-    repository: true, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
+    repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: sampleTasks('Plan runtime follow-up', 7),
       'In progress': sampleTasks('Improve runtime behavior', 5),
