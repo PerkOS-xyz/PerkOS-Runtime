@@ -298,12 +298,16 @@ it('counts the same board work on Home, compact cards, and in notices', async ()
     const waiting = add('Review me')
     ctx.projects.record(add('Checks').id, { reviewNotice: 'Waiting for checks on TASK-88' })
     ctx.projects.record(add('Failed').id, { status: 'Backlog', dispatchState: 'failed' })
+    ctx.projects.record(add('Merged').id, { reviewNotice: 'Merged by Sparky.' })
+    ctx.projects.record(add('Done').id, { status: 'Done', dispatchState: 'failed' })
     const tasks = ctx.projects.board(project.id)
     const count = 2
     const overview = ctx.home.projects().find(item => item.projectId === project.id)
-    expect(overview).toMatchObject({ waiting: count, waitingSince: waiting.statusAt })
+    expect(overview).toMatchObject({ waiting: count, needsYou: count, waitingSince: waiting.statusAt })
     expect((await ctx.home.summary()).review).toHaveLength(count)
     expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: ctx.nodes.self().id, hub: false }).count).toBe(count)
+    for (const task of tasks) ctx.projects.record(task.id, { status: 'Done' })
+    expect(ctx.home.projects().find(item => item.projectId === project.id)?.needsYou).toBe(0)
   } finally {
     await ctx.fiber.dispose()
   }

@@ -96,7 +96,7 @@ export function installNodesMapShotApi() {
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
 
 export function ShotNodesMap() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} nodeCount={3} onlineNodeCount={2} shotReady>
     <NodesView
       nodes={nodes}
       teams={{

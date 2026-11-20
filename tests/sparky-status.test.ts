@@ -47,6 +47,22 @@ const group = (status: SparkyStatus, decision: string) => status.groups.find(eac
 const codes = (status: SparkyStatus, decision: string) => group(status, decision)?.items.map(item => item.code ?? item.name)
 
 describe("a project's status for its Sparky chat", () => {
+  it('counts computer notices before changing their wording for the report', () => {
+    const messages = [
+      question('offline', { text: 'Mini has not answered for 30 minutes' }),
+      question('again', { text: 'Mini has not answered for 40 minutes' }),
+      question('other', { text: 'Mini is not answering after the update' }),
+    ]
+    const input = {
+      tasks: [], work: [], messages,
+      describeNotice: (message: CoordinationMessage) => ({ ...message, text: 'I could not check whether Mini is answering.' }),
+    }
+    expect(snapshot(input).summary?.needsYou).toHaveLength(2)
+    expect(snapshot({ ...input, attentionComputers: {
+      computers: [{ name: 'Mini', state: 'online' }], here: 'Studio', now: NOW,
+    } }).summary?.needsYou).toEqual([])
+  })
+
   it('shows a timed-out merge as awaiting a retry', () => {
     const reason = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
     const pr = 'https://github.com/shop/site/pull/12'
@@ -117,7 +133,9 @@ describe("a project's status for its Sparky chat", () => {
     const text = statusText(status)
     expect(text).toContain('Merged in the last 24 hours: 1. Latest: TASK-1 Task 1 (PR #12)')
     expect(text).toContain('TASK-10 Task 10 · Running npm test · Builder · Mac mini')
-    expect(text).toContain('Needs you: TASK-3')
+    expect(status.summary?.needsYou).toEqual([
+      'TASK-4', 'TASK-5', 'TASK-8', 'TASK-11', 'TASK-12', 'TASK-13', 'Mac mini keeps failing its checks: disk full',
+    ])
   })
 
   it.each(['person', undefined] as const)('keeps a person-approved open PR in the merging group (approvalBy=%s)', approvalBy => {

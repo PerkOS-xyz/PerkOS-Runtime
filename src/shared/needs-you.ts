@@ -1,5 +1,8 @@
-import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
+import type { CoordinationMessage, NodeView, Project, Task, TaskReview } from './contract'
+import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, repairsToday, reviewExit } from './review-exits'
+import { COMPUTER_OFFLINE_MS } from './computer-watch'
+import { wasMerged } from './leftover'
+import { groupNotices, settledBy } from './sparky-notes'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -17,10 +20,66 @@ export interface NeedsYouItem {
   action: 'open' | 'open-pull-request'
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+function finished(task: Task): boolean {
+  return task.status === 'Done' || task.mergeRequest?.state === 'merged' || wasMerged(task)
+}
+
+function approvedMerge(project: Pick<Project, 'selfRepair'> & Partial<Pick<Project, 'mergeAfterApproval'>>, task: Task): boolean {
+  if (task.dispatchState !== 'awaiting_merge') return false
+  const merge = task.mergeRequest
+  if (merge !== undefined) return merge.state === 'merging' || merge.state === 'retry'
+    || (merge.state === 'ready' && project.mergeAfterApproval === true && task.approvalBy === 'person' && task.approvedHead === merge.head)
+    || (merge.state === 'blocked' && task.approvalBy === 'person' && task.approvedHead === merge.head
+      && mergeAgainAfter(merge.reason, merge.tries ?? 0) !== undefined)
+  return task.reviewNotice === 'Person decided.' || (task.approvalBy === 'person' && Boolean(task.pr)
+    && task.reviewNotice !== 'Merge stopped by the person.' && !task.reviewNotice?.startsWith('Waiting for you:')
+    && manualMergeLine(task, project.selfRepair !== false) === undefined)
+}
+
+type AttentionProject = Pick<Project, 'id' | 'selfRepair' | 'merger'> & Partial<Pick<Project, 'review' | 'mergeAfterApproval'>>
+
+export interface AttentionComputers {
+  computers: readonly Partial<Pick<NodeView, 'name' | 'lastSeenAt' | 'state'>>[]
+  here: string
+  now: number
+}
+
+/** Check an offline report against the same live computer evidence used by Sparky's status. */
+export function checkComputerNotice(message: CoordinationMessage, { computers, here, now }: AttentionComputers,
+  unconfirmed: (text: string) => CoordinationMessage = () => message): CoordinationMessage | undefined {
+  // Older notices have only the target name in their text. The sender may be a different computer.
+  const name = /^(.+?) (?:has not answered for |has been offline for |is not answering\b)/i.exec(message.text)?.[1]
+  if (name === undefined) return message
+  const matches = computers.filter(node => node.name === name)
+  if (matches.length === 0 && name === here) return undefined
+  const node = matches.length === 1 && name !== here ? matches[0] : undefined
+  if (node?.state === 'online') return undefined
+  const seen = node?.lastSeenAt
+  if (seen === undefined || !Number.isFinite(seen)) return unconfirmed(`I could not check whether ${name} is answering.`)
+  if (seen > message.ts || now - seen < COMPUTER_OFFLINE_MS) return undefined
+  return message
+}
+
+/** The notices that still ask for something on this board. */
+export function openPersonNotices(project: AttentionProject, tasks: readonly Task[], messages: readonly CoordinationMessage[], computers?: AttentionComputers): CoordinationMessage[] {
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  return messages.filter(message => {
+    if (message.to !== 'person' || message.ok === true) return false
+    if (message.taskId === undefined) return computers === undefined || checkComputerNotice(message, computers) !== undefined
+    const task = byId.get(message.taskId)
+    if (task === undefined || finished(task) || approvedMerge(project, task)) return false
+    if (settledBy(message, id => byId.get(id)) !== undefined) return false
+    if (message.action?.kind === 'accept-rule' || message.action?.kind === 'drop-wait') return true
+    return (task.statusAt ?? 0) <= message.ts && (task.updatedAt <= message.ts
+      || !(task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'
+        || (message.review === true && !task.reviewNotice)))
+  })
+}
+
+function taskReason(project: AttentionProject, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+  if (finished(task) || approvedMerge(project, task)) return undefined
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
-  if (task.status === 'Done') return undefined
   // The owner's computer merges it: a stale merge card there waits for no one.
   if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest
@@ -43,10 +102,11 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
 }
 
 /** One item per task or standalone question, oldest first. */
-export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
+export function needsYou(project: AttentionProject, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
   owner?: string | undefined
   waitingIds?: ReadonlySet<string>
   activeIds?: ReadonlySet<string>
+  computers?: AttentionComputers
   /** Use fixed reasons for reports that must omit free-form text. */
   publicReasons?: boolean
   /** A surface with fixed reasons can still offer the pull request action. */
@@ -55,20 +115,20 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
 } = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
   const today = options.repairsToday ?? repairsToday(tasks, Date.now())
-  const byId = new Map(tasks.map(task => [task.id, task]))
   const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
   const questions = new Map<string, CoordinationMessage>()
   const items: NeedsYouItem[] = []
-  for (const message of messages) {
-    if (message.to !== 'person' || message.ok === true) continue
-    const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
-    if (task?.status === 'Done') continue
-    if (task !== undefined) {
-      const previous = questions.get(task.id)
-      if (previous === undefined || previous.ts < message.ts) questions.set(task.id, message)
-    } else if (owner === undefined || message.from === owner) {
-      items.push({ questionId: message.id, projectId: project.id, name: 'Coordinator question', reason: publicReasons ? 'Open question' : message.text, ownerNode: message.from, since: message.ts, action: 'open' })
+  const standalone: CoordinationMessage[] = []
+  for (const message of openPersonNotices(project, tasks, messages, options.computers)) {
+    if (message.taskId === undefined) {
+      if (owner === undefined || message.from === owner) standalone.push(message)
+    } else {
+      const previous = questions.get(message.taskId)
+      if (previous === undefined || previous.ts < message.ts) questions.set(message.taskId, message)
     }
+  }
+  for (const { message, all } of groupNotices(standalone)) {
+    items.push({ questionId: message.id, projectId: project.id, name: 'Coordinator question', reason: publicReasons ? 'Open question' : message.text, ownerNode: message.from, since: all.at(-1)!.ts, action: 'open' })
   }
   for (const task of tasks) {
     const question = questions.get(task.id)

@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { CoordinationMessage, NodeView, Project, Task } from '../../shared/contract'
-import { COMPUTER_OFFLINE_MS } from '../../shared/computer-watch'
+import { checkComputerNotice } from '../../shared/needs-you'
 import type { Asking } from '../../shared/initiator'
 import type { LogEntry } from '../../shared/logs'
 import { BY_HAND_EVENTS, HANDED_EVENTS, REPAIRED_EVENTS, repairStepOf, selfRepairLine, selfRepairScore } from '../../shared/self-repair'
@@ -28,17 +28,7 @@ export function verifyNotice(message: CoordinationMessage, tasks: readonly Task[
     return message
   }
 
-  // Older notices have only the target name in their text. The sender may be a different computer.
-  const name = /^(.+?) (?:has not answered for |has been offline for |is not answering\b)/i.exec(message.text)?.[1]
-  if (name === undefined) return message
-  const matches = computers.filter(node => node.name === name)
-  if (matches.length === 0 && name === here) return undefined
-  const node = matches.length === 1 && name !== here ? matches[0] : undefined
-  if (node?.state === 'online') return undefined
-  const seen = node?.lastSeenAt
-  if (seen === undefined || !Number.isFinite(seen)) return unconfirmed(`I could not check whether ${name} is answering.`)
-  if (seen > message.ts || now - seen < COMPUTER_OFFLINE_MS) return undefined
-  return message
+  return checkComputerNotice(message, { computers, here, now }, unconfirmed)
 }
 
 const EVENTS = ['merge.blocked', 'review.failed', 'review.not_started', 'check.finished', 'merge.checks_failed', 'merge.checks_without',

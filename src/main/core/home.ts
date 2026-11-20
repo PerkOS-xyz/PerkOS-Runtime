@@ -40,8 +40,8 @@ const shorten = (text: string, length = 120): string => {
   return flat.length <= length ? flat : `${flat.slice(0, length - 1)}…`
 }
 
-function workingProjects(work: WorkState[]): string {
-  return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
+function overviewAssignments(work: WorkState[]): string {
+  return JSON.stringify(work.map(run => JSON.stringify([run.projectId, run.taskId, run.state])).sort())
 }
 
 function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean, development: boolean): ProjectHome {
@@ -81,7 +81,7 @@ export class Home extends Service {
   static readonly inject = ['orgs', 'bots', 'chats', 'projects', 'runtimes']
 
   private overviewCache: ProjectOverview[] | undefined
-  private workingProjects = ''
+  private overviewAssignments = ''
   private summaryCache: Promise<HomeSummary> | undefined
 
   constructor(ctx: Context) {
@@ -93,10 +93,11 @@ export class Home extends Service {
     ctx.on('oplog/changed', scope => { if (scopeProject(scope) !== undefined) invalidateBoards() })
     ctx.on('projects/changed', invalidateBoards)
     ctx.on('bots/changed', invalidateBoards)
+    ctx.on('nodes/changed', invalidateBoards)
     ctx.on('chats/changed', invalidateBoards)
     ctx.on('work/changed', work => {
       this.summaryCache = undefined
-      if (this.workingProjects !== workingProjects(work)) this.overviewCache = undefined
+      if (this.overviewAssignments !== overviewAssignments(work)) this.overviewCache = undefined
     })
     ctx.on('orgs/changed', () => { this.summaryCache = undefined })
     ctx.on('runtimes/changed', () => { this.summaryCache = undefined })
@@ -180,7 +181,7 @@ export class Home extends Service {
     const bots = this.ctx.bots.list()
     const live = this.ctx.get('live')?.list() ?? []
     const work = this.ctx.get('work')?.states() ?? []
-    this.workingProjects = workingProjects(work)
+    this.overviewAssignments = overviewAssignments(work)
     const overviews = this.ctx.projects.list().map(project => {
       const prefix = projectChatId(project.id)
       const threads: ProjectThread[] = []
@@ -198,18 +199,21 @@ export class Home extends Service {
       threads.sort((a, b) => rank(b) - rank(a) || b.at - a.at)
       const tasks = this.ctx.projects.board(project.id)
       const working = threads.filter(thread => thread.state === 'working').length + work.filter(run => run.projectId === project.id && run.state === 'working').length
-      const items = this.waiting(project, tasks)
+      const messages = this.ctx.get('coordinator')?.messages(project.id)
+      const activeIds = new Set(work.filter(run => run.projectId === project.id).map(run => run.taskId))
+      const nodes = this.ctx.get('nodes')
+      const self = nodes?.self()
+      const attention = needsYou(project, tasks, messages, {
+        activeIds, ...(nodes === undefined || self === undefined ? {} : { computers: { computers: nodes.list(), here: self.name, now: Date.now() } }),
+      })
+      const items = self === undefined ? attention : attention.filter(item => item.ownerNode === undefined || item.ownerNode === self.id)
       const waitingThreads = threads.filter(thread => thread.state === 'waiting')
       const waiting = items.length + waitingThreads.length
       const waitingSince = waiting === 0 ? undefined : Math.min(items[0]?.since ?? Infinity, ...waitingThreads.map(thread => thread.at))
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
-      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
+      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, needsYou: attention.length, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
     })
     return this.overviewCache = overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
-  }
-
-  private waiting(project: Project, tasks: readonly Task[]) {
-    return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { owner: this.ctx.get('nodes')?.self().id })
   }
 
   /** @returns where to pick up, and the system graph. */

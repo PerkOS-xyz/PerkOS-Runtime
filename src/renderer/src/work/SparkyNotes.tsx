@@ -4,6 +4,7 @@ import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
 import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { wasMerged } from '../../../shared/leftover'
+import type { NeedsYouItem } from '../../../shared/needs-you'
 import { latestSendBackReason } from '../../../shared/review-reasons'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
@@ -64,7 +65,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
         {decisions}
         {message.action !== undefined && <button type="button" className="sparky-note-primary" disabled={busy} onClick={() => run(() => window.perkos.coordination.act(projectId, message.id))}>{message.action.label}</button>}
         {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>Open</button>}
-        <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done'} title={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done: I dealt with it'} onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
+        {same.length > 0 && <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done'} title={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done: I dealt with it'} onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>}
       </div>
     </li>
   )
@@ -74,10 +75,11 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
  * What Sparky needs from the person in this project, above the board: a
  * short list that folds away, with what Sparky handled lately underneath.
  */
-export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false }: {
+export function SparkyNotes({ projectId, sparky, questions, attention = [], handled, tasks, onOpen, onError, initiallyExpanded = false }: {
   projectId: string
   sparky: Bot | undefined
   questions: readonly CoordinationMessage[]
+  attention?: readonly NeedsYouItem[]
   handled: readonly CoordinationMessage[]
   initiallyExpanded?: boolean
   tasks: readonly Task[]
@@ -94,10 +96,18 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   const [note, setNote] = useState('')
   const [report, setReport] = useState('')
   const listId = useId()
-  if (questions.length === 0 && handled.length === 0 && !report) return null
-  // Notices that repeat each other are one row, and the count is of what needs the person, not of messages.
-  const visible = questions.filter(message => !removed.includes(message.id))
-  const rows = groupNotices(visible)
+  const rows = groupNotices(questions.filter(message => !removed.includes(message.id)))
+  for (const item of attention) {
+    if (item.taskId === undefined || item.questionId !== undefined) continue
+    const id = `task:${item.taskId}:${item.since}`
+    if (!removed.includes(id)) rows.push({
+      message: { id, taskId: item.taskId, kind: 'question', to: 'person', from: '', fromName: '', text: item.reason, ts: item.since },
+      all: [],
+    })
+  }
+  const visible = rows.map(row => row.message)
+  const count = new Set(visible.map(message => message.taskId === undefined ? `notice:${message.id}` : `task:${message.taskId}`)).size
+  if (count === 0 && handled.length === 0 && !report) return null
   const summary = noticeSummary(visible)
   const eligible = (task: Task | undefined): task is Task => task !== undefined && (task.status === 'Review' || (task.status !== 'Done' && wasMerged(task))) && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
   const chosen = tasks.filter(task => eligible(task) && rows.some(row => row.message.taskId === task.id && selected.includes(row.message.id)))
@@ -119,7 +129,8 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
         for (const message of questions.filter(message => message.taskId === task.id)) {
           await window.perkos.coordination.done(projectId, message.id)
         }
-        const ids = questions.filter(message => message.taskId === task.id).map(message => message.id)
+        const ids = rows.filter(row => row.message.taskId === task.id).flatMap(row =>
+          row.all.length === 0 ? [row.message.id] : row.all.map(message => message.id))
         setRemoved(previous => [...previous, ...ids])
         setSelected(previous => previous.filter(id => !ids.includes(id)))
         succeeded++
@@ -139,14 +150,14 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   </form>
   const fold = (): void => { setFolded(value => { remember(projectId, !value); return !value }) }
   return (
-    <section className="sparky-notes" aria-label={questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'} data-folded={isFolded}>
+    <section className="sparky-notes" aria-label={count > 0 ? 'Sparky needs you' : 'Sparky handled it'} data-folded={isFolded}>
       <header>
         {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
-        <strong>{questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}</strong>
-        {questions.length > 0 && <span className="sparky-notes-count">{rows.length}</span>}
+        <strong>{count > 0 ? 'Sparky needs you' : 'Sparky handled it'}</strong>
+        {count > 0 && <span className="sparky-notes-count">{count}</span>}
         {summary !== '' && <span className="sparky-notes-summary">{summary}</span>}
         {desktop && rows.length > 0 && <label><input type="checkbox" aria-label="Select all" disabled={busy} checked={rows.every(row => selected.includes(row.message.id))} onChange={event => setSelected(event.target.checked ? rows.map(row => row.message.id) : [])} />Select all</label>}
-        {questions.length > 0 && (
+        {count > 0 && (
           <button type="button" className="ghost sparky-notes-fold" aria-expanded={!isFolded} aria-controls={listId} onClick={fold} title={isFolded ? 'Show what Sparky needs' : 'Fold away'}>
             {isFolded ? 'Show' : 'Fold'}<ChevronDown aria-hidden="true" />
           </button>

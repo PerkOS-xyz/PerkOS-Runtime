@@ -19,7 +19,7 @@ if (new URLSearchParams(location.search).get('shot') === 'agents') {
 
 export function ShotAgents() {
   return (
-    <AppShell railExpanded={false} onRailExpanded={noop} tab="agents" onNavigate={noop} activeOrg={undefined} agentCount={3} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady>
+    <AppShell railExpanded={false} onRailExpanded={noop} tab="agents" onNavigate={noop} activeOrg={undefined} agentCount={3} nodeCount={2} onlineNodeCount={1} shotReady>
       <AgentsView
         local={{ agents: [{ ...agent, name: 'Codex 1' }], runtimes: [], activity: undefined }}
         nodes={nodes}

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
 import { LiveStore, LiveStoreContext, useLiveTurn } from '../src/renderer/src/chat/live-store'
+import { AppShell } from '../src/renderer/src/AppShell'
+import { joinProjectOverviews } from '../src/shared/projects-across-nodes'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
@@ -128,6 +130,54 @@ it('shows Sparky’s own head with a glow inside the board panel rings', async (
   expect(orb.querySelector('img').getAttribute('src')).toBe(sparkyHead)
   expect(orb.querySelector('.sparky-orb-halo')).not.toBeNull()
   expect(orb.querySelectorAll('.sparky-orb-rings circle')).toHaveLength(2)
+})
+
+it('agrees on the current wait in the strip, Sparky status, and Projects badge', async () => {
+  const settledTasks = [
+    task(21, { status: 'Backlog' }),
+    task(22, { status: 'Done', dispatchState: 'failed' }),
+    task(23, { reviewNotice: 'Merged by Sparky.' }),
+    task(24, { dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.', pr: 'https://github.com/shop/site/pull/24' }),
+  ]
+  const settledMessages = settledTasks.map((task, index) => ({
+    ...messages[0], id: `old-${index}`, taskId: task.id, ok: index === 0,
+    ...(index === 0 ? { answer: 'Sparky handled it.', ts: Date.now() } : {}),
+  }))
+  const notices = [...settledMessages,
+    { ...messages[0], id: 'first', taskId: 't25' },
+    { ...messages[0], id: 'second', taskId: 't25', text: 'Choose a label' },
+  ]
+  api.coordination.get.mockResolvedValue({ messages: notices })
+  const render = boardTasks => {
+    const input = { project, tasks: boardTasks, messages: notices,
+      work: [], agentName: () => 'Builder', here: 'Studio', now: NOW }
+    const status = sparkyStatus(input)
+    expect(status.summary.needsYou).toEqual(boardTasks.at(-1).status === 'Done' ? [] : ['TASK-25'])
+    const overview = { projectId: 'p', orgId: 'o', name: project.name, needsYou: status.summary.needsYou.length,
+      waiting: 13, working: 0, threads: [], updatedAt: NOW }
+    const [joined] = joinProjectOverviews({ local: [overview], localName: 'Studio',
+      remote: [{ nodeId: 'mini', nodeName: 'Mini', offline: false, overviews: [overview] }] })
+    root.render(<AppShell tab="projects" projectsWaiting={joined.needsYou} onNavigate={vi.fn()}
+      railExpanded={false} onRailExpanded={vi.fn()} agentCount={1} nodeCount={0} onlineNodeCount={0}>
+      <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={vi.fn()}
+        desk={{ sparky: <SparkyPanel project={project} sparky={sparky} tasks={boardTasks} computers={1} onNotice={vi.fn()} onRead={vi.fn()} /> }} />
+    </AppShell>)
+  }
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => render([...settledTasks, task(25)]))
+  const open = container.querySelector('.desk-rail-sparky')
+  if (open !== null) await click(open)
+  const badge = () => container.querySelector('.rail-tab[aria-current] .rail-count')
+  expect(container.querySelector('.sparky-notes-count').textContent).toBe('1')
+  expect(container.querySelector('.sparky-notes-summary').textContent).toBe('1 task')
+  expect(container.querySelector('.sparky-presence-line').textContent).toContain('1 needs you')
+  expect(badge().textContent).toBe('1')
+  await act(async () => render([...settledTasks, task(25, { status: 'Done' })]))
+  expect(container.querySelector('.sparky-notes')).toBeNull()
+  expect(container.querySelector('.sparky-presence-line').textContent).toContain('nothing needs you')
+  expect(badge()).toBeNull()
 })
 
 it('keeps the transcript and status cards out of the typing path on a 230-task board', async () => {

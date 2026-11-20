@@ -42,6 +42,7 @@ export interface JoinedProject {
   folder?: string
   working: boolean
   waiting: number
+  needsYou?: number
   waitingSince?: number
   nodes: NodeChip[]
   threads: NodeThread[]
@@ -112,6 +113,8 @@ export function joinProjectOverviews(input: {
       orgId: overview.orgId,
     })
     joined.waiting += overview.waiting
+    // Each board already includes the project's linked tasks. Prefer its local copy or a reachable peer.
+    if (!source.offline && joined.needsYou === undefined && overview.needsYou !== undefined) joined.needsYou = overview.needsYou
     if (waitingHere && overview.waitingSince !== undefined) joined.waitingSince = Math.min(joined.waitingSince ?? Infinity, overview.waitingSince)
     joined.working = joined.working || workingHere
     joined.updatedAt = Math.max(joined.updatedAt, overview.updatedAt)

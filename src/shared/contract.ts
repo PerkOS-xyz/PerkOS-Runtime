@@ -606,6 +606,8 @@ export interface ProjectOverview {
   /** What waits for the person: approvals its agents asked for, and finished work in Review. */
   waiting: number
   waitingSince?: number
+  /** Current board tasks and Sparky questions across the project's computers. */
+  needsYou?: number
   /** Its conversations, the ones with something happening first, then the newest. */
   threads: ProjectThread[]
   updatedAt: number

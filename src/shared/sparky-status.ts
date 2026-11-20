@@ -1,3 +1,4 @@
+import { needsYou, openPersonNotices, type AttentionComputers } from './needs-you'
 /**
  * What a project's Sparky chat shows when the person asks where things stand: what merged lately, what runs now,
  * and what waits on the person, grouped by the kind of decision. Pure and deterministic, for the core (the snapshot
@@ -330,6 +331,8 @@ export interface StatusInput {
   tasks: readonly Task[]
   /** The project's coordination messages. */
   messages: readonly CoordinationMessage[]
+  attentionComputers?: AttentionComputers
+  describeNotice?: (message: CoordinationMessage) => CoordinationMessage
   /** What agents work on now, on this computer: each run's task and state, and the rest of it when it is known. */
   work: readonly (Pick<WorkState, 'taskId' | 'state'> & Partial<WorkState>)[]
   /** An agent's name by id, on this computer. */
@@ -404,7 +407,10 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   }
 
   // Sparky's open questions join their task's item, so a task shows once; one about a computer stands alone.
-  const open = messages.filter(message => message.to === 'person' && message.ok !== true).sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1))
+  const open = openPersonNotices(project, board, messages, input.attentionComputers)
+    .map(message => input.describeNotice?.(message) ?? message)
+    .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1))
+  const noticeText = new Map(open.map(message => [message.id, message.text]))
   for (const message of open) {
     const task = message.taskId === undefined ? undefined : board.find(each => each.id === message.taskId)
     if (message.taskId !== undefined && (task === undefined || task.status === 'Done' || wasMerged(task))) continue
@@ -471,8 +477,11 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     }).length,
     mergedCount: allMerged.filter(item => item.at > since).length,
     ...(input.since === undefined ? {} : { since: input.since }),
-    needsYou: [...items.values()].filter(item => item.decision !== 'running').sort(byCode)
-      .map(item => item.taskId === undefined ? item.reason : item.code ?? item.name),
+    needsYou: needsYou(project, board, messages, {
+      repairsToday: today, activeIds: new Set(work.map(run => run.taskId)),
+      ...(input.attentionComputers === undefined ? {} : { computers: input.attentionComputers }),
+    }).sort(byCode).map(item => item.taskId === undefined
+      ? noticeText.get(item.questionId ?? '') ?? item.reason : item.code ?? item.name),
     open: openTasks, freeComputers: input.freeComputers ?? [],
   }
   return forDesk({ at: now, merged, running, groups, summary }, input.groups)
