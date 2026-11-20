@@ -44,7 +44,7 @@ const ASKED: Array<[string, ...string[]]> = [
   ['Can I use it on my phone?', '9'], ['How do I stop everything?', '1'], ['What does Review mean?', '4'], ['How do I add another agent?', '6'], ['Is my data private?', '8'],
   ['What does it cost?', '11'], ['What is PerkOS Cloud?', '11'], ['How do I link my other Mac?', '9'], ['Where do I change the model?', '7'], ['Can I talk to you by voice?', '2'],
   ['How do I delete an agent?', '6'], ['What is a desk?', '5'], ['How do I write a note?', '10'], ['How do I sign in?', '11'], ['Where is Settings?', '1'], ['Do I need an account?', '11'],
-  ['How do I merge a pull request?', '4'], ['Can agents remember things?', '6', '10'], ['How do I download a local model?', '7'], ['Is there a keyboard shortcut for Chat?', '1'],
+  ['How do I merge a pull request?', '4'], ['Can agents remember things?', '6', '10'], ['How do I download a local model?', '7'], ['Is there a keyboard shortcut for Chat?', '1'], ['Where are the logs?', '1'], ['Where is Health?', '1'],
   ['What is a business?', '1'], ['How do I give a task to an agent on another computer?', '9'], ['How do I let an agent work on my files?', '6'], ['What is the daily limit?', '6'],
   ['Can you open the Launch day project?', '3'],
   // A common word must not push out the section that answers: "can you help me", "delete", "create".
@@ -288,11 +288,14 @@ describe('the names the handbook quotes', () => {
     expect(gone).toEqual([])
   })
 
-  it('names the sections of Settings and the sections of the sidebar as they are', () => {
+  it('names the sections of Settings, Activity and the sidebar as they are', () => {
     const settings = source('src/renderer/src/settings/SettingsShell.tsx')
-    for (const section of ['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs']) expect(settings, section).toContain(`'${section}'`)
+    for (const section of ['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account']) expect(settings, section).toContain(`'${section}'`)
+    const activity = source('src/renderer/src/activity/ActivityView.tsx')
+    for (const section of ['Usage', 'Health', 'Logs']) expect(activity, section).toContain(`'${section}'`)
+    expect(HANDBOOK_TEXT).toContain('Open Activity in the sidebar to see Usage, Health and Logs.')
     const shell = source('src/renderer/src/AppShell.tsx')
-    for (const [label, key] of [['Home', '1'], ['Projects', '2'], ['Agents', '3'], ['Nodes', '4'], ['Chat', '5']]) expect(new RegExp(`label: '${label}'[^}]*key: '${key}'`).test(shell), label).toBe(true)
-    expect(HANDBOOK_TEXT).toContain('1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat')
+    for (const [label, key] of [['Home', '1'], ['Projects', '2'], ['Agents', '3'], ['Nodes', '4'], ['Chat', '5'], ['Activity', '6']]) expect(new RegExp(`label: '${label}'[^}]*key: '${key}'`).test(shell), label).toBe(true)
+    expect(HANDBOOK_TEXT).toContain('1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat, 6 Activity')
   })
 })
