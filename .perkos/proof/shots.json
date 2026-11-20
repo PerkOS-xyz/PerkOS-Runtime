@@ -47,5 +47,16 @@
   {"size":"1280x800","view":"settings-computer"},
   {"size":"1280x800","view":"settings-computer-held"},
   {"size":"1280x800","view":"usage"},
-  {"size":"1280x800","view":"logs"}
+  {"size":"1280x800","view":"logs"},
+  {"size":"1280x800","view":"desk-picker"},
+  {"size":"420x900","view":"desk-picker"},
+  {"chat":"closed","size":"1280x800","view":"board"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-empty"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-draft"},
+  {"size":"1440x900","team":"minimized","view":"desk-composer-sparky-480-empty"},
+  {"size":"1440x900","team":"minimized","view":"desk-composer-sparky-480-draft"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-360-draft"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
+  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"}
 ]

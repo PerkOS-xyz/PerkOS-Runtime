@@ -49,6 +49,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   rmSync(dataDir, { recursive: true, force: true })
 })
 
@@ -74,7 +75,10 @@ async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequ
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(ProjectChat)
   if (lead) {
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests })
+    await ctx.plugin(Work, {
+      github: async () => { throw new Error('Fake GitHub: unexpected call') },
+      dataDir, pullRequests, reviewSpacingMs: 0,
+    })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
   }
@@ -143,6 +147,7 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 describe("a project's own chat with Sparky", () => {
   it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
     const ctx = await core(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
       const { project, task } = stoppedReviewFixture(ctx, 'Bash was denied for the 20-run loop.')
       ctx.projects.setReviewRoundLimit(project.id, 3)
@@ -151,7 +156,7 @@ describe("a project's own chat with Sparky", () => {
       finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
       watchMilestones(ctx, dataDir)
       await ctx.work.reviewTasks()
-      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(1)
       const [report] = ctx.sparkyDesk.history(project.id)
       expect(report?.content).toContain(task.code)
       expect(report?.content).toContain('reached the reviewer round limit')
@@ -165,7 +170,7 @@ describe("a project's own chat with Sparky", () => {
       await expect(decide(project.id, report!.id, true, 'voice')).rejects.toThrow('Choose Do it')
       await ctx.work.reviewTasks()
       ctx.projects.record(task.id, { feedback: 'Rechecked the same stop.' })
-      await wait(40)
+      await vi.advanceTimersByTimeAsync(250)
       expect(ctx.sparkyDesk.history(project.id)).toEqual([report])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
       await decide(project.id, report!.id, true, 'button')
@@ -179,6 +184,7 @@ describe("a project's own chat with Sparky", () => {
 
   it('explains a reviewer decision and an exhausted review retry once each', async () => {
     const ctx = await core(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
       watchMilestones(ctx, dataDir)
       const { project, task } = stoppedReviewFixture(ctx)
@@ -191,7 +197,7 @@ describe("a project's own chat with Sparky", () => {
       })
       finishReview(ctx, retrying, { state: 'failed', note: 'The reviewer could not read the diff from its computer.' })
       await ctx.work.reviewTasks()
-      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 2)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(2)
       const stopReports = () => ctx.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
       const reports = stopReports()
       const decision = reports.find(message => message.content.startsWith(task.code + ' '))
@@ -214,7 +220,7 @@ describe("a project's own chat with Sparky", () => {
       })
       await ctx.work.reviewTasks()
       ctx.projects.record(retrying.id, { feedback: 'Same failed review.' })
-      await wait(275)
+      await vi.advanceTimersByTimeAsync(275)
       expect(ctx.sparkyDesk.history(project.id)).toEqual(history)
       expect(ctx.projects.board(project.id)).toHaveLength(2)
       ctx.projects.record(retrying.id, { status: 'Backlog', reviewNotice: null })
@@ -456,6 +462,84 @@ describe("a project's own chat with Sparky", () => {
     expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).toContain('Merged since the last status: 0')
     expect(requests).toHaveLength(2)
     await ctx.fiber.dispose()
+  })
+
+  it('includes the idle reason and groups in the status card and answer', async () => {
+    const ctx = await core(true)
+    try {
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 3, queued: 0 })
+      const { project, task } = stuck(ctx)
+      ctx.projects.setSelfRepair(project.id, false)
+      const child = ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)).toMatchObject({
+        content: expect.stringContaining(`Nothing is ready to build. 1 waits for ${task.code}, 1 waits for you.`),
+        card: { status: {
+          idleReason: 'Nothing is ready to build.',
+          waitingGroups: [
+            { kind: 'parent', count: 1, taskIds: [child.id], parents: [task.code] },
+            { kind: 'person', count: 1, taskIds: [task.id] },
+          ],
+        } },
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('reports the local build lag and pending wait in status until the update is current', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.80', latestBuild: 82, updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'settling',
+      }
+      const line = 'This computer is 2 builds behind · Update waiting 12 min · Waiting for merges to settle'
+      await ctx.sparkyDesk.status(project.id)
+      const behind = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(behind?.content.split('\n')).toContain(line)
+      expect(behind?.card).toMatchObject({ status: { localUpdate: line } })
+
+      ctx.nodes.version.version = '1.4.82'
+      await ctx.sparkyDesk.status(project.id)
+      const current = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(current?.content).not.toContain('Update waiting')
+      expect(current?.card).not.toHaveProperty('status.localUpdate')
+
+      ctx.nodes.version = { version: '1.4.80', latestBuild: 82 }
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).not.toContain('builds behind')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('adds the pending update to builder, merge and computer replies', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.81', updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'merge check',
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'studio', name: 'Mac Studio', url: 'http://studio', state: 'offline', linkedAt: 0, queued: [], latestBuild: 82 },
+      ])
+      const line = 'This computer is 1 build behind · Update waiting 12 min · Waiting for a running merge check'
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      for (const question of ['Which builders are free?', 'What merged today?', 'Is the Mac Studio online?', 'What is the project goal?']) {
+        const { turnId } = ctx.sparkyDesk.send(project.id, question)
+        await until(() => replies.has(turnId))
+        const updateLines = replies.get(turnId)!.content.split('\n').filter(text => text.includes('Update waiting'))
+        expect(updateLines).toEqual(question === 'What is the project goal?' ? [] : [line])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 
   it('keeps the thread across a restart, and counts what the person has not read', async () => {

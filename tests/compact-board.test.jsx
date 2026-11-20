@@ -80,6 +80,31 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+it('filters the board cards by the selected builder idle group', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const waitingGroups = [
+    { kind: 'merge', count: 1, taskIds: ['merge'] },
+    { kind: 'parent', count: 1, taskIds: ['child'], parents: ['TASK-42'] },
+  ]
+  window.perkos = {
+    home: { workload: async () => ({ idleReason: 'Nothing is ready to build.', waitingGroups }) },
+    coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {},
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const tasks = [
+    { ...task, id: 'merge', status: 'Review', dispatchState: 'awaiting_merge' },
+    { ...task, id: 'child', name: 'Dependent work', parents: ['merge'] },
+  ]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = host.querySelector('.board-builder-idle')
+  expect(line.textContent).toBe('Nothing is ready to build. 1 waits for its merge, 1 waits for TASK-42.')
+  await act(async () => line.querySelector('button').click())
+  expect(host.querySelectorAll('.board-card')).toHaveLength(1)
+  expect(host.querySelector('.board-card').textContent).toContain(task.name)
+  await act(async () => [...line.querySelectorAll('button')].find(button => button.textContent === 'Show all cards').click())
+  expect(host.querySelectorAll('.board-card')).toHaveLength(2)
+})
+
 it('shows one state pill on each full card and highlights tasks waiting for the person', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
