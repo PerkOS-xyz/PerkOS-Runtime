@@ -2157,7 +2157,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-sparky-face[data-live='true'] .home-sparky-glow { animation-duration: 1.4s; }
 .home-sparky-words { position: relative; max-width: 100%; overflow-wrap: anywhere; }
 .home-sparky-words h1 { margin: 0; font-size: 15px; font-weight: 650; color: var(--text-muted); }
-.home-sparky-reply { margin: 6px 0 0; font-size: clamp(22px, 2.5vw, 34px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+.home-sparky-reply { margin: 6px 0 0; font-size: clamp(17px, 1.5vw, 21px); font-weight: 650; letter-spacing: -0.015em; line-height: 1.3; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
 .home-sparky-more { margin-top: 8px; font-size: 13px; }
 .home-sparky-heard { margin: 12px 0 0; font-size: 14px; line-height: 1.45; color: var(--text-muted); white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .home-sparky-heard strong { color: var(--text); }
