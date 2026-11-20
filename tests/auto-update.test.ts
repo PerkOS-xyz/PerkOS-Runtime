@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } 
 import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 import { CheckLine } from '../src/main/core/check-line'
+import { SparkyDrafts } from '../src/main/sparky-drafts'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
 
 it('defaults to keeping the local merger updated only when no choice was saved', () => {
@@ -74,7 +75,7 @@ afterAll(async () => {
 
 type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate'>
 
-async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }) {
+async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
   const backupDatabase = typeof timingOrBackup === "function" ? timingOrBackup : undefined
   const source = repositories.get(lockChanged)!
@@ -98,10 +99,75 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
     return ''
   })
   const log = vi.fn()
-  const updater = new AutoUpdate({ ...timing, port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
+  const updater = new AutoUpdate({ ...timing, ...sparky, port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
+
+it('waits for saved Sparky drafts and an active answer to both clear', async () => {
+  let answering = true
+  let drafts: SparkyDrafts
+  const f = await setup(false, undefined, { settleMs: 0 }, { sparkyInUse: () => drafts.hasText || answering })
+  const file = join(f.root, '.git', 'sparky-drafts.json')
+  drafts = new SparkyDrafts(file)
+  drafts.write('home', 'An unsent question')
+  drafts.write('project:coffee', '  Project notes\n')
+  drafts = new SparkyDrafts(file)
+  expect(drafts.read('home')).toBe('An unsent question')
+  expect(drafts.read('project:coffee')).toBe('  Project notes\n')
+
+  await f.updater.check(true)
+  answering = false
+  await f.updater.check(true)
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  drafts.write('home', '')
+  await f.updater.check(true)
+  expect(f.relaunch).not.toHaveBeenCalled()
+  drafts.write('project:coffee', '')
+  expect(new SparkyDrafts(file).hasText).toBe(false)
+  answering = true
+  await f.updater.check(true)
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  answering = false
+  await f.updater.check(true)
+  expect(f.relaunch).toHaveBeenCalledOnce()
+})
+
+it('rechecks for typing and answers that start during activation and accepts explicit consent', async () => {
+  let draft = false
+  let answering = false
+  const confirmSparkyRestart = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+  const f = await setup(false, undefined, { settleMs: 0 }, { sparkyInUse: () => draft || answering, confirmSparkyRestart })
+  const run = f.run.getMockImplementation()!
+  let watchdogStarted!: () => void
+  const watchdog = new Promise<void>(resolve => { watchdogStarted = resolve })
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'node' && args[1]?.includes('watchdog.cjs')) {
+      draft = answering = true
+      watchdogStarted()
+    }
+    return run(cwd, command, args)
+  })
+
+  const check = f.updater.check(true)
+  await watchdog
+  try {
+    await f.updater.updateNow()
+    expect(confirmSparkyRestart).toHaveBeenCalledOnce()
+    expect(f.relaunch).not.toHaveBeenCalled()
+
+    await f.updater.updateNow()
+    expect(confirmSparkyRestart).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => expect(f.relaunch).toHaveBeenCalledOnce(), { timeout: 3_000 })
+    expect(draft && answering).toBe(true)
+  } finally {
+    answering = draft = false
+    await check
+  }
+  expect(f.relaunch).toHaveBeenCalledOnce()
+})
 
 // Policy checks use the injected command boundary. setup() retains real-Git
 // coverage of fetching, failed builds, activation, rollback and cleanliness.

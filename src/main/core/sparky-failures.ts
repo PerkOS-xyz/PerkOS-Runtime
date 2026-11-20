@@ -1,10 +1,45 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { CoordinationMessage, Project } from '../../shared/contract'
+import type { CoordinationMessage, NodeView, Project, Task } from '../../shared/contract'
+import { COMPUTER_OFFLINE_MS } from '../../shared/computer-watch'
 import type { Asking } from '../../shared/initiator'
 import type { LogEntry } from '../../shared/logs'
 import { BY_HAND_EVENTS, HANDED_EVENTS, REPAIRED_EVENTS, repairStepOf, selfRepairLine, selfRepairScore } from '../../shared/self-repair'
+import { settledBy } from '../../shared/sparky-notes'
 import { causeOf } from './health'
 import { queryAll } from './logs-query'
+
+/** The current evidence for a notice, checked at the point Sparky uses it. */
+export function verifyNotice(message: CoordinationMessage, tasks: readonly Task[], computers: readonly Pick<NodeView, 'name' | 'lastSeenAt' | 'state'>[], here: string, now: number): CoordinationMessage | undefined {
+  if (message.to !== 'person' || message.ok === true) return undefined
+  const unconfirmed = (text: string): CoordinationMessage => {
+    const { action: _action, detail: _detail, taskId: _taskId, ...notice } = message
+    return { ...notice, text }
+  }
+  if (message.taskId !== undefined) {
+    const find = (id: string) => tasks.find(task => task.id === id)
+    const task = find(message.taskId)
+    if (task === undefined) return unconfirmed('I could not check whether this task still needs attention.')
+    if (settledBy(message, find) !== undefined) return undefined
+    if (message.action?.kind !== 'accept-rule' && message.action?.kind !== 'drop-wait') {
+      if ((task.statusAt ?? 0) > message.ts) return undefined
+      if (task.updatedAt > message.ts && (task.status === 'In progress' || task.dispatchState === 'working'
+        || task.dispatchState === 'queued' || (message.review === true && !task.reviewNotice))) return undefined
+    }
+    return message
+  }
+
+  // Older notices have only the target name in their text. The sender may be a different computer.
+  const name = /^(.+?) (?:has not answered for |has been offline for |is not answering\b)/i.exec(message.text)?.[1]
+  if (name === undefined) return message
+  const matches = computers.filter(node => node.name === name)
+  if (matches.length === 0 && name === here) return undefined
+  const node = matches.length === 1 && name !== here ? matches[0] : undefined
+  if (node?.state === 'online') return undefined
+  const seen = node?.lastSeenAt
+  if (seen === undefined || !Number.isFinite(seen)) return unconfirmed(`I could not check whether ${name} is answering.`)
+  if (seen > message.ts || now - seen < COMPUTER_OFFLINE_MS) return undefined
+  return message
+}
 
 const EVENTS = ['merge.blocked', 'review.failed', 'review.not_started', 'check.finished', 'merge.checks_failed', 'merge.checks_without',
   ...BY_HAND_EVENTS, ...HANDED_EVENTS, ...REPAIRED_EVENTS, 'coordination.settled']

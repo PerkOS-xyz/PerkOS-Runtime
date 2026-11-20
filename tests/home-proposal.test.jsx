@@ -7,7 +7,9 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{above}<button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}
+  {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => onSpokenSend(text, history.at(-1)?.id)} />)}
+  <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
 vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -119,6 +121,26 @@ it('turns what Sparky proposed into a button, and does nothing until it is press
   expect(opened).not.toHaveBeenCalled()
   await act(async () => { container.querySelector('.home-start[data-proposed]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+})
+
+it.each([['yes', true], ['no', false], ['maybe', false]])('uses the Home card’s voice reply %s once', async (reply, accepted) => {
+  const decideProposal = vi.fn(async () => {})
+  window.perkos.home = { decideProposal }
+  const history = [
+    { role: 'user', content: 'Add a menu', at: 1 },
+    { id: 'proposal', role: 'assistant', content: 'Create Menu in Cafe site.', at: 2,
+      card: { kind: 'proposal', intro: '', rows: [{ label: 'Cafe site · Create Menu', details: [] }], available: true } },
+  ]
+  await talk(history)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Cafe site · Create Menu')
+  await act(async () => { container.querySelector('[data-spoken=""]').click() })
+  expect(decideProposal).not.toHaveBeenCalled()
+  expect(container.querySelector('.sparky-proposal-buttons button').textContent).toBe('Do it')
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledExactlyOnceWith('proposal', accepted, 'voice')
+  expect(container.querySelector('.sparky-proposal-buttons')).toBeNull()
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledOnce()
 })
 
 it('starts a desk with the name and goal that were talked through', async () => {
@@ -324,7 +346,12 @@ it('always shows Needs you and project rings, and switches cards with the select
   opened.mockClear()
   const dialogPrototype = HTMLDialogElement.prototype
   const originalShowModal = dialogPrototype.showModal
+  const originalClose = dialogPrototype.close
   dialogPrototype.showModal = function () { this.open = true }
+  dialogPrototype.close = function () {
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  }
   try {
     await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
     const groups = [...flow.querySelectorAll('dialog section')].map(group => [
@@ -338,6 +365,12 @@ it('always shows Needs you and project rings, and switches cards with the select
     await act(async () => { flow.querySelector('dialog').dispatchEvent(new Event('close')) })
     expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
     const pie = container.querySelector('.home-card:has([aria-label="Maximize Open tasks by computer"])')
+    const pieHeading = pie.querySelector('h2')
+    expect(pie.getAttribute('aria-labelledby')).toBe(pieHeading.id)
+    expect(pieHeading.nextElementSibling.textContent).toBe('5 open tasks')
+    expect([...pie.querySelectorAll('.home-card-actions button')].map(button => button.textContent)).toEqual([
+      'Refresh workload', 'Maximize',
+    ])
     expect([...pie.querySelectorAll('.home-chart-legend li')].map(row => row.textContent)).toEqual([
       'Laptop1 (20%)', 'Studio0 (0%)', 'Mini2 (40%)', 'Desktop1 (20%)', 'Server1 (20%)',
     ])
@@ -354,7 +387,8 @@ it('always shows Needs you and project rings, and switches cards with the select
       ['Mini', ['Plan the landing page · Backlog', 'Plan offline work · Backlog']],
       ['Desktop', ['Check the docs · Review']], ['Server', ['Update the docs · Backlog']],
     ])
-    await act(async () => { pie.querySelector('dialog').dispatchEvent(new Event('close')) })
+    await act(async () => { pie.querySelector('dialog header button').click() })
+    expect(pie.querySelector('dialog')).toBeNull()
     const rows = [...container.querySelectorAll('.home-load li')]
     expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable', 'Desktop0%', 'Server0%'])
     expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined, '0%', '0%'])
@@ -371,6 +405,8 @@ it('always shows Needs you and project rings, and switches cards with the select
   } finally {
     if (originalShowModal === undefined) delete dialogPrototype.showModal
     else dialogPrototype.showModal = originalShowModal
+    if (originalClose === undefined) delete dialogPrototype.close
+    else dialogPrototype.close = originalClose
   }
   await act(async () => { rings()[1].click() })
   expect(workload).toHaveBeenCalledTimes(2)

@@ -144,6 +144,22 @@ it('older review rounds are folded in details, the latest round is open', async 
   expect(main.querySelector('.review-round').textContent).toContain('Round 2')
 })
 
+it('shows the multipart count, files, verdicts, reviewers and durations', async () => {
+  const reviews = ['approved', 'sent back'].map((state, index) => ({
+    id: `part-${index}`, round: 1, agentName: 'Claude', nodeName: 'Here', state,
+    note: 'Checked', createdAt: 1000, startedAt: 1000, finishedAt: 3000,
+    part: { group: 'group', index: index + 1, total: 2, files: [`file-${index}.css`] },
+  }))
+  reviews[0].parts = reviews.map(review => ({
+    files: review.part.files, state: review.state, reviewer: review.agentName, node: review.nodeName, durationMs: 2000,
+  }))
+  await mount({ id: 't1', code: 'TASK-1', name: 'Tokens', status: 'Review', reviews, projectId: 'p1' })
+  expect(node.textContent).toContain('Reviewed in 2 parts')
+  expect(node.querySelector('ol').textContent).toContain('Part 1 of 2 · file-0.css · approved · 2s')
+  expect(node.querySelector('ol').textContent).toContain('Part 2 of 2 · file-1.css · sent back · 2s')
+  expect(node.textContent).toContain('Claude on Here')
+})
+
 it('clicking a folded review round opens it', async () => {
   const reviews = [
     { id: 'r1', round: 1, agentName: 'Claude', nodeName: 'Here', state: 'sent back', note: 'First attempt', createdAt: Date.now() },

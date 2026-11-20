@@ -48,6 +48,59 @@ const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
 
+it('restores separate Home and project drafts after the renderer is recreated', async () => {
+  const saved = new Map()
+  const bridge = () => ({
+    read: key => saved.get(key) ?? '',
+    write: (key, text) => { saved.set(key, text); return true },
+  })
+  window.runtimeSparkyDrafts = bridge()
+  const send = vi.fn().mockRejectedValueOnce(new Error('Try again')).mockResolvedValue({ turnId: 'sent' })
+  window.perkos = {
+    desks: { list: async () => [] },
+    projects: { sparky: { history: async () => [], send } },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: () => () => {},
+  }
+  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} />
+  const panel = id => <SparkyPanel project={{ id, name: id }} sparky={sparky} tasks={[]} computers={1} onNotice={vi.fn()} onRead={vi.fn()} />
+  const render = element => act(async () => root.render(element))
+  const draft = () => container.querySelector('textarea').value
+  try {
+    await render(home)
+    const box = container.querySelector('textarea')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'A question for Home')
+      box.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await render(panel('coffee'))
+    expect(draft()).toBe('')
+    await hear('Coffee shop notes')
+    await render(panel('bakery'))
+    expect(draft()).toBe('')
+    await hear('Bakery notes')
+
+    act(() => root.unmount())
+    window.runtimeSparkyDrafts = bridge()
+    root = createRoot(container)
+    await render(home)
+    expect(draft()).toBe('A question for Home')
+    await render(panel('bakery'))
+    expect(draft()).toBe('Bakery notes')
+    await render(panel('coffee'))
+    expect(draft()).toBe('Coffee shop notes')
+    await press(button('Send'))
+    expect(draft()).toBe('Coffee shop notes')
+    await press(button('Send'))
+    expect(draft()).toBe('')
+    expect(saved.get('project:coffee')).toBe('')
+    expect(saved.get('home')).toBe('A question for Home')
+  } finally {
+    delete window.runtimeSparkyDrafts
+    delete window.perkos
+  }
+})
+
 it('puts the voice action before typing in the voice-first composer', async () => {
   await show([], undefined, { voiceFirst: true })
   const talk = container.querySelector('.home-voice')
