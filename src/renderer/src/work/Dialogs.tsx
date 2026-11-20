@@ -2,7 +2,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
-import { mergeFailureOutput } from '../../../shared/merges'
+import { mergeBlockedOnBase, mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -365,6 +365,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
+  const baseBlock = mergeBlockedOnBase(task?.mergeRequest) ? task?.mergeRequest : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
@@ -464,7 +465,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
               {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
-              {merging !== undefined && note === undefined && <p className="task-dialog-shipping">PR #{pullNumber(merging)} waits for your merge.</p>}
+              {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
               {inReview && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (task!.worktree !== undefined) setShipping(true)
@@ -473,6 +474,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {merging !== undefined && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
+              )}
+              {merging !== undefined && note === undefined && baseBlock && !onDevice && (
+                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, baseBlock.id, true))}>Try the merge again</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined && (

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { needsYou } from '../../shared/needs-you'
+import { CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -7,7 +8,9 @@ import { SparkyPanel } from './work/SparkyPanel'
 import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
 import type { WorkloadCharts } from '../../shared/sparky-workload'
-import type { Bot, ChatMessage, Org, PerkosApi, Project, Task } from '../../shared/contract'
+import { sparkyStatus, statusText } from '../../shared/sparky-status'
+import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
+import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -15,15 +18,25 @@ const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `age
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }, { nodeId: 'away', name: 'The team’s linked development workstation', short: 'Development workstation', local: false, offline: true, agents: [{ ...agents[1]!, id: 'away-codex', name: 'Codex with a long agent name' }] }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
-const density = new URLSearchParams(location.search).get('density')
+const shotOptions = new URLSearchParams(location.search)
+const density = shotOptions.get('density')
+const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
+if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
+  const pr = 'https://github.com/perkos/runtime/pull/295'
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  Object.assign(tasks[4]!, {
+    pr, approvalBy: 'person',
+    mergeRequest: { id: 'merge-demo', head: 'approved', pr, summary: '', state: 'blocked', reason: CHECKS_WITHOUT_CHANGE + ' Typecheck: missing types' },
+  })
+}
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
 tasks[3]!.statusAt = now
 // Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.
-if (density) {
+if (density && !waitShot) {
   tasks[0]!.parents = [tasks[1]!.id]
   tasks[1]!.dispatchState = 'working'
   tasks.push(...Array.from({ length: 39 }, (_, i): Task => ({
@@ -40,6 +53,21 @@ const messages = [2, 4, 5].map(i => ({
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
 const attention = needsYou(project, tasks, messages)
+const work: WorkState[] = []
+if (waitShot) {
+  const running = tasks[1]!
+  running.dispatchState = 'working'
+  const sameAgent: Task = { ...running, id: 'agent-wait', code: 'TASK-71', name: 'Verify device connections', dispatchState: 'queued' }
+  const full: Task = { ...sameAgent, id: 'slot-wait', code: 'TASK-72', name: 'Check the release notes', agentId: agents[2]!.id }
+  tasks.push(sameAgent, full)
+  for (const [task, activity] of [
+    [sameAgent, `${AGENT_WAIT}${running.name} (running for 4 min)`],
+    [full, `${FULL_BUILDER_WAIT} (2 of 2 slots in use) · ${running.name}, Review the update flow`],
+  ] as const) {
+    work.push({ taskId: task.id, projectId: project.id, agentId: task.agentId!, state: 'queued', text: '', activity })
+  }
+}
+const waitStatus = waitShot ? sparkyStatus({ project, tasks, messages: [], work, here: crews[0]!.name, now, agentName: id => agents.find(agent => agent.id === id)?.name }) : undefined
 const noop = () => {}
 const workloadCharts: WorkloadCharts = [
   { kind: 'bar', title: 'Load per core by computer (%)', labels: ['Mac Studio', 'Build workstation'],
@@ -122,7 +150,9 @@ if (shot === 'board' || deskShot) {
         { name: 'README.md', path: 'README.md', kind: 'file', size: 614 },
       ],
       git: { status: async () => ({ repo: false, files: [] }) },
-      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : [], workload: async () => workloadCharts },
+      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : waitStatus === undefined ? [] : [{
+        id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
+      }], workload: async () => workloadCharts },
     },
     onEvent: () => () => {},
   } as unknown as PerkosApi
@@ -143,7 +173,7 @@ export function ShotBoard() {
       <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
-      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
+      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
         { role: 'user', content: 'What should we finish before the release?', at: 0 },
         { role: 'assistant', content: 'Codex is connecting the team’s computers. Claude has the screenshot proof ready for review.', at: 1 },
       ] : Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />

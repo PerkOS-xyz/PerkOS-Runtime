@@ -885,27 +885,35 @@ describe('Sparky proposals', () => {
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
       const full = { ...peer, id: 'full', name: 'Full computer' }
       const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
+      const noStatus = { ...peer, id: 'no-status', name: 'Computer without live status' }
       const offline = { ...peer, state: 'offline' as const }
       const working = chat === 'Home' ? 2 : 1
       const builders = Array.from({ length: 8 }, (_, index) => ({
         id: 'codex-' + (index + 1), name: 'Codex ' + (index + 1), runtime: 'codex',
         role: 'builder', accessLevels: ['full' as const], free: index >= working,
       }))
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, offline])
+      const advertised = [...builders,
+        { id: 'reviewer', name: 'Ollama Reviewer', runtime: 'ollama', role: 'reviewer', free: true },
+        { id: 'ask-only', name: 'Ask-only Agent', runtime: 'echo', role: 'builder', accessLevels: ['ask' as const], free: true },
+      ]
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline])
       // The stale announcement lacks the project's access setting and the newer builders.
-      vi.spyOn(ctx.roster, 'list').mockReturnValue([studio, mini, offline].map(node => ({
-        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask'] })),
-      })))
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([...[studio, mini, offline].map(node => ({
+        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask' as const] })),
+      })), {
+        nodeId: noStatus.id, name: noStatus.name, busy: 0, fullAccessProjects: [project.id],
+        agents: advertised.map(bot => ({ ...bot, role: 'builder', accessLevels: ['full'] })),
+      }])
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
-        if (method === 'bots.list') return builders
+        if (method === 'bots.list') return nodeId === studio.id ? advertised : builders
         if (method === 'tasks.work') return []
         if (method === 'nodes.load') return { memoryPressure: false }
-        if (method === 'router.status') return {
+        if (method === 'router.status' && nodeId !== noStatus.id) return {
           version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
           limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
-          queued: nodeId === full.id ? 1 : 0, builders,
-          projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false, builders: builders.map(bot => bot.id) } },
+          queued: nodeId === full.id ? 1 : 0, builders: advertised,
+          projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false, builders: advertised.map(bot => bot.id) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
@@ -926,6 +934,8 @@ describe('Sparky proposals', () => {
       expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
       expect(brief).toContain('Mac mini [mini]: updating')
       expect(brief).toContain('Full computer [full]: no free slot')
+      expect(brief).toContain('Computer without live status [no-status]: not answering')
+      expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
       expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
@@ -936,7 +946,7 @@ describe('Sparky proposals', () => {
         const charts = await api['projects.sparky.workload']!(project.id) as WorkloadCharts
         const readWorkload = vi.fn(async () => charts)
         for (const [question, modelReply, dashboard] of [
-          ['Which builders are free right now on the Mac Studio and the Mac mini?', 'Here is the workload.\nWORKLOAD:', false],
+          ['Which builders are free right now on the Mac Studio and the Mac mini?', 'Ollama Reviewer and Ask-only Agent are free.\nWORKLOAD:', false],
           ['Who can take a task?', 'BUILDERS:', false],
           ['Who has room for the next build?', 'BUILDERS:', false],
           ['Which builders are free? Show me the charts too.', 'WORKLOAD:', true],
@@ -955,7 +965,9 @@ describe('Sparky proposals', () => {
             expect(reply.content).toContain('Mac mini: 0 of 8 slots in use (updating).')
             expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
             expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
+            expect(reply.content).toContain('Computer without live status: slots unknown (not answering).')
             expect(reply.content).toContain('Omarchy: offline (slots unknown).')
+            expect(reply.content).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
           }
         }
         expect(readWorkload).toHaveBeenCalledTimes(2)
@@ -1026,7 +1038,7 @@ describe('Sparky proposals', () => {
       expect(assignments(ctx, { ...project, access: 'full' }).find(node => node.id === computer.id)?.candidates).toEqual([])
 
       const assignment = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: computer.id, agent: copies[0]!.id }])
-      expect(requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]).toContain('Codex 5 [' + copies[0]!.id + ']')
+      expect(requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]).toContain(computer.name + ' [' + computer.id + ']: not answering')
       await assignment.decide(true)
       expect(ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ name: 'Menu', agentId: copies[0]!.id, ownerNode: computer.id }),
@@ -1821,7 +1833,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps both agent and computer proposals off the merger and busy builders', async () => {
+  it('keeps assignments off the merger and busy builders and creates unassigned if the confirmed builder becomes busy', async () => {
     const ctx = await core(true)
     try {
       const { project } = stuck(ctx)
@@ -1856,8 +1868,11 @@ describe('Sparky proposals', () => {
       const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
       ctx.projects.createTask({ projectId: project.id, name: 'Second build', ownerNode: peer.id, agentId: 'free', status: 'In progress' })
       await stale.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The board or assignment changed.')
-      expect(ctx.projects.board(project.id).some(task => task.name === 'Stale assignment')).toBe(false)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content)
+        .toContain('Done: Create Stale assignment. The confirmed assignment is no longer available. Created unassigned.')
+      const created = ctx.projects.board(project.id).find(task => task.name === 'Stale assignment')
+      expect(created?.status).toBe('Backlog')
+      expect(created?.agentId).toBeUndefined()
 
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
       const invalidIntro = 'Laptop builder will build Menu.'
@@ -1869,6 +1884,40 @@ describe('Sparky proposals', () => {
         .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
       expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
         .toContain('The only free fitting builders are on ' + self.name)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['project', 'Home'])('creates tasks after other tasks and the open cycle changed in %s chat', async chat => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const actions = [{ kind: 'create', name: 'Menu' }, { kind: 'create', name: 'Prices', waits: [task.code] }]
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, actions.map(action => ({ ...action, project: project.id })))
+        : await offer(ctx, project.id, actions)
+      ctx.projects.updateTask(task.id, { name: 'Renamed checkout', status: 'Backlog' })
+      ctx.projects.createTask({ projectId: project.id, name: 'Other work' })
+      ctx.projects.closeCycle(project.id, ctx.projects.currentCycleId(project.id)!)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      const cycleId = ctx.projects.currentCycleId(project.id)
+      expect(board.find(each => each.name === 'Menu')).toMatchObject({ cycleId })
+      expect(board.find(each => each.name === 'Prices')).toMatchObject({ cycleId, parents: [task.id] })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['update', 'start'])('refuses to %s a task whose state changed after the proposal', async kind => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      const action = kind === 'update' ? { kind, task: task.code, prompt: 'Proposed text' } : { kind, task: task.code }
+      const proposal = await offer(ctx, project.id, [action])
+      ctx.projects.updateTask(task.id, { status: 'In progress', prompt: 'New text' })
+      await proposal.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The task ' + task.code + ' changed.')
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
     } finally { await ctx.fiber.dispose() }
   })
 

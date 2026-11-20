@@ -8,6 +8,7 @@ import { Check, CircleAlert, ExternalLink, GitMerge, RotateCcw, Sparkles } from 
 import type { ChatMessage, Task } from '../../../shared/contract'
 import { reviewExit } from '../../../shared/review-exits'
 import { ACTION_LABELS, actionsFor, canDo, type Decision, type DeskAction, forDesk, type NewsItem, type SparkyStatus, type StatusItem, statusLines } from '../../../shared/sparky-status'
+import { isBuilderWait } from '../../../shared/activity'
 import { pullLabel, taskLabel } from '../../../shared/tasks'
 
 /** A button pressed on a card: what to do, and the tasks it may be done for. */
@@ -173,7 +174,18 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
       {running.length > 0 && (
         <div className="sparky-block" data-block="running">
           <h3>Running now <span className="sparky-count">{running.length}</span></h3>
-          <ul>{running.map(item => <li key={item.taskId}><i className="sparky-pulse" data-state={item.state} aria-hidden="true" /><span className="sparky-item-name">{taskLabel(item)}</span><span className="sparky-item-where">{item.agent} · {item.computer}{item.state === 'queued' ? ' · queued' : ''}</span><PullLink pr={open.get(item.taskId)?.pr} /></li>)}</ul>
+          <ul>{running.map(item => {
+            const wait = item.state === 'queued' && isBuilderWait(item.activity) ? item.activity : undefined
+            return (
+              <li key={item.taskId} className={wait ? 'sparky-builder-wait' : undefined}>
+                <i className="sparky-pulse" data-state={item.state} aria-hidden="true" />
+                <span className="sparky-item-name">{taskLabel(item)}</span>
+                <span className="sparky-item-where">{item.agent} · {item.computer}{item.state === 'queued' && !wait ? ' · queued' : ''}</span>
+                <PullLink pr={open.get(item.taskId)?.pr} />
+                {wait && <span className="sparky-builder-wait-line">{wait}</span>}
+              </li>
+            )
+          })}</ul>
         </div>
       )}
       {shown.summary === undefined && shown.groups.length === 0 && running.length === 0 && shown.merged.length === 0 && <p className="sparky-quiet">Nothing runs and nothing waits on you.</p>}

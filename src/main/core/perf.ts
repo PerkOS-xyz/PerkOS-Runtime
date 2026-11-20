@@ -8,7 +8,7 @@ export const MINUTE_MS = 60_000
 
 type Outcome = { failed?: boolean; timeout?: boolean }
 type Fields = { projectId?: string; taskCode?: string; thresholdMs?: number }
-type Samples = { durations: number[]; failures: number; timeouts: number; mainThreadMs: number }
+type Samples = { durations: number[]; failures: number; timeouts: number; mainThreadMs?: number }
 type BusyRun = { minutes: number; elapsedMs: number; calls: number; mainThreadMs: number }
 
 export class PerfJournal {
@@ -39,10 +39,10 @@ export class PerfJournal {
     const since = performance.now()
     return ({ failed, timeout } = {}, synchronous = false) => {
       const durationMs = performance.now() - since
-      const samples = this.samples.get(op) ?? { durations: [], failures: 0, timeouts: 0, mainThreadMs: 0 }
+      const samples: Samples = this.samples.get(op) ?? { durations: [], failures: 0, timeouts: 0 }
       this.samples.set(op, samples)
       samples.durations.push(durationMs)
-      if (synchronous) samples.mainThreadMs += durationMs
+      if (synchronous) samples.mainThreadMs = (samples.mainThreadMs ?? 0) + durationMs
       if (failed || timeout) samples.failures += 1
       if (timeout) samples.timeouts += 1
       const { thresholdMs = Infinity, projectId, taskCode } = fields
@@ -63,7 +63,7 @@ export class PerfJournal {
       if ((this.samples.get(op)?.mainThreadMs ?? 0) <= thresholdMs) this.busy.delete(op)
     }
     for (const [op, { durations, mainThreadMs }] of this.samples) {
-      if (mainThreadMs <= thresholdMs) continue
+      if (mainThreadMs === undefined || mainThreadMs <= thresholdMs) continue
       const run = this.busy.get(op) ?? { minutes: 0, elapsedMs: 0, calls: 0, mainThreadMs: 0 }
       this.busy.set(op, run)
       if (run.minutes === 5) continue
@@ -86,12 +86,13 @@ export class PerfJournal {
     this.lastFlush = now
     this.warnAboutBusyOperations(elapsedMs)
     if (this.samples.size === 0 && this.traffic.size === 0) return
-    const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts }]) => {
+    const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts, mainThreadMs }]) => {
       durations.sort((a, b) => a - b)
       const count = durations.length
       return [op, {
         count, p50Ms: durations[Math.ceil(count * 0.50) - 1], p95Ms: durations[Math.ceil(count * 0.95) - 1],
         maxMs: durations.at(-1), failures, timeouts,
+        ...(mainThreadMs === undefined ? {} : { mainThreadMs }),
       }]
     }))
     this.samples.clear()
