@@ -113,6 +113,7 @@ interface Linked {
   url: string
   linkedAt: number
   lastSeenAt?: number
+  permissionEnded?: number | null
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
 }
@@ -176,7 +177,10 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
-    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
+    const load = this.ctx.get('nodeLoad')
+    this.version.pressure = load?.pressure === true
+    if (load?.thermalPressure) this.version.thermalPressure = true
+    else delete this.version.thermalPressure
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', { ...this.version, ...this.keyView() })
   }
@@ -394,6 +398,7 @@ export class Nodes extends Service {
         linkedAt: node.linkedAt,
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
+        ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
@@ -800,6 +805,12 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      permissionEnded: at => {
+        const linked = this.linked()
+        if (!linked.some(node => node.id === nodeId && (node.permissionEnded ?? null) !== at)) return
+        this.save(linked.map(node => node.id === nodeId ? { ...node, permissionEnded: at } : node))
+        this.changed()
+      },
       failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
       reset: () => this.ctx.emit('nodes/reset', nodeId),
       unpaired: () => {

@@ -9,7 +9,7 @@ import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../s
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
+  { id: 'studio', name: 'Linux workstation', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
 ]
 const now = Date.now()
@@ -21,7 +21,7 @@ const activity: AgentActivity = { loads: [agentLoad], work: [
   { agentId: agent.id, projectId: 'runtime', taskId: 'later', taskLabel: 'TASK-9', state: 'queued' },
 ], live: new Set() }
 
-function history(at: number, cpu: number, memory: number, agents: number): NodeLoad {
+function history(at: number, cpu: number, memory: number, agents: number, temperature?: { tempC: number; tempCriticalC: number }): NodeLoad {
   const series = Array.from({ length: 301 }, (_, i): NodeLoadSample => ({
     at: at - (300 - i) * 2_000,
     cpuBusy: cpu - 6 * Math.sin(i / 13) ** 2 - 8 * Math.sin(i / 31) ** 2,
@@ -29,6 +29,7 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
     memoryUsedBytes: 32 * 1024 ** 3 * memory / 100,
     loadAverage: [cpu / 10, cpu / 12, cpu / 14] as [number, number, number],
     cores: 12,
+    ...temperature,
     work: { agents, checks: agents > 1 ? 1 : 0, reviews: agents > 0 ? 1 : 0, merges: 0, queued: agents },
     limits: { builders: 3, builderSetting: agents > 1 ? 3 : 'auto', checks: agents > 1 ? 1 : 2 },
   }))
@@ -40,16 +41,18 @@ function routerOverview(): RouterOverview {
   const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
     nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
     takes: true, limit: held ? 0 : 3, builderSetting: nodeId === 'here' ? 3 : 'auto', working: 0, queued: 0,
-    ...(held ? { hold: { kind: 'pressure', memoryFreePercent: 7, swapUsedPercent: 89 } } : {}),
+    ...(held ? { hold: nodeId === 'studio'
+      ? { kind: 'pressure', reason: 'temperature' }
+      : { kind: 'pressure', memoryFreePercent: 7, swapUsedPercent: 89 } } : {}),
     builders: [{ id: agent.id, name: agent.name, runtime: agent.runtime, free: true }],
     projects: { runtime: { held, folder: true, builders: [agent.id] } },
   })
   return {
     computer,
-    statuses: { here: status('here', computer.name, true), studio: status('studio', 'Mac Studio', false) },
+    statuses: { here: status('here', computer.name, true), studio: status('studio', 'Linux workstation', true) },
     projects: [{
       id: 'runtime', name: 'Runtime changes', moves: true,
-      whyNot: { here: 'held there', studio: null, mini: 'not answering' },
+      whyNot: { here: 'held there', studio: 'held there', mini: 'not answering' },
       reviewHold: { held: ['here'], open: ['studio'] },
     }],
     lastLook: { at: now - 12_000, durationMs: 40, ready: 6, unanswered: [] },
@@ -86,7 +89,7 @@ export function ShotNodes() {
       activity={{ studio: { ...activity, work: [], loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
         local: history(now, 99, 88, 3),
-        linked: { studio: history(now, 24, 49, 0), mini: history(now - 90_000, 72, 69, 1) },
+        linked: { studio: history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 }), mini: history(now - 90_000, 72, 69, 1) },
       }}
       onChat={noop}
     />

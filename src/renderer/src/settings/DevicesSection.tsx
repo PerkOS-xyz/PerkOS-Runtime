@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
+import { LinkPermissionRow } from './LinkPermissionRow'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -127,6 +128,7 @@ export function DevicesSection() {
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
                 {device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
                 {device.problem !== undefined && <span role="alert">{device.problem}</span>}
+                {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
               {device.scope !== undefined && (
                 <div className="segmented devices-scope" role="radiogroup" aria-label={`What ${device.name} may do`}>

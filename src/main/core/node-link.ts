@@ -27,6 +27,7 @@ export interface LinkEvents {
   state(open: boolean): void
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
+  permissionEnded?(at: number | null): void
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
@@ -60,6 +61,7 @@ interface Message {
   seq?: number
   event?: CoreEvent
   peerLink?: { version?: string; at?: number }
+  permissionEnded?: number | null
   hello?: { seq: number; boot?: string }
   reset?: boolean
   boot?: string
@@ -363,6 +365,10 @@ export class NodeLink {
     }
     if (typeof data !== 'object' || data === null) return
     handshake(data)
+    if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
+      this.on.permissionEnded?.(data.permissionEnded)
+      return
+    }
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot

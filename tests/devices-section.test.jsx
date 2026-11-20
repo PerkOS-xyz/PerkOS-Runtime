@@ -4,6 +4,51 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { buildApi } from '../src/shared/client'
 import { DevicesSection } from '../src/renderer/src/settings/DevicesSection'
+import { LINK_ACTIONS } from '../src/shared/contract'
+
+it('edits and ends a linked computer’s written permission', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const permission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: 1, givenBy: 'Ana', completed: 0 }
+  const device = { id: 'studio', name: 'Studio', computer: true, permission, pairedAt: 1, online: true }
+  const status = { enabled: false, urls: [], devices: [device] }
+  const result = value => ({ ...status, devices: [{ ...device, permission: { ...permission, ...value } }] })
+  const save = vi.fn(async (_id, draft) => result(draft))
+  const end = vi.fn(async () => result({ endedAt: Date.now() }))
+  window.perkos = {
+    remote: { status: async () => status, setLinkPermission: save, endLinkPermission: end },
+    bots: { list: async () => [{ id: 'cook', name: 'Cook' }] },
+    projects: { list: async () => [{ id: 'menu', name: 'Menu' }] },
+    onEvent: () => () => {},
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const button = name => [...container.querySelectorAll('button')].find(each => each.textContent === name)
+  const check = label => [...container.querySelectorAll('label')].find(each => each.textContent.trim() === label).querySelector('input')
+  try {
+    await act(async () => { root.render(<DevicesSection />) })
+    expect(container.textContent).toContain('All agents, all projects, may do everything')
+    await act(async () => { button('Change').click() })
+    await act(async () => { check('All agents').click() })
+    await act(async () => { check('Cook').click() })
+    await act(async () => { check('All projects').click() })
+    await act(async () => { check('Menu').click() })
+    await act(async () => { check('approve and merge').click() })
+    await act(async () => { button('Save').click() })
+    expect(save).toHaveBeenCalledWith('studio', expect.objectContaining({
+      agents: ['cook'], projects: ['menu'], may: LINK_ACTIONS.filter(action => action !== 'approve and merge'),
+    }))
+    expect(container.textContent).toContain('1 agent, 1 project')
+    await act(async () => { button('End now').click() })
+    expect(end).toHaveBeenCalledWith('studio')
+    expect(container.querySelector('[role="status"]').textContent).toContain('permission ended on')
+    expect(button('End now').disabled).toBe(true)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
 
 it('saves Coordinate (no approvals) for a paired device', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

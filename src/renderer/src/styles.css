@@ -2601,6 +2601,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .devices-dot[data-online='true'] { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-18); }
 .devices-list li .devices-scope { flex: none; flex-direction: row; gap: 4px; }
 .devices-scope button { flex: none; padding: 5px 10px; font-size: 12px; white-space: nowrap; }
+.link-permission-form { display: grid; gap: 10px; margin-top: 8px; }
+.link-permission-form fieldset { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.link-permission-form label { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.link-permission-form input[type='number'] { width: 7ch; }
+.link-permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 /* Stays for as long as the device may only look, so it is quiet and never in the way of what is under it. */
 .link-banner.looks-only { top: auto; bottom: 8px; padding: 4px 12px; border-color: var(--line-strong); background: var(--bg-raised); font-size: 11.5px; white-space: nowrap; pointer-events: none; animation: none; }
 @media (max-width: 720px) { .link-banner.looks-only { bottom: calc(64px + env(safe-area-inset-bottom)); } }
