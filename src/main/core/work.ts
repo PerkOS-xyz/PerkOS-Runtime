@@ -43,7 +43,7 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
@@ -1544,7 +1544,7 @@ export class Work extends Service {
     if (!status.repo || !status.base || (task.branch && task.branch !== status.branch) || status.base === status.branch
       || status.files.some(file => file.status !== 'untracked' || !/^(?:\.perkos|proof)\//.test(file.path))
       || status.github?.toLowerCase() !== repo?.toLowerCase()) return false
-    const head = await git(folder, ['rev-parse', 'HEAD'])
+    const head = await gitFresh(folder, ['rev-parse', 'HEAD'])
     if (head.code !== 0 || !await gitChangesNothing(folder, status.base, head.stdout.trim())) return false
     const pr = approvedPR ? await this.pullRequests.view(folder, approvedPR)
       : repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
@@ -2066,7 +2066,7 @@ export class Work extends Service {
     // The first try may have merged locally before its push failed.
     const task = this.ctx.projects.task(taskId)
     if (task?.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return { kind: 'unavailable' }
-    const local = (await git(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
+    const local = (await gitFresh(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
     const remote = await git(task.worktree, ['ls-remote', 'origin', `refs/heads/${task.branch}`])
     if (remote.code === 0 && remote.stdout.split(/\s/)[0] === local) return result
     const reason = remote.stderr.trim() || remote.stdout.trim()
@@ -2084,7 +2084,7 @@ export class Work extends Service {
    */
   private async ownMerge(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
     const read = async (args: string[]): Promise<string | undefined> => {
-      const result = await git(folder, args)
+      const result = await gitFresh(folder, args)
       return result.code === 0 ? result.stdout.trim() : undefined
     }
     const base = (await baseBranch(folder)) ?? 'main'
@@ -2142,7 +2142,7 @@ export class Work extends Service {
         this.ctx.get('log')?.write('info', 'merge.conflicts_to_builder', { ...mergeJournal(task), data: { files: result.files, round } })
         // What the approval covered, kept so that only the resolved files are reviewed again.
         const base = (await baseBranch(task.worktree)) ?? 'main'
-        const main = await git(task.worktree, ['rev-parse', `refs/remotes/origin/${base}`])
+        const main = await gitFresh(task.worktree, ['rev-parse', `refs/remotes/origin/${base}`])
         const approval = this.approvedReview(task)
         if (task.approvedHead !== undefined && task.reviewTree !== undefined && task.reviewedAt !== undefined && main.code === 0 && main.stdout.trim() !== '') {
           this.ctx.projects.record(taskId, { catchUp: { from: task.approvedHead, tree: task.reviewTree, main: main.stdout.trim(), files: result.files, reviewer: task.reviewedBy, reviewedAt: task.reviewedAt, ...(approval?.diffLimit === undefined ? {} : { diffLimit: approval.diffLimit }) } })
@@ -3174,7 +3174,8 @@ export class Work extends Service {
    */
   private async resolutionOf(catchUp: NonNullable<Task['catchUp']>, folder: string, tree: string): Promise<{ files: string[]; diff: string } | { outside: string[] }> {
     const read = async (args: string[], ok = [0]): Promise<string | undefined> => {
-      const result = await git(folder, args)
+      const run = args[0] === 'rev-parse' ? gitFresh : git
+      const result = await run(folder, args)
       return result.code !== null && ok.includes(result.code) ?result.stdout : undefined
     }
     const base = (await baseBranch(folder)) ?? 'main'
