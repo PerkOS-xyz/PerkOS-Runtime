@@ -74,9 +74,24 @@ function Setting({ label, hint, changed, error, children }: {
   </div>
 }
 
-export type ProjectSettingsHandle = { dirty: boolean; busy: boolean; cancel: () => void }
+export type ProjectSettingsHandle = { dirty: boolean; busy: boolean; reset: () => void; focusReviewLimit: () => void }
 
-export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle, about, ref }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void; about?: ReactNode; ref?: Ref<ProjectSettingsHandle> }) {
+const sections = ['Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal'] as const
+type Section = typeof sections[number]
+const sectionForField: Record<Field, Section> = {
+  folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
+  review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
+  selfRepair: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
+  diff: 'Review and merge', checkMinutes: 'Review and merge',
+  router: 'Routing', moves: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
+  rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
+}
+
+export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle, workspace, about, ref }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void; workspace?: ReactNode; about?: ReactNode; ref?: Ref<ProjectSettingsHandle> }) {
+  const [section, setSection] = useState<Section>('Workspace')
+  const [focusLimit, setFocusLimit] = useState(false)
+  const content = useRef<HTMLDivElement>(null)
+  const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
@@ -143,7 +158,21 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     setSaved(false)
     setReport('')
   }
-  useImperativeHandle(ref, () => ({ dirty, busy: saving || picking, cancel }))
+  const selectSection = (next: Section): void => {
+    setSection(next)
+    if (content.current) content.current.scrollTop = 0
+  }
+  useImperativeHandle(ref, () => ({
+    dirty, busy: saving || picking,
+    reset: () => { cancel(); selectSection('Workspace') },
+    focusReviewLimit: () => { selectSection('Board'); setFocusLimit(true) },
+  }))
+  useEffect(() => {
+    if (!focusLimit) return
+    reviewLimit.current?.focus()
+    setFocusLimit(false)
+  }, [focusLimit])
+
 
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
   const merger = candidates.find(item => item.nodeId + ':' + item.agentId === values.merger)
@@ -167,6 +196,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
 
   const showErrors = (problems: Errors): void => {
     setErrors({ ...problems })
+    const first = fields.find(field => problems[field] !== undefined)
+    if (first !== undefined) selectSection(sectionForField[first])
     if (mergeFields.some(field => problems[field]) && mergeDetails.current) mergeDetails.current.open = true
   }
 
@@ -292,10 +323,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     {top && saved && <span className="setting-saved" role="status">Saved</span>}
   </div>
 
-  return <>
-    {actions(true)}
-    {report && <p role="status">{report}</p>}
-    {!onDevice && <section className="project-settings-section"><h2>Audit</h2>
+  const panels = <>
+    {!onDevice && <section hidden={section !== 'Audit'} className="project-settings-section"><h2>Audit</h2>
       <button type="button" className="ghost" disabled={exporting} onClick={async () => {
         setExporting(true); setAuditMessage('')
         try { if (await window.perkos.projects.exportAudit(project.id)) setAuditMessage('Audit trail saved.') }
@@ -304,7 +333,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       }}>Export audit trail</button>
       {auditMessage && <p role="status">{auditMessage}</p>}
     </section>}
-    <section className="project-settings-section"><h2>Workspace</h2>
+    <section hidden={section !== 'Workspace'} className="project-settings-section"><h2>Workspace</h2>
       <Setting {...feedback('folder')} hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{id => typing !== undefined
         ? <div className="folder-chip">
           <input id={id} value={values.folder ?? ''} placeholder={typing} autoFocus disabled={disabled} aria-label="The folder's full path on the computer" onChange={event => edit('folder', event.target.value)} />
@@ -334,10 +363,26 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <AllowedCommands allow={values.allow} adding={command} setAdding={value => { setCommand(value); clearFeedback('allow') }}
           onChange={allow => edit('allow', allow)} readOnly={onDevice} disabled={disabled} />
       }</Setting>}
+      {workspace}
     </section>
-    <section className="project-settings-section"><h2>Review and merge</h2>
+    <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>
       <Setting {...feedback('review')} hint="Choose who reviews completed tasks.">{id => <select id={id} aria-label="Who reviews tasks" value={values.review} disabled={disabled} onChange={event => edit('review', event.target.value as Values['review'])}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
       <Setting {...feedback('merger')} hint="Choose an agent and computer, or merge yourself on GitHub.">{id => <select id={id} value={values.merger} disabled={disabled} onChange={event => edit('merger', event.target.value)}><option value="">You, on GitHub</option>{values.merger && !merger && <option value={values.merger}>{mergerName ?? values.merger}</option>}{candidates.map(item => <option key={item.nodeId + ':' + item.agentId} value={item.nodeId + ':' + item.agentId}>{item.name}</option>)}</select>}</Setting>
+      <Setting {...feedback('automatic')} hint="Automatic merging still follows your merge limits.">{id => <select id={id} value={values.automatic ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('automatic', event.target.value === 'auto')}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
+      <p className="project-merge-summary">{reviewMergeSummary(values.review, values.automatic, mergerName)}</p>
+      <Setting {...feedback('selfRepair')} hint="Choose whether Sparky moves stuck work or asks you first.">{id => <select id={id} value={values.selfRepair ? 'sparky' : 'ask'} disabled={disabled} onChange={event => edit('selfRepair', event.target.value === 'sparky')}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
+      <details className="project-merge-limits" ref={mergeDetails}><summary>Merge limits{mergeFields.some(changed) && <small className="merge-limits-changed">Changed</small>}</summary>
+        <Setting {...feedback('paths')} hint="One glob per line. Matching changes require your attention.">{id => <textarea id={id} disabled={disabled} value={values.paths} rows={values.paths.split('\n').length} onChange={event => edit('paths', event.target.value)} />}</Setting>
+        <Setting {...feedback('lines')} hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id => <input id={id} type="number" min={0} max={MAX_MERGE_MAX_LINES} disabled={disabled} value={values.lines} onChange={event => edit('lines', event.target.value)} />}</Setting>
+        <Setting {...feedback('diff')} hint="In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id =>
+          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} disabled={disabled} value={values.diff} onChange={event => edit('diff', event.target.value)} />
+        }</Setting>
+        <Setting {...feedback('checkMinutes')} hint="In minutes. Merge checks that hit this limit retry when the computer is less busy.">{id =>
+          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_CHECK_MINUTES} max={MAX_CHECK_MINUTES} step={1} disabled={disabled} value={values.checkMinutes} onChange={event => edit('checkMinutes', event.target.value)} />
+        }</Setting>
+      </details>
+    </section>
+    <section hidden={section !== 'Routing'} className="project-settings-section"><h2>Routing</h2>
       <Setting {...feedback('router')} hint="The routing computer looks at every computer's free builders. Choose the computer you control the others from.">{id => <>
         <select id={id} aria-describedby={id + '-hint'} value={values.router} disabled={disabled} onChange={event => edit('router', event.target.value as Values['router'])}>
           <option value="nobody">Nobody</option>
@@ -391,33 +436,39 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           </select>
         }</Setting>
       </>}
-      <Setting {...feedback('automatic')} hint="Automatic merging still follows your merge limits.">{id => <select id={id} value={values.automatic ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('automatic', event.target.value === 'auto')}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
-      <p className="project-merge-summary">{reviewMergeSummary(values.review, values.automatic, mergerName)}</p>
-      <Setting {...feedback('selfRepair')} hint="Choose whether Sparky moves stuck work or asks you first.">{id => <select id={id} value={values.selfRepair ? 'sparky' : 'ask'} disabled={disabled} onChange={event => edit('selfRepair', event.target.value === 'sparky')}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
-      <details className="project-merge-limits" ref={mergeDetails}><summary>Merge limits{mergeFields.some(changed) && <small className="merge-limits-changed">Changed</small>}</summary>
-        <Setting {...feedback('paths')} hint="One glob per line. Matching changes require your attention.">{id => <textarea id={id} disabled={disabled} value={values.paths} rows={values.paths.split('\n').length} onChange={event => edit('paths', event.target.value)} />}</Setting>
-        <Setting {...feedback('lines')} hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id => <input id={id} type="number" min={0} max={MAX_MERGE_MAX_LINES} disabled={disabled} value={values.lines} onChange={event => edit('lines', event.target.value)} />}</Setting>
-        <Setting {...feedback('diff')} hint="In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id =>
-          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} disabled={disabled} value={values.diff} onChange={event => edit('diff', event.target.value)} />
-        }</Setting>
-        <Setting {...feedback('checkMinutes')} hint="In minutes. Merge checks that hit this limit retry when the computer is less busy.">{id =>
-          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_CHECK_MINUTES} max={MAX_CHECK_MINUTES} step={1} disabled={disabled} value={values.checkMinutes} onChange={event => edit('checkMinutes', event.target.value)} />
-        }</Setting>
-      </details>
     </section>
-    <section className="project-settings-section"><h2>Board</h2>
+    <section hidden={section !== 'Board'} className="project-settings-section"><h2>Board</h2>
       <Setting {...feedback('rebalance')} hint="Move ready tasks when their assigned agent is busy.">{id => <input id={id} type="checkbox" checked={values.rebalance} disabled={disabled} onChange={event => edit('rebalance', event.target.checked)} />}</Setting>
-      <Setting {...feedback('limit')} hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{id => <input id={id} data-review-limit type="number" min={0} max={REVIEW_LIMIT_MAX} disabled={disabled} value={values.limit} onChange={event => edit('limit', event.target.value)} />}</Setting>
+      <Setting {...feedback('limit')} hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{id => <input id={id} ref={reviewLimit} data-review-limit type="number" min={0} max={REVIEW_LIMIT_MAX} disabled={disabled} value={values.limit} onChange={event => edit('limit', event.target.value)} />}</Setting>
       <Setting {...feedback('rounds')} hint="How many reviewer rounds a task gets before it needs help.">{id => <input id={id} type="number" min={1} max={MAX_REVIEW_ROUND_LIMIT} disabled={disabled} value={values.rounds} onChange={event => edit('rounds', event.target.value)} />}</Setting>
       <Setting {...feedback('key')} hint={`Cards show ${baseline.key || 'TASK'}-12`}>{id => <input id={id} value={values.key} maxLength={4} disabled={disabled} onChange={event => edit('key', event.target.value)} />}</Setting>
       <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={disabled || readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
     </section>
-    <section className="project-settings-section project-stats" aria-labelledby="project-stats-title"><h2 id="project-stats-title">How this cycle is going</h2>
+    <section hidden={section !== 'Board'} className="project-settings-section project-stats" aria-labelledby="project-stats-title"><h2 id="project-stats-title">How this cycle is going</h2>
       <ul>{statLines(boardStats(tasks)).map(line => <li key={line}>{line}</li>)}</ul>
     </section>
-    {about}
-    {actions()}
+    <section hidden={section !== 'Name and goal'} className="project-settings-section project-settings-about">
+      <h2>Name and goal</h2>
+      <p>{project.name}</p>
+      <p>{project.goal || 'No goal yet'}</p>
+      {!onDevice && about}
+    </section>
   </>
+
+  return <div className="project-settings-layout">
+    <nav className="project-settings-nav" aria-label="Project settings sections">
+      {sections.filter(item => item !== 'Appearance' && (item !== 'Audit' || !onDevice)).map(item =>
+        <button key={item} type="button" className="ghost" aria-current={section === item ? 'true' : undefined}
+          onClick={() => selectSection(item)}>{item}</button>
+      )}
+    </nav>
+    <div className="project-settings-content" ref={content}>
+      {actions(true)}
+      {report && <p role="status">{report}</p>}
+      {panels}
+      {actions()}
+    </div>
+  </div>
 }
 /**
  * The commands the person also lets the project's agents run in Ask first,

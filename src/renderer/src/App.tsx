@@ -88,8 +88,13 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
-  const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' }>()
+  const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; version: number } | undefined>()
+  const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
+  const navigate = useCallback((action: () => void): void => {
+    if (leaveProjectSettings.current) leaveProjectSettings.current(action)
+    else action()
+  }, [])
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
@@ -259,8 +264,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       activityStore.handle(event)
       switch (event.type) {
         case 'work/open':
-          setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
-          openCurrentProject.current(event.projectId)
+          navigate(() => {
+            setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
+            openCurrentProject.current(event.projectId)
+          })
           break
         case 'work/notice':
           setWorkNotices(previous => {
@@ -400,12 +407,14 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       const tab = TABS.find(item => item.key === event.key)
       if (tab === undefined) return
       event.preventDefault()
-      if (tab.id === 'home') setHomeVisit(visit => visit + 1)
-      setView(tab.id)
+      navigate(() => {
+        if (tab.id === 'home') setHomeVisit(visit => visit + 1)
+        setView(tab.id)
+      })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [screen])
+  }, [screen, navigate])
 
   // The agents of the open business, and Sparky, who works for all of them.
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
@@ -468,7 +477,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
    * once, without waiting for the core's answer, so the agent is never taken for a stranger meanwhile. One whose
    * business this computer does not have opens in Chat, which lists the agents of every business.
    */
-  const openChat = (botId: string, orgId?: string): void => {
+  const openChat = (botId: string, orgId?: string): void => navigate(() => {
     setSelectedId(botId)
     if (orgId !== undefined && orgId !== activeOrgId) {
       if (!orgs.some(item => item.id === orgId)) {
@@ -480,7 +489,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       void window.perkos.orgs.setActive(orgId).catch(() => undefined)
     }
     setView('chat')
-  }
+  })
   /** Local ownership wins over a stale or remote overview, even if the business is unknown. */
   const selectProjectBusiness = (id: string, fallbackOrgId: string): void => {
     const orgId = projects.find(item => item.id === id)?.orgId ?? fallbackOrgId
@@ -488,15 +497,15 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
   }
   /** Open a project's board (or its knowledge), switching to its business first. */
-  const openProject = (id: string, orgId: string, knowledge = false): void => {
+  const openProject = (id: string, orgId: string, knowledge = false): void => navigate(() => {
     selectProjectBusiness(id, orgId)
     setProjectId(id)
     setProjectKnowledge(knowledge)
     setView('project')
-  }
+  })
   openCurrentProject.current = id => openProject(id, activeOrgId)
   /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
-  const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => {
+  const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => navigate(() => {
     selectProjectBusiness(id, orgId)
     if (projectRef.current === id) {
       setProjectSpeaker(speaker)
@@ -511,16 +520,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     }
     setDeskAsk({ projectId: id, open: 'chat' })
     setView('project')
-  }
+  })
   /** Open a project chat on a linked node. */
-  const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => {
+  const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => navigate(() => {
     const joined = allProjects.find(item => item.projectId === projectIdRemote)
     // Only a project that also lives here has a business on this computer to switch to. One that lives only on a
     // linked computer carries that computer's own business, which this one does not have: the open business stays.
     if (joined !== undefined && projects.some(each => each.id === projectIdRemote)) selectProjectBusiness(projectIdRemote, joined.orgId)
     setRemoteChat({ nodeId, projectId: projectIdRemote, ...(botId === undefined ? {} : { botId }) })
     setView('remote-project-chat')
-  }
+  })
   /**
    * Ask a linked node to take on a project it does not have yet, under the same
    * id. The person then chooses the folder on that node.
@@ -616,16 +625,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (project !== undefined) setDeskAsk({ projectId: project.id, open: 'chat' })
   }
   /** Open a project with Sparky's panel showing beside its board. */
-  const openSparky = (id: string, orgId: string): void => {
+  const openSparky = (id: string, orgId: string): void => navigate(() => {
     if (projectRef.current !== id || view !== 'project') openProject(id, orgId)
     setDeskAsk({ projectId: id, open: 'sparky' })
-  }
+  })
   const inProject = view === 'project' && project !== undefined
   const maximizeProject = inProject && boardMaximized
   useEffect(() => {
     if (maximizeProject) return
     const close = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !event.repeat) setRailExpanded(false)
+      if (event.key === 'Escape' && !event.repeat && !event.defaultPrevented) setRailExpanded(false)
     }
     window.addEventListener('keydown', close)
     return () => window.removeEventListener('keydown', close)
@@ -633,20 +642,22 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** Switch business and stay in the section; a project or an agent of the other business is left behind. */
   const switchBusiness = (orgId: string): void => {
     if (orgId === activeOrgId) return
-    void window.perkos.orgs.setActive(orgId)
-    if (view === 'project') setView('projects')
-    else if (view === 'chat' && bot?.orgId !== undefined) setView('agents')
+    navigate(() => {
+      void window.perkos.orgs.setActive(orgId)
+      if (view === 'project') setView('projects')
+      else if (view === 'chat' && bot?.orgId !== undefined) setView('agents')
+    })
   }
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
-  const openSettings = (tab: SettingsTab): void => {
+  const openSettings = (tab: SettingsTab): void => navigate(() => {
     setSettingsTab(tab)
     setView('settings')
-  }
+  })
   // The app's menus lead here: Settings on the tab last seen, and Help to Sparky on Home, the help this app has.
   // Not during the first run, which has no Settings to show yet.
   const toPlace = (place: string): void => {
     if (place === 'settings') openSettings(settingsTab)
-    if (place === 'help') { setHomeVisit(visit => visit + 1); setView('home') }
+    if (place === 'help') navigate(() => { setHomeVisit(visit => visit + 1); setView('home') })
   }
   // Asked for while the welcome is still up, as on every start: it opens once the app shows.
   const [placeAsked, setPlaceAsked] = useState<string | undefined>()
@@ -713,7 +724,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     <AppShell
       boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
-      tab={tab} onNavigate={to => { setNodeFocus(undefined); if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
+      tab={tab} onNavigate={to => navigate(() => { setNodeFocus(undefined); if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) })} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projectsWaiting={allProjects.filter(item => item.waiting).length}
@@ -723,7 +734,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           projects={allProjects}
           orgs={orgs}
           openProjectId={inProject ? project.id : view === 'remote-project-chat' ? remoteChat?.projectId : undefined}
-          onAllProjects={() => setView('projects')}
+          onAllProjects={() => navigate(() => setView('projects'))}
           onBoard={item => {
             // A project that only lives on a linked computer has no board here: open its chat there instead.
             if (projects.some(each => each.id === item.projectId)) return openProject(item.projectId, item.orgId)
@@ -738,7 +749,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           onSparky={item => openSparky(item.projectId, item.orgId)}
         />
       )}
-      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />}
+      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
       overlays={<>
         {businessDialog !== undefined && (
           <BusinessDialog
@@ -828,16 +839,17 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           sparky={sparky}
           summary={summary}
           onBusiness={switchBusiness}
-          onNewBusiness={() => setBusinessDialog({})}
-          onRenameBusiness={org => setBusinessDialog({ org })}
-          onProjects={() => setView('projects')}
+          onNewBusiness={() => navigate(() => setBusinessDialog({}))}
+          onRenameBusiness={org => navigate(() => setBusinessDialog({ org }))}
+          onProjects={() => navigate(() => setView('projects'))}
           onProject={id => openProject(id, activeOrgId)}
-          onNewProject={startProject}
+          onProjectSettings={!inProject ? undefined : () => setSettingFocus({ projectId: project.id, field: 'workspace' })}
+          onNewProject={() => navigate(startProject)}
           onAgents={() => setView('agents')}
           onAgent={id => openChat(id)}
           onNewAgent={() => setDialog({})}
           onSparky={() => {
-            if (inProject) setDeskAsk({ projectId: project.id, open: 'sparky' })
+            if (inProject) openSparky(project.id, project.orgId)
             else { setHomeVisit(visit => visit + 1); setView('home') }
           }}
         />
@@ -935,6 +947,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
             {...(settingFocus?.projectId === project.id ? { focusSetting: settingFocus.field } : {})}
             onFocused={() => setSettingFocus(undefined)}
+            leaveSettings={leaveProjectSettings}
             tasks={tasks}
             agents={agents}
             crews={crews}
