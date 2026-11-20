@@ -1,5 +1,6 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
+import { CHECKS_OUTSIDE_TEST } from './review-exits'
 
 type OwnerMergeTask = Pick<Task, 'dispatchState' | 'approvalBy' | 'ownerNode' | 'ownerName' | 'reviewNotice'>
 
@@ -13,7 +14,7 @@ export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask)
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
     || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')
     || /^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
-  if (task.reviewNotice === 'Merge stopped by the person.') return task.reviewNotice
+  if (task.reviewNotice === 'Merge stopped by the person.' || task.reviewNotice?.startsWith(CHECKS_OUTSIDE_TEST)) return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`
 }
 

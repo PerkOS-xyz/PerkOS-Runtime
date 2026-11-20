@@ -1,6 +1,6 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
-import { APPROVE_AFTER_MAIN, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { APPROVE_AFTER_MAIN, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -204,6 +204,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   const stopped = checks.find(line => line.timedOut)
   const failed = checks.filter(line => line.status !== 'passed' && !line.timedOut).length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
+    : task.mergeRequest?.state === 'blocked' && task.mergeRequest.reason.startsWith(CHECKS_OUTSIDE_TEST) ? task.mergeRequest.reason
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
     : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`

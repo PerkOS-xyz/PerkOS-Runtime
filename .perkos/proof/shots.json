@@ -1,7 +1,7 @@
 [
+  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"closed","size":"1440x1050","view":"home"},
   {"chat":"closed","size":"420x1600","view":"home"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x1000","view":"home"},
   {"chat":"open","size":"520x1100","view":"home"},
   {"size":"1280x800","view":"desk-wizard"},

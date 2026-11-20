@@ -27,7 +27,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
-import { isReviewDecision } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
@@ -500,7 +500,7 @@ export class Projects extends Service {
     if (!isJournalEvent(event) || (previous?.id === value.id && previous.state === value.state && previous.reason === value.reason)) return
     if (event === 'merge.merged') {
       if (summary !== null) log?.write('info', event, { ...fields, data: summary ?? mergeSummary(task, 'github', 0, null) })
-    } else {
+    } else if (event !== 'merge.blocked' || !value.reason.startsWith(CHECKS_OUTSIDE_TEST)) {
       log?.write(event === 'merge.blocked' ? 'warn' : 'info', event, { ...fields, data: { reason: value.reason } })
     }
   }
