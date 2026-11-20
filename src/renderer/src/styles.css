@@ -3836,7 +3836,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .desk-side-tabs { padding: 6px 8px 0; }
 .desk-side-title { padding: 7px 10px 8px; color: var(--text); font-size: 12.5px; font-weight: 600; }
 .desk-chat-switch { display: flex; gap: 2px; }
-.desk-chat-switch button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px 8px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--text-muted); font-size: 12.5px; font-weight: 600; }
+.desk-chat-switch button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px 8px; border: 0; border-bottom: 2px solid var(--transparent); border-radius: 0; background: none; color: var(--text-muted); font-size: 12.5px; font-weight: 600; }
 .desk-chat-switch button:hover, .desk-chat-switch button[aria-pressed='true'] { color: var(--text); }
 .desk-chat-switch button[aria-pressed='true'] { border-bottom-color: var(--ember); }
 .desk-chat-switch .rail-count { display: inline-block; margin-left: 0; color: var(--ember-soft); background: var(--ember-10); }
