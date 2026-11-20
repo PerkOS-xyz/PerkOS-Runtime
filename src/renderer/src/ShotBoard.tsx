@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { needsYou } from '../../shared/needs-you'
 import { connectionRetryNotice } from '../../shared/runtime-exits'
-import { CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -31,6 +31,13 @@ if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get
 }
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
+if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') === 'minimized' && !shotOptions.has('maximized')) {
+  const command = 'npm run measure-window-cpu'
+  Object.assign(tasks[2]!, {
+    reviewNotice: BLOCKED_PROOF_NOTICE + command + '. Run it here, approve without it, or change the task.',
+    blockedProof: [{ command, reason: 'The desktop launcher aborted.', path: 'person' }],
+  } satisfies Partial<Task>)
+}
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
 if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
   const pr = 'https://github.com/perkos/runtime/pull/295'
