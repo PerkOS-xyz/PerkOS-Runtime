@@ -247,11 +247,28 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
+export interface ProofShot {
+  size: string
+  view: string
+  chat?: 'open' | 'closed'
+  team?: 'open' | 'closed' | 'minimized'
+  density?: 'full' | 'compact'
+}
+
+export interface ProofCaptureRun {
+  taskId: string
+  taskCode?: string
+  attemptId: string
+  runNumber: number
+  computer: string
+}
+
 export interface TaskProof {
   timedOut?: true
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
+  capture?: ProofCaptureRun & { shot: ProofShot }
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** Git tree verified by this passing project check. */

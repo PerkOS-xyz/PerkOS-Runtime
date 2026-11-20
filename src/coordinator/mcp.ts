@@ -28,8 +28,12 @@ export function startMcp(client: Coordinator, input: Readable, output: Writable)
     else if (msg.method === 'tools/list') reply(msg.id, { tools })
     else if (msg.method === 'tools/call') {
       try {
-        const value = await callTool(client, msg.params?.name ?? '', msg.params?.arguments ?? {})
-        reply(msg.id, { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
+        const name = msg.params?.name ?? ''
+        const value = await callTool(client, name, msg.params?.arguments ?? {})
+        const content = name === 'task_capture' && typeof value === 'string'
+          ? { type: 'image', mimeType: 'image/png', data: value }
+          : { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }
+        reply(msg.id, { content: [content] })
       } catch (error) {
         reply(msg.id, { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : 'Could not complete the call. Read the board, then try again.' }] })
       }
