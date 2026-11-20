@@ -305,6 +305,25 @@ it.each([
   expect(button('Do it', proposal).disabled).toBe(false)
 })
 
+it('keeps separate stopped-task cards actionable alongside a newer proposal', async () => {
+  const proposal = (id, label) => ({
+    id, role: 'assistant', at: NOW, content: label,
+    card: { kind: 'proposal', available: true, intro: '', rows: [{ label, details: [] }] },
+  })
+  api.projects.sparky.history.mockResolvedValue([
+    proposal('task-stop-rounds', 'Compare related diffs'),
+    proposal('task-stop-decision', 'Prepare decision options'),
+    proposal('regular-proposal', 'Create a task'),
+  ])
+  api.projects.sparky.decideProposal = vi.fn().mockResolvedValue()
+  await mount()
+  const actions = [...container.querySelectorAll('[aria-label="Proposed actions"]')]
+  expect(actions.map(section => button('Do it', section).disabled)).toEqual([false, false, false])
+  expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
+  await click(button('Do it', actions[0]))
+  expect(api.projects.sparky.decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'task-stop-rounds', true, 'button')
+})
+
 it('ends Answering when the proposal arrives and only runs it after Do it', async () => {
   const proposal = {
     id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2. Change auto run.',
