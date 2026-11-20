@@ -31,9 +31,10 @@ type ShellProps = {
   onNavigate: (tab: typeof TABS[number]['id']) => void
   activeOrg: Org | undefined
   agentCount: number
+  projectCount: number
   nodeCount: number
   onlineNodeCount: number
-  /** How many items need the person in the current project or organization. */
+  /** How many projects wait for the person, in any business and on any computer. */
   projectsWaiting?: number
   projects?: ReactNode
   userMenu?: ReactNode
@@ -43,15 +44,15 @@ type ShellProps = {
 }
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
-export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
+export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
     <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
       <span>{label}</span>
       {id === 'agents' && <span className="rail-count">{agentCount}</span>}
       {/* The one sign, from anywhere in the app, that a project waits for the person. */}
-      {id === 'projects' && projectsWaiting > 0 && <span className="rail-waiting" role="img" aria-label={`${projectsWaiting} ${projectsWaiting === 1 ? 'item waits' : 'items wait'} for you`} title={`${projectsWaiting} ${projectsWaiting === 1 ? 'item waits' : 'items wait'} for you`} />}
-      {id === 'projects' && projectsWaiting > 0 && <span className="rail-count" aria-hidden="true">{projectsWaiting}</span>}
+      {id === 'projects' && projectsWaiting > 0 && <span className="rail-waiting" role="img" aria-label={`${projectsWaiting} ${projectsWaiting === 1 ? 'project waits' : 'projects wait'} for you`} title={`${projectsWaiting} ${projectsWaiting === 1 ? 'project waits' : 'projects wait'} for you`} />}
+      {id === 'projects' && <span className="rail-count">{projectCount}</span>}
       {id === 'nodes' && nodeCount > 0 && <span className="rail-count" title={`${onlineNodeCount} of ${nodeCount} online`}>{onlineNodeCount}/{nodeCount}</span>}
     </button>
   )

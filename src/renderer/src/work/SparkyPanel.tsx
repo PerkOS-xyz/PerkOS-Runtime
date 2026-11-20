@@ -9,7 +9,7 @@ import { isTaskStopProposal } from '../../../shared/chats'
 import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
-import { needsYou, type AttentionComputers } from '../../../shared/needs-you'
+import { needsYou } from '../../../shared/needs-you'
 import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { splitWorkload } from '../../../shared/sparky-workload'
@@ -67,14 +67,12 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, tasks, work, linkedComputers, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
   runtime: RuntimeStatus | undefined
   tasks: Task[]
-  work?: readonly { taskId: string }[]
-  linkedComputers?: Omit<AttentionComputers, 'now'>
   /** The computers that work on the project, online now: this one and the linked ones. */
   computers: number
   live: LiveTurn | undefined
@@ -175,11 +173,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, work, linkedCompu
   // Counted from the board alone, by the status card's own rule, so a streamed word of any chat does not count it again.
   const running = useMemo(() => runningTasks(project, tasks).length, [project, tasks])
   // The board's own rule for what waits on the person, so both say the same number.
-  const needs = useMemo(() => needsYou(project, tasks.filter(task => task.projectId === project.id), messages,
-    {
-      activeIds: new Set(work?.map(run => run.taskId)),
-      ...(linkedComputers === undefined ? {} : { computers: { ...linkedComputers, now: Date.now() } }),
-    }).length, [project, tasks, messages, work, linkedComputers])
+  const needs = useMemo(() => needsYou(project, tasks, messages).length, [project, tasks, messages])
   const line = [`Watching ${plural(computers, 'computer', 'computers')}`, `${plural(running, 'task', 'tasks')} running`, needs === 0 ? 'nothing needs you' : `${needs} ${needs === 1 ? 'needs' : 'need'} you`].join(' · ')
 
   const phase: SparkyPhase = job !== undefined ? 'acting'

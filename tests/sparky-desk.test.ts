@@ -408,6 +408,8 @@ describe("a project's own chat with Sparky", () => {
     expect(card?.card?.kind).toBe('status')
     if (card?.card?.kind !== 'status') throw new Error('No status card.')
     expect(card.card.status.groups.map(group => [group.decision, group.items.map(item => item.taskId)])).toEqual([['checks', [task.id]]])
+    expect(card.card.status.groups[0]?.items[0]?.name).toBe(task.name)
+    expect(card.card.status.summary?.needsYou).toEqual([task.code ?? task.name])
     expect(answer).toMatchObject({ role: 'assistant', content: 'TASK-1 waits on its checks: press Send back with a note.' })
 
     // Sparky reads the snapshot in its brief, and answers in the person's language; the card itself is never sent.

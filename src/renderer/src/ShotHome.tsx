@@ -118,7 +118,7 @@ export function ShotHome() {
     } },
   ] : []
   return (
-    <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} nodeCount={3} onlineNodeCount={1} shotReady>
+    <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={3} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}

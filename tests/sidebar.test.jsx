@@ -68,7 +68,7 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
   const root = createRoot(host)
   const onRailExpanded = vi.fn()
   const onNavigate = vi.fn()
-  const props = { onRailExpanded, onNavigate, tab: 'projects', activeOrg: undefined, agentCount: 3, nodeCount: 2, onlineNodeCount: 1 }
+  const props = { onRailExpanded, onNavigate, tab: 'projects', activeOrg: undefined, agentCount: 3, projectCount: 1, nodeCount: 2, onlineNodeCount: 1 }
   try {
     await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
     expect(host.querySelector('.app').dataset.railExpanded).toBe('false')
@@ -93,7 +93,7 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.rail-waiting')).toBeNull()
     await act(async () => root.render(<AppShell {...props} railExpanded={false} projectsWaiting={2}><main>Board</main></AppShell>))
     const tabs = [...host.querySelectorAll('.rail-tab')]
-    expect(tabs.find(each => each.textContent.includes('Projects')).querySelector('.rail-waiting').getAttribute('aria-label')).toBe('2 items wait for you')
+    expect(tabs.find(each => each.textContent.includes('Projects')).querySelector('.rail-waiting').getAttribute('aria-label')).toBe('2 projects wait for you')
     expect(tabs.filter(each => each.querySelector('.rail-waiting'))).toHaveLength(1)
     await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
     // A wide window folds the sidebar into the rail of icons and opens it again; where it cannot, there is no button.

@@ -70,11 +70,11 @@ describe('projects at a glance', () => {
     ctx.emit('turn/event', { type: 'turn/approval', botId: builder.id, chatId, turnId: 't1', approval: { id: 'a1', tool: 'bash', reason: 'Run npm publish', state: 'asking' } })
 
     const [first, second] = ctx.home.projects()
-    expect(first).toMatchObject({ projectId: busy.id, name: 'Cafe site', working: 0, waiting: 2, needsYou: 1 })
+    expect(first).toMatchObject({ projectId: busy.id, name: 'Cafe site', working: 0, waiting: 2 })
     expect(first?.threads).toEqual([{ chatId, botId: builder.id, title: 'Builder', at: expect.any(Number) as number, state: 'waiting' }])
     const statusAt = ctx.projects.board(busy.id).find(task => task.id === review.id)!.statusAt!
     expect(first?.waitingSince).toBe(Math.min(statusAt, first!.threads[0]!.at))
-    expect(second).toMatchObject({ projectId: quiet.id, working: 0, waiting: 0, needsYou: 0, threads: [] })
+    expect(second).toMatchObject({ projectId: quiet.id, working: 0, waiting: 0, threads: [] })
 
     ctx.emit('turn/event', { type: 'turn/approval', botId: builder.id, chatId, turnId: 't1', approval: { id: 'a1', tool: 'bash', reason: 'Run npm publish', state: 'allowed' } })
     expect(ctx.home.projects()[0]).toMatchObject({ working: 1, waiting: 1, waitingSince: statusAt })

@@ -38,7 +38,7 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   // Each waiting task once, by id, whatever makes it wait.
   const found = new Map<string, { kind: WaitingKind; reason: string }>()
   let questionsCount = 0
-  for (const item of needsYou({ id: input.projectId, selfRepair: input.sparky !== false, review: input.review, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
+  for (const item of needsYou({ id: input.projectId, selfRepair: input.sparky !== false, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
     if (item.taskId === undefined) { if (prefs.questions) questionsCount++; continue }
     const task = byId.get(item.taskId)
     const kind: WaitingKind = task?.conflicts?.length ? 'conflicts' : task?.dispatchState === 'failed' ? 'stopped' : item.questionId !== undefined && texts.get(item.questionId) === item.reason ? 'questions' : 'review'

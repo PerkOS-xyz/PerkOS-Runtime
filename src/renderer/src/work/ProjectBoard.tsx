@@ -7,7 +7,7 @@ import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
-import { needsYou, openPersonNotices, type AttentionComputers } from '../../../shared/needs-you'
+import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState, TaskStatePill } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
@@ -135,7 +135,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   /** The agents on this computer and on each linked one that works on the project, this one first. */
   crews: Crew[]
   localId?: string
-  linkedNodes?: ReadonlyArray<{ id: string } & AttentionComputers['computers'][number]>
+  linkedNodes?: readonly { id: string }[]
   work: Array<RunAssignment | WorkState>
   liveWork?: boolean
   chat?: ReactNode
@@ -368,13 +368,12 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     return () => { clearInterval(timer); unsubscribe() }
   }, [project.id, moves])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
-  const projectTasks = tasks.filter(task => task.projectId === project.id)
-  const localCrew = crews.find(crew => crew.local)
-  const attentionComputers = { computers: linkedNodes, here: localCrew?.name ?? '', now: Date.now() }
-  const questions = openPersonNotices(project, projectTasks, coordination.messages, attentionComputers)
+  const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   const askedTasks = new Set(questions.map(question => question.taskId))
   const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
+  // What the lead decided lately, said once on the board for half a day.
+  const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
@@ -465,6 +464,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const shown = selected ?? current
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
+  const projectTasks = tasks.filter(task => task.projectId === project.id)
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -476,7 +476,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
-  const attention = needsYou(project, projectTasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()), computers: attentionComputers })
+  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const states = new Map(visible.map(task => [task.id,
     compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
@@ -608,7 +608,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
-          {!editing && !gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} attention={attention} handled={[]} tasks={projectTasks} onOpen={task => setDialog({ task })} onError={setError} />}
+          {!editing && !gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
           {editing ? null : gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : (!knowledge || maximized) && (

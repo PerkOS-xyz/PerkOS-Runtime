@@ -172,7 +172,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** The open project shows its knowledge instead of its board. */
   const [projectKnowledge, setProjectKnowledge] = useState(false)
   const { projects: allProjects, localId, localName } = useProjectsAcrossNodes(nodes)
-  const linkedComputers = useMemo(() => ({ computers: nodes, here: localName }), [nodes, localName])
   // When we open a project with a specific speaker (an agent inside it), the effect that reacts to `projectId` picks it up.
   const pendingSpeakerRef = useRef<string | undefined>(undefined)
   const [loaded, setLoaded] = useState(false)
@@ -760,11 +759,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
       tab={tab} onNavigate={to => navigate(() => { setNodeFocus(undefined); if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) })} activeOrg={activeOrg}
-      agentCount={agents.length}
+      agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
-      projectsWaiting={allProjects.reduce((count, item) => count + (
-        (inProject ? item.projectId === project.id : item.orgId === activeOrgId) ? item.needsYou ?? 0 : 0
-      ), 0)}
+      projectsWaiting={allProjects.filter(item => item.waiting).length}
       projects={(
         <RailProjects
           tasks={tasks} work={work} crews={crews}
@@ -1012,8 +1009,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
                   sparky={sparky}
                   runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
                   tasks={tasks}
-                  work={work.filter(run => run.projectId === project.id)}
-                  linkedComputers={linkedComputers}
                   computers={crews.filter(crew => !crew.offline).length}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
                   onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}

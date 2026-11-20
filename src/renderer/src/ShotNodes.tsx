@@ -76,7 +76,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} nodeCount={2} onlineNodeCount={1} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={nodes}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
       onEditLocal={noop}

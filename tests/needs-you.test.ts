@@ -21,9 +21,8 @@ it('lists a retryable task once the project spends its daily repairs', () => {
     status: 'Done', repair: { version: 'v', count: 1, done: [], times, note: '' },
   })
   const board = [stopped, repaired('first', recent), repaired('second', [earlier, ...recent.slice(1)])]
-  const reviewerProject = { ...project, review: 'reviewer' as const }
-  expect(needsYou(reviewerProject, board)).toEqual([])
-  expect(needsYou(reviewerProject, [...board, repaired('third', [now])])).toEqual([
+  expect(needsYou(project, board)).toEqual([])
+  expect(needsYou(project, [...board, repaired('third', [now])])).toEqual([
     expect.objectContaining({ taskId: stopped.id, reason: 'Reviewer timed out', action: 'open' }),
   ])
 })
@@ -101,17 +100,6 @@ it('joins questions to their task and attributes each waiting item to one comput
 
 it('leaves open questions about Done tasks for the coordinator', () => {
   expect(needsYou(project, [task('done', { status: 'Done' })], [question('open', { taskId: 'done' })])).toEqual([])
-})
-
-it('counts repeated open computer reports once and drops reports for recovered computers', () => {
-  const messages = [
-    question('one', { text: 'Mini has not answered for 30 minutes.', ts: 1 }),
-    question('two', { text: 'Mini has not answered for 40 minutes.', ts: 2 }),
-  ]
-  expect(needsYou(project, [], messages)).toMatchObject([{ questionId: 'two', since: 1 }])
-  expect(needsYou(project, [], messages, {
-    computers: { computers: [{ name: 'Mini', state: 'online' }], here: 'Studio', now: Date.now() },
-  })).toEqual([])
 })
 
 it('uses the latest status, latest review finish, or question time and falls back to updatedAt', () => {
