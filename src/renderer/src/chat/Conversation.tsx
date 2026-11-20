@@ -177,7 +177,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       return (
         <Fragment key={message.id ?? `${message.at}-${index}`}>
           {dateDivider}
-          <div className="msg-row">
+          <div className="msg-row" data-workload={message.card?.kind === 'workload' || undefined}>
             <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
             <div className="msg assistant">
               <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
@@ -194,8 +194,14 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   useEffect(() => {
     const element = scroller.current
     if (element === null) return
+    let shownWorkload: Element | undefined
     const toEnd = (): void => {
-      if (follow.current) element.scrollTop = element.scrollHeight
+      const last = element.lastElementChild
+      if (last?.hasAttribute('data-workload') && last !== shownWorkload) {
+        shownWorkload = last
+        follow.current = false
+        element.scrollTop += last.getBoundingClientRect().top - element.getBoundingClientRect().top
+      } else if (follow.current) element.scrollTop = element.scrollHeight
     }
     const sizes = new ResizeObserver(toEnd)
     const watch = (): void => {

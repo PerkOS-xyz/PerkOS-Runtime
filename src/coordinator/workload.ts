@@ -16,7 +16,7 @@ function rounded(value: number | undefined): number | null {
 function pieChart(title: string, slices: { label: string; value: number }[]) {
   const total = slices.reduce((sum, { value }) => sum + value, 0)
   return {
-    title, kind: 'pie',
+    title, kind: 'pie' as const,
     slices: slices.map(slice => ({
       ...slice, percent: total === 0 ? 0 : Math.round(100 * slice.value / total),
     })),

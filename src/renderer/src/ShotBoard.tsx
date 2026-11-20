@@ -2,9 +2,11 @@ import { needsYou } from '../../shared/needs-you'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
+import { SparkyPanel } from './work/SparkyPanel'
 import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
-import type { Bot, Org, PerkosApi, Project, Task } from '../../shared/contract'
+import type { WorkloadCharts } from '../../shared/sparky-workload'
+import type { Bot, ChatMessage, Org, PerkosApi, Project, Task } from '../../shared/contract'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -37,8 +39,29 @@ const messages = [2, 4, 5].map(i => ({
 }))
 const attention = needsYou(project, tasks, messages)
 const noop = () => {}
+const workloadCharts: WorkloadCharts = [
+  { kind: 'bar', title: 'Load per core by computer (%)', labels: ['Mac Studio', 'Build workstation'],
+    series: [{ label: '1 minute', values: [82, 33] }, { label: '5 minutes', values: [71, 42] }, { label: '15 minutes', values: [50, 30] }] },
+  { kind: 'bar', title: 'CPU busy by computer (%)', labels: ['Mac Studio', 'Build workstation'],
+    series: [{ label: 'CPU busy', values: [76, 24] }] },
+  { kind: 'stacked bar', title: 'Tasks by column per computer', labels: ['Mac Studio', 'Build workstation'],
+    series: [{ label: 'Backlog', values: [2, 0] }, { label: 'In progress', values: [1, 1] }, { label: 'Review', values: [2, 0] }, { label: 'Done', values: [3, 4] }] },
+  { kind: 'table', title: 'Agents and their current tasks', labels: ['Computer', 'Agent', 'Activity', 'Task code', 'Task name', 'Column'],
+    series: [{ label: 'Codex', values: ['Mac Studio', 'Codex', 'building', 'TASK-65', tasks[0]!.name, 'In progress'] },
+      { label: 'Claude', values: ['Build workstation', 'Claude', 'idle', null, null, null] }] },
+  { kind: 'pie', title: 'Open tasks by computer', slices: [{ label: 'Mac Studio', value: 5, percent: 83 }, { label: 'Build workstation', value: 1, percent: 17 }] },
+  { kind: 'pie', title: 'Agent status across computers', slices: [{ label: 'Busy', value: 1, percent: 50 }, { label: 'Idle', value: 1, percent: 50 }] },
+]
+const workloadMessage: ChatMessage = {
+  id: 'workload-demo', role: 'assistant', content: 'Mac Studio is carrying most of the open work.', at: now,
+  card: { kind: 'workload', charts: workloadCharts },
+}
+const shot = new URLSearchParams(location.search).get('shot')
+const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 // The isolated screenshot page has no connection to real data or agents.
-if (new URLSearchParams(location.search).get('shot') === 'board') {
+if (shot === 'board' || workloadShot) {
+  if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
+  if (workloadShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({ files: false, sparky: true, width: shot === 'sparky-workload-light' ? 320 : 360 }))
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
     folders: { info: async () => ({ home: '/demo', picker: false }) },
@@ -53,6 +76,7 @@ if (new URLSearchParams(location.search).get('shot') === 'board') {
       ]).flat(),
     }) },
     coordination: { get: async () => ({ messages }) },
+    projects: { sparky: { history: async () => [workloadMessage], workload: async () => workloadCharts } },
     onEvent: () => () => {},
   } as unknown as PerkosApi
 }
@@ -68,6 +92,9 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
+      <ProjectBoard {...(workloadShot ? { desk: {
+        sparky: collapse => <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
+          notice={undefined} onNotice={noop} onRead={noop} onCollapse={collapse} />,
+      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
   </AppShell>
 }

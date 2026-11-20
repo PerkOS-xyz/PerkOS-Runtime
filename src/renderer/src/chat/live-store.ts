@@ -1,3 +1,4 @@
+import { isSparkyAnswer } from '../../../shared/sparky-status'
 import { createContext, useContext } from 'react'
 import type { ChatMessage, CoreEvent } from '../../../shared/contract'
 import { KeyedStore, useEntry } from '../snapshots'
@@ -42,7 +43,7 @@ export class LiveStore extends KeyedStore<LiveTurn> {
       case 'turn/error':
         if (event.type === 'turn/done') {
           // A proposal is the completed answer. Other cards can arrive during a turn.
-          if (event.message.card !== undefined && event.message.card.kind !== 'proposal') return false
+          if (!isSparkyAnswer(event.message.card)) return false
           this.completed.set(chatId, event.message)
         }
         this.set(chatId, undefined)

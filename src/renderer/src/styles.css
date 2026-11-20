@@ -3816,6 +3816,37 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 @keyframes orb-ripple { from { transform: scale(1); opacity: 0.9; } to { transform: scale(2.1); opacity: 0; } }
 
 .sparky-card { margin-top: 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-72); white-space: normal; }
+.msg-row[data-workload] { width: 100%; }
+.msg-row[data-workload] .msg { flex: 1; min-width: 0; }
+.workload-summary { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.sparky-workload { color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.sparky-workload .sparky-card-head { align-items: center; }
+.sparky-workload button { padding: 3px 7px; font-size: 12px; }
+.workload-chart { padding: 10px 12px; }
+.workload-chart + .workload-chart { border-top: 1px solid var(--line); }
+.workload-chart h3 { margin: 0 0 8px; font-size: 13px; color: var(--text-strong); }
+.workload-chart p { margin: 0; color: var(--text-muted); }
+.workload-chart b { font-variant-numeric: tabular-nums; }
+.workload-rows > li + li { margin-top: 10px; }
+.workload-rows strong { display: block; margin-bottom: 4px; }
+.workload-measures { display: grid; gap: 4px; }
+.workload-measures li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: baseline; }
+.workload-track { display: flex; grid-column: 1 / -1; height: 5px; background: var(--line); border-radius: 4px; overflow: hidden; }
+.workload-track i { height: 100%; }
+.workload-legend { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+.workload-legend li { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+.workload-legend i { width: 7px; height: 7px; border-radius: 2px; flex: none; }
+.workload-rows .workload-legend { margin-top: 4px; }
+.workload-pie { display: grid; grid-template-columns: 48px minmax(0, 1fr); align-items: start; gap: 8px; }
+.workload-disc { aspect-ratio: 1; border-radius: 50%; background: var(--line); }
+.workload-pie .workload-legend { display: grid; }
+.workload-pie b { margin-left: auto; flex: none; }
+.workload-chart table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
+.workload-chart th, .workload-chart td { padding: 4px 4px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
+.workload-chart th:nth-child(2) { width: 29%; }
+.workload-chart small { display: block; color: var(--text-muted); }
+.workload-error { padding: 6px 12px; color: var(--text-muted); }
+.workload-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .sparky-card ul { list-style: none; margin: 0; padding: 0; }
 .sparky-card-head { display: flex; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }
 .sparky-block, .sparky-group { padding: 9px 12px 10px; }

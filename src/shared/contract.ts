@@ -1568,6 +1568,7 @@ export interface PerkosApi {
       send(id: string, text: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
       decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
       did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>

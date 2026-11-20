@@ -46,7 +46,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shot === 'home' ? <ShotHome /> : shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
+            ) : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'sparky-workload' || shot === 'sparky-workload-light') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>

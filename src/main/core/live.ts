@@ -3,6 +3,7 @@
  * the window draws, so a window that reloads or a device that reconnects
  * picks a turn up mid-answer, with its tools and any approval still waiting.
  */
+import { isSparkyAnswer } from '../../shared/sparky-status'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoreEvent, LiveTurnView } from '../../shared/contract'
 
@@ -47,7 +48,7 @@ export class LiveTurns extends Service {
         return
       case 'turn/done':
       case 'turn/error':
-        if (event.type === 'turn/done' && event.message.card !== undefined && event.message.card.kind !== 'proposal') return
+        if (event.type === 'turn/done' && !isSparkyAnswer(event.message.card)) return
         if (same) this.turns.delete(event.chatId)
         return
     }

@@ -169,7 +169,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
-  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
+  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
@@ -425,6 +425,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   }
   /** The window's own errors: at most 20 a minute, each cut short, journalled as `error.caught`. */
   const reportWindowError = windowErrors(() => ctx.get('log'))
+  // The coordinator tool, Home and Sparky use the same reads under the caller's access checks.
+  const readWorkload = (projectId: string) => workload({
+    async call<T>(method: string, args: unknown[] = []) {
+      return await handlers[method]!(...args) as T
+    },
+  }, projectId)
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -585,7 +591,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
-    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message'), host.local, host.peer === undefined ? through() : null),
+    'projects.sparky.send': (id, message) => {
+      const projectId = text(id, 'project')
+      return ctx.sparkyDesk.send(projectId, text(message, 'message'), host.local, host.peer === undefined ? through() : null,
+        async () => (await readWorkload(projectId)).charts)
+    },
+    'projects.sparky.workload': async id => (await readWorkload(text(id, 'project'))).charts,
     'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
@@ -797,12 +808,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
-      // The coordinator tool and Home use the same reads, under the caller's access checks.
-      const result = await workload({
-        async call<T>(method: string, args: unknown[] = []) {
-          return await handlers[method]!(...args) as T
-        },
-      }, text(projectId, 'project'))
+      const result = await readWorkload(text(projectId, 'project'))
       return { load: result.charts[0], computers: result.computers, tasks: result.tasks }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
