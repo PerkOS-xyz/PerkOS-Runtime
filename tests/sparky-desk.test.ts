@@ -717,21 +717,22 @@ describe('Sparky proposals', () => {
     })
   }
 
-  it('shows all seven free Mac Studio builders and explains full and offline computers', async () => {
+  it.each(['project', 'Home'])('shows live Mac Studio builders and explains full and offline computers in %s chat', async chat => {
     const ctx = await core(true)
     try {
       const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
       const offline = { ...peer, state: 'offline' as const }
+      const working = chat === 'Home' ? 2 : 1
       const builders = Array.from({ length: 8 }, (_, index) => ({
         id: 'codex-' + (index + 1), name: 'Codex ' + (index + 1), runtime: 'codex',
-        role: 'builder', accessLevels: ['full' as const], free: index !== 0,
+        role: 'builder', accessLevels: ['full' as const], free: index >= working,
       }))
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, offline])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([studio, mini, offline].map(node => ({
-        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 4),
+        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask'] })),
       })))
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
         if (method === 'bots.list') return builders
@@ -740,15 +741,26 @@ describe('Sparky proposals', () => {
         if (method === 'router.status') return {
           version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: false, updatePending: false, takes: true,
-          limit: 8, working: nodeId === studio.id ? 1 : 8, queued: 0, builders,
+          limit: 8, working: nodeId === studio.id ? working : 8, queued: 0, builders,
           projects: { [project.id]: { folder: true, held: false, builders: builders.map(bot => bot.id) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
 
-      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }])
+      const action = { kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, [{ ...action, project: project.id }], 'Add Menu to Coffee shop for a free Codex on Mac Studio.')
+        : await offer(ctx, project.id, [action])
+      if ('reply' in proposal) {
+        expect(project.router).toBeUndefined()
+        expect(requests.at(-1)?.bot.instructions).toContain('Router: Nobody')
+        expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
+          { details: expect.arrayContaining(['Assignment: Codex 4 on Mac Studio']) },
+        ] })
+        expect(ctx.projects.board(project.id)).toHaveLength(0)
+      }
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
-      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(1).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
+      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
       expect(brief).toContain('Mac mini [mini]: no free slot')
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
@@ -852,8 +864,8 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.') {
-    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+  async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.', intro = 'Here is what I suggest.') {
+    answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const sparky = sparkyOf(ctx.bots.list())!
     const { turnId } = api['home.send']!(message) as { turnId: string }
@@ -864,6 +876,21 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('shows an unassigned Home proposal when Sparky delegates to a router that is off', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu', router: true }])
+      expect(project.router).toBeUndefined()
+      expect(proposal.reply?.content).toContain('This task will be created unassigned.')
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true })
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task).toBeDefined()
+      expect(task?.agentId).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('finishes a closed pull request on its linked owner after Do it', async () => {
     const pr = { number: 12, url: 'https://github.com/example/repo/pull/12', state: 'CLOSED', title: 'Replaced work' }
@@ -1074,9 +1101,10 @@ describe('Sparky proposals', () => {
       const proposal = await offerAtHome(ctx, [
         { project: project.id, kind: 'create', name: 'Menu' },
         { project: project.id, ...forbidden },
-      ])
+      ], 'Please make these changes.', 'I put the changes on a proposal card.')
       expect(proposal.reply?.card).toBeUndefined()
-      expect(proposal.reply?.content).toContain('No proposal was made.')
+      expect(proposal.reply?.content).toMatch(/^No proposal was made\. /)
+      expect(proposal.reply?.content).not.toContain('I put the changes on a proposal card.')
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
