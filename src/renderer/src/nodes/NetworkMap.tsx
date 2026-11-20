@@ -1,3 +1,4 @@
+import { NodeFingerprint } from './NodeFingerprint'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -399,19 +400,22 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
                 ...(nodes === undefined ? [] : numbers.map(([label, value]) => `${label} ${value === '—' ? 'unavailable' : value}`)),
               ].filter(Boolean).join(', ')
               return (
-                <label key={card.id} className="netmap-card" data-selected={computer.id === selectedId} data-merger={isMerger} data-online={computer.online} data-problem={computer.notice !== undefined} style={{ left: card.x, top: card.y, width: card.w, height: card.h }}>
-                  <input className="netmap-sr" type="radio" name={group} value={computer.id} aria-label={summary} checked={computer.id === selectedId} onChange={() => onSelect(computer.id)} />
-                  <span className="netmap-card-top">
-                    <DeviceTile device={computer.device} />
-                    <span className="netmap-card-name">{computer.name}</span>
-                    {isMerger && <span className="netmap-pill">MERGER</span>}
-                  </span>
-                  <span className="netmap-sub">{subLine(computer)}</span>
-                  {showState && <StateBar agents={computer.agents} />}
-                  {nodes !== undefined && <span className="netmap-card-numbers" aria-hidden="true">
-                    {numbers.map(([label, value]) => <span key={label}><strong>{value}</strong> {label}</span>)}
-                  </span>}
-                </label>
+                <div key={card.id} className="netmap-card" data-selected={computer.id === selectedId} data-merger={isMerger} data-online={computer.online} data-problem={computer.notice !== undefined} style={{ left: card.x, top: card.y, width: card.w, height: card.h }}>
+                  <label className="netmap-card-choice">
+                    <input className="netmap-sr" type="radio" name={group} value={computer.id} aria-label={summary} checked={computer.id === selectedId} onChange={() => onSelect(computer.id)} />
+                    <span className="netmap-card-top">
+                      <DeviceTile device={computer.device} />
+                      <span className="netmap-card-name">{computer.name}</span>
+                      {isMerger && <span className="netmap-pill">MERGER</span>}
+                    </span>
+                    <span className="netmap-sub">{subLine(computer)}</span>
+                    {showState && <StateBar agents={computer.agents} />}
+                    {nodes !== undefined && <span className="netmap-card-numbers" aria-hidden="true">
+                      {numbers.map(([label, value]) => <span key={label}><strong>{value}</strong> {label}</span>)}
+                    </span>}
+                  </label>
+                  <NodeFingerprint value={computer.fingerprint} local={computer.here} />
+                </div>
               )
             })}
           </fieldset>

@@ -9,7 +9,7 @@ import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../s
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
+  { id: 'studio', name: 'Mac Studio', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
 ]
 const now = Date.now()
@@ -65,7 +65,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
     stats: { get: async () => shotActivity(10) },
     nodes: {
       self: async () => ({
-        name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
+        name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'merge check',
       }),
       updateNow: async () => {},

@@ -11,7 +11,7 @@ const agentOrb = vi.hoisted(() => vi.fn(() => null))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: agentOrb, avatarImage: () => undefined }))
 
 const nodes = [
-  { id: 'studio', name: 'Studio Mac', state: 'online', url: 'http://studio:3170', queued: [] },
+  { id: 'studio', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', state: 'online', url: 'http://studio:3170', queued: [] },
   { id: 'laptop', name: 'Laptop', state: 'offline', url: 'http://laptop:3170', queued: [] },
 ]
 const runtime = { id: 'remote-model', label: 'Studio model', where: 'Studio Mac', state: 'ready', models: ['studio-large'], defaultModel: 'studio-large' }
@@ -44,6 +44,21 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+
+it.each(['list', 'map'])('shows the pinned fingerprints and copies the local fingerprint in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const fingerprint = '07C5-A6F2-D320-1B4F'
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  window.perkos.nodes.self.mockResolvedValue({ name: 'Here', fingerprint })
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  const localCard = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-card:has(input[value="here"])')
+  expect(localCard.textContent).toContain(`This computer's fingerprint ${fingerprint}`)
+  expect(container.textContent).toContain('Linked fingerprint 56E9-D81A-390B-05D2')
+  await act(async () => localCard.querySelector('button[aria-label="Copy fingerprint"]').click())
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(fingerprint)
+})
 
 it.each(['list', 'map'])('shows waiting time, reason and Update now on the local %s card', async mode => {
   vi.useFakeTimers()

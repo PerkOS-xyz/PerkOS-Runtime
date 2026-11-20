@@ -18,7 +18,7 @@ export function ShotDevices() {
     perkos: {
       onEvent: () => () => {},
       remote: { status: async () => ({
-        enabled: true, port: 3170, reach: 'network', urls: ['http://studio.local:3170/'],
+        fingerprint: '07C5-A6F2-D320-1B4F', enabled: true, port: 3170, reach: 'network', urls: ['http://studio.local:3170/'],
         devices: [{ id: 'phone', name: 'Ana’s phone', online: true, pairedAt: Date.now(), scope: 'act' }],
       }) },
     },
