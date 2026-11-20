@@ -14,7 +14,8 @@ import type { Log, LogFields } from './log'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { TaskProof } from '../../shared/contract'
+import type { ProofCaptureRun, ProofShot, TaskProof } from '../../shared/contract'
+import { readProofShot } from '../../shared/proof'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
@@ -388,12 +389,16 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
   return proof
 }
 
-/** Only projects that supply capture tooling receive screenshot instructions. */
-export async function hasShotScript(folder: string): Promise<boolean> {
+async function shotScripts(folder: string): Promise<Record<string, unknown> | undefined> {
   try {
     const pkg = await readJsonFile(join(folder, 'package.json')) as { scripts?: Record<string, unknown> } | undefined
-    return typeof pkg?.scripts?.shot === 'string'
-  } catch { return false }
+    return pkg?.scripts
+  } catch { return undefined }
+}
+
+/** Only projects that supply capture tooling receive screenshot instructions. */
+export async function hasShotScript(folder: string): Promise<boolean> {
+  return typeof (await shotScripts(folder))?.shot === 'string'
 }
 
 /** Freeze explicit PNGs locally. Validation is shared with the earlier attachment reader. */
@@ -427,12 +432,13 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
 }
 
 /** Run captures in the app's desktop session, after ordinary checks. */
-export async function runShots(folder: string, dataDir: string, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[]> {
+export async function runShots(folder: string, dataDir: string, captureRun: ProofCaptureRun, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
   const started = performance.now()
   const startLoad = onFinished && loadavg()
   try {
-    if (!await hasShotScript(folder)) return proof
+    const scripts = await shotScripts(folder)
+    if (typeof scripts?.shot !== 'string') return proof
     const manifestPath = join(folder, SHOT_MANIFEST)
     if (!existsSync(manifestPath)) return proof
     const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
@@ -447,7 +453,8 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')
     const run = (command: string) => runShell({ command, cwd: folder, timeoutMs: SHOT_TIMEOUT_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
     let buildError = ''
-    if (shots.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
+    // An existing renderer can predate the task changes or the merge being reviewed.
+    if (shots.length && (typeof scripts.build === 'string' || !existsSync(join(folder, 'out/renderer/index.html')))) {
       const build = await run('npm run build')
       if (build.code !== 0 || build.timedOut) buildError = `Build failed${build.timedOut ? ' (timed out)' : ''}: ${noteOf(build.output)}`
     }
@@ -457,24 +464,31 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
       const startLoad = onFinished && loadavg()
       const label = `Screenshot ${index + 1}`
       let command = 'npm run shot'
+      let shot: ProofShot | undefined
       try {
-        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat)) || (raw.team !== undefined && !['open', 'closed', 'minimized'].includes(raw.team)) || (raw.density !== undefined && !['full', 'compact'].includes(raw.density))) throw new Error('Invalid shot options')
+        shot = readProofShot(raw)
+        if (!shot) throw new Error('Invalid shot options')
         if (buildError) throw new Error(buildError)
         const name = `.perkos/proof/shot-${randomUUID()}.png`
-        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''}${raw.team ? ` --team ${raw.team}` : ''}${raw.density ? ` --density ${raw.density}` : ''} --out ${name}`
+        const { size, view, chat, team, density } = shot
+        command = `npm run shot -- --size ${size} --view ${view}${chat ? ` --chat ${chat}` : ''}${team ? ` --team ${team}` : ''}${density ? ` --density ${density}` : ''} --out ${name}`
         const result = await run(command)
         if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
         names.push(name)
-        proof.push({ status: 'passed', label, command, note: noteOf(result.output), at: Date.now() })
+        proof.push({ status: 'passed', label, command, note: noteOf(result.output), at: Date.now(), capture: { ...captureRun, shot } })
       } catch (error) {
         if (signal?.aborted) throw error
-        proof.push({ status: 'failed', label, command, note: String(error), at: Date.now() })
+        proof.push({ status: 'failed', label, command, note: String(error), at: Date.now(), ...(shot === undefined ? {} : { capture: { ...captureRun, shot } }) })
       }
       onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), proof.at(-1)?.note, undefined, startLoad)
     }
     const images = await readProofImages(folder, names, dataDir)
     let i = 0
-    return proof.map(line => line.status === 'passed' ? { ...line, ...images[i++], label: line.label } : line)
+    return proof.map(line => {
+      if (line.status !== 'passed') return line
+      const frozen = images[i++]!
+      return { ...line, ...frozen, label: line.label, at: line.at }
+    })
   } catch (error) {
     if (signal?.aborted) throw error
     const failed: TaskProof = { status: 'failed', label: 'Screenshots', command: 'npm run shot', note: String(error), at: Date.now() }

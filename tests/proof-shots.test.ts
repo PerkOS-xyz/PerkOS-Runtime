@@ -6,6 +6,7 @@ import { hasShotScript, readProofImages, runShots } from '../src/main/core/proof
 import { validProofImage } from '../src/shared/proof'
 import { workPrompt } from '../src/main/core/work'
 import { unionShotManifests } from '../src/main/core/proof-manifest'
+import { readTask } from '../src/main/core/board'
 
 const dirs: string[] = []
 async function fixture() {
@@ -16,17 +17,25 @@ async function fixture() {
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))) })
 const png = Buffer.alloc(24)
 png.write('89504e470d0a1a0a', 'hex'); png.write('IHDR', 12); png.writeUInt32BE(1280, 16); png.writeUInt32BE(800, 20)
+const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:2', runNumber: 2, computer: 'studio' }
 it('builds before capture, retains failures, and stores deduplicated bytes outside proof', async () => {
   const dir = await fixture(), data = await fixture()
+  await mkdir(join(dir, 'out/renderer'), { recursive: true })
+  await writeFile(join(dir, 'out/renderer/index.html'), 'stale')
   await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { build: 'node build.cjs', shot: 'node shot.cjs' } }))
-  await writeFile(join(dir, 'build.cjs'), "require('fs').writeFileSync('built', 'yes')")
-  await writeFile(join(dir, 'shot.cjs'), `const fs=require('fs'); if(!fs.existsSync('built')) process.exit(2); const args=process.argv; fs.writeFileSync(args[args.indexOf('--out')+1], Buffer.from('${png.toString('hex')}', 'hex'))`)
+  await writeFile(join(dir, 'build.cjs'), "require('fs').appendFileSync('out/renderer/index.html', '+rebuilt')")
+  await writeFile(join(dir, 'shot.cjs'), `const fs=require('fs'); if(fs.readFileSync('out/renderer/index.html', 'utf8') !== 'stale+rebuilt') process.exit(2); const args=process.argv; fs.writeFileSync(args[args.indexOf('--out')+1], Buffer.from('${png.toString('hex')}', 'hex'))`)
   await writeFile(join(dir, '.perkos/proof/shots.json'), JSON.stringify([{ size: '1280x800', view: 'board', density: 'full' }, { size: 'bad', view: 'board' }, { size: '1280x800', view: 'board', chat: 'open', team: 'minimized', density: 'compact' }]))
-  const proof = await runShots(dir, data)
+  const proof = await runShots(dir, data, captureRun)
   expect(proof[2]?.command).toContain('--team minimized')
   expect(proof[2]?.command).toContain('--density compact')
   expect(proof[0]?.command).toContain('--density full')
   expect(proof.map(p => p.status)).toEqual(['passed', 'failed', 'passed'])
+  expect(proof[2]).toMatchObject({
+    at: expect.any(Number),
+    capture: { ...captureRun, shot: { size: '1280x800', view: 'board', chat: 'open', team: 'minimized', density: 'compact' } },
+  })
+  expect(readTask('project', captureRun.taskId, { name: 'Capture', proof })?.proof).toEqual(proof)
   expect(validProofImage(proof[0]?.image)).toBe(true)
   expect(await readdir(join(data, 'proof-images'))).toEqual([proof[0]?.image?.name])
   expect(await readFile(join(data, 'proof-images', proof[0]!.image!.name))).toEqual(png)
@@ -48,7 +57,7 @@ it('ignores manifests without a shot script and gates agent instructions', async
   const dir = await fixture()
   await writeFile(join(dir, '.perkos/proof/shots.json'), 'invalid')
   expect(await hasShotScript(dir)).toBe(false)
-  expect(await runShots(dir, dir)).toEqual([])
+  expect(await runShots(dir, dir, captureRun)).toEqual([])
   const input = { project: { name: 'Test', goal: '' }, business: 'Test', task: { name: 'Test', prompt: '' }, agent: {} } as Parameters<typeof workPrompt>[0]
   expect(workPrompt(input)).not.toContain('shots.json')
   expect(workPrompt({ ...input, shots: true })).toContain('shots.json')
@@ -76,7 +85,7 @@ it('processes the first eight entries of a larger merged manifest', async () => 
   const manifest = unionShotManifests([JSON.stringify(entries.slice(0, 5)), JSON.stringify(entries.slice(4))])!
   expect(JSON.parse(manifest)).toEqual(entries)
   await writeFile(join(dir, '.perkos/proof/shots.json'), manifest)
-  const proof = await runShots(dir, dir)
+  const proof = await runShots(dir, dir, captureRun)
   expect(proof.map(line => line.label)).toEqual(Array.from({ length: 8 }, (_, i) => `Screenshot ${i + 1}`))
   expect(proof.every(line => line.note?.includes('Invalid shot options'))).toBe(true)
 })

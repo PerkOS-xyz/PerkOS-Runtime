@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,6 +34,7 @@ import { Milestones, watchMilestones } from '../src/main/milestones'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
+import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
@@ -395,6 +396,20 @@ describe("a project's own chat with Sparky", () => {
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
 
+  it('includes one line for the latest local main-thread warning in status', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project } = stuck(ctx)
+      ctx.log.write('warn', MAIN_THREAD_BUSY, { data: { op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 } })
+      await ctx.sparkyDesk.status(project.id)
+      const card = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      const line = 'This computer · task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).'
+      expect(card?.content.split('\n').filter(part => part.includes('main thread'))).toEqual([line])
+      expect(card?.card).toMatchObject({ kind: 'status', status: { mainThreadWarning: line } })
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
@@ -408,6 +423,8 @@ describe("a project's own chat with Sparky", () => {
     expect(card?.card?.kind).toBe('status')
     if (card?.card?.kind !== 'status') throw new Error('No status card.')
     expect(card.card.status.groups.map(group => [group.decision, group.items.map(item => item.taskId)])).toEqual([['checks', [task.id]]])
+    expect(card.card.status.groups[0]?.items[0]?.name).toBe(task.name)
+    expect(card.card.status.summary?.needsYou).toEqual([task.code ?? task.name])
     expect(answer).toMatchObject({ role: 'assistant', content: 'TASK-1 waits on its checks: press Send back with a note.' })
 
     // Sparky reads the snapshot in its brief, and answers in the person's language; the card itself is never sent.
@@ -842,6 +859,46 @@ describe('Sparky proposals', () => {
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
+  it('shows no reference note for existing files, functions and a named flow', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Desks', orgId: ctx.orgs.active() })
+      const folder = join(dataDir, 'project')
+      mkdirSync(join(folder, 'src'), { recursive: true })
+      writeFileSync(join(folder, 'src', 'desks.ts'), 'export function publishFlow() {}')
+      ctx.projects.setFolder(project.id, folder)
+
+      const { id } = await offer(ctx, project.id, [{
+        kind: 'create', name: 'Validate desks',
+        prompt: 'Update `./src/desks.ts` and `publishFlow()` in the existing publish flow. Create `src/validation.ts`.',
+      }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === id)
+      expect(reply?.card).toMatchObject({ kind: 'proposal', intro: 'Here is what I suggest.', available: true })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('lists missing references on a project proposal and still lets the person confirm it', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Desks', orgId: ctx.orgs.active() })
+      const folder = join(dataDir, 'project')
+      mkdirSync(folder)
+      writeFileSync(join(folder, 'desks.ts'), 'export function serializeDeskForPublish() {}')
+      mkdirSync(join(dataDir, 'outside'))
+      writeFileSync(join(dataDir, 'outside', 'download.ts'), 'export function parseDownloadedDesk() {}')
+      symlinkSync(join(dataDir, 'outside'), join(folder, 'linked'))
+      ctx.projects.setFolder(project.id, folder)
+      const prompt = 'Connect `serializeDeskForPublish` and `parseDownloadedDesk()` in src/desks.ts to the existing publish and download flows.'
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Validate desks', prompt }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+      const note = 'Not found in the local project folder: file src/desks.ts, function parseDownloadedDesk, flow publish, flow download.'
+      expect(reply?.card).toMatchObject({ kind: 'proposal', available: true, intro: expect.stringContaining(note) })
+      expect(reply?.content).toContain(note)
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id)).toEqual([expect.objectContaining({ name: 'Validate desks', prompt })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   const peer = { id: 'omarchy', name: 'Omarchy', url: 'http://omarchy', state: 'online' as const, linkedAt: 0, queued: [] }
   const peerBots = [
     { id: 'sparky', name: 'Sparky', runtime: 'local', role: 'coordinator' },
@@ -1066,6 +1123,25 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('checks Home updates in the action’s project folder', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Desks', orgId: ctx.orgs.active() })
+      const other = ctx.projects.create({ name: 'Other', orgId: ctx.orgs.active() })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Validate desks' })
+      const folder = join(dataDir, 'desks')
+      const otherFolder = join(dataDir, 'other')
+      mkdirSync(folder)
+      mkdirSync(otherFolder)
+      writeFileSync(join(otherFolder, 'desks.ts'), '')
+      ctx.projects.setFolder(project.id, folder)
+      ctx.projects.setFolder(other.id, otherFolder)
+
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'update', task: task.code, acceptance: 'Update desks.ts.' }])
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', intro: expect.stringContaining('Not found in the local project folder: file desks.ts.') })
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('shows an unassigned Home proposal when Sparky delegates to a router that is off', async () => {
     const ctx = await core()
