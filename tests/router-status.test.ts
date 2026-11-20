@@ -157,6 +157,9 @@ it('reports update and emergency stop state', async () => {
   ctx.nodes.version = updater.status
   await updater.beforeWork()
   expect(ctx.router.status()).toMatchObject({ updating: true, updatePending: false, stopped: false })
+  expect(ctx.router.status()).not.toHaveProperty('hold')
+  vi.spyOn(updater, 'applying', 'get').mockReturnValue(true)
+  expect(ctx.router.status().hold).toEqual({ kind: 'installing' })
   ctx.brakes.stop()
   expect(ctx.router.status().stopped).toBe(true)
 })
@@ -210,12 +213,19 @@ it('blocks local models under memory pressure and prefers builders over reviewer
   const cloud = ctx.bots.create({ ...agent, name: 'Cloud builder', role: 'builder' })
 
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
+  const sample = { ...ctx.nodeLoad.read().latest!, memoryFreePercent: 6, swapUsedPercent: 89 }
+  vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest: sample, series: [] })
   ctx.nodeLoad.pressure = true
-  expect(ctx.router.status().limit).toBe(0)
+  expect(ctx.router.status()).toMatchObject({
+    limit: 0, hold: { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 },
+  })
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([cloud.id, named.id])
   expect(ctx.router.pick(task, bot => bot.id === local.id || bot.id === reviewer.id)).toBeUndefined()
   expect(ctx.router.pick(task)?.builder.id).toBe(cloud.id)
 
   ctx.nodeLoad.pressure = false
+  expect(ctx.router.status()).not.toHaveProperty('hold')
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
+  ctx.work.setBuilderLimit(0)
+  expect(ctx.router.status()).toMatchObject({ limit: 0, hold: { kind: 'limit', limit: 0 } })
 })

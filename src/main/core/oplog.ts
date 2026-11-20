@@ -113,6 +113,8 @@ interface OpRow {
   at: string
 }
 
+type OpMetadata = Omit<Op, 'value'>
+
 interface StateRow {
   value: string
   op: string
@@ -158,6 +160,16 @@ export function cleanVector(value: unknown): Vector {
 export class OpLog {
   private readonly recordedAt: boolean
   private readonly insertOp: StatementSync
+  private readonly sinceOps: StatementSync
+  private readonly firstOps: StatementSync
+  private readonly seenVersion: StatementSync
+  private readonly currentField: StatementSync
+  private readonly updateVersion: StatementSync
+  private readonly updateState: StatementSync
+  private readonly closeConflicts: StatementSync
+  private readonly knownOp: StatementSync
+  private readonly opScope: StatementSync
+  private readonly insertConflict: StatementSync
   constructor(
     private readonly database: DatabaseSync,
     /** This node's id. */
@@ -170,10 +182,34 @@ export class OpLog {
     const extraValue = this.recordedAt ? ', ?' : ''
     this.insertOp = database.prepare(`INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at${extraColumn})
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${extraValue})`)
+    // Seek to the first index entry for each writer, including writers without
+    // a versions row. Then read each writer's range beyond the caller's cursor.
+    // Rowid preserves ties in ops_order.
+    this.sinceOps = database.prepare(`WITH RECURSIVE writers(node) AS (
+      SELECT (SELECT node FROM ops WHERE scope = $scope ORDER BY node LIMIT 1)
+      UNION ALL
+      SELECT (SELECT node FROM ops WHERE scope = $scope AND node > w.node ORDER BY node LIMIT 1)
+      FROM writers w WHERE w.node IS NOT NULL
+    )
+    SELECT o.* FROM writers w
+      LEFT JOIN json_each($cursor) v ON v.key = w.node
+      CROSS JOIN ops o ON o.scope = $scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
+      WHERE w.node IS NOT NULL ORDER BY o.lamport, o.node, o.rowid LIMIT $limit`)
+    this.firstOps = database.prepare('SELECT * FROM ops WHERE scope = ? AND seq > 0 ORDER BY lamport, node LIMIT ?')
+    this.seenVersion = database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?')
+    this.currentField = database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
+    this.updateVersion = database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
+    this.updateState = database.prepare(`INSERT INTO state (scope, entity, entity_id, field, value, op, lamport, node) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (scope, entity, entity_id, field) DO UPDATE SET value = excluded.value, op = excluded.op, lamport = excluded.lamport, node = excluded.node`)
+    this.closeConflicts = database.prepare('UPDATE conflicts SET closed_at = ? WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ? AND closed_at IS NULL')
+    this.knownOp = database.prepare('SELECT 1 FROM ops WHERE id = ?')
+    this.opScope = database.prepare('SELECT scope FROM ops WHERE id = ?')
+    this.insertConflict = database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   }
 
   private seen(scope: string, node: string): number {
-    const row = this.database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?').get(scope, node) as { seq: number } | undefined
+    const row = this.seenVersion.get(scope, node) as { seq: number } | undefined
     return row === undefined ? 0 : Number(row.seq)
   }
 
@@ -183,27 +219,22 @@ export class OpLog {
   }
 
   private current(scope: string, entity: string, entityId: string, field: string): StateRow | undefined {
-    return this.database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
-      .get(scope, entity, entityId, field) as StateRow | undefined
+    return this.currentField.get(scope, entity, entityId, field) as StateRow | undefined
   }
 
-  private record(op: Op, value: string): void {
+  private record(op: OpMetadata, value: string): void {
     const at = this.recordedAt ? [new Date().toISOString()] : []
     this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
-    this.database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
-      .run(op.scope, op.node, op.seq)
+    this.updateVersion.run(op.scope, op.node, op.seq)
   }
 
-  private show(op: Op, value: string): void {
-    this.database.prepare(`INSERT INTO state (scope, entity, entity_id, field, value, op, lamport, node) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (scope, entity, entity_id, field) DO UPDATE SET value = excluded.value, op = excluded.op, lamport = excluded.lamport, node = excluded.node`)
-      .run(op.scope, op.entity, op.entityId, op.field, value, op.id, op.lamport, op.node)
+  private show(op: OpMetadata, value: string): void {
+    this.updateState.run(op.scope, op.entity, op.entityId, op.field, value, op.id, op.lamport, op.node)
   }
 
   /** A write that saw the current value settles the field's open conflicts. */
-  private settle(op: Op): void {
-    this.database.prepare('UPDATE conflicts SET closed_at = ? WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ? AND closed_at IS NULL')
-      .run(op.at, op.scope, op.entity, op.entityId, op.field)
+  private settle(op: OpMetadata): void {
+    this.closeConflicts.run(op.at, op.scope, op.entity, op.entityId, op.field)
   }
 
   /**
@@ -345,13 +376,16 @@ export class OpLog {
    * @returns the changes, the earliest first.
    */
   since(scope: string, vector: Vector, limit = MAX_BATCH): Op[] {
-    const rows = this.database.prepare(`SELECT o.* FROM ops o LEFT JOIN json_each(?) v ON v.key = o.node
-      WHERE o.scope = ? AND o.seq > COALESCE(v.value, 0) ORDER BY o.lamport, o.node LIMIT ?`)
-      .all(JSON.stringify(cleanVector(vector)), scope, Math.max(1, Math.min(limit, MAX_BATCH))) as unknown as OpRow[]
-    return rows.map(fromRow)
+    const cursor = cleanVector(vector)
+    const count = Math.max(1, Math.min(limit, MAX_BATCH))
+    // A new peer can read the first page directly in clock order.
+    const rows = Object.keys(cursor).length === 0
+      ? this.firstOps.all(scope, count)
+      : this.sinceOps.all({ $cursor: JSON.stringify(cursor), $scope: scope, $limit: count })
+    return (rows as unknown as OpRow[]).map(fromRow)
   }
 
-  private parse(scope: string, value: unknown): { op: Op; json: string } | undefined {
+  private parse(scope: string, value: unknown): { op: OpMetadata; json: string } | undefined {
     if (typeof value !== 'object' || value === null) return undefined
     const raw = value as Record<string, unknown>
     if (!isName(raw['id']) || raw['scope'] !== scope || !isName(raw['node']) || !isCount(raw['seq']) || !isCount(raw['lamport'])) return undefined
@@ -364,7 +398,7 @@ export class OpLog {
       json,
       op: {
         id: raw['id'], scope, node: raw['node'], seq: raw['seq'], lamport: raw['lamport'], entity: raw['entity'],
-        entityId: raw['entityId'], field: raw['field'], value: JSON.parse(json) as unknown, base: raw['base'], at: raw['at'],
+        entityId: raw['entityId'], field: raw['field'], base: raw['base'], at: raw['at'],
       },
     }
   }
@@ -379,7 +413,7 @@ export class OpLog {
   apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
-    const parsed: Array<{ op: Op; json: string }> = []
+    const parsed: Array<{ op: OpMetadata; json: string }> = []
     for (const value of incoming.slice(0, MAX_BATCH)) {
       const each = this.parse(scope, value)
       if (each === undefined) report.refused += 1
@@ -387,10 +421,9 @@ export class OpLog {
     }
     report.refused += Math.max(0, incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
-    const baseScope = this.database.prepare('SELECT scope FROM ops WHERE id = ?')
     this.transaction(() => {
       for (const { op, json } of parsed) {
-        if (this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.id) !== undefined) {
+        if (this.knownOp.get(op.id) !== undefined) {
           report.known += 1
           continue
         }
@@ -405,7 +438,7 @@ export class OpLog {
           report.refused += 1
           continue
         }
-        const base = op.base === null ? undefined : baseScope.get(op.base) as { scope: string } | undefined
+        const base = op.base === null ? undefined : this.opScope.get(op.base) as { scope: string } | undefined
         if (base !== undefined && base.scope !== scope) {
           report.refused += 1
           continue
@@ -436,8 +469,7 @@ export class OpLog {
           const kept = wins ? { op: op.id, value: json } : { op: now.op, value: now.value }
           const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
           const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)
-          this.database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, scope, op.entity, op.entityId, op.field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
+          this.insertConflict.run(id, scope, op.entity, op.entityId, op.field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
           report.conflicts += 1
           if (wins) this.show(op, json)
         }, { thresholdMs: 100 })
@@ -459,7 +491,7 @@ export class OpLog {
         // references from changes that were based on the missing record.
         timed(`db.write.${ROLLBACK_GAP}`, () => this.record({
           ...op, node: this.node, entity: ROLLBACK_GAP, entityId: recovery,
-          field: 'lost', value: null, base: null,
+          field: 'lost', base: null,
         }, 'null'), { thresholdMs: 100 })
         lost += 1
       }
