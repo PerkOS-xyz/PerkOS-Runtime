@@ -16,6 +16,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
+import { linkGrants, readsScope, sharesLog } from '../link-permission'
 import { journalSync } from './sync-journal'
 
 declare module '@deepseek-ai/cordis' {
@@ -93,6 +94,9 @@ export class OplogSync extends Service {
       // A project taken on there, or dropped, changes which scopes both share.
       else if (event.type === 'projects') this.schedule(nodeId, SETTLE_MS)
     })
+    ctx.on('nodes/reset', (nodeId, sharingChanged) => {
+      if (sharingChanged && this.online.has(nodeId)) this.schedule(nodeId, SETTLE_MS)
+    })
     ctx.on('oplog/changed', scope => {
       for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS, scope)
     })
@@ -166,9 +170,13 @@ export class OplogSync extends Service {
   private async syncNode(nodeId: string, reports: OplogSyncReport[], only?: string[]): Promise<OplogSyncReport[]> {
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
+    const share = this.ctx.nodes.sharingFrom?.(nodeId)
+    const grant = linkGrants.get(this.ctx.root)?.(nodeId)
     const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
     for (const scope of scopes) {
+      if (!readsScope(share, scope) || (share !== undefined && share.agents !== 'all')) continue
       if (only !== undefined && !only.includes(scope)) continue
+      if (grant !== undefined && !sharesLog(grant, scope)) continue
       const report = { scope, pulled: none(), pushed: none() }
       reports.push(report)
       await this.syncScope(nodeId, report)
@@ -180,15 +188,24 @@ export class OplogSync extends Service {
     const { scope } = report
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    await pullOps(scope, call, () => this.ctx.oplog.vector(scope), ops => {
+    await pullOps(scope, (method, args) => {
+      // The vector in a pull request also describes this computer's log.
+      const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+      return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
+    }, () => this.ctx.oplog.vector(scope), ops => {
       const taken = this.ctx.oplog.apply(scope, ops)
       add(report.pulled, taken)
       return taken
     })
+    const canPush = () => {
+      const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+      return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesLog(grant, scope))
+    }
+    if (!canPush()) return
     let vector = cleanVector(await call('oplog.vector', [scope]))
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)
-      if (ops.length === 0) break
+      if (ops.length === 0 || !canPush()) break
       const answer = await call('oplog.apply', [scope, ops]) as { report?: unknown; vector?: unknown } | undefined
       add(report.pushed, answer?.report)
       const next = cleanVector(answer?.vector)
