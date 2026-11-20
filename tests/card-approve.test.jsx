@@ -16,7 +16,7 @@ afterEach(async () => {
   root = undefined
   vi.unstubAllGlobals()
 })
-async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined), work = []) {
+async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined), work = [], agents = []) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { tasks: { approve }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
   if (!root) {
@@ -24,9 +24,22 @@ async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined)
     document.body.append(host)
     root = createRoot(host)
   }
-  await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, ...patch }]} agents={[]} crews={[]} work={work} onEdit={() => {}} />))
+  const crews = [{ nodeId: 'local', name: 'This computer', short: 'This computer', local: true, offline: false, agents }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, ...patch }]} agents={agents} crews={crews} work={work} onEdit={() => {}} />))
   return host.querySelector('.board-card-approve')
 }
+it.each([
+  ['queued', 'configured-model', undefined, 'Builder · configured-model'],
+  ['queued', 'configured-model', { model: 'previous-run' }, 'Builder · configured-model'],
+  ['queued', '', undefined, 'Builder'],
+  ['working', 'configured-model', undefined, 'Builder · configured-model'],
+  ['working', 'configured-model', { model: '' }, 'Builder · Unknown model'],
+  ['working', 'configured-model', { model: 'reported-model' }, 'Builder · reported-model'],
+])('shows the model for a %s task with configuration %j and report %j', async (dispatchState, model, observedRuntime, label) => {
+  const agent = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'codex', model }
+  await render({ status: 'In progress', agentId: agent.id, dispatchState, observedRuntime }, undefined, [], [agent])
+  expect(host.querySelector('.board-card-agent').textContent).toBe(label)
+})
 it('shows the tooltip and accessible name, including tasks without a folder', async () => {
   const button = await render()
   expect(button.title).toBe('Approve and open a pull request')
