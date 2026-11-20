@@ -1,3 +1,4 @@
+import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
@@ -189,34 +190,27 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
         </form>
       ) : (
         <>
-          <label className="theme-system">
-            <input type="checkbox" role="switch" checked={useProjectThemes} onChange={event => {
-              setUseProjectThemes(event.target.checked)
-              appearance.setUseProjectThemes(event.target.checked)
-            }} />
-            <span><strong>Use project themes</strong></span>
-          </label>
-          <label className="theme-system">
-            <input type="checkbox" checked={selected === 'system'} onChange={event => choose(event.target.checked ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
-            <span>
-              <strong>Match the system</strong>
-              <span>Switch between your dark and light themes when your computer’s appearance changes.</span>
-            </span>
-          </label>
-          <div className="theme-system-pickers">
-            {(['dark', 'light'] as const).map(scheme => (
-              <label className="field" key={scheme}>
-                {scheme === 'dark' ? 'Dark theme' : 'Light theme'}
-                <select value={systemThemes[scheme]} onChange={event => {
-                  appearance.chooseSystemTheme(scheme, event.target.value)
+          <div className="setting-stack theme-system-settings">
+            <SettingRow label="Use project themes" help="Apply each project’s theme while viewing it.">
+              <SettingSwitch label="Use project themes" checked={useProjectThemes} onChange={on => {
+                setUseProjectThemes(on)
+                appearance.setUseProjectThemes(on)
+              }} />
+            </SettingRow>
+            <SettingRow label="Match the system" help="Switch between your dark and light themes when your computer’s appearance changes.">
+              <SettingSwitch label="Match the system" checked={selected === 'system'}
+                onChange={on => choose(on ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
+            </SettingRow>
+            {(['dark', 'light'] as const).map(scheme => {
+              const label = scheme === 'dark' ? 'Dark theme' : 'Light theme'
+              return <SettingRow key={scheme} label={label} help={`Use this theme in ${scheme} mode when matching the system.`}>
+                <SettingSelect label={label} value={systemThemes[scheme]} onChange={id => {
+                  appearance.chooseSystemTheme(scheme, id)
                   refresh()
-                }}>
-                  {Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme).map(([id, { label }]) => (
-                    <option key={id} value={id}>{label}</option>
-                  ))}
-                </select>
-              </label>
-            ))}
+                }} options={Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme)
+                  .map(([value, theme]) => ({ value, label: theme.label }))} />
+              </SettingRow>
+            })}
           </div>
           <div className="theme-grid" role="group" aria-label="Themes">
             {Object.entries(appearance.themes).map(([id, { label, scheme }]) => {
