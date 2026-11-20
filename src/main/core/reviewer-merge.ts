@@ -15,7 +15,7 @@ import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract
 import { agentEnvironment } from './agent-env'
 import { removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
-import { git, hostGithub } from './git'
+import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
@@ -73,7 +73,7 @@ export async function fetchMergeBase(folder: string, repo: string, github: typeo
   const fetch = await git(folder, ['fetch', 'origin'], undefined, signal)
   if (fetch.code !== 0) throw new Error('Could not fetch origin for the base checks')
   const name = await defaultBranch(repo, github)
-  const head = await git(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
+  const head = await gitFresh(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
   if (head.code !== 0) throw new Error('Could not read the default branch for the base checks')
   return head.stdout.trim()
 }
@@ -325,7 +325,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
   const signal = options.checkTurn?.signal
   const runGit = async (cwd: string, args: string[]) => {
     signal?.throwIfAborted()
-    const result = await git(cwd, args, undefined, signal)
+    const read = args[0] === 'rev-parse' ? gitFresh : git
+    const result = await read(cwd, args, undefined, signal)
     signal?.throwIfAborted()
     return result
   }
