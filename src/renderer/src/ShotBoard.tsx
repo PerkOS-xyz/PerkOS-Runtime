@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { needsYou } from '../../shared/needs-you'
+import { CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -15,11 +16,20 @@ const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `age
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }, { nodeId: 'away', name: 'The team’s linked development workstation', short: 'Development workstation', local: false, offline: true, agents: [{ ...agents[1]!, id: 'away-codex', name: 'Codex with a long agent name' }] }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
-const density = new URLSearchParams(location.search).get('density')
+const shotOptions = new URLSearchParams(location.search)
+const density = shotOptions.get('density')
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
+if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
+  const pr = 'https://github.com/perkos/runtime/pull/295'
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  Object.assign(tasks[4]!, {
+    pr, approvalBy: 'person',
+    mergeRequest: { id: 'merge-demo', head: 'approved', pr, summary: '', state: 'blocked', reason: CHECKS_WITHOUT_CHANGE + ' Typecheck: missing types' },
+  })
+}
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
 tasks[3]!.statusAt = now
 // Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.

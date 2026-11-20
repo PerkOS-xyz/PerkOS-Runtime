@@ -80,6 +80,7 @@ export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
 export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
 export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
+export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/

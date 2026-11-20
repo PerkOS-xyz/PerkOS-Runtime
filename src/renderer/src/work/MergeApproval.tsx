@@ -1,7 +1,7 @@
 import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { mergeCardState, mergeFailureOutput } from '../../../shared/merges'
+import { mergeBlockedOnBase, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
@@ -31,6 +31,7 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     {request.summary && <span className="board-card-prompt">{request.summary}</span>}
     {error && <p role="alert">{error}</p>}
     {request.state === 'ready' && <div className="review-actions"><button className="primary" disabled={busy} onClick={() => void decide(true)}>Merge</button><button disabled={busy} onClick={() => void decide(false)}>Not now</button></div>}
+    {mergeBlockedOnBase(request) && <button disabled={busy} onClick={() => void decide(true)}>Try the merge again</button>}
     {request.state === 'dismissed' && <button disabled={busy} onClick={() => void decide(false)}>Ask again</button>}
   </div>
 }
