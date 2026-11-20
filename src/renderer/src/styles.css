@@ -1792,7 +1792,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
   border-radius: 50%;
   background: radial-gradient(circle, var(--sparky-14), var(--ember-05) 45%, var(--transparent) 70%);
   pointer-events: none;
-  animation: hero-breathe 6s ease-in-out infinite;
+  animation: hero-breathe 6s ease-in-out 3 both;
 }
 .kgraph { position: absolute; inset: 0; opacity: 0; transition: opacity 420ms ease; }
 .kgraph[data-shown='true'] { opacity: 1; }
@@ -3170,6 +3170,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 /* The latest action on In progress cards. */
 .board-card-current { color: var(--text-muted); -webkit-line-clamp: 2; overflow-wrap: anywhere; word-break: normal; }
+.board-card-current[data-builder-wait] { display: block; }
 .board-card-activity-tail { white-space: nowrap; }
 /* One small opacity layer. Activity's existing 60 s clock removes the effect
    and its layer promotion when quiet; queued and offline cards stay still. */
@@ -3571,18 +3572,31 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home[data-alone='true'] .home-sparky-face { width: 110px; height: 110px; }
 .home[data-alone='true'] .transcript { display: none; }
 .home[data-alone='true'] .composer { padding: 0 0 16px; animation: rise 460ms ease 90ms both; }
-.home[data-alone='true'] .composer-box { padding: 13px 12px 13px 20px; border-radius: 22px; border-color: var(--ember-soft-42); box-shadow: 0 0 0 1px var(--ember-soft-10), 0 0 30px -4px var(--sparky-50), 0 0 84px -16px var(--ember-60); animation: box-glow 4.4s ease-in-out infinite; }
-.home[data-alone='true'] .composer-box:focus-within { border-color: var(--ember-soft-70); animation: none; box-shadow: 0 0 0 4px var(--ember-glow), 0 0 38px -2px var(--sparky-62), 0 0 100px -14px var(--ember-72); }
+.home[data-alone='true'] .composer-box { position: relative; padding: 13px 12px 13px 20px; border-radius: 22px; border-color: var(--ember-soft-42); }
+.home[data-alone='true'] .composer-box:not(:focus-within, [data-talk='listening'], [data-talk='speaking'])::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px var(--ember-soft-20), 0 0 40px -2px var(--sparky-68), 0 0 104px -12px var(--ember-78);
+  animation: box-glow 4.4s ease-in-out infinite;
+}
+.home[data-alone='true'] .composer-box:focus-within { border-color: var(--ember-soft-70); box-shadow: 0 0 0 4px var(--ember-glow), 0 0 38px -2px var(--sparky-62), 0 0 100px -14px var(--ember-72); }
 .home[data-alone='true'] .composer textarea { font-size: 16px; }
 .home[data-alone='true'] .home-starts { justify-content: center; margin-bottom: 22px; animation: rise 460ms ease 160ms both; }
 .home[data-alone='true'] .home-sparky > .home-starts { width: min(840px, 100%); }
 .home[data-alone='true'] .home-sparky > .notice { align-self: center; width: auto; max-width: min(660px, 100%); margin: 0 0 14px; }
 @keyframes box-glow {
-  0%, 100% { box-shadow: 0 0 0 1px var(--ember-soft-10), 0 0 30px -4px var(--sparky-50), 0 0 84px -16px var(--ember-60); }
-  50% { box-shadow: 0 0 0 1px var(--ember-soft-20), 0 0 40px -2px var(--sparky-68), 0 0 104px -12px var(--ember-78); }
+  0%, 100% { opacity: 0.68; }
+  50% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .home[data-alone='true'] .home-sparky-head, .home[data-alone='true'] .composer, .home[data-alone='true'] .composer-box, .home[data-alone='true'] .home-starts, .home[data-alone='true'] .home-pick { animation: none; }
+  .home[data-alone='true'] .home-sparky-head, .home[data-alone='true'] .composer, .home[data-alone='true'] .home-starts, .home[data-alone='true'] .home-pick { animation: none; }
+  .home[data-alone='true'] .composer-box:not(:focus-within, [data-talk='listening'], [data-talk='speaking'])::before {
+    animation: none;
+    box-shadow: 0 0 0 1px var(--ember-soft-10), 0 0 30px -4px var(--sparky-50), 0 0 84px -16px var(--ember-60);
+  }
 }
 
 /* Smaller greeting for the stacked Home layout. */
@@ -3990,6 +4004,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-block h3, .sparky-group h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 12px; font-weight: 650; letter-spacing: 0; }
 .sparky-count { padding: 0 6px; border-radius: 999px; background: var(--white-05); font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; color: var(--text-faint); }
 .sparky-block li { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 2px 0; font-size: 12.5px; }
+.sparky-block li.sparky-builder-wait { flex-wrap: wrap; row-gap: 2px; }
+.sparky-builder-wait-line { flex: 0 0 100%; padding-left: 14px; color: var(--text-muted); overflow-wrap: anywhere; }
 .sparky-block li svg { flex: none; width: 13px; height: 13px; color: var(--ok); }
 .sparky-block .sparky-proposal-row { display: block; padding: 4px 0; }
 .sparky-proposal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -4083,4 +4099,16 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   ::view-transition-new(root) {
     animation-duration: 0s;
   }
+}
+
+/* Keep entrance animations and progress fills free to finish while decorative motion rests. */
+:root.decorative-motion-paused :is(
+  .agent-face-glow, .agent-face-art, .hero-glow, .hero-team, .board-state-pill i,
+  .startup-mark, .home-sparky-face, .home-sparky-glow, .home-sparky-wave i, .tool-dot,
+  .gate-dot, .netmap-tether, .netmap-halo, .netmap-beads, .netmap-pulse,
+  .desk-rail-orb, .sparky-orb-halo, .sparky-orb-marks, .sparky-orb-job, .sparky-orb-ripple, .sparky-pulse
+),
+:root.decorative-motion-paused :is(.home-graph, .home .composer-box, .computer, .queue-meta span, .sparky-chip)::before,
+:root.decorative-motion-paused .board-card::after {
+  animation-play-state: paused !important;
 }

@@ -9,7 +9,7 @@
  *
  * The chat is kept with the others, under `sparkyChatId`, on this computer.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { isTaskStopProposal, projectChatId, sparkyChatId } from '../../shared/chats'
@@ -179,7 +179,11 @@ function approved(task: Task | undefined): boolean {
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type ProposalTarget = { projectId: string; cycleId: string | undefined }
-type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true; stop?: StopProposal }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true; stop?: StopProposal }
+
+function taskSnapshot(task: Task | undefined): string | null {
+  return task === undefined ? null : createHash('sha256').update(JSON.stringify(task)).digest('hex')
+}
 type StopProposal = { taskId: string; key: string }
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; unavailable: string[] }
 
@@ -549,7 +553,7 @@ export class SparkyDesk extends Service {
       this.buildContext(project, peers)].join('\n')
   }
 
-  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+  private liveBuilders(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
     const self = this.ctx.nodes.self()
     const local = this.ctx.get('router')?.status()
     const statuses = Object.fromEntries([...peers].flatMap(([id, peer]) =>
@@ -557,9 +561,15 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: this.ctx.projects.board(project.id), promised: {} }
     return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
+      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: 'not answering' as const }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
-      const { builders, reason } = buildAvailability(node.id, input)
+      return { node, status, ...buildAvailability(node.id, input) }
+    })
+  }
+
+  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+    return this.liveBuilders(project, peers).map(({ node, status, builders, reason }) => {
+      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
       if (status === undefined || reason === 'old status' || reason === 'other version') {
         return node.name + ': slots unknown (' + reason + ').'
       }
@@ -571,12 +581,11 @@ export class SparkyDesk extends Service {
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const computers = assignments(this.ctx, project, this.peerWork(peers), peers).slice(0, 20)
-    const builders = computers.map(node => {
+    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
       if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
-      return label + (node.candidates.filter(bot => bot.busyOn === undefined).slice(0, 20)
-        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') || node.reason || 'No free fitting builder')
+      return label + (builders?.slice(0, 20)
+        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason)
     }).join('\n')
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
@@ -585,12 +594,12 @@ export class SparkyDesk extends Service {
     ].join('\n')
   }
 
-  private check(project: Project, actions: readonly ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, created?: ReadonlyMap<string, string>, home = false): CheckedAction[] {
-    const checked = checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers), actions, created, home)
+  private check(project: Project, actions: readonly ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, created?: ReadonlyMap<string, string>, home = false, shown?: readonly CheckedAction[]): CheckedAction[] {
+    const checked = checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers), actions, created, home, shown)
     return home ? checked.map(action => ({ ...action, label: action.label + ' in ' + project.name + ' (' + this.business(project) + ')' })) : checked
   }
 
-  private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined }, peers: ReadonlyMap<string, PeerStatus>): CheckedAction[] {
+  private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined; checked?: CheckedAction[] }, peers: ReadonlyMap<string, PeerStatus>): CheckedAction[] {
     const groups = new Map<string, { cycleId: string | undefined; indices: number[] }>()
     for (const [index] of proposal.actions.entries()) {
       const { projectId, cycleId } = proposal.targets?.[index] ?? { projectId: scope, cycleId: proposal.cycleId }
@@ -602,10 +611,11 @@ export class SparkyDesk extends Service {
     for (const [id, { cycleId, indices }] of groups) {
       const project = this.projectOf(id)
       const actions = indices.map(index => proposal.actions[index]!)
-      if (project.currentCycleId !== cycleId && actions.some(action => action.kind === 'create' || action.kind === 'close-cycle')) {
+      if (project.currentCycleId !== cycleId && actions.some(action => action.kind === 'close-cycle')) {
         throw new Error('The cycle changed. Ask Sparky for a new proposal.')
       }
-      this.check(project, actions, peers, undefined, proposal.targets !== undefined)
+      const shown = proposal.checked
+      this.check(project, actions, peers, undefined, proposal.targets !== undefined, shown && indices.map(index => shown[index]!))
         .forEach((action, index) => { checked[indices[index]!] = action })
     }
     return checked
@@ -623,7 +633,9 @@ export class SparkyDesk extends Service {
       const checked = this.checkProposal(scope, plan, peers)
       const rows = home ? checked.flatMap(action => proposalRows([action])) : proposalRows(checked)
       const { cycleId, ...rest } = plan
-      this.saveProposal(scope, { ...rest, id, checked, ...(cycleId === undefined ? {} : { cycleId }) })
+      const taskSnapshots = checked.map(({ taskId }, index) => taskId === undefined || taskId.startsWith('@') ? null
+        : taskSnapshot(this.ctx.projects.task(taskId, plan.targets?.[index]?.projectId ?? scope)))
+      this.saveProposal(scope, { ...rest, id, checked, taskSnapshots, ...(cycleId === undefined ? {} : { cycleId }) })
       const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
       const buttonOnly = checked.some(action => action.call[0] === FINISH_REVIEW)
       const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'
@@ -661,8 +673,10 @@ export class SparkyDesk extends Service {
         && (action.agent !== undefined || action.computer !== undefined)))
       const readsPeers = placesWork || proposal.actions.some(action => action.kind === 'copy-agent')
       const peers = accept && readsPeers ? await this.peerStatus(AT_THE_WINDOW, { routing: true }) : new Map<string, PeerStatus>()
-      const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
-        if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
+      const same = (now: CheckedAction, shown: CheckedAction): void => {
+        if (shown.call[0] !== 'tasks.create' && JSON.stringify(now) !== JSON.stringify(shown)) {
+          throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
+        }
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
       const content = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
@@ -675,12 +689,21 @@ export class SparkyDesk extends Service {
           if (!task || task.status !== 'Review' || task.dispatchState === 'awaiting_merge') throw new Error('The task changed. Ask Sparky to check it again.')
           return
         }
-        same(this.checkProposal(scope, proposal, peers), proposal.checked)
+        this.checkProposal(scope, proposal, peers).forEach((action, index) => {
+          same(action, proposal.checked[index]!)
+          const taskId = action.taskId
+          const snapshot = proposal.taskSnapshots?.[index]
+          if (taskId !== undefined && typeof snapshot === 'string') {
+            const task = this.ctx.projects.task(taskId, projectFor(index))
+            if (taskSnapshot(task) !== snapshot) throw new Error('The task ' + (task?.code ?? taskId) + ' changed. Ask Sparky for a new proposal.')
+          }
+        })
       }, (index, created) => {
         if (proposal.retryPullRequest) return proposal.checked[index]!.call
-        const checked = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home)
-        same(checked, [proposal.checked[index]!])
-        return checked[0]!.call
+        const shown = proposal.checked[index]!
+        const [checked] = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home, [shown])
+        same(checked!, shown)
+        return checked!.call
       }, invoke) : 'Proposal canceled.'
       this.ctx.chats.postOnce(chatId, { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
     } finally {
@@ -862,6 +885,8 @@ export class SparkyDesk extends Service {
       tasks,
       messages: messages.flatMap(message => verifyNotice(message, tasks, linked, local.name, now) ?? []),
       work: this.ctx.get('work')?.states().filter(run => run.projectId === project.id) ?? [],
+      linkedBuilderWait: task => task.ownerNode === undefined || task.ownerNode === local.id
+        ? undefined : this.ctx.nodes.builderWait(task.ownerNode, task.id),
       agentName: (id, nodeId) => nodeId === undefined || nodeId === local.id ? this.ctx.bots.get(id)?.name
         : this.ctx.nodes.knownBots(nodeId)?.find(bot => bot.id === id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),

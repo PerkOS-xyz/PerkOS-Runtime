@@ -31,14 +31,14 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic unhandled error'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error'])('Approve through the window respects merge gates: %s', async scenario => {
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
   const outsideTest = scenario === 'automatic unhandled error'
   const unhandled = 'cannot get required service "runtimes" in inactive context'
   const originFile = 'tests/router-status.test.ts'
   const outsideNotice = "Checks failed outside any test: " + unhandled + " in " + originFile + ". This is not this task's change."
-  const baseFailure = scenario === 'automatic base failure'
+  const baseFailure = scenario.endsWith('base failure')
   const error = 'error TS2688: Cannot find type definition file'
   const failedChecks = scenario.endsWith('failed checks')
   const isolatedRetry = scenario === 'automatic isolated retry'
@@ -59,10 +59,11 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
-    : baseFailure ? { label: 'Typecheck', command: `node -e "console.error('${error}'); process.exitCode = 1"` }
+    : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  if (baseFailure) writeFileSync(join(repo, 'typecheck.cjs'), `console.error(${JSON.stringify(error)}); process.exitCode = 1;`)
   if (outsideTest) {
     const diagnostic = [
       'Vitest caught 1 unhandled error during the test run.',
@@ -116,7 +117,7 @@ if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--metho
   else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:${JSON.stringify(scenario === 'automatic sensitive' ? 'package.json' : 'feature.txt')},patch:'@@ -0,0 +1 @@\\n+A feature'}];
   else if (route === 'repos/a/b/commits/' + head + '/check-runs?per_page=100') value = {total_count:1,check_runs:[{name:'Tests',conclusion:'success'}]};
   else if (route === 'repos/a/b/commits/' + head + '/status') value = {total_count:1,state:'success',statuses:[{context:'Tests',state:'success'}]};
-  else if (route === 'repos/a/b/git/ref/heads/main') value = {object:{sha:${JSON.stringify(base)}}};
+  else if (route === 'repos/a/b/git/ref/heads/main') value = {object:{sha:fs.readFileSync(${JSON.stringify(join(origin, 'refs/heads/main'))}, 'utf8').trim()}};
 }
 if (value === undefined) process.exit(9);
 console.log(JSON.stringify(value));
@@ -183,6 +184,9 @@ console.log(JSON.stringify(value));
     } })
   }
   // checkMerges invokes the real private prepareMerge and summary policy.
+  if (baseFailure && automatic) {
+    ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
+  }
   if (remoteOwner) {
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
     const record = vi.spyOn(ctx.projects, 'record')
@@ -211,6 +215,9 @@ console.log(JSON.stringify(value));
       try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
     }
   } else await ctx.work.checkMerges()
+  if (baseFailure && !automatic) {
+    await window['tasks.mergeDecision']!(task.id, ctx.projects.task(task.id)!.mergeRequest!.id, true)
+  }
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
     expect(card.state).toBe('blocked')
@@ -251,10 +258,29 @@ console.log(JSON.stringify(value));
     }
   } else if (baseFailure) {
     expect(card).toMatchObject({ state: 'blocked', head: approvedHead, reason: `Checks fail without this change: Typecheck: ${error}` })
+    expect(card.checksWithout).toMatchObject({ base, checks: ['Typecheck'], firstError: error, key: expect.any(String), at: expect.any(Number) })
+    if (automatic) expect(ctx.projects.task(task.id)?.checksWithout).toBeUndefined()
     const before = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
     await ctx.work.checkMerges()
     expect(ctx.projects.task(task.id)?.mergeRequest).toEqual(card)
     expect((await ctx.log.query({ eventPrefix: 'merge.checks_failed' })).entries).toEqual(before.entries)
+    writeFileSync(join(repo, 'typecheck.cjs'), 'process.exitCode = 0;')
+    git(repo, 'add', 'typecheck.cjs')
+    git(repo, 'commit', '-qm', 'Fix the typecheck on main')
+    git(repo, 'push', '-q', 'origin', 'main')
+    if (scenario === 'automatic legacy base failure') {
+      ctx.projects.recordMerge(task, { ...card, checksWithout: undefined })
+    }
+    if (scenario === 'manual base failure') {
+      await window['tasks.mergeDecision']!(task.id, card.id, true)
+    } else {
+      vi.useFakeTimers({ toFake: ['Date'], now: card.blockedAt! + 10 * 60_000 })
+      try {
+        await ctx.work.recheckBase(project.id)
+      } finally { vi.useRealTimers() }
+    }
+    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
+    expect(ctx.projects.task(task.id)?.mergeRequest?.checksWithout).toBeUndefined()
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
@@ -299,7 +325,7 @@ console.log(JSON.stringify(value));
     expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
     expect(existsSync(worktree)).toBe(false)
   }
-  if (ctx.projects.task(task.id)?.status === 'Done') {
+  if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
     const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
     const reran = isolatedRetry || scenario === 'automatic disabled during merge'
@@ -321,8 +347,8 @@ console.log(JSON.stringify(value));
   }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure || outsideTest ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
-  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure && !outsideTest)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || outsideTest ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !outsideTest)
 }, 120_000)
 
 it.each(['empty', 'in main', 'real change', 'local branch', 'missing destination'] as const)('Ships a reviewer approval with %s', async scenario => {
