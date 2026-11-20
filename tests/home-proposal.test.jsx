@@ -64,12 +64,17 @@ it('shows the dashboard beside Sparky and opens the talk with the first word', a
   // Opening and folding knowledge preserves the conversation and records the choice.
   expect(container.querySelector('.home-map')).toBeNull()
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
+  expect(container.querySelector('.home-pick')).not.toBeNull()
   await act(async () => { container.querySelector('.home-map-rail button').click() })
   expect(container.querySelector('.home-map')).not.toBeNull()
   expect(container.querySelector('main').dataset.knowledge).toBe('open')
   expect(window.localStorage.getItem('perkos.home.knowledge')).toBe('1')
+  // Knowledge replaces the data side, and the talk with Sparky stays.
+  expect(container.querySelector('.home-pick')).toBeNull()
+  expect(container.querySelector('[data-history]').textContent).toContain('It is two tasks from done.')
   await act(async () => { container.querySelector('.home-map-fold').click() })
   expect(container.querySelector('.home-map')).toBeNull()
+  expect(container.querySelector('.home-pick')).not.toBeNull()
   expect(window.localStorage.getItem('perkos.home.knowledge')).toBe('0')
 })
 

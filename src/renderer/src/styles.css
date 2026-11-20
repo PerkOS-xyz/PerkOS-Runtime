@@ -3672,6 +3672,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-map-rail button { display: flex; align-items: center; gap: 6px; padding: 5px 9px; color: var(--text-muted); }
 .home-map-rail button svg { color: var(--ember-soft); }
 .home-dashboard .home-map { display: block; height: 400px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: 14px; }
+.home[data-knowledge='open'] .home-dashboard { display: flex; flex-direction: column; }
+.home[data-knowledge='open'] .home-dashboard .home-map { flex: 1 1 auto; height: auto; min-height: 400px; margin-bottom: 0; }
 .home-map-fold { position: absolute; top: 12px; right: 12px; z-index: 4; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-color: var(--transparent); color: var(--text-faint); }
 .home-map-fold:hover { color: var(--text); border-color: var(--line-strong); }
 .home-map .home-legend { top: 52px; }
