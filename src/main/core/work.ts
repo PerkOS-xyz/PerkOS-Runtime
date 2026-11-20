@@ -1367,7 +1367,7 @@ export class Work extends Service {
       const fields = { ...mergeJournal(local), by }
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
-      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
+      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
