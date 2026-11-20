@@ -1,25 +1,69 @@
-import { SettingsView } from './settings/SettingsView'
+import type { ConnectionView, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
 import { DEFAULT_NOTICE_PREFS } from '../../shared/notice-prefs'
+import type { SpeechApi } from '../../shared/speech'
+import { SettingsView } from './settings/SettingsView'
 
-export function ShotSettings({ view }: { view: 'settings' | 'voice' | 'themes' | 'account' }) {
-  if (!window.perkos) Object.assign(window, {
-    perkos: {
-      reports: { dailyHour: async () => 18 },
-      notices: { prefs: async () => DEFAULT_NOTICE_PREFS },
-      nodes: { self: async () => ({ name: 'Studio' }) },
-      checks: { slots: async () => ({ setting: 'auto', slots: 2, cores: 8, workers: 2 }) },
-      account: { status: async () => ({ canSignIn: true }) },
-      onEvent: () => () => {},
+const shot = new URLSearchParams(location.search).get('shot')
+export const shotSettingsTab = shot === 'settings' ? 'general'
+  : shot === 'themes' ? 'themes'
+  : shot === 'account' ? 'account'
+  : shot === 'settings-models' ? 'models'
+  : shot === 'voice' || shot === 'settings-voice' ? 'voice'
+  : shot === 'settings-profile' ? 'profile'
+  : undefined
+
+const noop = () => {}
+const done = async () => {}
+const profile: Profile = { name: 'Alex Rivera', introduced: true }
+const runtimes: RuntimeStatus[] = [
+  {
+    id: 'ollama', label: 'Ollama', where: 'On this computer', local: true, state: 'ready',
+    detail: 'One local model is available.', models: ['qwen2.5:7b'], defaultModel: 'qwen2.5:7b', actions: [],
+  },
+  {
+    id: 'codex', label: 'Codex', where: 'Your subscription', local: false, subscription: true,
+    state: 'ready', detail: 'Signed in and ready.', models: [], defaultModel: '', actions: [],
+  },
+]
+const connections: ConnectionView[] = [{
+  providerId: 'groq', label: 'Groq', section: 'free', method: 'key',
+  summary: 'Use hosted models with a free API key.', state: 'off', models: [],
+}]
+
+// The screenshot window has no preload. Provide only the fixture APIs used by these sections.
+if (shotSettingsTab !== undefined && !window.perkos) {
+  const api = {
+    reports: { dailyHour: async () => 17 },
+    notices: { prefs: async () => DEFAULT_NOTICE_PREFS },
+    nodes: {
+      self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
+      builderLimit: async () => 2,
     },
-    runtimeSpeech: {
-      status: async () => ({
-        model: 'small', chosen: true, models: [
-          { id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Sherpa ONNX', bytes: 104_253_757, installed: true },
-          { id: 'large', label: 'More accurate', bytes: 436_000_000, installed: false },
-        ],
-      }),
-    },
-  })
-  return <SettingsView shot tab={view === 'settings' ? 'general' : view} onTab={() => {}} runtimes={[]} connections={[]} bots={[]}
-    profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />
+    router: { takes: async () => true },
+    runtimes: { refresh: done },
+    checks: { slots: async () => ({ setting: 'auto', slots: 2, cores: 8, workers: 2 }) },
+    account: { status: async () => ({ canSignIn: true, canSignInWithCode: false, signingIn: false }) },
+    diagnostics: { report: done },
+    onEvent: () => noop,
+  } satisfies { [Key in keyof PerkosApi]?: Partial<PerkosApi[Key]> }
+  window.perkos = api as unknown as PerkosApi
+
+  const speech: SpeechApi = {
+    status: async () => ({
+      model: 'large', chosen: true, fits: 'large', installed: true, bytes: 620_000_000,
+      models: [
+        { id: 'large', label: 'Large', about: 'More accurate on a computer with enough memory.', credit: 'Open-source speech model', bytes: 620_000_000, installed: true, kept: 620_000_000 },
+        { id: 'small', label: 'Small', about: 'Uses less memory.', credit: 'Open-source speech model', bytes: 105_000_000, installed: false, kept: 0 },
+      ],
+    }),
+    ready: done, pause: done, start: async () => 'demo', pcm: async () => false,
+    stop: async () => '', cancel: done, choose: done, remove: done, note: done,
+  }
+  window.runtimeSpeech = speech
+}
+
+export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
+  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
+    runtimes={runtimes} connections={connections} bots={[]}
+    profile={profile} onProfile={noop} onRunSetup={noop} />
 }
