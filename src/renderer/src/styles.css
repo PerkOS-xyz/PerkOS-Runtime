@@ -1333,14 +1333,27 @@ button.column-progress {
   cursor: pointer;
 }
 button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); outline-offset: 2px; }
-.project-settings.column-progress-details {
+.project-more, .column-progress-details {
+  position: fixed;
+  inset: auto;
+  max-height: calc(100dvh - 100px);
+  box-sizing: border-box;
+  margin: 6px 0 0;
+  padding: 14px;
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.column-progress-details {
   top: anchor(bottom);
   left: anchor(left);
   right: auto;
   position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
   width: min(420px, calc(100vw - 24px));
 }
-.column-progress-details[data-fallback='true'], .project-settings[data-review-limit-fallback='true'] { display: block; }
+.column-progress-details[data-fallback='true'] { display: block; }
 .column-progress-details:is(:popover-open, [data-fallback='true']) {
   animation: column-progress-fade 120ms ease-out;
 }
@@ -1349,7 +1362,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
   .column-progress-details:is(:popover-open, [data-fallback='true']) { animation: none; }
 }
 @media (max-width: 720px) {
-  .project-settings.column-progress-details {
+  .column-progress-details {
     inset: auto 0 0;
     width: 100%;
     max-height: 70vh;
@@ -3095,7 +3108,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .review-select select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
 
-/* Project tools stay in the header. Settings use a popover with a discard confirmation. */
+/* Project tools stay in the header. */
 .stage-head.project-head { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 16px; }
 .project-head-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
 .project-head .project-control { flex: none; min-width: 0; white-space: nowrap; }
@@ -3103,14 +3116,24 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-head .board-name { display: block; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-head .board-progress { padding: 3px 6px; font-size: 10px; }
 .project-head .board-progress-bar { display: none; }
-.project-head-row button, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
+.project-head-row button, .project-more .ghost, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
 .project-head .icon-label { gap: 4px; }
 .project-head .icon-label svg { width: 13px; height: 13px; flex: none; }
 .project-head .project-control-description { flex: 1 1 0; overflow: hidden; }
 .project-head .board-goal { margin: 0; }
-.project-settings { position: fixed; inset: auto; top: anchor(bottom); right: anchor(right); width: min(700px, calc(100vw - 24px)); max-height: calc(100vh - 144px); box-sizing: border-box; margin: 6px 0 0; padding: 16px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-raised); color: var(--text); }
-.project-settings:popover-open { display: block; }
-.project-settings-heading { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.project-more { top: anchor(bottom); right: anchor(right); max-width: calc(100vw - 24px); }
+.project-stage { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.project-stage > .stage { grid-area: 1 / 1; }
+.project-stage > .board[inert] { visibility: hidden; }
+.project-settings[hidden] { display: none; }
+.project-settings-heading { justify-content: space-between; }
+.project-settings-heading p { margin: 4px 0 0; }
+.project-settings-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(104px, 24%, 192px) minmax(0, 1fr); }
+.project-settings-nav { display: flex; flex-direction: column; gap: 4px; padding: clamp(6px, 2vw, 20px); border-right: 1px solid var(--line); overflow-y: auto; }
+.project-settings-nav .ghost { text-align: left; white-space: normal; }
+.project-settings-nav button[aria-current] { background: var(--surface-hover); color: var(--ember-soft); }
+.project-settings-content { overflow: auto; padding: clamp(12px, 3vw, 32px); }
+.project-settings-content > * { max-width: 760px; }
 .project-settings .project-control-folderAndPermissions, .project-settings .project-control-checkoutBranch, .project-settings .project-control-lead, .project-settings .project-control-edit { flex: 1 0 100%; white-space: normal; }
 .project-settings .project-folder { margin: 0; gap: 12px; }
 .project-settings .folder-chip { max-width: 100%; box-sizing: border-box; }
@@ -3129,7 +3152,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .project-head .project-control-more { display: block; }
   .project-head .board-progress select { field-sizing: content; width: auto; min-width: 0; }
   .project-head .board-goal { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
-  .project-head { --project-settings-anchor: var(--project-more-anchor); }
 }
 
 .merge-approval { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -3162,7 +3184,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 /* Project settings share a label column and keep feedback beside each control. */
 .project-settings-section { padding: 18px 0; border-top: 1px solid var(--line); }
-.project-settings-heading { margin-bottom: 14px; }
 .project-settings-section h2 { margin: 0 0 16px; font-size: 14px; font-weight: 600; }
 .project-setting { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
 .project-setting-label, .project-merge-limits > summary { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
@@ -3199,7 +3220,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 @media (max-width: 600px) {
   .project-setting { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .project-setting-label { padding-top: 0; }
-  .project-settings { max-height: calc(100dvh - 100px); padding: 14px; }
   .project-head-primary { flex-wrap: wrap; }
   .project-head .project-control-description { flex-basis: 100%; }
   /* On a phone the header keeps to three lines so the board starts on the first screen: the title with + Task,
