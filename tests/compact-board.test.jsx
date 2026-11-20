@@ -93,9 +93,18 @@ it('pulses only moving pills and only when reduced motion is off', () => {
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   const animations = css.split('\n').filter(line => line.includes('.board-state-pill') && line.includes('animation:'))
   expect(animations).toHaveLength(1)
+  expect(animations[0]).toContain('will-change: opacity')
   expect([...animations[0].matchAll(/data-state='(\w+)'/g)].map(match => match[1])).toEqual(['working', 'reviewing', 'merging'])
   expect(css).toContain(`@media (prefers-reduced-motion: no-preference) {\n${animations[0]}\n}`)
   expect(css).toContain(".board-card[data-needs-you='true']:not(.board-compact-task) { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--ember-soft); }")
+})
+
+it('animates only transform and opacity on the collapsed board rail orb', () => {
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  for (const [name, property] of [['orb-core', 'transform'], ['orb-highlight', 'opacity']]) {
+    const keyframes = css.split('\n').find(line => line.startsWith(`@keyframes ${name} `))
+    expect([...keyframes.matchAll(/([a-z-]+):/g)].map(match => match[1])).toEqual([property, property])
+  }
 })
 
 it('shows that a fresh review follows an edit even when checks passed and self-repair is off', async () => {

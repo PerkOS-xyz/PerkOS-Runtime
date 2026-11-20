@@ -7,7 +7,7 @@ import { SparkyPanel } from './work/SparkyPanel'
 import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
 import type { WorkloadCharts } from '../../shared/sparky-workload'
-import type { Bot, ChatMessage, Org, PerkosApi, Project, Task } from '../../shared/contract'
+import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -15,7 +15,9 @@ const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `age
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }, { nodeId: 'away', name: 'The team’s linked development workstation', short: 'Development workstation', local: false, offline: true, agents: [{ ...agents[1]!, id: 'away-codex', name: 'Codex with a long agent name' }] }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
-const density = new URLSearchParams(location.search).get('density')
+const params = new URLSearchParams(location.search)
+const density = params.get('density')
+const activeBoard = params.get('active') === 'true'
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
@@ -35,7 +37,23 @@ if (density) {
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
-const messages = [2, 4, 5].map(i => ({
+const work: WorkState[] = []
+if (activeBoard) {
+  tasks[4]!.result = 'Merge checks are running.'
+  tasks[4]!.mergeRequest = { id: 'demo-merge', head: 'demo-branch', pr: 'https://github.com/perkos/runtime/pull/75', summary: 'Review the board layout', state: 'merging', reason: '' }
+  const working: Task[] = [tasks[1]!, ...tasks.slice(0, 3).map((task, i): Task => ({
+    ...task, id: `working-${i}`, code: `TASK-${71 + i}`, status: 'In progress', statusAt: now,
+    parents: [], result: undefined, worktree: undefined,
+  }))]
+  for (const task of working) {
+    task.dispatchState = 'working'
+    work.push({ taskId: task.id, projectId: project.id, agentId: task.agentId!, state: 'working', text: '', activityAt: now, activity: 'Checking the changes' })
+  }
+  tasks.push(...working.slice(1), ...reviewTasks.slice(0, 2).map((task, i): Task => ({
+    ...task, code: `TASK-${74 + i}`, status: 'Review', statusAt: now, parents: [],
+  })))
+}
+const messages = (activeBoard ? [2, 5] : [2, 4, 5]).map(i => ({
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
@@ -74,14 +92,14 @@ const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
+const deskShot = activeBoard || editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
     files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
     center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
-    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: shot === 'sparky-workload-light' ? 320 : 360,
+    sparky: !activeBoard || params.get('chat') !== 'closed', conversation: projectChatShot ? 'chat' : 'sparky', width: shot === 'sparky-workload-light' ? 320 : 360,
   }))
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
@@ -143,7 +161,7 @@ export function ShotBoard() {
       <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
-      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
+      } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
         { role: 'user', content: 'What should we finish before the release?', at: 0 },
         { role: 'assistant', content: 'Codex is connecting the team’s computers. Claude has the screenshot proof ready for review.', at: 1 },
       ] : Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />

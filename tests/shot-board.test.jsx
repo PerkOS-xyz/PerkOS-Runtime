@@ -8,8 +8,9 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=open${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
+  ['closed', 'full', 'board', false, true],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s, active: %s)', async (team, density, view = 'board', narrow = false, active = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${active ? 'closed&active=true' : 'open'}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -38,6 +39,14 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (active) {
+      for (const [state, count] of [['working', 4], ['reviewing', 2], ['merging', 1]]) {
+        expect(host.querySelectorAll(`.board-card .board-state-pill[data-state="${state}"]`)).toHaveLength(count)
+      }
+      expect(host.querySelectorAll('.board-card-current[data-moving="true"]')).toHaveLength(4)
+      expect(host.querySelector('.desk-right[data-open="false"] .desk-rail-orb')).toBeTruthy()
+      return
+    }
     if (view.startsWith('desk-')) {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       const projectChat = view === 'desk-project-chat'

@@ -2,34 +2,37 @@
 const { app, BrowserWindow } = require('electron')
 const { resolve, dirname } = require('node:path')
 const { mkdir, writeFile } = require('node:fs/promises')
+const { setTimeout: delay } = require('node:timers/promises')
 const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
+const measuring = args.includes('--measure-cpu')
+const seconds = Number(option('--measure-cpu'))
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'desk-project-chat', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'sparky-workload', 'sparky-workload-light', 'sparky-task-stop', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'knowledge', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|knowledge|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || !['board', 'board-maximized', 'desk-sparky', 'desk-project-chat', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'sparky-workload', 'sparky-workload-light', 'sparky-task-stop', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'knowledge', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|knowledge|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds)'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
   if (process.env.PERKOS_SHOT_DATA) app.setPath('userData', process.env.PERKOS_SHOT_DATA)
   const finish = code => app.exit(code)
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
-  console.log(`Starting ${view} capture at ${size[1]}x${size[2]}`)
+  console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: measuring, webPreferences: { offscreen: !measuring, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
     const rendererErrors = []
     window.webContents.on('console-message', details => {
       if (details.level === 'error') rendererErrors.push(details.message)
     })
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
-    const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
+    const timeout = setTimeout(() => { console.error('Shot timed out'); finish(1) }, 30000 + (measuring ? seconds * 1000 : 0))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(measuring && (view === 'board' || maximized) ? { active: 'true' } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'knowledge' ? '[data-shot-ready] .brain canvas'
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
@@ -154,6 +157,31 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'd
             throw new Error('Builder command status is outside the screenshot')
           }
         })()`)
+      }
+      if (measuring) {
+        const contents = window.webContents
+        const rendererPid = contents.getOSProcessId()
+        const before = app.getAppMetrics()
+        const start = performance.now()
+        await delay(seconds * 1000)
+        const after = app.getAppMetrics()
+        const elapsed = (performance.now() - start) / 1000
+        const cpu = matches => {
+          const end = after.find(matches)
+          const begin = before.find(metric => metric.pid === end?.pid)
+          const from = begin?.cpu.cumulativeCPUUsage
+          const to = end?.cpu.cumulativeCPUUsage
+          return Number.isFinite(from) && Number.isFinite(to) && to >= from
+            ? `${((to - from) * 100 / elapsed).toFixed(2)}% of one core` : 'unavailable'
+        }
+        const animations = await contents.executeJavaScript(`document.getAnimations()
+          .filter(animation => animation.playState === 'running')
+          .map(animation => animation.animationName || animation.transitionProperty || animation.id || '(unnamed)')`)
+        if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+        console.log(`CPU over ${elapsed.toFixed(2)}s: renderer ${cpu(metric => metric.pid === rendererPid)}, GPU ${cpu(metric => metric.type === 'GPU')}`)
+        console.log('Running animations:', JSON.stringify(animations))
+        clearTimeout(timeout); finish(0)
+        return
       }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {

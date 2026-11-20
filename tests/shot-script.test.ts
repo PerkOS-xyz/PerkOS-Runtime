@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest'
 it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
+  { view: 'board', density: 'full', chat: 'open', measure: true },
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'desk-sparky', density: undefined, chat: 'open' },
   { view: 'desk-project-chat', density: undefined, chat: 'open' },
@@ -24,11 +25,19 @@ it.each([
   { view: 'editor', density: undefined, chat: 'open' },
   { view: 'knowledge', density: undefined, chat: 'open' },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
+])('loads the $view fixture with density $density', async ({ view, density, chat, measure }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn()
+  if (measure) executeJavaScript.mockResolvedValueOnce(undefined).mockResolvedValueOnce(['tool-pulse', 'card-working'])
+  const log = vi.fn()
+  const writeFile = vi.fn()
+  const delay = vi.fn()
+  const metric = (pid: number, type: string, cumulativeCPUUsage: number) => ({ pid, type, cpu: { cumulativeCPUUsage } })
+  const getAppMetrics = vi.fn()
+    .mockReturnValueOnce([metric(1, 'Tab', 6), metric(2, 'Tab', 2), metric(3, 'GPU', 1)])
+    .mockReturnValueOnce([metric(1, 'Tab', 16), metric(2, 'Tab', 10.5), metric(3, 'GPU', 1.5)])
   const image = { isEmpty: () => false, getSize: () => ({ width: 1280, height: 800 }), toPNG: () => Buffer.from('png') }
   const capturePage = vi.fn(async () => image)
   let paint: (() => void) | undefined
@@ -36,20 +45,34 @@ it.each([
   const invalidate = vi.fn(() => paint?.())
   class BrowserWindow {
     loadFile = loadFile
-    webContents = { on: vi.fn(), once, invalidate, executeJavaScript, capturePage }
+    webContents = { on: vi.fn(), once, invalidate, executeJavaScript, capturePage, getOSProcessId: () => 2 }
   }
   const modules = {
-    electron: { app: { exit, commandLine: { appendSwitch: vi.fn() }, whenReady: () => ({ then: (fn: () => Promise<void>) => ready.push(fn) }) }, BrowserWindow },
+    electron: { app: { exit, getAppMetrics, commandLine: { appendSwitch: vi.fn() }, whenReady: () => ({ then: (fn: () => Promise<void>) => ready.push(fn) }) }, BrowserWindow },
     'node:path': { resolve: (path: string) => path, dirname: () => '.' },
-    'node:fs/promises': { mkdir: vi.fn(), writeFile: vi.fn() },
+    'node:fs/promises': { mkdir: vi.fn(), writeFile },
+    'node:timers/promises': { setTimeout: delay },
   }
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
-    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, '--out', 'fixture.png', ...(density ? ['--density', density] : [])], env: {} },
-    console: { log: vi.fn(), error: vi.fn() }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
+    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : [])], env: {} },
+    console: { log, error: vi.fn() }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
+    performance: { now: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(10_000) },
   })
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
+  if (measure) {
+    expect(query).toEqual({ shot: 'board', chat: 'open', team: 'closed', density: 'full', active: 'true' })
+    expect(delay).toHaveBeenCalledWith(10_000)
+    expect(getAppMetrics).toHaveBeenCalledTimes(2)
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('document.getAnimations()')
+    expect(log).toHaveBeenCalledWith('CPU over 10.00s: renderer 85.00% of one core, GPU 5.00% of one core')
+    expect(log).toHaveBeenCalledWith('Running animations:', '["tool-pulse","card-working"]')
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(capturePage).not.toHaveBeenCalled()
+    expect(exit).toHaveBeenCalledWith(0)
+    return
+  }
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const painted = settings || view === 'nodes-map'
@@ -69,4 +92,18 @@ it.each([
   }
   expect(capturePage).toHaveBeenCalledTimes(painted ? 0 : 1)
   expect(exit).toHaveBeenCalledWith(0)
+})
+
+it.each([undefined, 'NaN', '0', '-1', '3601'])('rejects invalid CPU durations (%s) and prints usage', async duration => {
+  const exit = vi.fn()
+  const error = vi.fn()
+  const whenReady = vi.fn()
+  runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
+    require: (name: string) => name === 'electron' ? { app: { exit, whenReady } } : {},
+    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', 'board', '--measure-cpu', ...(duration === undefined ? [] : [duration])] },
+    console: { error },
+  })
+  expect(error).toHaveBeenCalledWith(expect.stringContaining('--measure-cpu seconds'))
+  expect(exit).toHaveBeenCalledWith(1)
+  expect(whenReady).not.toHaveBeenCalled()
 })
