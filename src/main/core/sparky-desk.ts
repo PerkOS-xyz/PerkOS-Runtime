@@ -516,7 +516,6 @@ export class SparkyDesk extends Service {
     const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
       autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
     return ['Current cycle: ' + (cycle?.number ?? 1),
-      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
       'Current project settings: ' + JSON.stringify(settings),
       this.buildContext(project, peers)].join('\n')
   }
@@ -530,7 +529,8 @@ export class SparkyDesk extends Service {
         .map(bot => bot.name + ' [' + bot.id + ']').join(', ') || node.reason || 'No free fitting builder')
     }).join('\n')
     return [
-      'For build assignments, use only the free fitting builders below. If none are available, explain why and leave assignment to the router when enabled.',
+      'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
+      'For build assignments, use only the free fitting builders below. If none are available, explain why and leave assignment to the router when it moves tasks, or leave the task unassigned.',
       'Build availability:\n' + builders.slice(0, 4_000),
     ].join('\n')
   }
@@ -582,7 +582,7 @@ export class SparkyDesk extends Service {
       const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
       return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) } }
     } catch (error) {
-      return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
+      return { ...message, content: 'No proposal was made. ' + (error instanceof Error ? error.message : String(error)) }
     }
   }
 

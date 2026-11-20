@@ -285,7 +285,7 @@ type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
-  created: ReadonlyMap<string, string> = new Map(), requireFreeBuilder = false,
+  created: ReadonlyMap<string, string> = new Map(), home = false,
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -402,12 +402,15 @@ export function checkActions(
               if (replacement === undefined && onlyMerger !== undefined) assignmentReason += ' ' + onlyMerger
             }
           } else if (action.kind === 'create') {
-            if (action.router === true && project.router?.moves !== true) throw new Error('Task routing is off for this project.')
+            if (!home && action.router === true && project.router?.moves !== true) throw new Error('Task routing is off for this project.')
             if (project.router?.moves === true) {
               group = 'with the router'
               details.push('Assignment: router (' + project.router.name + ')')
             }
             assignmentReason = onlyMerger
+          }
+          if (home && action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined) {
+            assignmentReason = [assignmentReason, 'This task will be created unassigned.'].filter(Boolean).join(' ')
           }
           if (assignmentReason !== undefined) details.push(assignmentReason)
           const explanation = assignmentReason === undefined ? {} : { assignmentReason }
@@ -460,7 +463,7 @@ export function checkActions(
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
           if (computers.some(node => node.id === task!.ownerNode && node.pressure)) throw new Error(label + ' is on a computer that is short of memory.')
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
-          if (requireFreeBuilder) {
+          if (home) {
             const node = task!.ownerNode === undefined ? computers[0] : computers.find(each => each.id === task!.ownerNode)
             const agent = node?.candidates.find(each => each.id === task!.agentId)
             if (node === undefined || isMergingComputer(project, node.id) || agent === undefined || !freeFor(agent, task!.id)) {
