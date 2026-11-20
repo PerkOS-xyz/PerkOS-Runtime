@@ -239,7 +239,7 @@ it('offers the first day its own starts until there is a project', async () => {
 it('always shows Needs you and project rings, and switches cards with the selected project', async () => {
   const baseline = summary.projects[0]
   const development = {
-    components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
+    components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'],
     flow: {
       Backlog: [{ id: 't1', name: 'Plan the landing page' }],
       'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
@@ -274,6 +274,19 @@ it('always shows Needs you and project rings, and switches cards with the select
       { label: '15 minutes', values: [60, 40, null] },
     ] },
     tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
+    openTasks: { title: 'Open tasks by computer', kind: 'pie', slices: [
+      { label: 'Laptop', value: 1, percent: 33 },
+      { label: 'Studio', value: 0, percent: 0 },
+      { label: 'Mini', value: 2, percent: 67 },
+    ] },
+    openTaskGroups: [
+      { computerId: 'here', name: 'Laptop', tasks: [{ id: 't2', code: 'TASK-2', name: 'Build the menu', status: 'In progress' }] },
+      { computerId: 'peer', name: 'Studio', tasks: [] },
+      { computerId: 'off', name: 'Mini', tasks: [
+        { id: 't1', name: 'Plan the landing page', status: 'Backlog' },
+        { id: 't5', name: 'Plan offline work', status: 'Backlog' },
+      ] },
+    ],
   }))
   window.perkos.home = { workload }
   await home([], undefined, { summary: { ...summary, projects, review } })
@@ -294,7 +307,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   }
 
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer', 'Pull requests', 'Merges'])
   const flow = container.querySelector('.home-chart-grid > section')
   expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
     ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
@@ -318,6 +331,21 @@ it('always shows Needs you and project rings, and switches cards with the select
     ])
     await act(async () => { flow.querySelector('dialog').dispatchEvent(new Event('close')) })
     expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
+    const pie = container.querySelector('.home-card:has([aria-label="Maximize Open tasks by computer"])')
+    expect([...pie.querySelectorAll('.home-chart-legend li')].map(row => row.textContent)).toEqual([
+      'Laptop1 (33%)', 'Studio0 (0%)', 'Mini2 (67%)',
+    ])
+    expect(pie.querySelector('.home-circle').getAttribute('style')).toContain('conic-gradient')
+    expect(pie.textContent).not.toContain('Plan offline work')
+    await act(async () => { pie.querySelector('[aria-label="Maximize Open tasks by computer"]').click() })
+    expect([...pie.querySelectorAll('dialog section')].map(group => [
+      group.querySelector('h3').textContent,
+      [...group.querySelectorAll('li, p')].map(task => task.textContent),
+    ])).toEqual([
+      ['Laptop', ['TASK-2 Build the menu · In progress']], ['Studio', ['No open tasks']],
+      ['Mini', ['Plan the landing page · Backlog', 'Plan offline work · Backlog']],
+    ])
+    await act(async () => { pie.querySelector('dialog').dispatchEvent(new Event('close')) })
     const rows = [...container.querySelectorAll('.home-load li')]
     expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
     expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
@@ -342,7 +370,7 @@ it('always shows Needs you and project rings, and switches cards with the select
   expect(container.querySelector('dialog')).toBeNull()
   await act(async () => { rings()[2].click() })
   always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks'])
+  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks by computer'])
   expect(workload).toHaveBeenLastCalledWith('p3')
   expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
   await act(async () => { container.querySelector('.home-project-charts button').click() })

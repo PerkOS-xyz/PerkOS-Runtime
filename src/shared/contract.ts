@@ -775,6 +775,8 @@ export interface RecentChat {
 type WorkloadResult = Awaited<ReturnType<typeof import('../coordinator/workload').workload>>
 export interface HomeWorkload {
   load: WorkloadResult['charts'][0]
+  openTasks: WorkloadResult['charts'][4]
+  openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
 }

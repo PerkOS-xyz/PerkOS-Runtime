@@ -802,8 +802,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         async call<T>(method: string, args: unknown[] = []) {
           return await handlers[method]!(...args) as T
         },
-      }, text(projectId, 'project'))
-      return { load: result.charts[0], computers: result.computers, tasks: result.tasks }
+      }, text(projectId, 'project'), true)
+      return {
+        load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
+        computers: result.computers, tasks: result.tasks,
+      }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
