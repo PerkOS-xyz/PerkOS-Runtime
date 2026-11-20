@@ -714,10 +714,8 @@ export class SparkyDesk extends Service {
 
   private async statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false,
     period?: { since?: number; freeComputers: string[] }): Promise<SparkyStatus> {
-    const [warning] = await mainThreadWarnings(this.ctx.get('log'), Date.now(), 1).catch(() => {
-      // Silent: journal access can fail while the rest of the status is still available.
-      return []
-    })
+    // Silent: If the journal read fails, Sparky can still report the rest of the status.
+    const [warning] = await mainThreadWarnings(this.ctx.get('log'), Date.now(), 1).catch(() => [])
     return {
       ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete, ...period }), failures: text,
       ...(warning === undefined ? {} : { mainThreadWarning: `This computer · ${mainThreadWarningText(warning)}` }),
