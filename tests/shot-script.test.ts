@@ -14,6 +14,7 @@ it.each([
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
   { view: 'nodes-map', density: undefined, chat: 'open' },
+  { view: 'nodes-map', density: undefined, chat: 'closed' },
   { view: 'project-settings', density: undefined, chat: 'closed' },
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
@@ -66,7 +67,12 @@ it.each([
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
-  if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
+  if (view === 'nodes-map') {
+    const layoutCheck = executeJavaScript.mock.calls[1]?.[0]
+    expect(layoutCheck).toContain('Cannot run commands')
+    expect(layoutCheck).toContain('Math.abs(left - right)')
+    expect(layoutCheck).toContain(`if (${chat === 'closed'})`)
+  }
   if (painted) {
     expect(once).toHaveBeenCalledWith('paint', expect.any(Function))
     expect(invalidate).toHaveBeenCalledOnce()

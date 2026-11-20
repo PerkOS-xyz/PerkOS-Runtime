@@ -145,19 +145,36 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
       }
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
       if (view === 'nodes-map') {
-        await window.webContents.executeJavaScript(`(() => {
-          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
+        const layout = await window.webContents.executeJavaScript(`(async () => {
+          const panel = document.querySelector('.netmap-panel')
+          const row = panel?.querySelector('[data-bot="l1"]')
           const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
             .find(label => label.textContent === 'Cannot run commands')
           if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
             throw new Error('Builder command status did not render in the Nodes map')
           }
-          row.scrollIntoView({ block: 'center', behavior: 'instant' })
-          const bounds = status.getBoundingClientRect()
-          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
-            throw new Error('Builder command status is outside the screenshot')
+          if (${option('--chat') === 'closed'}) {
+            // The live Map view always renders its details. Exercise the full-width map in proof.
+            panel.style.display = 'none'
+            panel.parentElement.style.gridTemplateColumns = 'minmax(0, 1fr)'
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          } else {
+            row.scrollIntoView({ block: 'center', behavior: 'instant' })
+            const bounds = status.getBoundingClientRect()
+            if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
+              throw new Error('Builder command status is outside the screenshot')
+            }
           }
+          const frame = document.querySelector('.netmap-frame').getBoundingClientRect()
+          const stage = document.querySelector('.netmap-stage').getBoundingClientRect()
+          const left = stage.left - frame.left
+          const right = frame.right - stage.right
+          if (Math.abs(left - right) > 1 || Math.min(left, right) < -1) {
+            throw new Error('Nodes map is off center: left gap ' + left + 'px, right gap ' + right + 'px')
+          }
+          return { viewport: innerWidth, panelOpen: panel.getClientRects().length > 0, left, right }
         })()`)
+        console.log('Nodes map layout:', JSON.stringify(layout))
       }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {

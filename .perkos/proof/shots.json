@@ -1,4 +1,8 @@
 [
+  {"size":"1800x960","view":"nodes-map","chat":"open"},
+  {"size":"1800x960","view":"nodes-map","chat":"closed"},
+  {"size":"1440x960","view":"nodes-map","chat":"open"},
+  {"size":"1440x960","view":"nodes-map","chat":"closed"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
