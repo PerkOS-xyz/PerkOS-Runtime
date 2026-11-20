@@ -206,12 +206,21 @@ it('starts and stops Home Live and mutes fast replies without stopping listening
   function Home() {
     const live = useLiveTurn(chatId)
     const completed = useCompletedTurn(chatId)
-    return <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} live={live} completed={completed} onSend={sent} />
+    const [history, setHistory] = React.useState([])
+    return <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={history} live={live} completed={completed} onSend={content => {
+      sent(content)
+      setHistory([{ role: 'user', content, at: 1 }])
+    }} />
   }
   window.perkos = { desks: { list: async () => [] } }
   try {
     await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
     const face = container.querySelector('.home-sparky-face')
+    const wave = () => container.querySelector('.home-sparky-wave')
+    expect(face.dataset.talk).toBe('off')
+    expect(face.querySelector('img[alt="Sparky"]').getAttribute('src')).toContain('sparky-head.webp')
+    expect(face.querySelector('.home-sparky-glow')).not.toBeNull()
+    expect(wave()).toBeNull()
     const box = container.querySelector('.home-sparky .composer-box')
     const talk = box.querySelector('button[role="switch"]')
     const mute = box.querySelector('button.live-mute')
@@ -226,15 +235,20 @@ it('starts and stops Home Live and mutes fast replies without stopping listening
     expect(talk.getAttribute('aria-checked')).toBe('true')
     expect(mic.begin).toHaveBeenCalled()
     expect(face.dataset.talk).toBe('listening')
+    expect(wave()).toBeNull()
     await hear('Hello Sparky')
     expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')
+    expect(container.querySelector('.home-sparky-heard').textContent).toBe('You said Hello Sparky')
+    expect(face.dataset.talk).toBe('answering')
+    expect(wave()).toBeNull()
     expect(voice.said).toEqual([])
 
     await act(async () => {
       start()
-      finish('Hello back.')
+      finish('Hello back. Would you like to start a project?')
     })
-    expect(voice.said).toEqual(['Hello back.'])
+    expect(voice.said).toEqual(['Hello back. Would you like to start a project?'])
+    expect(container.querySelector('.home-sparky-reply').textContent).toBe(voice.said[0])
     expect(face.dataset.talk).toBe('speaking')
     await press(mute)
     expect(mute.getAttribute('aria-pressed')).toBe('true')
@@ -246,7 +260,7 @@ it('starts and stops Home Live and mutes fast replies without stopping listening
       start()
       finish('A silent reply.')
     })
-    expect(voice.said).toEqual(['Hello back.'])
+    expect(voice.said).toEqual(['Hello back. Would you like to start a project?'])
     expect(face.dataset.talk).toBe('listening')
 
     mic.cancel.mockClear()
