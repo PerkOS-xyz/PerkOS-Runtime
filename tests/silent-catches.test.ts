@@ -24,7 +24,7 @@ describe('silent catches', () => {
       lines.forEach((line, index) => {
         if (!/\.catch\(\s*(async\s*)?\(\s*\)(\s*:\s*\w+)?\s*=>/.test(line)) return
         const near = lines.slice(Math.max(0, index - 3), index + 1).join('\n')
-        if (!near.includes('Silent:')) unexplained.push(`${relative(ROOT, file)}:${index + 1}`)
+        if (!near.includes('Silent:')) unexplained.push(`${relative(ROOT, file)}:${index + 1}: ${line.trim()}`)
       })
     }
     expect(unexplained).toEqual([])

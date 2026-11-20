@@ -4,6 +4,7 @@
  * through the preload bridge.
  */
 import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
+import { checkLine } from './core/check-line'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -29,6 +30,7 @@ import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork }
 import { noteStopping, startCore } from './core/app'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
+import { electronLoad } from './electron-load'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -74,30 +76,9 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
-  let electronMetrics = {
-    window: { cpuPct: 0, memoryMb: 0 },
-    gpu: { cpuPct: 0, memoryMb: 0 },
-  }
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
-    appLoad: () => {
-      let cpuPercent = 0
-      let memoryBytes = 0
-      const window = { cpuPct: 0, memoryMb: 0 }
-      const gpu = { cpuPct: 0, memoryMb: 0 }
-      for (const metric of app.getAppMetrics()) {
-        cpuPercent += metric.cpu.percentCPUUsage
-        memoryBytes += metric.memory.workingSetSize * 1024
-        const target = metric.type === 'Tab' ? window : metric.type === 'GPU' ? gpu : undefined
-        if (target !== undefined) {
-          target.cpuPct += metric.cpu.percentCPUUsage
-          target.memoryMb += metric.memory.workingSetSize / 1024
-        }
-      }
-      electronMetrics = { window, gpu }
-      return { cpuPercent, memoryBytes }
-    },
-    electronMetrics: () => electronMetrics,
+    ...electronLoad(() => app.getAppMetrics()),
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
@@ -243,10 +224,10 @@ async function main(): Promise<void> {
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
-          blockingRuns: () => ctx.work.states().filter(run => run.state === 'working').map(run => {
-            const task = ctx.projects.task(run.taskId)
-            return task?.code ?? run.taskLabel ?? run.taskId
-          }),
+          blockingRuns: () => [
+            ...ctx.work.updateBlockers(),
+            ...ctx.live.list().filter(turn => !isSparkyChat(turn.chatId)).map(turn => 'chat ' + turn.chatId),
+          ],
           checkingMerges: () => ctx.work.checkingMerges(),
           busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
@@ -278,7 +259,23 @@ async function main(): Promise<void> {
         const waiting = setInterval(() => {
           if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
-        ctx.effect(() => () => { stopWatchingMerger(); clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
+        const workFinished = (): void => {
+          if (ctx.brakes.stopped !== true) void updater.workFinished(() => ctx.brakes.stopped !== true)
+        }
+        const stopWorkFinished = ctx.on('work/finished', workFinished)
+        const stopCheckFinished = checkLine.onFinished(workFinished)
+        const stopTurnFinished = ctx.on('turn/event', event => {
+          if (event.type === 'turn/done' || event.type === 'turn/error') queueMicrotask(workFinished)
+        })
+        ctx.effect(() => () => {
+          stopWatchingMerger()
+          stopWorkFinished()
+          stopCheckFinished()
+          stopTurnFinished()
+          clearInterval(timer)
+          clearTimeout(initial)
+          clearInterval(waiting)
+        })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }
