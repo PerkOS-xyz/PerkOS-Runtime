@@ -172,6 +172,7 @@ export const journalEvents = {
   'update.deferred': ['target', 'drainedMs'],
   'update.draining': ['target', 'waitedMs'],
   'update.pending': ['target', 'waitedMs', 'restarted'],
+  'update.took_gap': ['target', 'heldMergeChecks', 'heldReviews', 'heldMs'],
   'update.relaunched': ['target', 'waitedMs', 'heldStarts', 'heldReviews'],
   'update.waiting': ['target', 'blockingRuns', 'since'],
   'update.start': ['target'],
