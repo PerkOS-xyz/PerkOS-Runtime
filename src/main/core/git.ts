@@ -18,6 +18,7 @@ import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
 import { journalNetworkRetry, timed } from './perf'
+import { readRevision, withRefMutation } from './git-revisions'
 import { SHOT_MANIFEST, unionShotManifests } from './proof-manifest'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
@@ -156,11 +157,27 @@ interface GitRun {
   config?: Record<string, string>
   /** The most output read, for a run that may print more than a usual one. */
   maxBuffer?: number
+  fresh?: boolean
 }
 
-async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer }: GitRun): Promise<Run> {
+/** Read the current answer immediately before acting on it. */
+export function gitFresh(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+  return gitWith(folder, args, { timeoutMs, signal, fresh: true })
+}
+
+/** The updater runs Git in its own environment but can move the same refs. */
+export function trackGitMutation<T>(folder: string, args: readonly string[], run: () => Promise<T>): Promise<T> {
+  return withRefMutation(() => {
+    try { return gitLayout(topOf(folder))?.common }
+    catch { /* Silent: if the path can't be inspected, invalidate across repositories. */ }
+  }, args, run)
+}
+
+async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
-  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs, signal)
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) {
+    return trackGitMutation(folder, args, () => fromOrigin(folder, args, timeoutMs, signal))
+  }
   // The repository this folder is tied to has to name the folder as its own: see `tieOf`.
   const top = topOf(folder)
   const tie = top === undefined ? 'own' : tieOf(top)
@@ -177,8 +194,9 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     // is not seen: that stays so for as long as git reads the repository's config at all.
     const binary = gitBinary()
     const lookup = () => run(binary, ['-c', 'safe.bareRepository=explicit', 'config', '-z', '--get-regexp', PROGRAMS_IN_CONFIG], folder, timeoutMs, isolated.env, signal)
-    const stamp = top && tie === 'own' && !Object.keys(own).length && !signal?.aborted
+    const configIdentity = top && tie === 'own' && !Object.keys(own).length && !signal?.aborted
       ? await configStamp(binary, top, isolated.env) : undefined
+    const stamp = configIdentity?.stamp
     let cached = configCache.get(folder)
     if (stamp === undefined || cached?.stamp !== stamp || cached.expires <= performance.now()) cached = undefined
     const pendingKey = stamp !== undefined && !signal && timeoutMs === undefined ? JSON.stringify([folder, stamp]) : undefined
@@ -187,7 +205,7 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
       await pending
       // The shared read may have started before the files changed or this caller arrived.
       const refreshed = configCache.get(folder)
-      if (refreshed && refreshed.stamp === stamp && refreshed.expires > performance.now() && top && await configStamp(binary, top, isolated.env) === stamp) {
+      if (refreshed && refreshed.stamp === stamp && refreshed.expires > performance.now() && top && (await configStamp(binary, top, isolated.env))?.stamp === stamp) {
         cached = refreshed
       }
     }
@@ -235,12 +253,15 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     const key = args.length === 3 && args[0] === 'config' && args[1] === '--get' ? args[2] : undefined
     const answer = key === undefined ? undefined : cached?.reads.get(key)
     if (answer && !signal?.aborted && cached && cached.expires > performance.now()) return { ...answer }
-    const result = await run(binary, [
+    const execute = () => run(binary, [
       '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
       ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
     ], folder, timeoutMs, isolated.env, signal, maxBuffer)
+    const result = !fresh && !moved && args[0] === 'rev-parse' && configIdentity && names.cacheable
+      ? await readRevision(configIdentity.common, JSON.stringify([resolve(folder), configIdentity.stamp]), args, { timeoutMs, signal, maxBuffer }, execute)
+      : await trackGitMutation(folder, args, execute)
     if (key !== undefined && cached && cached.reads.size < 128 && !signal?.aborted && cacheableConfigResult(result)) {
       cached.reads.set(key, { ...result })
     }
@@ -335,7 +356,27 @@ function fileStamp(path: string): string {
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
 }
 
-async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+function gitLayout(top: string | undefined) {
+  if (!top) return undefined
+  try {
+    const entry = join(top, '.git')
+    const kind = lstatSync(entry)
+    let gitDir = entry
+    if (!kind.isDirectory()) {
+      if (!kind.isFile()) return undefined
+      const target = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(entry, 'utf8'))?.[1]
+      if (!target || target.trim() !== target) return undefined
+      gitDir = realpathSync(resolve(top, target))
+    }
+    const commonFile = join(gitDir, 'commondir')
+    const commonStamp = fileStamp(commonFile)
+    const commonPath = commonStamp ? readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '') : '.'
+    if (!commonPath || commonPath.trim() !== commonPath || /[\r\n]/.test(commonPath)) return undefined
+    return { gitDir, commonStamp, common: realpathSync(resolve(gitDir, commonPath)) }
+  } catch { /* Silent: an unrecognized layout uses live reads and conservative invalidation. */ }
+}
+
+async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv): Promise<{ stamp: string; common: string } | undefined> {
   try {
     // Ask Git for the paths even when the files don't exist yet. Older versions that can't
     // report them keep using live lookups, as do configs with includes that may depend on HEAD.
@@ -354,22 +395,12 @@ async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv):
     }
     const paths = await configFiles.paths
     if (!paths) return undefined
-    const entry = join(top, '.git')
-    const kind = lstatSync(entry)
-    let gitDir = entry
-    if (!kind.isDirectory()) {
-      if (!kind.isFile()) return undefined
-      const target = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(entry, 'utf8'))?.[1]
-      if (!target || target.trim() !== target) return undefined
-      gitDir = realpathSync(resolve(top, target))
-    }
-    const commonFile = join(gitDir, 'commondir')
-    const commonStamp = fileStamp(commonFile)
-    const commonPath = commonStamp ? readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '') : '.'
-    if (!commonPath || commonPath.trim() !== commonPath || /[\r\n]/.test(commonPath)) return undefined
-    const common = resolve(gitDir, commonPath)
+    const layout = gitLayout(top)
+    if (!layout) return undefined
+    const { gitDir, common, commonStamp } = layout
     const local = [join(common, 'config'), join(gitDir, 'config.worktree')]
-    return JSON.stringify([key, top, gitDir, commonStamp, ...[...paths, ...local].map(path => [path, fileStamp(path)])])
+    const stamp = JSON.stringify([key, top, gitDir, commonStamp, ...[...paths, ...local].map(path => [path, fileStamp(path)])])
+    return { stamp, common }
   } catch { /* Silent: use the live lookup if the config files can't be identified or checked. */ }
 }
 
@@ -519,8 +550,8 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
   const refs = words.slice(1)
 
   const [common, own, origin, objectFormat, refStorage] = await Promise.all([
-    git(folder, ['rev-parse', '--git-common-dir']),
-    git(folder, ['rev-parse', '--absolute-git-dir']),
+    gitFresh(folder, ['rev-parse', '--git-common-dir']),
+    gitFresh(folder, ['rev-parse', '--absolute-git-dir']),
     git(folder, ['config', '--get', 'remote.origin.url']),
     git(folder, ['config', '--get', 'extensions.objectformat']),
     git(folder, ['config', '--get', 'extensions.refstorage']),
@@ -880,7 +911,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
   if (status.branch === undefined) throw new Error('Git is not on a branch here. Start a branch first.')
   if (status.base !== undefined && status.branch === status.base) throw new Error(`This is ${status.base}. Start a branch for the work, then push it and open a pull request.`)
   if (status.github === undefined) throw new Error('Push needs a github.com repository.')
-  const head = await git(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  const head = await gitFresh(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
   const sha = head.stdout.trim()
   if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(sha)) throw new Error('Git could not resolve the commit to push.')
   const objects = await git(folder, ['rev-parse', '--git-path', 'objects'])
@@ -1038,7 +1069,7 @@ export async function gitChangesNothing(folder: string, base: string, head = 'HE
     const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:${ref}`], NETWORK_MS)
     if (fetched.code !== 0) return false
   } else if (origin.code !== 1) return false
-  const commit = await git(folder, ['rev-parse', '--verify', ref])
+  const commit = await gitFresh(folder, ['rev-parse', '--verify', ref])
   if (commit.code !== 0) return false
   const sha = commit.stdout.trim()
   const tree = await git(folder, ['rev-parse', '--verify', `${sha}^{tree}`])
@@ -1719,7 +1750,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
   const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
   return serialized(repoPath, () => withGitTiming(options, async () => {
-    const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
+    const existing = (await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
     if (baseRef === undefined) {

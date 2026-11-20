@@ -92,6 +92,7 @@ export class PerfJournal {
       return [op, {
         count, p50Ms: durations[Math.ceil(count * 0.50) - 1], p95Ms: durations[Math.ceil(count * 0.95) - 1],
         maxMs: durations.at(-1), failures, timeouts,
+        ...(op === 'git.rev-parse' ? { totalMs: durations.reduce((sum, duration) => sum + duration, 0) } : {}),
         ...(mainThreadMs === undefined ? {} : { mainThreadMs }),
       }]
     }))

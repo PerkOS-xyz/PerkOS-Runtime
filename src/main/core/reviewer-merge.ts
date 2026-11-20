@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
 import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { git, hostGithub } from './git'
+import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
@@ -318,7 +318,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
   const signal = options.checkTurn?.signal
   const runGit = async (cwd: string, args: string[]) => {
     signal?.throwIfAborted()
-    const result = await git(cwd, args, undefined, signal)
+    const read = args[0] === 'rev-parse' ? gitFresh : git
+    const result = await read(cwd, args, undefined, signal)
     signal?.throwIfAborted()
     return result
   }

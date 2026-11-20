@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { projectEnvironment } from './project-env'
+import { trackGitMutation } from './git'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
 import type { ComputerVersion, Project } from '../../shared/contract'
@@ -29,7 +30,8 @@ export const assertInstallScripts = (output: string): void => {
 const execute = promisify(execFile)
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
-    const result = await execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: updateEnvironment() })
+    const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: updateEnvironment() })
+    const result = command === 'git' ? await trackGitMutation(cwd, args, run) : await run()
     if (command === 'npm' && args[0] === 'install') assertInstallScripts(result.stdout + '\n' + result.stderr)
     return result.stdout.trim()
   } catch (error) {
