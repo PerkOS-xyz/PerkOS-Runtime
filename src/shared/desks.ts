@@ -269,22 +269,6 @@ function readDeskTheme(value: unknown): ThemeFile {
   }
 }
 
-/** Validate a descriptor before handing its JSON to a publisher. */
-export function serializeDeskForPublish(value: unknown): string {
-  return JSON.stringify(readDesk(value))
-}
-
-/** Validate downloaded JSON before handing the descriptor to the app. */
-export function parseDownloadedDesk(json: string): Desk {
-  let value: unknown
-  try {
-    value = JSON.parse(json)
-  } catch {
-    return fail('The desk', 'the download is not valid JSON.')
-  }
-  return readDesk(value)
-}
-
 /**
  * Read a desk file. Fields this app does not know are left out, so an older app reads a newer desk of the same
  * format; a kind, a target or a detector it does not know refuses the whole desk, never half of it.

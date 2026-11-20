@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, parseDownloadedDesk, readDesk, serializeDeskForPublish } from '../src/shared/desks'
+import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, readDesk } from '../src/shared/desks'
 
 const file = (): Record<string, unknown> => JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')) as Record<string, unknown>
 /** The Development desk with one thing changed, as a desk from somewhere else might arrive. */
@@ -9,12 +9,12 @@ const changed = (change: (desk: any) => void): unknown => { const desk = file();
 const question = (desk: any, id: string): any => desk.steps.flatMap((step: any) => step.questions).find((each: any) => each.id === id)
 const refuses = (value: unknown): string => { try { readDesk(value) } catch (error) { if (error instanceof DeskError) return error.message; throw error } return 'read' }
 
-describe('sharing a desk theme', () => {
+describe('reading a desk theme', () => {
   const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e', '--radius': '6px' } }
 
-  it('round-trips palettes and preserves the absence of a theme', () => {
-    expect(parseDownloadedDesk(serializeDeskForPublish({ ...file(), theme })).theme).toEqual(theme)
-    expect(parseDownloadedDesk(serializeDeskForPublish(file()))).not.toHaveProperty('theme')
+  it('reads palettes and preserves the absence of a theme', () => {
+    expect(readDesk({ ...file(), theme }).theme).toEqual(theme)
+    expect(readDesk(file())).not.toHaveProperty('theme')
   })
 
   it.each([
@@ -23,10 +23,9 @@ describe('sharing a desk theme', () => {
     [{ ...theme, tokens: { '--unknown': '#fff' } }, 'Desk theme: Unknown theme token: --unknown.'],
     [{ ...theme, tokens: { '--bg-rgb': 'url(image.png)' } }, 'Desk theme: Invalid value for --bg-rgb.'],
     [{ ...theme, tokens: { '--radius': 'expression(1)' } }, 'Desk theme: Invalid value for --radius.'],
-  ])('refuses an invalid theme at both file boundaries', (invalid, message) => {
+  ])('refuses an invalid theme in a descriptor', (invalid, message) => {
     const descriptor = { ...file(), theme: invalid }
-    expect(() => serializeDeskForPublish(descriptor)).toThrow(message)
-    expect(() => parseDownloadedDesk(JSON.stringify(descriptor))).toThrow(message)
+    expect(() => readDesk(descriptor)).toThrow(message)
   })
 })
 

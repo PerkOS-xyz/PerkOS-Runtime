@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { answersOf, firstProblem, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
 import { checkAnswers, readDesk } from '../src/shared/desks'
 import { DeskPicker, DeskWizard } from '../src/renderer/src/desks/DeskWizard'
+import { ShotDeskWizard } from '../src/renderer/src/ShotDeskWizard'
 
 const desk = readDesk(JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')))
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
@@ -177,6 +178,13 @@ describe('the wizard in the window', () => {
     expect(preview.textContent).toContain('Cafe')
     expect(preview.querySelector('.theme-preview').style.getPropertyValue('--bg-rgb')).toBe('35, 22, 14')
     expect(document.documentElement.getAttribute('style')).toBe(rootStyle)
+  })
+
+  it('renders the validated screenshot palette in the theme preview', async () => {
+    await act(async () => { root.render(<ShotDeskWizard />) })
+    const preview = container.querySelector('[aria-label="Project theme preview"]')
+    expect(preview.textContent).toContain('Midnight blue')
+    expect(preview.querySelector('.theme-preview').style.getPropertyValue('--bg-rgb')).toBe('16, 23, 39')
   })
 
   it('walks from the folder to the last screen and makes nothing until Create', async () => {
