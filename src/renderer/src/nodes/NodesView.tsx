@@ -26,6 +26,7 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 
 const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
   settling: 'Waiting for merges to settle',
+  'merge gap': 'Updating after this merge check',
   'merge check': 'Waiting for a running merge check',
   'current work': 'Waiting for current work to finish',
   sparky: 'Waiting for Sparky’s chat',
