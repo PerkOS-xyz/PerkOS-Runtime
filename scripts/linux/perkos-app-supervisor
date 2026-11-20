@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+
+app_running() {
+    local pid
+    [[ -r "$PERKOS_DATA_DIR/runtime.pid" ]] || return 1
+    pid=$(<"$PERKOS_DATA_DIR/runtime.pid")
+    # An empty lock can belong to an Electron process still writing its PID.
+    [[ -z "$pid" ]] || { [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; }
+}
+
+should_start() {
+    local session_age=$1 requested=0
+    if [[ -f "$PERKOS_START_NOTE" ]] && rm -- "$PERKOS_START_NOTE"; then
+        requested=1
+    fi
+    if app_running; then
+        return 1
+    fi
+    (( requested || (session_age >= 0 && session_age < 180) )) ||
+        [[ -f "$PERKOS_DATA_DIR/running.json" ]]
+}
+
+graphical_session_age() {
+    local session type timestamp started now
+    session=${PERKOS_SESSION_ID:-$(loginctl show-user "$UID" --property=Display --value)}
+    [[ -n "$session" ]] || return 1
+    type=$(loginctl show-session "$session" --property=Type --value) || return 1
+    [[ "$type" == wayland || "$type" == x11 ]] || return 1
+    timestamp=$(LC_ALL=C TZ=UTC loginctl show-session "$session" --property=Timestamp --value) || return 1
+    [[ -n "$timestamp" ]] || return 1
+    started=$(LC_ALL=C date -d "$timestamp" +%s) || return 1
+    now=$(date +%s) || return 1
+    printf '%s\n' "$(( now - started ))"
+}
+
+supervise() {
+    export PERKOS_DATA_DIR="${PERKOS_DATA_DIR:-$HOME/.config/PerkOS Bot/data}"
+    PERKOS_START_NOTE="${PERKOS_START_NOTE:-$HOME/.cache/perkos-app-start}"
+    local root session_age startup_checked=0
+    root=${PERKOS_APP_DIR:-$HOME/PerkOS-Runtime}
+    local -a tmux_command=(tmux -L "${PERKOS_TMUX_SOCKET:-perkos-app}")
+
+    while true; do
+        session_age=-1
+        if (( ! startup_checked )) && session_age=$(graphical_session_age); then
+            startup_checked=1
+        fi
+        if should_start "${session_age:--1}" &&
+            ! "${tmux_command[@]}" has-session -t '=perkos-app' 2>/dev/null; then
+            "${tmux_command[@]}" new-session -d -s perkos-app -c "$root" npm run dev
+        fi
+        sleep 10
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    supervise
+fi
