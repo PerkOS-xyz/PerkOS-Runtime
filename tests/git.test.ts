@@ -421,7 +421,8 @@ describe('bringing a task branch up to date with main', () => {
       writeFileSync(join(cwd, output), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))
       return { code: 0, signal: null, timedOut: false, output: '' }
     })
-    const proof = await runShots(repo, join(dir, 'data')).finally(() => capture.mockRestore())
+    const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:1', runNumber: 1, computer: 'studio' }
+    const proof = await runShots(repo, join(dir, 'data'), captureRun).finally(() => capture.mockRestore())
     expect(proof.map(line => line.status)).toEqual(Array(8).fill('passed'))
     const captured = [{ size: '1280x800', view: 'home' }, ...mainShots.slice(0, 7)]
     for (const [i, shot] of captured.entries()) {
