@@ -38,5 +38,8 @@
   {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
   {"size":"1440x1050","view":"home"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
-  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"}
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
+  {"density":"full","size":"1280x800","team":"minimized","view":"board"},
+  {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
+  {"size":"1280x800","view":"settings"}
 ]
