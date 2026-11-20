@@ -62,8 +62,8 @@ if (shotSettingsTab !== undefined && !window.perkos) {
   window.runtimeSpeech = speech
 }
 
-export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
-  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
+export function ShotSettings({ tab = shotSettingsTab }: { tab?: NonNullable<typeof shotSettingsTab> }) {
+  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab ?? 'general'} onTab={noop}
     runtimes={runtimes} connections={connections} bots={[]}
     profile={profile} onProfile={noop} onRunSetup={noop} />
 }

@@ -52,3 +52,16 @@ npm run shot -- --size 1280x800 --view board --chat open --out .perkos/proof/boa
 `--chat closed` hides the chat. The command opens the built board with demo data in an offscreen
 window, so it never touches your own projects. It needs a desktop session: an agent cannot run it,
 and Linux without a display needs `xvfb-run -a`.
+
+To register a capture view, add a `*.shot.mjs` file in
+`src/renderer/src/capture-views/` exporting an array of view definitions.
+Each definition has a `name` and a `component` matching a named export in a
+`Shot*.tsx` file. Set `ready` when the view needs a selector other than
+`[data-shot-ready]`. The runner forwards `--chat`, `--team`, and `--density`;
+a definition can set additional query values with `query`. Put fixture
+expectations in a neighboring `*.test.mjs` file.
+
+For task proof, add a uniquely named JSON array to `.perkos/proof/shots/`.
+The app reads groups in filename order and captures the first eight requests.
+Choose a filename that sorts before inherited groups. Older tasks' `shots.json`
+is read at the position of `50-legacy.json` if present.
