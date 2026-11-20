@@ -8,8 +8,9 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=open${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
+  ['closed', 'full', 'board', false, 'closed'],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open') => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -95,6 +96,10 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(host.querySelector('.board-card-waits button').textContent.trim()).toBe('Move to Codex on Development workstation')
       expect(host.querySelectorAll('.board-compact-task')).toHaveLength(density === 'compact' ? 34 : 0)
       if (density === 'compact') expect(host.querySelector('.board-columns').textContent).toContain('Show all 21')
+    }
+    if (chat === 'closed') {
+      expect(host.querySelector('.board-columns .merge-approval button')?.textContent).toBe('Try the merge again')
+      return
     }
     // Use the real Conversation: its fragment must leave these as direct siblings.
     const conversation = host.querySelector('.room-conversation')

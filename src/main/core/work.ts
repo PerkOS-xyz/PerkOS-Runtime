@@ -1433,8 +1433,17 @@ export class Work extends Service {
       await this.prepareMerge(project, this.ctx.projects.task(taskId)!)
       return
     }
-    if (request.state !== 'ready' || task.dispatchState !== 'awaiting_merge' || task.approvedHead !== request.head || task.pr !== request.pr) return
+    if (task.dispatchState !== 'awaiting_merge' || task.approvedHead !== request.head || task.pr !== request.pr) return
+    const retryBaseBlock = accept && !automatic && request.state === 'blocked' && request.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+    if (request.state !== 'ready' && !retryBaseBlock) return
     if (project.merger?.nodeId !== this.ctx.nodes.self().id) throw new Error('Open PerkOS on the selected merger computer to accept this merge.')
+    if (retryBaseBlock) {
+      const retry = { ...request, state: 'retry' }
+      this.ctx.projects.recordMerge(task, retry, by)
+      await this.prepareMerge(project, { ...task, mergeRequest: retry })
+      if (this.ctx.projects.task(taskId)?.mergeRequest?.state === 'ready') await this.acceptMerge(taskId, requestId, true, false, by)
+      return
+    }
     this.mergeBusy.add(taskId)
     const fields = { ...mergeJournal(task), by }
     const history = this.mergeHistory(task, automatic ? 'automatic' : 'manual', fields)
@@ -1455,6 +1464,7 @@ export class Work extends Service {
       try {
         if (this.gone()) return
         const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as TaskReview
+        let checksWithout: Task['checksWithout']
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           if (this.gone()) return false
           const fresh = this.ctx.projects.task(taskId)
@@ -1464,6 +1474,10 @@ export class Work extends Service {
         }, request.head, {
           ...options,
           currentProject: () => this.ctx.projects.project(project.id),
+          failedWithout: failure => {
+            checksWithout = { ...failure, at: Date.now() }
+            options.failedWithout?.(failure)
+          },
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
           attemptFinished: history.attemptFinished,
           waitingToRetry: reason => {
@@ -1475,7 +1489,12 @@ export class Work extends Service {
         if (this.gone()) return
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', blockedAt: merged ? undefined : Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}), reason: merged ? '' : notice.replace(/^Waiting for you: /, ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by, merged ? history.merged(notice === 'Already merged' ? 'github' : undefined) : undefined)
+        this.ctx.projects.recordMerge(task, {
+          ...request, state: merged ? 'merged' : 'blocked', checksWithout, resumeManualMerge: checksWithout && !automatic ? true : undefined,
+          blockedAt: merged ? undefined : Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}),
+          reason: merged ? '' : notice.replace(/^Waiting for you: /, ''),
+          ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}),
+        }, by, merged ? history.merged(notice === 'Already merged' ? 'github' : undefined) : undefined)
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
@@ -1665,11 +1684,21 @@ export class Work extends Service {
     return Date.now() - since >= (notice !== undefined && MERGE_RUNNING.test(notice) ? MERGE_RUNNING_MS : wait) ? since : undefined
   }
 
-  private blockedOnBase(task: Task): task is Task & { checksWithout: NonNullable<Task['checksWithout']> } {
+  private baseBlock(task: Task): Task['checksWithout'] {
+    if (task.status !== 'Review') return undefined
     const card = task.mergeRequest
-    return task.status === 'Review' && task.checksWithout !== undefined && this.ctx.projects.owns(task)
-      && (task.reviewNotice?.startsWith(CHECKS_WITHOUT_CHANGE) === true
-        || (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE)))
+    if (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE)) {
+      if (this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) return undefined
+      const recorded = card.checksWithout ?? task.checksWithout
+      if (recorded) return recorded
+      // Older cards may only have the notice, with no recorded base commit.
+      const [labels, ...diagnostic] = card.reason.slice(CHECKS_WITHOUT_CHANGE.length).trim().split(': ')
+      const at = card.blockedAt ?? this.mergeCardReasonSince(task)
+      if (!labels || !diagnostic.length || !Number.isFinite(at)) return undefined
+      return { key: card.reason, base: '', checks: labels.split(', '), firstError: diagnostic.join(': '), at }
+    }
+    if (this.ctx.projects.owns(task) && task.reviewNotice?.startsWith(CHECKS_WITHOUT_CHANGE)) return task.checksWithout
+    return undefined
   }
 
   /** Give each shared base failure one idle check turn, independently of the repair budget. */
@@ -1681,10 +1710,12 @@ export class Work extends Service {
     if (!folder) return
     const signal = this.baseCheckStop.signal
     const groups = new Map<string, Array<Task & { checksWithout: NonNullable<Task['checksWithout']> }>>()
-    for (const task of this.ctx.projects.board(projectId).filter(task => this.blockedOnBase(task))) {
-      const key = task.checksWithout.key
+    for (const task of this.ctx.projects.board(projectId)) {
+      const checksWithout = this.baseBlock(task)
+      if (!checksWithout) continue
+      const key = checksWithout.key
       const group = groups.get(key) ?? []
-      group.push(task)
+      group.push({ ...task, checksWithout })
       groups.set(key, group)
     }
     const prefix = projectId + ':'
@@ -1693,6 +1724,7 @@ export class Work extends Service {
     }
     this.baseChecking.add(projectId)
     try {
+      let retryCards = false
       for (const [key, group] of groups) {
         if (!canCheck()) break
         const since = Math.min(...group.map(task => task.checksWithout.since ?? task.checksWithout.at))
@@ -1718,9 +1750,10 @@ export class Work extends Service {
         if (!base || (base === oldBase && now < due) || !canCheck()) continue
         const currentTask = (task: typeof latest) => {
           const current = this.ctx.projects.task(task.id)
-          return current && this.blockedOnBase(current) && current.checksWithout.key === key
-            && current.checksWithout.at === task.checksWithout.at && current.checksWithout.base === task.checksWithout.base
-            && !this.merging.has(task.id) && !this.mergeBusy.has(task.id) && !this.mergeCheckStops.has(task.id) ? current : undefined
+          const checksWithout = current && this.baseBlock(current)
+          return current && checksWithout?.key === key && checksWithout.at === task.checksWithout.at && checksWithout.base === task.checksWithout.base
+            && current.mergeRequest?.id === task.mergeRequest?.id && current.approvedHead === task.approvedHead
+            && !this.merging.has(task.id) && !this.mergeBusy.has(task.id) && !this.mergeCheckStops.has(task.id) ? { ...current, checksWithout } : undefined
         }
         const fields = mergeJournal(latest)
         const passed = await recheckMergeBase(folder, base, checks, { code: latest.code ?? latest.id, signal, fields, log: this.ctx.get('log') },
@@ -1733,15 +1766,22 @@ export class Work extends Service {
           if (!canCheck() || this.ctx.projects.project(projectId)?.folder !== folder) break
           const task = currentTask(snapshot)
           if (task === undefined) continue
-          if (!passed) {
+          const card = task.mergeRequest
+          if (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE)) {
+            if (!passed) {
+              this.ctx.projects.recordMerge(task, { ...card, checksWithout: { ...task.checksWithout, since, base, at: checkedAt } })
+              continue
+            }
+            if (card.resumeManualMerge) {
+              await this.mergeDecision(task.id, card.id, true, LOOKING)
+            } else {
+              this.ctx.projects.recordMerge(task, { ...card, state: 'retry', checksWithout: undefined })
+              if (this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { checksWithout: null })
+              retryCards = true
+            }
+          } else if (!passed) {
             this.ctx.projects.record(task.id, { checksWithout: { ...task.checksWithout, since, base, at: checkedAt } })
             continue
-          }
-          const card = task.mergeRequest
-          if (task.approvalBy === 'person' || (card?.state === 'blocked' && card.reason.startsWith(CHECKS_WITHOUT_CHANGE))) {
-            if (!card || this.ctx.projects.project(projectId)?.merger?.nodeId !== this.ctx.nodes.self().id) continue
-            this.ctx.projects.recordMerge(task, { ...card, state: 'retry' })
-            this.ctx.projects.record(task.id, { checksWithout: null })
           } else if (task.approvalBy === 'reviewer') {
             // This path resumes a shipped approval. mergeAgain can also ship an approval that has no PR yet.
             if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
@@ -1762,13 +1802,14 @@ export class Work extends Service {
         }
         if (this.gone() || !recovered.length) continue
         const coordinator = this.ctx.get('coordinator')
-        if (!this.ctx.projects.board(projectId).some(task => this.blockedOnBase(task) && task.checksWithout.key === key)) {
+        if (!this.ctx.projects.board(projectId).some(task => this.baseBlock(task)?.key === key)) {
           for (const message of coordinator?.messages(projectId) ?? []) {
             if (message.kind === 'question' && message.ok !== true && message.key === key) coordinator?.close(projectId, message.id, 'The checks pass again.')
           }
         }
         this.ctx.get('log')?.write('info', 'merge.checks_back', { ...mergeJournal(recovered[0]!), data: { key, waitedMs: checkedAt - since, tasks: recovered.map(task => task.id) } })
       }
+      if (retryCards && canCheck() && this.ctx.projects.project(projectId)?.mergeAfterApproval) await this.checkMerges()
     } finally { this.baseChecking.delete(projectId) }
   }
 

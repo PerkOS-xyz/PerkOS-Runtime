@@ -488,8 +488,9 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, ...card } = value
-    return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}) } as Task['mergeRequest']
+    const { tries, blockedAt, checksWithout, resumeManualMerge, ...card } = value
+    return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+      ...(checksWithout ? { checksWithout } : {}), ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
@@ -497,7 +498,9 @@ export class Projects extends Service {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-      ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
+      ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
+      resumeManualMerge: value.resumeManualMerge ?? null,
+      mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
     const log = this.ctx.get('log')
