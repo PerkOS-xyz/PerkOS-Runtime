@@ -809,6 +809,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
+    'home.send': message => {
+      if (!host.local) throw new Error('Use Sparky’s Home chat in the PerkOS Runtime window to propose task changes.')
+      return ctx.sparkyDesk.sendHome(text(message, 'message'))
+    },
+    'home.decideProposal': (proposalId, accept, via) => {
+      if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
+      if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
+      return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
+        (method, ...args) => handlers[method]!(...args))
+    },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
       // The coordinator tool and Home use the same reads, under the caller's access checks.
