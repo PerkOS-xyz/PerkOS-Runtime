@@ -272,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage

@@ -57,6 +57,17 @@ it('header holds the title and stays outside the scrollable main area', async ()
   expect(header.querySelector('h2').textContent).toContain('Fix login')
 })
 
+it('labels unavailable captures separately from failed checks', async () => {
+  await mount({ id: 't1', name: 'Settings proof', status: 'Review', projectId: 'p1', proof: [
+    { label: 'Tests', command: 'npm test', status: 'failed', at: 1 },
+    { label: 'Screenshot 1', command: 'npm run shot', status: 'skipped', at: 2, captureToolFailure: 'Render frame disposed' },
+  ] })
+  expect([...node.querySelectorAll('.task-summary-checks')].map(line => line.textContent)).toEqual([
+    '1 of 1 check failed', '1 capture could not be taken',
+  ])
+  expect(node.querySelector('.proof-list').textContent).toContain('Could not capture (tool)')
+})
+
 it('shows the current Review pace in the summary and the completed round duration in its headline', async () => {
   const min = 60_000
   const now = Date.now()
