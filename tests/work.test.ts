@@ -617,13 +617,17 @@ describe('builder slots', () => {
       ctx.work.start(first.id)
       await vi.advanceTimersByTimeAsync(0)
       ctx.work.start(second.id)
+      await vi.advanceTimersByTimeAsync(0)
+      expectWaitLine(ctx, second, 'Starts in about 30 seconds: builders start one at a time')
       await vi.advanceTimersByTimeAsync(29_999)
       expect(ctx.projects.task(second.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(1)
       expect(ctx.projects.task(second.id)?.dispatchState).toBe('working')
       ctx.work.start(third.id)
+      await vi.advanceTimersByTimeAsync(0)
+      expectWaitLine(ctx, third, 'Waits for a free slot on this computer (2 of 2 slots in use) · First, Second')
       await vi.advanceTimersByTimeAsync(60_000)
-      expectWaitLine(ctx, third, 'This computer is at its builder limit (2 of 2 slots in use) · First, Second')
+      expectWaitLine(ctx, third, 'Waits for a free slot on this computer (2 of 2 slots in use) · First, Second')
       const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
       expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
       release.get(second.agentId!)!()
@@ -1497,7 +1501,7 @@ describe('agents working their tasks', () => {
           ]))
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
-            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'merged', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
             expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
           ])
         }
