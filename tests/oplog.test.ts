@@ -27,6 +27,18 @@ afterEach(() => {
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+it('finds the original merge policy writer even if a peer edited its policy before syncing', () => {
+  const a = log('creator'), b = log('peer')
+  const scope = 'project:original'
+  for (let i = 0; i < 5; i++) a.write('global', 'setting', 'test', { value: i })
+  a.write(scope, 'project', 'original', { mergeAfterApproval: false, mergeSensitivePaths: ['package.json'] })
+  b.write(scope, 'project', 'original', { mergeSensitivePaths: [] })
+  expect(b.mergePolicySeedWriter(scope, 'original')).toBeUndefined()
+  swap(a, b, scope)
+  expect(a.mergePolicySeedWriter(scope, 'original')).toBe('creator')
+  expect(b.mergePolicySeedWriter(scope, 'original')).toBe('creator')
+})
+
 describe('the database', () => {
   it('keeps its data across opens, is readable only by its owner, and refuses a newer schema', () => {
     const file = join(tempDir(), 'perkos.db')

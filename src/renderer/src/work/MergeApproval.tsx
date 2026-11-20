@@ -1,7 +1,7 @@
 import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { mergeBlockedOnBase, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
+import { mergeBlockedOnBase, mergeCardState, mergeFailureOutput, mergeTurnWaiting } from '../../../shared/merges'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
@@ -17,13 +17,14 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     catch (error) { setError(String(error)) }
     finally { setBusy(false) }
   }
-  const reason = request.reason.includes('Unsupported host GitHub operation')
+  const waiting = mergeTurnWaiting(task)
+  const reason = waiting ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
   const state = request.state === 'merged' ? (request.mergedBy || 'Already merged')
     : request.state === 'ready' ? `Ready to merge ${pr}`
     : request.state === 'blocked' ? 'Merge blocked'
-    : request.state === 'merging' ? `Merging ${pr}`
+    : request.state === 'merging' ? waiting ?? `Merging ${pr}`
     : request.state === 'dismissed' ? `Waiting to merge ${pr}`
     : `${project.merger?.name ?? 'The merger'} is getting ${pr} ready`
   return <div className="merge-approval" role="group" aria-label="Merge approval" onClick={event => event.stopPropagation()}>

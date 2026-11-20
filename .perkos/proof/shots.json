@@ -1,4 +1,5 @@
 [
+  {"size":"1280x800","view":"board","chat":"open"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
   {"chat":"closed","size":"1440x1050","view":"home"},

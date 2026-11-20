@@ -83,7 +83,9 @@ export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stop
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
-export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
+export const MERGE_TURN_WAITING = 'Waiting for its merge turn:'
+export const MERGE_TURN_LOST = 'The project merge turn expired or is unavailable.'
+export const MERGE_RUNNING = /^(Waiting for its merge turn:|Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -99,7 +101,7 @@ export function mergeAgainAfter(notice: string | undefined, tries: number): numb
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
   if (tries >= MERGE_AGAIN_TRIES) return undefined
-  if (notice === undefined || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
+  if (notice === undefined || notice === `Waiting for you: ${MERGE_TURN_LOST}` || notice === MERGE_TURN_LOST || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
   return MERGE_RUNNING.test(notice) ? 0 : undefined
 }
 
@@ -162,6 +164,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
   { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: /^Waiting for its merge turn:/, kind: 'none', reason: 'waiting for a merge turn' },
   { match: MERGE_CHECK_TIMEOUT, kind: 'none', reason: 'merge checks timed out' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },

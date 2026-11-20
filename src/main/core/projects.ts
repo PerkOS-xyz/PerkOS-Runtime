@@ -620,6 +620,7 @@ export class Projects extends Service {
     const project: Project = { id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
     this.saveProjects()
+    this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { mergeTurnAuthority: this.ctx.nodes.self().id })
     this.seedMergePolicy(project.id)
     this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name })
     return this.setReview(project.id, 'reviewer')
