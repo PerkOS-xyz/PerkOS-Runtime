@@ -35,6 +35,8 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
   await home.remote.enable()
   const source = reverse ? laptop : home; const target = reverse ? home : laptop
   let resume!: () => void; let prose!: () => void; let finish!: () => void
+  let startTool!: () => void
+  const toolGate = new Promise<void>(resolve => { startTool = resolve })
   const proseGate = new Promise<void>(resolve => { prose = resolve })
   const gate = new Promise<void>(resolve => { resume = resolve })
   const end = new Promise<void>(resolve => { finish = resolve })
@@ -42,6 +44,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
     id: 'activity-test', worksInFolders: true,
     status: async () => ({ id: 'activity-test', label: 'Test', where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
     async *chat() {
+      await toolGate
       yield { type: 'tool', tool: { id: '1', name: 'bash', title: 'npm test', state: 'running' } }
       await proseGate
       yield { type: 'text', delta: 'Private prose that must never appear on the card.' }
@@ -64,10 +67,12 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
   ages.length = 0; arrivals.length = 0
   const agent = source.ctx.bots.create({ name: 'Builder', role: '', runtime: 'activity-test', model: '', instructions: '' })
   const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Activity' })
-  source.ctx.projects.setFolder(project.id, source.dir)
   const task = source.ctx.projects.createTask({ projectId: project.id, name: 'Run', agentId: agent.id })
   source.ctx.work.start(task.id)
   try {
+    await until(() => store.get(task.id)?.text === 'Thinking...')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    startTool()
     await until(() => store.get(task.id)?.text === 'Running npm test')
     const first = source.ctx.work.states()[0]!.activityAt!
     expect(first).toBeGreaterThan(0)
@@ -99,7 +104,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
     await home.remote.stop()
     await until(() => !store.online(source.ctx.nodes.self().id, true))
     expect(view().text).toBe('Builder is working on Studio…')
-  } finally { prose(); resume(); finish() }
+  } finally { startTool(); prose(); resume(); finish() }
 }, 15_000)
 
 it('receives age from a sender five minutes behind and bounds untrusted packets', async () => {
@@ -118,6 +123,20 @@ it('receives age from a sender five minutes behind and bounds untrusted packets'
   expect(store.get('t')).toEqual(previous)
   receiver.ctx.nodes.receiveActivity('sender', { type: 'activity', taskId: 't', text: 'invalid', ageMs: NaN })
   expect(store.get('t')).toEqual(previous)
+})
+
+it('keeps the full linked queue line for the card and status until it is cleared', async () => {
+  const { ctx } = await machine()
+  const store = new ActivityStore()
+  ctx.on('nodes/event', (nodeId, event) => store.handle({ type: 'node/event', nodeId, event }))
+  const text = 'This computer is at its builder limit (2 of 2 slots in use) · Verify the runtime on a linked computer, Capture the full board and status layout'
+  const send = (line?: string) => ctx.nodes.receiveActivity('studio', { type: 'activity', taskId: 'queued', ageMs: 0, text: line })
+  send(text)
+  store.handle({ type: 'tasks/delta', projectId: 'project', version: 1, revision: 1, added: [], removed: [], changed: [{ id: 'queued', fields: { dispatchState: 'queued' }, unset: [] }] })
+  expect(cardActivity({ away: 'queued', remote: store.get('queued'), online: true, now: Date.now(), agent: 'Builder', computer: 'Studio' }).text).toBe(text)
+  expect(ctx.nodes.builderWait('studio', 'queued')).toBe(text)
+  send()
+  expect(ctx.nodes.builderWait('studio', 'queued')).toBeUndefined()
 })
 
 it('regression negative age is clamped to zero', async () => {
