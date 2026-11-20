@@ -414,7 +414,7 @@ describe("a project's own chat with Sparky", () => {
     expect(instructions.startsWith(sparky.instructions)).toBe(true)
     expect(instructions).toContain('one on one with the person about the project "Coffee shop"')
     expect(instructions).toContain("Answer in the language of the person's last message")
-    expect(instructions).toContain(`Waiting on the person, Checks failed:\n- ${task.code} Checkout page: Checks failed before the merge: npm test.`)
+    expect(instructions).toContain(`Needs you: ${task.code}\n${task.code} Checkout page · Checks failed before the merge: npm test.`)
     expect(requests[0]?.messages.map(message => message.content)).toEqual(['¿Qué me necesita hoy?'])
     expect(requests[0]?.messages.some(message => message.card !== undefined)).toBe(false)
 
@@ -435,6 +435,7 @@ describe("a project's own chat with Sparky", () => {
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(1)
     await ctx.sparkyDesk.status(project.id)
     expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(2)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).toContain('Merged since the last status: 0')
     expect(requests).toHaveLength(2)
     await ctx.fiber.dispose()
   })
@@ -445,6 +446,11 @@ describe("a project's own chat with Sparky", () => {
     ctx.sparkyDesk.send(project.id, 'Status please')
     await until(() => ctx.sparkyDesk.history(project.id).length === 3)
     const before = ctx.sparkyDesk.history(project.id)
+    expect(before.at(-1)?.content).toBe(cards(before, 'status')[0]?.content)
+    expect(before.at(-1)?.content.split('\n').slice(0, 2)).toEqual([
+      'Done 0 (0 in the last 24 hours) · Review 1 · In progress 0 · Backlog 0',
+      `Needs you: ${task.code}`,
+    ])
     await ctx.fiber.dispose()
 
     const restarted = await core()
