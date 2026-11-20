@@ -285,7 +285,7 @@ type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
-  created: ReadonlyMap<string, string> = new Map(), home = false,
+  created: ReadonlyMap<string, string> = new Map(), home = false, shown?: readonly CheckedAction[],
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -329,6 +329,8 @@ export function checkActions(
         case 'create':
         case 'update': {
           const { name, prompt, acceptance, priority, agent, computer, waits } = action
+          const approved = shown?.[index]?.call
+          const confirmedCreate = action.kind === 'create' && approved?.[0] === 'tasks.create' ? approved[1] : undefined
           const patch: Patch = {}
           const details: string[] = []
           for (const [key, title, value] of [
@@ -340,7 +342,7 @@ export function checkActions(
             if (key !== 'name' || action.kind !== 'create') details.push(title + ': ' + (value || 'Clear'))
           }
           if (waits !== undefined) {
-            const parents = waits.map(get)
+            const parents = (confirmedCreate?.parents ?? waits).map(get)
             const waiters = task === undefined ? new Set<string>() : waitersOf(board, task.id)
             if (parents.some(parent => parent.id === task?.id || waiters.has(parent.id))) throw new Error('Those waits would create a cycle.')
             patch.parents = [...new Set(parents.map(parent => parent.id))]
@@ -349,7 +351,15 @@ export function checkActions(
           let group: string | undefined
           let assignmentReason: string | undefined
           let moveLabel: string | undefined
-          if (agent !== undefined || computer !== undefined) {
+          if (confirmedCreate !== undefined) {
+            const { ownerNode, agentId } = confirmedCreate
+            const node = computers.find(each => each.id === ownerNode)
+            const builder = node?.candidates.find(each => each.id === agentId)
+            if (node !== undefined && !isMergingComputer(project, node.id) && builder !== undefined && freeFor(builder)) {
+              patch.ownerNode = node.id
+              patch.agentId = builder.id
+            }
+          } else if (agent !== undefined || computer !== undefined) {
             const choices = computers.filter(each => computer !== undefined
               ? each.id === computer
               : agent !== undefined && each.agents.some(bot => bot.id === agent))
@@ -567,12 +577,18 @@ export async function runProposal(
             seat: bot.id, agentId: bot.id, agentName: bot.name, role: bot.role, nodeId,
           })))
         }
-        if (action.call[0] === 'tasks.create') {
-          taskId = (result as Task | undefined)?.id
+        let placement = ''
+        if (call[0] === 'tasks.create' && action.call[0] === 'tasks.create') {
+          const task = result as Task | undefined
+          taskId = task?.id
           if (taskId === undefined) throw new Error('The window did not return the created task.')
           if (action.creates !== undefined) created.set(action.creates, taskId)
+          if (action.call[1].agentId !== undefined && call[1].agentId === undefined) {
+            placement = ' The confirmed assignment is no longer available. Created unassigned'
+              + (task?.placement === undefined ? '.' : ' and left for the router to place.')
+          }
         }
-        results.push(call[0] === PR_RETRY ? 'The pull request is open. You can review it on GitHub.' : 'Done: ' + action.label + '.')
+        results.push(call[0] === PR_RETRY ? 'The pull request is open. You can review it on GitHub.' : 'Done: ' + action.label + '.' + placement)
         outcome = 'done'
       } catch (error) {
         results.push('Could not ' + action.label.charAt(0).toLowerCase() + action.label.slice(1) + ': ' + errorText(error))

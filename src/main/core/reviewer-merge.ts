@@ -1,7 +1,7 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -59,7 +59,7 @@ export function countNumstat(stats: string): { lines: number; binary: boolean } 
   return { lines, binary }
 }
 
-export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
+export { CHECKS_WITHOUT_CHANGE }
 
 async function defaultBranch(repo: string, github: typeof hostGithub): Promise<string> {
   return JSON.parse(await github(['api', `repos/${repo}`])).default_branch
