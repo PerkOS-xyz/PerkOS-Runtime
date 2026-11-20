@@ -68,6 +68,8 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     busy: () => boolean
+    sparkyInUse?: () => boolean
+    confirmSparkyRestart?: () => Promise<boolean>
     blockingRuns?: () => string[]
     waitingSince?: Record<string, number>
     saveWaitingSince?: (waits: Record<string, number>) => void
@@ -99,11 +101,17 @@ export class AutoUpdate {
   private drainingAt?: number
   private retryAt = 0
   private manual = false
+  private sparkyRestartAccepted = false
+
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
   private readonly waitSince = new Map<string, number>()
   private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
+
+  private get sparkyBlocksRestart(): boolean {
+    return !this.sparkyRestartAccepted && this.options.sparkyInUse?.() === true
+  }
 
   noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
     if (this.updating) this.held[kind].add(taskId)
@@ -119,6 +127,7 @@ export class AutoUpdate {
       this.drainingAt = undefined
       this.retryAt = 0
       this.manual = false
+      this.sparkyRestartAccepted = false
       delete this.status.updatingTo
       delete this.status.updatePending
     }
@@ -127,6 +136,11 @@ export class AutoUpdate {
 
   async updateNow(): Promise<void> {
     if (!this.status.keepLatest) return
+    if (this.sparkyBlocksRestart) {
+      if (!await this.options.confirmSparkyRestart?.() || !this.status.keepLatest) return
+      this.sparkyRestartAccepted = true
+    }
+    if (this.applying) return
     await this.checking
     await this.check(true, true, true)
   }
@@ -137,6 +151,7 @@ export class AutoUpdate {
     this.drainingAt = undefined
     this.forcedAt = undefined
     this.manual = false
+    this.sparkyRestartAccepted = false
     delete this.status.updateDraining
     this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
@@ -180,7 +195,7 @@ export class AutoUpdate {
       this.deferUpdate()
       return
     }
-    if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
+    if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -277,6 +292,10 @@ export class AutoUpdate {
       if (requested) this.manual = true
       const due = this.manual || this.retryAt > 0 || now - this.lastSeen >= (this.options.settleMs ?? settleMs) || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
       waiting = true
+      if (this.sparkyBlocksRestart) {
+        this.status.updatePending = true
+        return
+      }
       if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
         this.drainingAt = now
         delete this.status.updatePending
@@ -321,7 +340,8 @@ export class AutoUpdate {
       stage = 'verify dependencies'
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
-      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before || this.options.busy()) return
+      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before
+        || this.options.busy() || this.sparkyBlocksRestart) return
       stage = 'back up database'
       const database = this.options.backupDatabase?.(before)
       stage = 'activate checkout'
@@ -370,6 +390,7 @@ export class AutoUpdate {
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
       if (!ready && !waiting) {
+        this.sparkyRestartAccepted = false
         delete this.status.updatingTo
         delete this.status.updatePending
         this.drainingAt = undefined
@@ -383,6 +404,10 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
+        // Activation and watchdog startup yield to new typing and chat requests.
+        while (this.sparkyBlocksRestart || this.options.busy()) {
+          await new Promise<void>(resolve => setTimeout(resolve, 1_000))
+        }
         this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
         await this.options.relaunch()
       } catch (error) {
@@ -392,6 +417,7 @@ export class AutoUpdate {
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
         this.manual = false
+        this.sparkyRestartAccepted = false
         this.installing = this.running = false
         delete this.status.updatingTo
         delete this.status.updatePending

@@ -7,7 +7,9 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{above}<button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}
+  {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => onSpokenSend(text, history.at(-1)?.id)} />)}
+  <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
 vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -52,8 +54,7 @@ it('shows the dashboard beside Sparky and opens the talk with the first word', a
   expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
   expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
-  expect(container.querySelector('.home-card:has([aria-label="Maximize Projects"]) p').textContent).toBe('1 recent project')
-  await act(async () => { container.querySelector('.home-card [data-home-quick]').click() })
+  await act(async () => { container.querySelector('.home-active button').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
 
   await act(async () => { container.querySelector('[data-say]').click() })
@@ -119,6 +120,26 @@ it('turns what Sparky proposed into a button, and does nothing until it is press
   expect(opened).not.toHaveBeenCalled()
   await act(async () => { container.querySelector('.home-start[data-proposed]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+})
+
+it.each([['yes', true], ['no', false], ['maybe', false]])('uses the Home card’s voice reply %s once', async (reply, accepted) => {
+  const decideProposal = vi.fn(async () => {})
+  window.perkos.home = { decideProposal }
+  const history = [
+    { role: 'user', content: 'Add a menu', at: 1 },
+    { id: 'proposal', role: 'assistant', content: 'Create Menu in Cafe site.', at: 2,
+      card: { kind: 'proposal', intro: '', rows: [{ label: 'Cafe site · Create Menu', details: [] }], available: true } },
+  ]
+  await talk(history)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Cafe site · Create Menu')
+  await act(async () => { container.querySelector('[data-spoken=""]').click() })
+  expect(decideProposal).not.toHaveBeenCalled()
+  expect(container.querySelector('.sparky-proposal-buttons button').textContent).toBe('Do it')
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledExactlyOnceWith('proposal', accepted, 'voice')
+  expect(container.querySelector('.sparky-proposal-buttons')).toBeNull()
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledOnce()
 })
 
 it('starts a desk with the name and goal that were talked through', async () => {
@@ -236,123 +257,48 @@ it('offers the first day its own starts until there is a project', async () => {
 })
 
 
-it('always shows Needs you and project rings, and switches cards with the selected project', async () => {
+it('shows global totals, project flow and computer gauges at the load thresholds', async () => {
   const baseline = summary.projects[0]
-  const development = {
-    components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'],
-    flow: {
-      Backlog: [{ id: 't1', name: 'Plan the landing page' }],
-      'In progress': [{ id: 't2', name: 'Build the menu' }, { id: 't3', name: 'Add the footer' }],
-      Review: [{ id: 't4', name: 'Check the layout' }],
-      Done: [],
-    },
-    repository: true,
-    problems: { failed: 1, sentBack: 0, mergeBlocked: 1 },
-    pullRequests: 1,
-    merges: 2,
-  }
   const projects = [
-    { ...baseline, name: 'Development', home: development },
-    { ...baseline, projectId: 'p2', name: 'Research', home: { ...development, flow: undefined, components: ['flow', 'open-tasks'] } },
-    { ...baseline, projectId: 'p3', name: 'Folder only', home: { ...development, repository: false } },
-    { ...baseline, projectId: 'p4', name: 'No desk' },
+    { ...baseline, total: 8, done: 3, doneToday: 2, review: 2, working: 2, home: { mergedToday: 3, pullRequests: 1, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } },
+      building: [{ id: 't1', code: 'TASK-1', name: 'Build menu', agentName: 'Builder', ownerNode: 'c0' }, { id: 't2', name: 'Build footer', ownerNode: 'c1' }] },
+    { ...baseline, projectId: 'p2', name: 'Research', done: 0, doneToday: 0, home: { problems: { failed: 2, sentBack: 0, mergeBlocked: 1 } } },
+    ...['p3', 'p4'].map(projectId => ({ ...baseline, projectId, name: 'Empty', total: 0 })),
   ]
-  const review = projects.map((project, index) => ({
-    projectId: project.projectId, orgId: project.orgId, name: project.name + ' task',
-    taskId: 't' + index, since: index, reason: 'Ready for your review', action: 'open',
+  const computers = [69, 70, 99, 100, null].map((load, index) => ({
+    id: 'c' + index, name: 'Computer ' + index, loadPerCorePercent: [load],
+    ...(load === null && { reason: 'Link closed' }), builderSlots: { used: 1, allowed: 3 },
   }))
-  const computers = [
-    { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
-    { id: 'peer', name: 'Studio', builderSlots: { used: 0, allowed: 2 }, agents: [] },
-    { id: 'off', name: 'Mini', reason: 'Link closed', builderSlots: { used: null, allowed: null }, agents: [] },
-  ]
-  const workload = vi.fn(async () => ({
-    computers,
-    load: { labels: computers.map(computer => computer.name), series: [
-      { label: '1 minute', values: [120, 30, null] },
-      { label: '5 minutes', values: [80, 0, null] },
-      { label: '15 minutes', values: [60, 40, null] },
-    ] },
-    tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
-  }))
+  const workload = vi.fn(async () => ({ computers }))
   window.perkos.home = { workload }
-  await home([], undefined, { summary: { ...summary, projects, review } })
-  const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.querySelector('h2, h3').textContent)
-  const rings = () => [...container.querySelectorAll('[aria-label="Project rings"] button')]
-  const always = () => {
-    const card = container.querySelector('.home-card:has([aria-label="Maximize Needs you"])')
-    expect(card.querySelector('h2').textContent).toBe('Needs you')
-    expect([...card.querySelectorAll('.needs-you-items li')].map(row =>
-      [...row.children].map(child => [child.tagName, child.textContent]),
-    )).toEqual(
-      rings().length === 0 ? [] : review.map(item => [
-        ['P', '“' + item.name + '” needs your attention.'],
-        ['BUTTON', 'Open task'],
-      ]),
-    )
-    expect(container.querySelector('[aria-label="Project rings"]')).not.toBeNull()
-  }
-
-  always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks', 'Pull requests', 'Merges'])
-  const flow = container.querySelector('.home-chart-grid > section')
-  expect([...flow.querySelectorAll('.home-chart-legend li')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])).toEqual([
-    ['Waiting to start', '1'], ['Building', '2'], ['Reviewed and checked', '1'], ['Done', '0'],
+  await home([], undefined, { summary: { ...summary, projects } })
+  expect(workload).toHaveBeenCalledExactlyOnceWith()
+  const query = selector => container.querySelector(selector)
+  const rows = selector => [...container.querySelectorAll(selector)]
+  expect(rows('.home-headlines > div').map(tile => [tile.querySelector('dt').textContent, tile.querySelector('b').textContent, tile.querySelector('small')?.textContent])).toEqual([
+    ['Needs you', '0', 'Nothing waiting'], ['Building', '2', 'On 2 computers'],
+    ['In review', '2', '1 pull request open'], ['Merged today', '3', undefined],
   ])
-  expect(flow.textContent).not.toContain('Build the menu')
-  await act(async () => { flow.querySelector('[data-home-quick]').click() })
-  expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
-  opened.mockClear()
-  const dialogPrototype = HTMLDialogElement.prototype
-  const originalShowModal = dialogPrototype.showModal
-  dialogPrototype.showModal = function () { this.open = true }
-  try {
-    await act(async () => { flow.querySelector('[aria-label="Maximize Development flow"]').click() })
-    const groups = [...flow.querySelectorAll('dialog section')].map(group => [
-      group.querySelector('h3').textContent,
-      [...group.querySelectorAll('li, p')].map(item => item.textContent),
-    ])
-    expect(groups).toEqual([
-      ['Waiting to start', ['Plan the landing page']], ['Building', ['Build the menu', 'Add the footer']],
-      ['Reviewed and checked', ['Check the layout']], ['Done', ['No tasks']],
-    ])
-    await act(async () => { flow.querySelector('dialog').dispatchEvent(new Event('close')) })
-    expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
-    const rows = [...container.querySelectorAll('.home-load li')]
-    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
-    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
-    expect(container.textContent).not.toContain('Ship bars')
-    await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
-    expect(workload).toHaveBeenCalledTimes(2)
-    await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
-    const details = [...container.querySelectorAll('.home-load-detail')]
-    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
-    expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
-    expect(details[1].textContent).toContain('5 minutes: 0%')
-    expect(details[2].textContent).toContain('Link closed')
-    expect(details[2].textContent).toContain('Backlog: 2')
-  } finally {
-    if (originalShowModal === undefined) delete dialogPrototype.showModal
-    else dialogPrototype.showModal = originalShowModal
-  }
-  await act(async () => { rings()[1].click() })
-  expect(workload).toHaveBeenCalledTimes(2)
-  always()
-  expect(cards()).toEqual(['Open tasks'])
-  expect(container.querySelector('dialog')).toBeNull()
-  await act(async () => { rings()[2].click() })
-  always()
-  expect(cards()).toEqual(['Development flow', 'Problems', 'Load per core', 'Open tasks'])
-  expect(workload).toHaveBeenLastCalledWith('p3')
-  expect(container.querySelector('.home-pick').textContent).not.toMatch(/pull request|merge/i)
-  await act(async () => { container.querySelector('.home-project-charts button').click() })
-  expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o1')
-
-  await act(async () => { rings()[3].click() })
-  always()
-  expect(cards()).toEqual([])
-
-  await home([], undefined, { summary: undefined })
-  always()
-  expect(rings()).toHaveLength(0)
+  expect(rows('.home-flow-counts li').map(row => row.textContent)).toEqual(['Waiting 1', 'Building 2', 'Review 2', 'Done 3'])
+  expect(rows('.home-segments i').map(segment => segment.style.flexGrow)).toEqual(['1', '2', '2', '3'])
+  expect(query('.home-focus-meta').textContent).toBe('38%3/8 done2 done todayNo problems')
+  expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
+  expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
+  expect(query('.home-slots').textContent).toBe('1/3 builder slots')
+  expect(rows('.home-computer:first-child .home-slots i').map(slot => slot.dataset.used)).toEqual(['true', 'false', 'false'])
+  expect(query('[data-load="unknown"]').textContent).toContain('Link closed')
+  expect(query('[data-load="unknown"] .home-gauge-fill')).toBeNull()
+  expect(rows('.home-active li')).toHaveLength(2)
+  expect(query('[aria-label="Active projects"] p').textContent).toBe('2 projects with no tasks')
+  await act(async () => { const select = query('[aria-label="Focus project"]'); select.value = 'p2'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(query('.home-focus-meta .home-chip').textContent).toBe('2 failed · 1 merge blocked')
+  expect(query('.home-building')).toBeNull()
+  expect(workload).toHaveBeenCalledTimes(1)
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/data-overdue='true'[^\n]+var\(--home-overdue\)/)
+  expect(css).toContain('--home-overdue: rgb(var(--logo-end-rgb))')
+  expect(css).toContain('--load-ink: var(--ember)')
+  expect(css).toContain('--load-ink: var(--home-load-full)')
+  expect(css).toContain('stroke: var(--load-ink, var(--ok))')
+  expect(css).toMatch(/data-load='unknown'[^\n]+stroke-dasharray: 4 5/)
 })

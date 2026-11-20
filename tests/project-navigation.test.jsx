@@ -19,9 +19,12 @@ vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
-vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky }) => <button data-open-sparky onClick={onSparky}>Sparky</button> }))
+vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky, onProjectSettings }) => <>
+  <button data-open-sparky onClick={onSparky}>Sparky</button>
+  {onProjectSettings && <button data-project-menu-settings onClick={onProjectSettings}>Project settings</button>}
+</> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, onOpenProjectSettings, firstDay, lacksModel }) => <><button data-recap-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button data-recap-limit onClick={() => onOpenProjectSettings('p', 'perkos')}>Change the limit</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, lacksModel }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, chatHidden, desk, focusSetting }) => {
   boardRenders++
@@ -713,14 +716,54 @@ it('seeds untouched chats without reviving a turn that ended before the snapshot
   expect(liveText()).toBe('Restored reply')
 })
 
-it('passes the recap’s computer to Nodes', async () => {
+it('passes the Home computer to Nodes', async () => {
   await start()
-  await act(async () => { container.querySelector('[data-recap-node]').click() })
+  await act(async () => { container.querySelector('[data-home-node]').click() })
   expect(container.querySelector('[data-node-focus]').dataset.nodeFocus).toBe('studio')
 })
 
-it('passes the recap’s Review limit target to the selected project', async () => {
+it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {
+  const theme = document.documentElement.dataset
+  let go
+  window.runtimeLifecycle = { onGo: listener => { go = listener; return () => {} } }
+  vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }))
+  try {
+    ownProjects = [{ ...ownProjects[0], theme: 'copper' }]
+    await start()
+    await import('../src/renderer/public/theme-start.js')
+    window.perkosTheme.choose('ember-day')
+    const press = key => act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true })))
+    const open = async () => {
+      await press('1')
+      await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+      expect(theme.theme).toBe('copper')
+    }
+    for (const tab of ['1', '4', '3']) {
+      await open()
+      await press(tab)
+      expect(theme.theme).toBe('ember-day')
+    }
+    await open()
+    await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [{ ...ownProjects[0], theme: 'rosewood' }] })))
+    expect(theme.theme).toBe('rosewood')
+    await act(async () => go('settings'))
+    expect(container.querySelector('[data-settings]')).not.toBeNull()
+    expect(theme.theme).toBe('ember-day')
+  } finally {
+    act(() => root.unmount())
+    root = undefined
+    delete window.perkosTheme
+    delete window.runtimeLifecycle
+    delete theme.theme
+  }
+})
+
+it('routes the project menu to the current project’s settings', async () => {
   await start()
-  await act(async () => { container.querySelector('[data-recap-limit]').click() })
-  expect(container.querySelector('[data-board="p"]').dataset.setting).toBe('reviewLimit')
+  expect(container.querySelector('[data-project-menu-settings]')).toBeNull()
+  await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+  const board = container.querySelector('[data-board="p"]')
+  await act(async () => container.querySelector('[data-project-menu-settings]').click())
+  expect(container.querySelector('[data-board="p"]')).toBe(board)
+  expect(board.dataset.setting).toBe('workspace')
 })

@@ -1,3 +1,4 @@
+import type { ProjectTheme } from './themes'
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
@@ -78,6 +79,8 @@ export interface RouterSettings {
 }
 
 export interface Project {
+  /** The palette shared with other computers that work on this project. */
+  theme?: ProjectTheme
   /** Business name retained in the shared project log. */
   sharedBusiness?: string
   cycles?: Cycle[]
@@ -134,7 +137,7 @@ export interface Project {
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
 /** A review as a task carries it to windows and other computers: without the review evidence. */
-export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims'>
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims' | 'alternate'>
 
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
@@ -149,6 +152,13 @@ export interface TaskAttempt {
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export interface ReviewRecord {
+  /** Requests in one multipart review share its first request id. */
+  part?: { group: string; index: number; total: number; files: string[]; retry?: boolean }
+  /** Final results of a multipart review, retained on its first request. */
+  parts?: Array<{ files: string[]; state: ReviewRecord['state']; reviewer: string; node: string; durationMs: number; note: string }>
+  alternate?: { agentId: string; agentName: string; nodeId: string; nodeName: string; prompt: string; runtime?: string; deadlineMs?: number }
+  /** Owner deadline, authoritative even if a disconnected reviewer answers later. */
+  expiredAt?: number
   attempt?: TaskAttempt
   taskCode?: string
   observedRuntime?: RuntimeIdentity
@@ -729,6 +739,12 @@ export interface RosterNode {
   busy: number
 }
 
+export interface BuildWait {
+  ownerNode: string
+  notice: string
+  move?: { ownerNode: string; ownerName: string; agentId: string; agentName: string } | undefined
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -775,6 +791,8 @@ export interface RecentChat {
 type WorkloadResult = Awaited<ReturnType<typeof import('../coordinator/workload').workload>>
 export interface HomeWorkload {
   load: WorkloadResult['charts'][0]
+  openTasks: WorkloadResult['charts'][4]
+  openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
 }
@@ -787,6 +805,7 @@ export interface ProjectHome {
   problems: { failed: number; sentBack: number; mergeBlocked: number }
   pullRequests: number
   merges: number
+  mergedToday?: number
 }
 
 /** A project to pick up, from any business. */
@@ -799,6 +818,7 @@ export interface ProjectProgress {
   doneToday: number
   review: number
   working: number
+  building?: Array<Pick<Task, 'id' | 'code' | 'name' | 'ownerNode' | 'ownerName' | 'agentName'>>
   home?: ProjectHome
   /** The agents with tasks on the board. */
   agentIds: string[]
@@ -1385,6 +1405,7 @@ export interface NodeLoadSample {
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
+  limits?: { builders?: number; checks: number }
 }
 
 export interface NodeLoad {
@@ -1493,7 +1514,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1614,6 +1635,8 @@ export interface PerkosApi {
   }
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
+    buildWaits(projectId: string): Promise<Record<string, BuildWait>>
+    moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
@@ -1647,8 +1670,10 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
+    send(text: string): Promise<{ turnId: string }>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
-    workload(projectId: string): Promise<HomeWorkload>
+    workload(projectId?: string): Promise<HomeWorkload>
   }
   /** The checks the app runs as it starts. */
   checks: {

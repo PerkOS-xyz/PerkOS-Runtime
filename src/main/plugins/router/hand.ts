@@ -6,7 +6,7 @@ import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
-import { buildersFor, supportsRemoteAccess } from '../../../shared/setup'
+import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
@@ -74,9 +74,9 @@ export class RouterHand extends Service {
     })
   }
 
-  private builder({ id, name, runtime }: Pick<RouterStatus['builders'][number], 'id' | 'name' | 'runtime'>): RouterStatus['builders'][number] {
+  private builder({ id, name, runtime, role }: Pick<Bot, 'id' | 'name' | 'runtime' | 'role'>): RouterStatus['builders'][number] {
     const idleSince = this.lastEnded.get(id)
-    return { id, name, runtime, accessLevels: localRuntimeAccess(this.ctx, runtime), free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
+    return { id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime), free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
   }
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
@@ -127,6 +127,10 @@ export class RouterHand extends Service {
       const agent = node?.agents.find(each => each.id === to.agentId)
       if (agent === undefined || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)) {
         return refuse('The destination agent cannot work at this project’s access level.')
+      }
+      const destination = nodes.list().find(node => node.id === to.ownerNode)
+      if (buildCandidates([agent], destination?.pressure).length === 0) {
+        return refuse('The destination agent cannot build right now.')
       }
     }
 

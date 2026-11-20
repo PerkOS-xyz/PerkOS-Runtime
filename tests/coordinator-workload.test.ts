@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { createApi } from '../src/main/api'
+import type { HomeWorkload } from '../src/shared/contract'
 
 const local = { id: 'local', name: 'Laptop', version: '1.2.3' }
 const remote = { id: 'remote', name: 'Studio', state: 'online', version: '1.2.2', lastSeenAt: 123 }
@@ -58,12 +59,12 @@ function fixture(remoteError?: string, offline = false) {
   return { client, call }
 }
 
-it('passes the coordinator tool’s load chart and work data through the Home API', async () => {
+it('passes the coordinator tool’s charts and work data through the Home API', async () => {
   const { client } = fixture(undefined, true)
   const ctx = new Context()
   const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
   try {
-    for (const method of ['nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'router.status', 'bots.list', 'tasks.work', 'tasks.list']) {
+    for (const method of ['nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'router.status', 'bots.list', 'tasks.work', 'tasks.list', 'projects.list']) {
       api.handlers[method] = (...args) => client.call(method, args)
     }
     const tool = await callTool(client, 'workload', { project: 'project' }) as {
@@ -71,9 +72,22 @@ it('passes the coordinator tool’s load chart and work data through the Home AP
     }
     expect(await api.handlers['home.workload']!('project')).toEqual({
       load: tool.charts[0],
+      openTasks: tool.charts[4],
+      openTaskGroups: [
+        { computerId: 'local', name: 'Laptop', tasks: [
+          { id: 'build', name: 'Build it', code: 'TASK-1', status: 'In progress' },
+          { id: 'unassigned', status: 'Backlog' },
+        ] },
+        { computerId: 'remote', name: 'Studio', tasks: [
+          { id: 'review', name: 'Review it', code: 'TASK-2', status: 'Review' },
+        ] },
+      ],
       computers: tool.computers.map(computer => computer.online ? { ...computer, lastSeenAt: expect.any(Number) } : computer),
       tasks: tool.tasks,
     })
+    const dashboard = await api.handlers['home.workload']!() as HomeWorkload
+    expect(dashboard.computers.map(computer => computer.id)).toEqual(['local', 'remote'])
+    expect(dashboard.openTaskGroups[0]?.tasks.map(task => task.id)).toContain('check')
   } finally {
     api.dispose()
     await ctx.fiber.dispose()

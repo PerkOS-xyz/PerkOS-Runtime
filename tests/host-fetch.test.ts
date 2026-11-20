@@ -434,7 +434,7 @@ describe('what the host passes to git', () => {
    * replaced by a folder on this computer. `refuse` makes it answer for GitHub over https as GitHub answers
    * someone who is not signed in.
    */
-  function standIn(origin: string, refuse: 'nothing' | 'https' | 'both' | 'gone' = 'nothing'): () => Array<{ args: string[]; cwd: string; env: Record<string, string> }> {
+  function standIn(origin: string, refuse: 'nothing' | 'https' | 'both' | 'gone' | 'dns' = 'nothing'): () => Array<{ args: string[]; cwd: string; env: Record<string, string> }> {
     const real = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
     const bin = join(dir, 'stand-in')
     mkdirSync(bin)
@@ -452,7 +452,11 @@ if (args.includes('fetch') || args.includes('ls-remote')) {
     process.stderr.write("remote: Repository not found.\\nfatal: repository 'https://github.com/Owner/Repo.git/' not found\\n");
     process.exit(128);
   }
-  if ((https && ${JSON.stringify(refuse)} !== 'nothing') || (ssh && ${JSON.stringify(refuse)} === 'both')) {
+  if (https && ${JSON.stringify(refuse)} === 'dns' && fs.readFileSync(${JSON.stringify(log)}, 'utf8').trim().split('\\n').length <= 3) {
+    process.stderr.write('fatal: unable to access https://github.com/Owner/Repo.git/: Could not resolve host: github.com\\n');
+    process.exit(128);
+  }
+  if ((https && ['https', 'both'].includes(${JSON.stringify(refuse)})) || (ssh && ${JSON.stringify(refuse)} === 'both')) {
     process.stderr.write(https ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled\\n" : 'git@github.com: Permission denied (publickey).\\nfatal: Could not read from remote repository.\\n');
     process.exit(128);
   }
@@ -467,6 +471,17 @@ catch (error) { if (error.stdout) process.stdout.write(error.stdout); process.st
   }
 
   afterEach(() => { vi.unstubAllEnvs() })
+
+  it.each(['fetch', 'pull'])('retries GitHub DNS failures during %s', async command => {
+    const { work, origin, push } = project()
+    const next = push('bread.txt')
+    plain(work, 'remote', 'set-url', 'origin', 'https://github.com/Owner/Repo.git')
+    const calls = standIn(origin, 'dns')
+    const args = command === 'fetch' ? ['fetch', 'origin'] : ['pull', '--ff-only']
+    expect((await git(work, args, 60_000)).code).toBe(0)
+    expect(calls()).toHaveLength(4)
+    expect(plain(work, 'rev-parse', command === 'fetch' ? 'refs/remotes/origin/main' : 'HEAD')).toBe(next)
+  })
 
   it('reaches GitHub at its https address only, with no setting of the person or the computer and gh as the only helper', async () => {
     const { work, origin, push } = project()

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readDesk } from '../src/shared/desks'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -277,11 +278,26 @@ describe('making a project from the Development desk', () => {
     await ctx.fiber.dispose()
   })
 
+  it('copies a desk theme into the saved project', async () => {
+    const ctx = await core()
+    try {
+      const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e' } }
+      const descriptor = readDesk({ ...ctx.desks.get('development'), theme })
+      vi.spyOn(ctx.desks, 'get').mockReturnValue(descriptor)
+      const { project } = await make(ctx, answers(repository()))
+      expect(project.theme).toEqual(theme)
+      expect(ctx.projects.project(project.id)?.theme).toEqual(theme)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('tells the window which desk a project came from as soon as it is made', async () => {
     const ctx = await core()
     const heard: Array<{ desk?: { id: string }; team?: unknown[] }> = []
     ctx.on('projects/changed', list => { heard.push(...list.filter(each => each.desk !== undefined)) })
     const { project } = await make(ctx, answers(repository()))
+    expect(project.theme).toBeUndefined()
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(heard.at(-1)).toMatchObject({ id: project.id, desk: { id: 'development' } })
     expect(heard.at(-1)?.team).toHaveLength(2)

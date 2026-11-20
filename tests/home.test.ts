@@ -351,9 +351,11 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     const blocked = ctx.projects.createTask({ projectId: noRepo, name: 'Read notes', status: 'Review' })
     ctx.projects.record(blocked.id, { reviewNotice: 'Needs a manual merge on GitHub: raw tool output', pr: 'https://github.com/example/repo/pull/2' })
 
+    ctx.projects.record(done.id, { proof: [{ status: 'passed', label: 'Merged', at: Date.now() }] })
     const summary = await ctx.home.summary()
+    expect(summary.projects.find(item => item.projectId === dev)?.building).toEqual([expect.objectContaining({ id: building.id, code: building.code, name: building.name })])
     const cards = (id: string) => summary.projects.find(item => item.projectId === id)?.home
-    expect(cards(dev)).toMatchObject({ repository: true, components: ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] })
+    expect(cards(dev)).toMatchObject({ repository: true, mergedToday: 1, components: ['flow', 'problems', 'load', 'open-tasks-by-computer', 'pull-requests', 'merges'] })
     expect(cards(dev)?.flow).toEqual({
       Backlog: [], 'In progress': [{ id: building.id, name: building.name }], Review: [], Done: [{ id: done.id, name: done.name }],
     })
@@ -361,7 +363,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     expect(cards(notes)?.flow).toBeUndefined()
     expect(cards(withoutDesk.id)?.flow).toBeUndefined()
     expect(cards(noRepo)).toMatchObject({
-      repository: false, components: ['flow', 'problems', 'load', 'open-tasks'], pullRequests: 0, merges: 0,
+      repository: false, components: ['flow', 'problems', 'load', 'open-tasks-by-computer'], pullRequests: 0, merges: 0,
       problems: { failed: 1, sentBack: 0, mergeBlocked: 0 },
     })
     expect(cards(noRepo)?.flow).toEqual({

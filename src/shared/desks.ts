@@ -11,6 +11,8 @@
  * - nothing in a desk is hidden from the person: a seat's instructions are shown before anything is made, and
  *   text that cannot be seen is refused.
  */
+import { validateTheme } from '../renderer/public/theme-palette.js'
+import type { ThemeFile } from './themes'
 import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format this app reads. A desk made for a newer one is refused with a sentence, never half read. */
@@ -80,7 +82,7 @@ export interface DeskSparky {
 }
 
 /** Optional Home cards. Needs you and project rings are part of every Home. */
-export const HOME_COMPONENTS = ['flow', 'problems', 'load', 'open-tasks', 'pull-requests', 'merges'] as const
+export const HOME_COMPONENTS = ['flow', 'problems', 'load', 'open-tasks-by-computer', 'open-tasks', 'pull-requests', 'merges'] as const
 export type HomeComponent = typeof HOME_COMPONENTS[number]
 
 export function repositoryComponent(component: HomeComponent): boolean {
@@ -108,6 +110,7 @@ export interface Desk {
   /** The project's Sparky chat; the default greeting and every group when absent. */
   sparky?: DeskSparky
   home?: HomeComponent[]
+  theme?: ThemeFile
 }
 
 /** How a desk shows in a list, before it is opened. */
@@ -253,6 +256,19 @@ export function deskSparky(desk: Pick<Desk, 'sparky'> | undefined): { greeting: 
   return { greeting: desk?.sparky?.greeting ?? SPARKY_GREETING, groups: [...(desk?.sparky?.groups ?? SPARKY_GROUPS)] }
 }
 
+function readDeskTheme(value: unknown): ThemeFile {
+  try {
+    if (!isRecord(value)) throw new Error('The theme must be a palette object.')
+    if (Object.keys(value).some(key => !['name', 'scheme', 'version', 'tokens'].includes(key))) {
+      throw new Error('Use only a name, color scheme, format version and token values.')
+    }
+    const theme = validateTheme(value)
+    return { ...theme, tokens: { ...theme.tokens } }
+  } catch (error) {
+    return fail('Desk theme', error instanceof Error ? error.message : 'The palette is invalid.')
+  }
+}
+
 /**
  * Read a desk file. Fields this app does not know are left out, so an older app reads a newer desk of the same
  * format; a kind, a target or a detector it does not know refuses the whole desk, never half of it.
@@ -296,6 +312,7 @@ export function readDesk(value: unknown): Desk {
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
+    ...(value['theme'] === undefined ? {} : { theme: readDeskTheme(value['theme']) }),
     ...(value['home'] === undefined ? {} : { home: readHome(value['home']) }),
     ...(value['sparky'] === undefined ? {} : { sparky: readSparky(value['sparky']) }),
   }

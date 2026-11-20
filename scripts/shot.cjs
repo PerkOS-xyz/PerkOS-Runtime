@@ -10,8 +10,8 @@ const maximized = view === 'board-maximized'
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'logs', 'devices', 'editor', 'home', 'welcome'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|logs|devices|editor|home|welcome [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -29,7 +29,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : '[data-shot-ready]'
+      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : view === 'desk-wizard' ? '.desk-theme .theme-preview' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (view === 'editor') {
         await window.webContents.executeJavaScript(`(() => {
@@ -91,29 +91,33 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
         })`)
       }
       if (projectSettings) {
-        await window.webContents.executeJavaScript(`(() => {
+        await window.webContents.executeJavaScript(`(async () => {
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
           const settingsButton = () => Array.from(document.querySelectorAll('.project-head button'))
             .find(button => button.textContent === 'Project settings' && button.getClientRects().length)
           if (!settingsButton()) document.querySelector('.project-control-more button')?.click()
           settingsButton()?.click()
-          const panel = document.querySelector('.project-settings[aria-label="Project settings"]:popover-open')
-          if (!panel) throw new Error('Project settings did not open')
-          const limit = panel.querySelector('[data-review-limit]')
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
-          limit.dispatchEvent(new Event('input', { bubbles: true }))
-          if (${settingsBottom}) panel.scrollTop = panel.scrollHeight
+          await frame()
+          const page = document.querySelector('main[aria-label="Project settings"]')
+          if (!page) throw new Error('Project settings did not open')
+          const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : 'Workspace'
+          Array.from(page.querySelectorAll('nav button')).find(button => button.textContent === section)?.click()
+          await frame()
+          if (${settingsBottom}) {
+            const limit = page.querySelector('[data-review-limit]')
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
+            limit.dispatchEvent(new Event('input', { bubbles: true }))
+            const content = page.querySelector('.project-settings-content')
+            content.scrollTop = content.scrollHeight
+          }
+          if (${settingsLimits}) {
+            const limits = page.querySelector('.project-merge-limits')
+            limits.open = true
+            limits.scrollIntoView({ block: 'center' })
+          }
         })()`)
       }
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
-      if (settingsLimits) {
-        await window.webContents.executeJavaScript(`(async () => {
-          const settings = document.querySelector('.project-settings[aria-label="Project settings"]:popover-open')
-          const limits = settings.querySelector('.project-merge-limits')
-          limits.open = true
-          limits.scrollIntoView({ block: 'center' })
-          await new Promise(resolve => requestAnimationFrame(resolve))
-        })()`)
-      }
       if (view === 'nodes-map') {
         await window.webContents.executeJavaScript(`(() => {
           const row = document.querySelector('.netmap-panel [data-bot="l1"]')
@@ -166,7 +170,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
         ? await new Promise(resolve => {
-          // Capture the offscreen frame after Chromium composites the popover or scroll.
+          // Capture the offscreen frame after Chromium composites the new page or scroll.
           contents.once('paint', (_event, _dirty, frame) => resolve(frame))
           contents.invalidate()
         })

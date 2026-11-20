@@ -13,6 +13,7 @@ it.each([
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
   { view: 'themes', density: undefined, chat: 'closed' },
+  { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },
   { view: 'welcome', density: undefined, chat: 'closed' },
@@ -47,7 +48,8 @@ it.each([
   const painted = settings || view === 'nodes-map'
   expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'project-settings-limits' ? 4 : painted ? 3 : view === 'editor' ? 2 : 1)
+  expect(executeJavaScript).toHaveBeenCalledTimes(painted ? 3 : view === 'editor' ? 2 : 1)
+  if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
   if (painted) {

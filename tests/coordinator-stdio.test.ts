@@ -214,6 +214,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     inputSchema: { required: ['project', 'name', 'prompt'], properties: { pin: { type: 'boolean' } } },
   })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
+  expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
   const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }

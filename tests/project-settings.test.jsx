@@ -56,7 +56,7 @@ it.each([
 })
 it('groups controls, shows every sensitive glob and removes versions from the merger', async () => {
   await render()
-  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Workspace', 'Review and merge', 'Board', 'How this cycle is going'])
+  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'How this cycle is going', 'Name and goal'])
   expect(field('Sensitive paths').rows).toBe(5)
   expect(field('Who merges').textContent).toContain('Codex on Mac Studio')
   expect(field('Who merges').textContent).not.toContain('fba0101')
@@ -327,4 +327,30 @@ it('saves a new routing computer before changing its task moves', async () => {
   expect(api.setRouter.mock.calls).toEqual([['p', true], ['p', { moves: true }]])
   expect(field('Move tasks').checked).toBe(true)
   expect(buttons('Save').every(button => button.disabled)).toBe(true)
+})
+
+
+it('saves built-in and custom project themes and clears them with None', async () => {
+  const custom = { name: 'Studio', scheme: 'dark', version: 1, tokens: { '--text': '#abcdef' } }
+  window.perkosTheme = {
+    themes: { copper: { label: 'Copper' }, studio: { label: 'Studio' } },
+    getCustomTheme: id => id === 'studio' ? custom : undefined,
+  }
+  try {
+    await render()
+    const picker = field('Project theme')
+    expect(picker.closest('section').hidden).toBe(true)
+    await click('Appearance')
+    expect(picker.closest('section').hidden).toBe(false)
+    expect([...picker.options].map(option => option.textContent)).toEqual(['None', 'Copper', 'Studio'])
+    for (const [index, theme] of ['copper', custom, null].entries()) {
+      await change(picker, JSON.stringify(theme))
+      await click('Save')
+      expect(api.update).toHaveBeenNthCalledWith(index + 1, 'p', { theme })
+    }
+    await render({ project: { ...project, theme: { ...custom, name: 'Shared palette' } } })
+    expect(picker.selectedOptions[0].textContent).toBe('Shared palette')
+  } finally {
+    delete window.perkosTheme
+  }
 })

@@ -125,6 +125,7 @@ export class Desks extends Service {
     const made: Bot[] = []
     const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal: answerFor(desk, answers, 'project.goal') ?? '' })
     try {
+      if (desk.theme !== undefined) this.ctx.projects.update(project.id, { theme: desk.theme })
       if (folder !== undefined) this.ctx.projects.setFolder(project.id, folder)
       const team: ProjectSeat[] = []
       for (const seat of desk.seats) {

@@ -132,6 +132,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
+      buildWaits: projectId => call('tasks.buildWaits', projectId),
+      moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
@@ -159,8 +161,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
+      send: text => call('home.send', text),
+      decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
-      workload: projectId => call('home.workload', projectId),
+      workload: projectId => projectId === undefined ? call('home.workload') : call('home.workload', projectId),
     },
     profile: {
       get: () => call('profile.get'),

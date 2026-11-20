@@ -4,14 +4,14 @@ import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScop
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ProposalCard } from '../chat/ProposalCard'
 import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
-import { HomeCharts } from './HomeCharts'
-import { NeedsYouCard } from './NeedsYouCard'
-import { RecapCard } from './RecapCard'
+import { HomeDataPanel } from './HomeDataPanel'
 import { KnowledgeGraph } from './KnowledgeGraph'
 import { SelfRepair } from './SelfRepair'
 import { HomeCard } from './HomeCard'
@@ -33,7 +33,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -62,14 +62,12 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   onOpenNeedsYou: (item: HomeSummary['review'][number]) => void
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
-  /** Open the Nodes view, from a computer's part of the recap's bar. */
+  /** Open the Nodes view at a computer. */
   onOpenNodes?: (nodeId: string) => void
-  /** Open a project's settings at its Review limit. */
-  onOpenProjectSettings?: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
-  onSend: (text: string) => void
+  onSend: (text: string) => void | Promise<boolean>
   onNewProject: () => void
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
@@ -94,7 +92,27 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const proposal = read?.kind === 'start' && onDevice ? undefined : read
   // He said a button would follow: where a desk cannot start, the page says where it can.
   const elsewhere = read?.kind === 'start' && onDevice
-  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
+  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
+  const deciding = useRef(false)
+  const [decided, setDecided] = useState<string>()
+  const [decisionError, setDecisionError] = useState<string>()
+  const taskProposalId = !onDevice && lastMessage?.card?.kind === 'proposal'
+    && lastMessage.card.available && lastMessage.id !== decided ? lastMessage.id : undefined
+  const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
+  const decide = (id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
+    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
+    deciding.current = true
+    setDecided(id)
+    setDecisionError(undefined)
+    void window.perkos.home.decideProposal(id, accept, via)
+      .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
+      .finally(() => { deciding.current = false })
+    return true
+  }
+  const spokenSend = (text: string, id: string): string | undefined => {
+    const answer = spokenProposalDecision(text)
+    return answer !== undefined && decide(id, answer, 'voice') ? 'result-' + id : undefined
+  }
   const [side, setSide] = useState<'map' | 'notes'>('map')
   const dashboard = useRef<HTMLDivElement>(null)
   // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
@@ -105,23 +123,23 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   }
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
-  useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
+  useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
   const alone = sparky !== undefined && !talking && live === undefined
-  const say = (text: string): void => { setTalking(true); onSend(text) }
+  const say = (text: string): void | Promise<boolean> => {
+    setTalking(true)
+    setDecisionError(undefined)
+    return onSend(text)
+  }
   // Where a live conversation stands, so his face shows that he listens or speaks.
   const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
-  const review = summary?.review ?? []
-  const projects = known
-  const recentProjects = projects.slice(0, PICK)
   const chats = (summary?.chats ?? []).flatMap(item => {
     const agent = bots.find(bot => bot.id === item.botId && bot.id !== sparky?.id)
     return agent === undefined ? [] : [{ item, agent }]
   }).slice(0, PICK)
-  const latestProject = recentProjects[0]
   const latestChat = chats[0]?.item
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
@@ -129,31 +147,15 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
 
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <NeedsYouCard waiting={review} projects={projects} onOpenItem={onOpenNeedsYou} />
-      {projects.length > 0 && (
+      <HomeDataPanel projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+        onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
+      {known.length > 0 && (
         <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}
           onOpenProject={onOpenProjectKnowledge} onBrowse={() => {
             setSide('notes')
             showKnowledge(true)
             if (dashboard.current !== null) dashboard.current.scrollTop = 0
           }} />
-      )}
-      <HomeCharts projects={projects} onOpenProject={onOpenProject} />
-      {summary !== undefined && <RecapCard waiting={review} projects={projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
-      {latestProject !== undefined && (
-        <HomeCard kind="projects" count={recentProjects.length} action={{ label: 'Open latest project', run: () => onOpenProject(latestProject.projectId, latestProject.orgId) }}>
-          {recentProjects.map(item => (
-            <button key={item.projectId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-              <span className="resume-project" aria-hidden="true" />
-              <span className="resume-text">
-                <span className="resume-name">{item.name}</span>
-                <span className="resume-progress" aria-label={`${item.done} of ${item.total} done`}><i style={{ width: `${item.total === 0 ? 0 : Math.round((item.done / item.total) * 100)}%` }} /></span>
-                <span className="resume-meta">{[`${item.done} of ${item.total} done`, item.working > 0 ? `${item.working} in progress` : '', item.review > 0 ? `${item.review} to review` : '', businessOf(item.orgId)].filter(Boolean).join(' · ')}</span>
-              </span>
-              <ArrowRight className="resume-go" aria-hidden="true" />
-            </button>
-          ))}
-        </HomeCard>
       )}
       {latestChat !== undefined && (
         <HomeCard kind="conversations" count={chats.length} action={{ label: 'Resume latest conversation', run: () => onOpenChat(latestChat.botId, latestChat.orgId) }}>
@@ -272,19 +274,27 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           : (
             <Conversation
               key={sparky.id}
+              draftKey="home"
               speaker={sparky}
               history={alone ? [] : shown}
               live={arriving}
               completed={completed}
-              notice={alone ? undefined : notice}
+              notice={alone ? undefined : decisionError ?? notice}
               placeholder="Ask Sparky anything, about any project or none"
               startAtTop
               empty={null}
               liveTalk={!onDevice}
-              voiceFirst
+              showVoiceLabels
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
+              card={message => {
+                const id = message.id
+                if (message.card?.kind !== 'proposal') return undefined
+                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
+              }}
               onSend={say}
+              {...(onDevice ? {} : { onSpokenSend: spokenSend })}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}
             />
