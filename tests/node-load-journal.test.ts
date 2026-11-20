@@ -10,7 +10,10 @@ vi.mock('node:os', async importOriginal => {
   let ticks = 0
   return {
     ...os,
-    cpus: () => [{ times: { user: ++ticks, nice: 0, sys: 0, idle: ticks * 3, irq: 0 } }],
+    cpus: () => {
+      ticks += 1
+      return Array.from({ length: 12 }, () => ({ times: { user: ticks, nice: 0, sys: 0, idle: ticks * 3, irq: 0 } }))
+    },
     totalmem: () => 100,
     freemem: () => 50,
     loadavg: () => [1, 2, 3],
@@ -21,7 +24,7 @@ it('journals one load sample each minute and attaches indexed database counts on
   vi.useFakeTimers({ now: new Date('2026-11-18T12:00:00Z'), toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
   const ctx = new Context()
   const write = vi.fn()
-  const metrics = { window: { cpuPct: 3, memoryMb: 4 }, gpu: { cpuPct: 5, memoryMb: 6 } }
+  const metrics = { window: { cpuPct: 7.08, memoryMb: 4 }, gpu: { cpuPct: 2.5, memoryMb: 6 } }
   try {
     ctx.provide('nodes')
     ctx.set('nodes', { self: () => ({ id: 'self' }) })
@@ -49,9 +52,11 @@ it('journals one load sample each minute and attaches indexed database counts on
     expect(samples()).toEqual([])
     vi.advanceTimersByTime(1)
     expect(samples()).toEqual([{
-      load1: 1, cores: 1, cpuIdlePct: 75, memFreePct: 50,
+      load1: 1, cores: 12, cpuIdlePct: 75, memFreePct: 50,
       main: { cpuPct: expect.any(Number), rssMb: expect.any(Number), heapUsedMb: expect.any(Number) },
-      ...metrics, eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,
+      window: { cpuPct: expect.closeTo(85, 1), memoryMb: 4 },
+      gpu: { cpuPct: 30, memoryMb: 6 },
+      eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,
       reviewsQueued: 1, readyHeld: 1, awaitingMerge: 1,
     }])
     const peer = new OpLog(ctx.db.database, 'peer', ctx.db.transaction)

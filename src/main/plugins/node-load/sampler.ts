@@ -24,6 +24,7 @@ const SWAP_MAX_AGE = SWAP_READ_INTERVAL + 10_000
 const SWAP_GROWTH_BYTES_PER_MINUTE = 128 * 1024 ** 2
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
+/** Raw Electron metrics, with CPU expressed as a percentage of all logical cores. */
 export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
 export interface SamplerOptions {
   appLoad: (() => AppLoad) | undefined
@@ -212,8 +213,11 @@ export class NodeLoadSampler extends Service {
       }
       loop.reset()
       const sample = this.series.at(-1)
+      const cores = sample?.cores ?? cpus().length
       const work = this.ctx.get('work')?.load()
       const metrics = electronMetrics?.()
+      const perCore = (metric: ElectronMetrics['window']): ElectronMetrics['window'] =>
+        ({ ...metric, cpuPct: metric.cpuPct * Math.max(1, cores) })
       let db: ReturnType<Context['db']['loadMetrics']> | undefined
       if (now - lastDbAt >= 60 * MINUTE_MS) {
         lastDbAt = now
@@ -222,11 +226,13 @@ export class NodeLoadSampler extends Service {
       }
       log.write('info', 'node.load', { data: {
         load1: sample?.loadAverage[0] ?? loadavg()[0] ?? 0,
-        cores: sample?.cores ?? cpus().length,
+        cores,
         cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
         memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
-        window: metrics?.window ?? null, gpu: metrics?.gpu ?? null, eventLoopLagMs,
+        window: metrics === undefined ? null : perCore(metrics.window),
+        gpu: metrics === undefined ? null : perCore(metrics.gpu),
+        eventLoopLagMs,
         runningAgents: (work?.agents ?? 0) + (work?.reviews ?? 0),
         cliProcs: cliProcessCounts(), checkLineDepth: checkLine.depth,
         ...this.queueMetrics(),
