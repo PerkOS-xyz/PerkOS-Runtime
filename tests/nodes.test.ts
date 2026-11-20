@@ -460,7 +460,7 @@ describe('who asks, said with each call to a linked computer', () => {
       work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
     }
     const history = { latest, series: [{ ...latest, at: latest.at - 2000, cpuBusy: 50 }, latest] }
-    const capacity = { cores: 8, limit: 2, running: 1 }
+    const capacity = { cores: 8, limit: 2, running: 1, setting: 2 }
     home.ctx.provide('work')
     home.ctx.set('work', { builderStatus: () => capacity, load: () => latest.work, states: () => [] } as never)
     const read = vi.spyOn(home.ctx.nodeLoad, 'read').mockImplementation(since => since === undefined ? history : { latest, series: [latest] })

@@ -40,14 +40,14 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
   const builderSlots = vi.fn(() => 3)
   const checkSlots = vi.spyOn(checkLine, 'slots').mockReturnValue(2)
   ctx.provide('work', {
-    builderSlots, load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
+    builderSlots, getBuilderLimit: () => 'auto', load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
   })
   await ctx.plugin(NodeLoadSampler, { appLoad })
   try {
     expect(ctx.nodeLoad.read()).toEqual({ latest: null, series: [] })
     vi.advanceTimersByTime(604_000)
     const { latest, series } = ctx.nodeLoad.read()
-    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad(), limits: { builders: 3, checks: 2 } })
+    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad(), limits: { builders: 3, builderSetting: 'auto', checks: 2 } })
     expect(builderSlots).toHaveBeenLastCalledWith(1, latest?.loadAverage[0])
     expect(series[0]?.at).toBe(4000)
     expect(series.map(sample => sample.at)).not.toContain(2000)
@@ -56,7 +56,7 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
     builderSlots.mockReturnValue(0)
     checkSlots.mockReturnValue(1)
     vi.advanceTimersByTime(2000)
-    expect(ctx.nodeLoad.read().latest?.limits).toEqual({ builders: 0, checks: 1 })
+    expect(ctx.nodeLoad.read().latest?.limits).toEqual({ builders: 0, builderSetting: 'auto', checks: 1 })
   } finally {
     await ctx.fiber.dispose()
   }
@@ -221,6 +221,7 @@ it.each([
   const publishVersion = vi.fn()
   ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
   ctx.provide('work', {
+    getBuilderLimit: () => 4,
     builderSlots: (cores: number, load: number) => builderCapacity(4, cores, load, ctx.nodeLoad.pressure).limit,
     load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
   })

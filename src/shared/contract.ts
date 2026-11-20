@@ -21,6 +21,7 @@ export interface BuilderStatus {
   limit: number
   running: number
   queued: number
+  setting?: BuilderLimit
   hold?: BuilderHold
 }
 
@@ -1440,7 +1441,7 @@ export interface NodeLoadSample {
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
-  limits?: { builders?: number; checks: number }
+  limits?: { builders?: number; builderSetting?: BuilderLimit; checks: number }
 }
 
 export interface NodeLoad {
