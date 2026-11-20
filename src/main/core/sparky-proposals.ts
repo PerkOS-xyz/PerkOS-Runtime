@@ -185,8 +185,9 @@ export function buildWaits(ctx: Context, project: Project): Record<string, Build
     const computer = ownerNode === undefined ? undefined : pressured.get(ownerNode)
     if (ownerNode === undefined || computer === undefined || !(task.status === 'Backlog' || task.dispatchState === 'queued')
       || task.dispatchState === 'working') return []
-    const target = task.status === 'Backlog' && task.dispatchState === undefined
-      && neverStarted(task) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
+    const waiting = task.status === 'In progress' && task.dispatchState === 'queued'
+    const unstarted = task.status === 'Backlog' && task.dispatchState === undefined && neverStarted(task)
+    const target = (waiting || unstarted) && task.pr === undefined && !task.reviews?.length && !ctx.get('brakes')?.stopped ? free[0] : undefined
     const move = target === undefined ? undefined : {
       ownerNode: target.ownerNode, ownerName: target.ownerName, agentId: target.agentId, agentName: target.agentName,
     }
@@ -384,7 +385,8 @@ export function checkActions(
             if (replacement !== undefined && destination !== undefined) {
               if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
                 const original = tasks.find(each => each.id === (created.get(task.id) ?? task.id))
-                if (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original))) {
+                const queued = original?.status === 'In progress' && (original.dispatchState === 'queued' || original.dispatchState === 'after_update')
+                if (!queued && (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original)))) {
                   throw new Error(label + ' has already started and cannot be moved to another computer.')
                 }
                 moveLabel = 'Move ' + label + ' to ' + replacement.name + ' on ' + destination.name
