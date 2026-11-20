@@ -1,5 +1,7 @@
 export const builtInThemes = {
-  'ember-night': { label: 'Ember night', scheme: 'dark' },
+  perkos: { label: 'PerkOS', scheme: 'dark' },
+  'ember-night': { label: 'Ember', scheme: 'dark' },
+  matrix: { label: 'Matrix', scheme: 'dark' },
   'ember-day': { label: 'Ember day', scheme: 'light' },
   'high-contrast': { label: 'High contrast', scheme: 'dark' },
   copper: { label: 'Copper', scheme: 'dark' },
@@ -11,6 +13,7 @@ export const maxBytes = 32 * 1024
 export const colorTokens = `
   --bg-rgb --bg-raised-rgb --surface-rgb --surface-hover-rgb --text --text-muted --text-faint
   --ember-rgb --ember-soft-rgb --ok-rgb --warn-rgb --off --danger-rgb --priority-high
+  --logo-start-rgb --logo-end-rgb
   --black-rgb --white-rgb --line-ink-rgb --sparky-rgb --info-rgb --waiting-rgb --terminal-bg
   --popover-bg --primary-ink --team-picker-ink --stop-ink --changes-selection --waiting-text
   --blue-rgb --diff-add-text --info-soft --dictation-error --ember-light-rgb --sparky-light
