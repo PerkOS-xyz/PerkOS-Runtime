@@ -48,6 +48,12 @@ contextBridge.exposeInMainWorld('runtimeLifecycle', {
   },
 })
 
+// Save each edit before the renderer can be restarted.
+contextBridge.exposeInMainWorld('runtimeSparkyDrafts', {
+  read: (key: string) => ipcRenderer.sendSync('perkos:sparky-draft', key),
+  write: (key: string, text: string) => ipcRenderer.sendSync('perkos:sparky-draft', key, text),
+})
+
 // Speech deliberately has no remote transport.
 contextBridge.exposeInMainWorld('runtimeSpeech', {
   ready: () => call('speech.ready'),

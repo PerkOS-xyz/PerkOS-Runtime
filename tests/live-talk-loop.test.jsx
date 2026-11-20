@@ -48,14 +48,57 @@ const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
 
-it('puts the voice action before typing in the voice-first composer', async () => {
-  await show([], undefined, { voiceFirst: true })
-  const talk = container.querySelector('.home-voice')
-  expect(talk.textContent).toBe('Talk to Sparky')
-  expect(talk.compareDocumentPosition(container.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  await press(talk)
-  expect(talk.textContent).toBe('End conversation')
-  expect(mic.begin).toHaveBeenCalled()
+it('restores separate Home and project drafts after the renderer is recreated', async () => {
+  const saved = new Map()
+  const bridge = () => ({
+    read: key => saved.get(key) ?? '',
+    write: (key, text) => { saved.set(key, text); return true },
+  })
+  window.runtimeSparkyDrafts = bridge()
+  const send = vi.fn().mockRejectedValueOnce(new Error('Try again')).mockResolvedValue({ turnId: 'sent' })
+  window.perkos = {
+    desks: { list: async () => [] },
+    projects: { sparky: { history: async () => [], send } },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: () => () => {},
+  }
+  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} />
+  const panel = id => <SparkyPanel project={{ id, name: id }} sparky={sparky} tasks={[]} computers={1} onNotice={vi.fn()} onRead={vi.fn()} />
+  const render = element => act(async () => root.render(element))
+  const draft = () => container.querySelector('textarea').value
+  try {
+    await render(home)
+    const box = container.querySelector('textarea')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'A question for Home')
+      box.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await render(panel('coffee'))
+    expect(draft()).toBe('')
+    await hear('Coffee shop notes')
+    await render(panel('bakery'))
+    expect(draft()).toBe('')
+    await hear('Bakery notes')
+
+    act(() => root.unmount())
+    window.runtimeSparkyDrafts = bridge()
+    root = createRoot(container)
+    await render(home)
+    expect(draft()).toBe('A question for Home')
+    await render(panel('bakery'))
+    expect(draft()).toBe('Bakery notes')
+    await render(panel('coffee'))
+    expect(draft()).toBe('Coffee shop notes')
+    await press(button('Send'))
+    expect(draft()).toBe('Coffee shop notes')
+    await press(button('Send'))
+    expect(draft()).toBe('')
+    expect(saved.get('project:coffee')).toBe('')
+    expect(saved.get('home')).toBe('A question for Home')
+  } finally {
+    delete window.runtimeSparkyDrafts
+    delete window.perkos
+  }
 })
 
 it('leaves each step of the conversation in the journal, with how long things were and never the words', async () => {
@@ -150,7 +193,7 @@ it('listens, sends what was said, speaks the answer and listens again', async ()
   expect(phases.filter((phase, index) => phase !== phases[index - 1])).toEqual(['off', 'listening', 'answering', 'speaking', 'listening'])
 })
 
-it('speaks a fast reply on Home when the turn starts and finishes between renders', async () => {
+it('starts and stops Home Live and mutes fast replies without stopping listening', async () => {
   const store = new LiveStore()
   const chatId = sparky.id
   const event = { chatId, botId: sparky.id, turnId: 'fast' }
@@ -178,9 +221,19 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
     expect(face.querySelector('img[alt="Sparky"]').getAttribute('src')).toContain('sparky-head.webp')
     expect(face.querySelector('.home-sparky-glow')).not.toBeNull()
     expect(wave()).toBeNull()
-    const talk = container.querySelector('button.home-voice')
-    expect(talk.textContent).toBe('Talk to Sparky')
+    const box = container.querySelector('.home-sparky .composer-box')
+    const talk = box.querySelector('button[role="switch"]')
+    const mute = box.querySelector('button.live-mute')
+    expect(box.querySelector('textarea')).not.toBeNull()
+    expect(talk.textContent).toBe('Live')
+    expect(talk.getAttribute('aria-checked')).toBe('false')
+    expect(mute.textContent).toBe('Mute')
+    expect(mute.getAttribute('aria-pressed')).toBe('false')
+    expect(mic.begin).not.toHaveBeenCalled()
+
     await press(talk)
+    expect(talk.getAttribute('aria-checked')).toBe('true')
+    expect(mic.begin).toHaveBeenCalled()
     expect(face.dataset.talk).toBe('listening')
     expect(wave()).toBeNull()
     await hear('Hello Sparky')
@@ -197,10 +250,25 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
     expect(voice.said).toEqual(['Hello back. Would you like to start a project?'])
     expect(container.querySelector('.home-sparky-reply').textContent).toBe(voice.said[0])
     expect(face.dataset.talk).toBe('speaking')
-    expect(wave().children).toHaveLength(7)
-    await act(async () => { voice.end() })
+    await press(mute)
+    expect(mute.getAttribute('aria-pressed')).toBe('true')
+    expect(voice.hushed).toBe(1)
     expect(face.dataset.talk).toBe('listening')
-    expect(wave()).toBeNull()
+
+    await hear('Keep going')
+    await act(async () => {
+      start()
+      finish('A silent reply.')
+    })
+    expect(voice.said).toEqual(['Hello back. Would you like to start a project?'])
+    expect(face.dataset.talk).toBe('listening')
+
+    mic.cancel.mockClear()
+    await press(talk)
+    expect(talk.getAttribute('aria-checked')).toBe('false')
+    expect(face.dataset.talk).toBe('off')
+    expect(mic.cancel).toHaveBeenCalled()
+    expect(mic.keep).toHaveBeenLastCalledWith(false)
   } finally { delete window.perkos }
 })
 

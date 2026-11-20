@@ -35,8 +35,8 @@ async function machine(withCoordinator = true): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
   // The worktree path is task metadata in these tests. Keep review input independent of the checkout.
   vi.spyOn(git, 'gitTaskComparisonPoints').mockResolvedValue({})
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/src/own.ts b/src/own.ts\n-old\n+new\n')
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/src/own.ts b/src/own.ts\n@@ -1 +1 @@\n-old\n+new\n')
   const ctx = new Context()
   machines.push({ ctx, dir })
   await ctx.plugin(Runtimes)

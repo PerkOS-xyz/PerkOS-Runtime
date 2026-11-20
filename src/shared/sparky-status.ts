@@ -4,6 +4,7 @@
  * Sparky's answer reads) and the window (the cards and their buttons) alike.
  */
 import type { CoordinationAction, CoordinationMessage, Project, Task, WorkState } from './contract'
+import type { ProjectTheme } from './themes'
 import { cycleTasks } from './cycles'
 import { SPARKY_GROUPS, type SparkyGroup } from './desks'
 import { wasMerged } from './leftover'
@@ -101,7 +102,10 @@ export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
-  | { kind: 'proposal'; intro: string; rows: Array<{ label: string; details: string[]; setting?: true }>; available: boolean }
+  | { kind: 'proposal'; intro: string; rows: Array<{
+    label: string; details: string[]; setting?: true
+    theme?: { current: ProjectTheme | null; proposed: ProjectTheme | null }
+  }>; available: boolean }
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10

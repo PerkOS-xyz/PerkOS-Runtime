@@ -30,6 +30,7 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
     loadAverage: [cpu / 10, cpu / 12, cpu / 14] as [number, number, number],
     cores: 12,
     work: { agents, checks: agents > 1 ? 1 : 0, reviews: agents > 0 ? 1 : 0, merges: 0, queued: agents },
+    limits: { builders: 3, checks: agents > 1 ? 1 : 2 },
   }))
   return { series, latest: series.at(-1)! }
 }

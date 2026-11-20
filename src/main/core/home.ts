@@ -59,6 +59,9 @@ function projectHome(tasks: readonly Task[], components: ProjectHome['components
     else if (task.dispatchState === 'failed' || latest?.state === 'failed') problems.failed++
     else if (latest?.state === 'sent back') problems.sentBack++
   }
+  const now = Date.now()
+  const midnight = new Date(now).setHours(0, 0, 0, 0)
+  const merged = tasks.filter(task => task.mergeRequest?.state === 'merged' || task.proof?.some(line => line.status === 'passed' && line.label === 'Merged'))
   return {
     components: components.filter(component => (component !== 'flow' || development) && (repository || !repositoryComponent(component))),
     ...(flow === undefined ? {} : { flow }),
@@ -66,6 +69,11 @@ function projectHome(tasks: readonly Task[], components: ProjectHome['components
     problems,
     pullRequests: repository ? new Set(open.map(task => task.pr ?? task.mergeRequest?.pr).filter(Boolean)).size : 0,
     merges: repository ? tasks.filter(task => task.mergeRequest?.state === 'merged').length : 0,
+    mergedToday: new Set(merged.flatMap(task => {
+      const proof = task.proof?.find(line => line.status === 'passed' && line.label === 'Merged')
+      const at = task.mergeRequest?.mergedAt ?? proof?.at ?? task.statusAt ?? task.updatedAt
+      return at >= midnight && at <= now ? [task.mergeRequest?.pr || task.pr || task.id] : []
+    })).size,
   }
 }
 
@@ -225,6 +233,8 @@ export class Home extends Service {
       return last === undefined ? [] : [{ botId: bot.id, ...(bot.orgId === undefined ? {} : { orgId: bot.orgId }), at: last.at, snippet: shorten(last.content), fromAgent: last.role === 'assistant' }]
     }).sort((a, b) => b.at - a.at).slice(0, RECENT)
 
+    const agentsById = new Map(bots.map(bot => [bot.id, bot.name]))
+    const localNode = this.ctx.get('nodes')?.self().id
     const boards = new Map(projects.map(project => [project.id, this.ctx.projects.board(project.id)]))
     const folders = [...new Set(projects.flatMap(project => project.folder === undefined ? [] : [project.folder]))]
     const repositories = new Set((await Promise.all(folders.map(async folder => {
@@ -236,6 +246,17 @@ export class Home extends Service {
     const availableDesks = new Set(desks?.list().map(desk => desk.id))
     const progress: ProjectProgress[] = projects.map(project => {
       const tasks = boards.get(project.id) ?? []
+      const building = tasks.filter(task => task.status === 'In progress').map(task => {
+        const ownerNode = task.ownerNode ?? task.createdOn ?? localNode
+        const agentName = task.agentName ?? agentsById.get(task.agentId ?? '')
+        return {
+          id: task.id, name: task.name,
+          ...(task.code === undefined ? {} : { code: task.code }),
+          ...(ownerNode === undefined ? {} : { ownerNode }),
+          ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
+          ...(agentName === undefined ? {} : { agentName }),
+        }
+      })
       const deskId = project.desk?.id
       const repository = project.folder !== undefined && repositories.has(project.folder)
       const components = deskId !== undefined && availableDesks.has(deskId) ? desks?.get(deskId).home ?? [] : []
@@ -247,7 +268,8 @@ export class Home extends Service {
         done: tasks.filter(task => task.status === 'Done').length,
         doneToday: doneToday(tasks),
         review: tasks.filter(task => task.status === 'Review').length,
-        working: tasks.filter(task => task.status === 'In progress').length,
+        working: building.length,
+        building,
         home: projectHome(tasks, components, repository, deskId === 'development'),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),

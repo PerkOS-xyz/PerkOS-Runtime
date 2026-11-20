@@ -1,6 +1,5 @@
 import { readTheme, hueColor, useThemeRevision } from '../theme'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject } from 'react-force-graph-2d'
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
 import sparkyHead from '../avatars/sparky-head.webp'
 import { categoryHue } from './categories'
@@ -25,10 +24,10 @@ interface Item {
   hue?: number
   excerpt?: string
 }
-type Node = NodeObject<Item>
-type Link = LinkObject<Node, { kind: 'category' | 'note' | 'hub' }>
+type Node = Item & { x: number; y: number; z: number }
+interface Link { source: string; target: string; kind: 'category' | 'note' | 'hub' }
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
 
-const idOf = (end: string | number | Node | undefined): string => (typeof end === 'object' && end !== null ? String(end.id) : String(end))
 const radius = (node: Item): number => node.kind === 'center' ? 15 : node.kind === 'hub' ? 8 : node.kind === 'category' ? 4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1 : 2.4
 
 /** The notes of one scope as category spokes and note leaves around a center. */
@@ -39,21 +38,16 @@ function spokes(source: BrainScope, center: string, items: Item[], links: Link[]
     const id = `cat:${source.scope.id}:${category}`
     const hue = categoryHue(category)
     items.push({ id, kind: 'category', label: category, scopeId: source.scope.id, category, count: notes.length, ...(small ? { weight: Math.max(1, notes.length * 0.5) } : {}), hue })
-    links.push({ source: center, target: id, kind: 'category' } as Link)
+    links.push({ source: center, target: id, kind: 'category' })
     for (const note of notes) {
       const noteId = `note:${source.scope.id}:${note.id}`
       items.push({ id: noteId, kind: 'note', label: note.title, scopeId: source.scope.id, category, noteId: note.id, hue, excerpt: note.excerpt })
-      links.push({ source: id, target: noteId, kind: 'note' } as Link)
+      links.push({ source: id, target: noteId, kind: 'note' })
     }
   }
 }
 
-/**
- * A scope's knowledge as a star: the scope at the center, its categories as
- * spokes sized by how much they hold, and every note as a leaf in its
- * category's colour. On Home the projects sit around the global center, each
- * with its own star. Hover lights a branch; a click opens it.
- */
+/** The scope at the center, with its categories and notes on a sphere. */
 export function BrainGraph({ center, satellites = [], focus, onCategory, onNote, onScope }: {
   center: BrainScope
   satellites?: BrainScope[]
@@ -64,17 +58,20 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
   onScope?: (scope: BrainScope['scope']) => void
 }) {
   const box = useRef<HTMLDivElement>(null)
-  const graph = useRef<ForceGraphMethods<Node, Link> | undefined>(undefined)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const drag = useRef<{ id: number; x: number; y: number; yaw: number; pitch: number; moved: boolean } | undefined>(undefined)
+  const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 })
+  const [turning, setTurning] = useState(false)
+  const [zoom, setZoom] = useState(1)
   const [size, setSize] = useState({ width: 600, height: 400 })
   const [hover, setHover] = useState<string | undefined>()
-  const [shown, setShown] = useState(false)
   const [face, setFace] = useState<HTMLImageElement | undefined>()
-  const ticks = useRef(0)
 
   useEffect(() => {
     const image = new Image()
     image.onload = () => setFace(image)
     image.src = sparkyHead
+    return () => { image.onload = null }
   }, [])
 
   const content = JSON.stringify([center, satellites])
@@ -87,17 +84,25 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     for (const satellite of satellites) {
       const hub = `scope:${satellite.scope.id}`
       items.push({ id: hub, kind: 'hub', label: satellite.scope.label, scopeId: satellite.scope.id, count: satellite.notes.length })
-      links.push({ source: middle, target: hub, kind: 'hub' } as Link)
+      links.push({ source: middle, target: hub, kind: 'hub' })
       spokes(satellite, hub, items, links, true)
     }
-    return { nodes: items.map(item => ({ ...item, ...(item.kind === 'center' ? { fx: 0, fy: 0 } : {}) })) as Node[], links }
+    // Evenly space the surface nodes using a Fibonacci sphere.
+    const nodes = items.map((item, index): Node => {
+      if (index === 0) return { ...item, x: 0, y: 0, z: 0 }
+      const y = 1 - (2 * index - 1) / (items.length - 1)
+      const ring = Math.sqrt(1 - y * y)
+      const angle = Math.PI / 4 + (index - 1) * GOLDEN_ANGLE
+      return { ...item, x: ring * Math.sin(angle), y, z: ring * Math.cos(angle) }
+    })
+    return { nodes, links }
     // The content key stands for both inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content])
 
   const parents = useMemo(() => {
     const map = new Map<string, string>()
-    for (const link of data.links) map.set(idOf(link.target), idOf(link.source))
+    for (const link of data.links) map.set(link.target, link.source)
     return map
   }, [data])
   /** A node is lit when it is on the hovered (or focused) branch: its ancestors and descendants. */
@@ -112,7 +117,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
   useEffect(() => {
     const element = box.current
     if (element === null) return
-    const measure = (): void => setSize({ width: Math.max(240, element.clientWidth), height: Math.max(220, element.clientHeight) })
+    const measure = (): void => setSize({ width: element.clientWidth, height: element.clientHeight })
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     measure()
@@ -120,29 +125,36 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
   }, [])
 
   useEffect(() => {
-    ticks.current = 0
-    const timer = window.setTimeout(() => {
-      const methods = graph.current
-      if (methods === undefined) return
-      const charge = methods.d3Force('charge') as { strength?: (value: (node: Node) => number) => unknown } | undefined
-      charge?.strength?.((node: Node) => (node.kind === 'note' ? -40 : node.kind === 'hub' ? -320 : -220))
-      const link = methods.d3Force('link') as { distance?: (value: (link: Link) => number) => unknown } | undefined
-      link?.distance?.(item => (item.kind === 'hub' ? 210 : item.kind === 'category' ? (idOf(item.source) === `scope:${center.scope.id}` ? 92 : 46) : 26))
-      methods.d3ReheatSimulation()
-    }, 40)
-    return () => window.clearTimeout(timer)
-  }, [data, center.scope.id])
+    const element = canvas.current
+    if (element === null) return
+    const wheel = (event: WheelEvent): void => {
+      event.preventDefault()
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1)
+      setZoom(current => Math.min(6, Math.max(0.3, current * Math.exp(-delta * 0.002))))
+    }
+    element.addEventListener('wheel', wheel, { passive: false })
+    return () => element.removeEventListener('wheel', wheel)
+  }, [])
 
-  const fit = useCallback((duration: number) => graph.current?.zoomToFit(duration, 80), [])
-  useEffect(() => {
-    if (shown) fit(300)
-  }, [size, shown, fit])
+  const projected = useMemo(() => {
+    const sphereRadius = Math.max(0, Math.min(size.width, size.height) / 2 - 48)
+    const { yaw, pitch } = rotation
+    const cosYaw = Math.cos(yaw), sinYaw = Math.sin(yaw)
+    const cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch)
+    return data.nodes.map(node => {
+      const x = node.x * cosYaw + node.z * sinYaw
+      const depth = node.z * cosYaw - node.x * sinYaw
+      const y = node.y * cosPitch - depth * sinPitch
+      const z = node.y * sinPitch + depth * cosPitch
+      const perspective = 1 / (1 - z * 0.32)
+      return { ...node, x: x * sphereRadius * perspective, y: y * sphereRadius * perspective, z }
+    }).sort((a, b) => a.z - b.z)
+  }, [data, rotation, size])
 
   useThemeRevision()
   const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
-    const x = node.x ?? 0
-    const y = node.y ?? 0
+    const { x, y } = node
     const r = radius(node)
     const color = (alpha = 1) => hueColor(node.hue ?? theme('--knowledge-default-hue'), theme('--knowledge-category-sl'), alpha)
     ctx.save()
@@ -217,51 +229,98 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     ctx.restore()
   }, [lit, hover, face, center.scope.kind, theme])
 
+  const pixels = window.devicePixelRatio || 1
+  useEffect(() => {
+    const ctx = canvas.current?.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(pixels, 0, 0, pixels, 0, 0)
+    ctx.clearRect(0, 0, size.width, size.height)
+    ctx.translate(size.width / 2, size.height / 2)
+    ctx.scale(zoom, zoom)
+    const byId = new Map(projected.map(node => [node.id, node]))
+    for (const link of data.links) {
+      const source = byId.get(link.source)!
+      const target = byId.get(link.target)!
+      ctx.beginPath()
+      ctx.moveTo(source.x, source.y)
+      ctx.lineTo(target.x, target.y)
+      ctx.strokeStyle = lit(link.target) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-40') : theme('--line-ink-10')
+      ctx.lineWidth = link.kind === 'hub' ? 1.1 : 0.7
+      ctx.setLineDash(link.kind === 'hub' ? [3, 3] : [])
+      ctx.stroke()
+    }
+    ctx.setLineDash([])
+    for (const node of projected) draw(node, ctx, zoom)
+  }, [data, draw, focus, hover, lit, pixels, projected, size, theme, zoom])
+
+  const pick = (event: PointerEvent<HTMLCanvasElement>): Node | undefined => {
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const x = (event.clientX - bounds.left - size.width / 2) / zoom
+    const y = (event.clientY - bounds.top - size.height / 2) / zoom
+    let hit: Node | undefined
+    let nearest = Infinity
+    for (const node of projected) {
+      const distance = Math.hypot(x - node.x, y - node.y)
+      if (distance <= radius(node) + 3 && distance <= nearest) {
+        hit = node
+        nearest = distance
+      }
+    }
+    return hit
+  }
+
+  const endDrag = (event: PointerEvent<HTMLCanvasElement>): void => {
+    if (drag.current?.id !== event.pointerId) return
+    drag.current = undefined
+    setTurning(false)
+  }
+
+  const hoveredNote = projected.find(node => node.id === hover && node.kind === 'note')
   return (
-    <div className="brain" ref={box} data-shown={shown}>
-      <ForceGraph2D<Node, Link>
-        ref={graph}
-        width={size.width}
-        height={size.height}
-        graphData={data}
-        backgroundColor={theme('--transparent')}
-        nodeId="id"
-        nodeLabel={node => (node.kind === 'note' ? [node.label, node.excerpt ?? ''].filter(Boolean).join('\n') : '')}
-        nodeCanvasObject={draw}
-        nodePointerAreaPaint={(node, paint, ctx) => {
-          ctx.beginPath()
-          ctx.arc(node.x ?? 0, node.y ?? 0, radius(node) + 3, 0, Math.PI * 2)
-          ctx.fillStyle = paint
-          ctx.fill()
+    <div className="brain" ref={box} data-shown="true">
+      <canvas
+        ref={canvas}
+        aria-label="Knowledge graph. Drag to turn the sphere."
+        title={hoveredNote === undefined ? undefined : [hoveredNote.label, hoveredNote.excerpt].filter(Boolean).join('\n')}
+        width={Math.round(size.width * pixels)}
+        height={Math.round(size.height * pixels)}
+        style={{ width: size.width, height: size.height, cursor: turning ? 'grabbing' : hover === undefined ? 'grab' : 'pointer' }}
+        onPointerDown={event => {
+          if (event.button !== 0 || drag.current !== undefined) return
+          drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, ...rotation, moved: false }
+          event.currentTarget.setPointerCapture(event.pointerId)
         }}
-        linkColor={link => (lit(idOf(link.target)) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-40') : theme('--line-ink-10'))}
-        linkWidth={link => (link.kind === 'hub' ? 1.1 : 0.7)}
-        linkLineDash={link => (link.kind === 'hub' ? [3, 3] : null)}
-        onNodeHover={node => setHover(node === null || node.kind === 'center' ? undefined : String(node.id))}
-        onNodeClick={node => {
-          if (node.kind === 'category' && node.category !== undefined) onCategory(node.scopeId, node.category)
-          else if (node.kind === 'note' && node.noteId !== undefined) onNote(node.scopeId, node.noteId)
-          else if (node.kind === 'hub') {
+        onPointerMove={event => {
+          const active = drag.current
+          if (active === undefined) {
+            const node = pick(event)
+            setHover(node?.kind === 'center' ? undefined : node?.id)
+          } else if (active.id === event.pointerId) {
+            const dx = event.clientX - active.x
+            const dy = event.clientY - active.y
+            if (!active.moved && Math.hypot(dx, dy) < 4) return
+            active.moved = true
+            setTurning(true)
+            setHover(undefined)
+            setRotation({ yaw: active.yaw + dx * 0.012, pitch: active.pitch - dy * 0.012 })
+          }
+        }}
+        onPointerLeave={() => setHover(undefined)}
+        onLostPointerCapture={endDrag}
+        onPointerCancel={endDrag}
+        onPointerUp={event => {
+          const active = drag.current
+          if (active?.id !== event.pointerId) return
+          endDrag(event)
+          if (active.moved || Math.hypot(event.clientX - active.x, event.clientY - active.y) >= 4) return
+          const node = pick(event)
+          if (node?.kind === 'category' && node.category !== undefined) onCategory(node.scopeId, node.category)
+          else if (node?.kind === 'note' && node.noteId !== undefined) onNote(node.scopeId, node.noteId)
+          else if (node?.kind === 'hub') {
             const satellite = satellites.find(item => item.scope.id === node.scopeId)
             if (satellite !== undefined) onScope?.(satellite.scope)
           }
         }}
-        onEngineTick={() => {
-          if (shown) return
-          ticks.current += 1
-          if (ticks.current < 40) return
-          fit(0)
-          setShown(true)
-        }}
-        onEngineStop={() => {
-          fit(500)
-          setShown(true)
-        }}
-        minZoom={0.3}
-        maxZoom={6}
-        cooldownTicks={160}
-        d3VelocityDecay={0.3}
-        enableNodeDrag
       />
     </div>
   )

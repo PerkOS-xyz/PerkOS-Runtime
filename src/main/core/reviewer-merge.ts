@@ -350,7 +350,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
     const mergeMaxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
     const diffLength = diffCharacters(reviewDiff.stdout)
-    if (!acceptedHead) {
+    const reviewedInParts = typeof review.id === 'string' && review.part?.group === review.id
+      && Array.isArray(review.parts) && review.parts.length > 0 && review.parts.length === review.part?.total
+      && review.parts.every(part => part?.state === 'approved')
+    if (!acceptedHead && review.part && !reviewedInParts) wait('multipart review approval incomplete')
+    if (!acceptedHead && !reviewedInParts) {
       const evidence = coverage(review)
       if (evidence === 'legacy') {
         // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
