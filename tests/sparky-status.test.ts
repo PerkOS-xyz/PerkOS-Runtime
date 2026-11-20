@@ -47,6 +47,37 @@ const group = (status: SparkyStatus, decision: string) => status.groups.find(eac
 const codes = (status: SparkyStatus, decision: string) => group(status, decision)?.items.map(item => item.code ?? item.name)
 
 describe("a project's status for its Sparky chat", () => {
+  it('uses the same task scope and open questions in the headline and decision groups', () => {
+    const input = {
+      project: { ...project, currentCycleId: 'p:cycle:2' },
+      tasks: [
+        task(1, { cycleId: 'p:cycle:2', code: undefined, name: 'Check checkout', status: 'Backlog' }),
+        task(2, { status: 'Backlog' }),
+        task(3, { cycleId: 'p:cycle:2', status: 'Done' }),
+        task(4, { cycleId: 'p:cycle:2', status: 'Backlog' }),
+        task(5, { cycleId: 'p:cycle:2', approvalBy: 'person', dispatchState: 'awaiting_merge', pr: 'https://github.com/shop/site/pull/5' }),
+      ],
+      messages: [
+        question('current', { taskId: 't1' }),
+        question('previous', { taskId: 't2' }),
+        question('finished', { taskId: 't3' }),
+        question('handled', { taskId: 't4', ok: true }),
+        question('approved', { taskId: 't5' }),
+      ],
+      work: [],
+    } satisfies Partial<Parameters<typeof sparkyStatus>[0]>
+    const current = snapshot(input)
+    expect(codes(current, 'decide')).toEqual(['Check checkout'])
+    expect(current.summary?.needsYou).toEqual(codes(current, 'decide'))
+
+    const complete = snapshot({
+      ...input,
+      details: { complete: true, changedAt: () => undefined, computers: new Map(), offline: new Map() },
+    })
+    expect(codes(complete, 'decide')).toEqual(['TASK-2', 'Check checkout'])
+    expect(complete.summary?.needsYou).toEqual(codes(complete, 'decide'))
+  })
+
   it('shows a timed-out merge as awaiting a retry', () => {
     const reason = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
     const pr = 'https://github.com/shop/site/pull/12'

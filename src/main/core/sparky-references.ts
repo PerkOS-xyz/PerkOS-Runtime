@@ -1,0 +1,158 @@
+import { lstat, opendir, realpath } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import type { ProposedAction } from '../../shared/sparky-proposal'
+import { protectedPath, readText } from './task-files'
+
+type Reference = { kind: 'file' | 'function' | 'flow'; name: string }
+type TaskChange = Extract<ProposedAction, { kind: 'create' | 'update' }>
+
+const fileName = /(?<![\w./:\\-])(?:\.\/)?(?:[\w.@-]+\/)*[\w@-]+(?:\.[\w-]+)*\.[a-zA-Z][\w-]{0,11}\b(?![/\\-])/g
+const namedFile = /\b(?:file|path)\s+[\x60"']([\w.@/-]+)[\x60"']/gi
+const conventionalFile = /(?<![\w./\\-])(?:Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE)\b(?![./\\-])/g
+const callable = /\b([a-zA-Z_$][\w$]*)\(\)/g
+const namedFunction = /\b(?:functions?|helpers?|methods?)\s+[\x60"']?([a-zA-Z_$][\w$]*)[\x60"']?(?![\w$])/gi
+const functionLabel = /\b([a-zA-Z_$][\w$]*)\s+(?:function|helper|method)\b/gi
+const inlineName = /\x60([a-zA-Z_$][\w$]*)\x60/g
+const namedFlow = /\b(?:the\s+)?existing\s+([\w-]+(?:[ \t]+[\w-]+){0,6})\s+(?:flows?|workflows?)\b|\bthe\s+([\w-]+)\s+(?:flow|workflow)\b/gi
+const quotedFlow = /[\x60"“]([\w][\w .-]{0,79})[\x60"”]\s+(?:flow|workflow)\b/gi
+const planned = /\b(?:add|create|introduce|implement|write|new|rename)\b(?:(?!\b(?:existing|use|using|in|from|for|call|change|update|into|with)\b)[^,.;:\n])*$/i
+
+function references(action: TaskChange): Reference[] {
+  const found = new Map<string, Reference>()
+  for (const text of [action.name, action.prompt, action.acceptance]) {
+    if (!text) continue
+    const add = (kind: Reference['kind'], name: string, index: number): void => {
+      if (planned.test(text.slice(Math.max(0, index - 100), index))) return
+      found.set(kind + ':' + name, { kind, name })
+    }
+    for (const match of text.matchAll(fileName)) {
+      const name = match[0]
+      // Bare dotted words also describe routes, versions and domains.
+      if (name.includes('/') ||
+        /\.(?:[cm]?[jt]sx?|json|mdx?|ya?ml|toml|html?|css|scss|py|rs|go|rb|java|kt|swift|cs|cpp|c|h|sh|sql|vue|svelte)$/i.test(name)) {
+        add('file', name.replace(/^\.\//, ''), match.index)
+      }
+    }
+    for (const match of text.matchAll(namedFile)) add('file', match[1]!.replace(/^\.\//, ''), match.index)
+    for (const match of text.matchAll(conventionalFile)) add('file', match[0], match.index)
+    for (const match of text.matchAll(callable)) add('function', match[1]!, match.index)
+    for (const match of text.matchAll(namedFunction)) {
+      const name = match[1]!
+      if (/[_$]|[a-z][A-Z]/.test(name) || /[\x60"']/.test(match[0]) || /\bexisting\s+$/i.test(text.slice(0, match.index))) {
+        add('function', name, match.index)
+      }
+    }
+    for (const match of text.matchAll(functionLabel)) {
+      if (/[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
+    }
+    for (const match of text.matchAll(inlineName)) {
+      if (/[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
+    }
+    for (const match of text.matchAll(namedFlow)) {
+      for (const name of (match[1] ?? match[2]!).split(/\s+and\s+/i)) add('flow', name, match.index)
+    }
+    for (const match of text.matchAll(quotedFlow)) add('flow', match[1]!, match.index)
+  }
+  return [...found.values()]
+}
+
+const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const words = (value: string): string => value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[._/-]+/g, ' ').toLowerCase()
+const searchable = /\.(?:[cm]?[jt]sx?|json|mdx?|ya?ml|toml|html?|py|rs|go|rb|java|kt|swift|cs|cpp|c|h|sh|sql|vue|svelte)$/i
+const skipped = new Set(['node_modules', 'vendor', 'dist', 'build', 'coverage', 'target', 'out'])
+
+function evidence({ kind, name }: Reference): { source: RegExp; path?: RegExp } {
+  if (kind === 'function') {
+    const id = escapeRegex(name)
+    return { source: new RegExp(
+      String.raw`(?:\b(?:function\s*\*?|def|fn|func|fun)\s+${id}\s*(?:<[^>\n]+>)?\s*\(|^[ \t]*(?:(?:export|public|private|protected|static|async|override)[ \t]+)*${id}\s*(?:<[^>\n]+>)?\s*\([^\n]*\)\s*(?::[^=;{\n]+)?\{|\b${id}\s*[:=]\s*(?:async\s+)?(?:function\b|(?:\([^\n]*\)|[\w$]+)\s*(?::[^=\n]+)?=>))`, 'm') }
+  }
+  const parts = words(name).trim().split(/\s+/)
+  const namePattern = parts.map(escapeRegex).join('[ \\t]+')
+  const source = new RegExp('\\b' + namePattern + (parts.length === 1 ? '[ \\t]+(?:flows?|workflows?)' : '') + '\\b')
+  return { source, path: parts.length > 1 ? source : new RegExp('\\bworkflows\\s+' + namePattern + '$|' + source.source) }
+}
+
+async function search(folder: string, wanted: Reference[], signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false
+  const root = await realpath(folder)
+  // Check exact paths directly so a large tree cannot hide a file named by its path.
+  let complete = true
+  for (const ref of [...wanted]) {
+    if (signal.aborted) return false
+    if (ref.kind !== 'file' || !ref.name.includes('/') ||
+      ref.name.split('/').some(part => part === '' || part === '.' || part === '..') || protectedPath(ref.name)) continue
+    try {
+      const target = join(root, ref.name)
+      if (await realpath(target) === target && (await lstat(target)).isFile()) wanted.splice(wanted.indexOf(ref), 1)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') complete = false
+    }
+  }
+  const checks = new Map(wanted.filter(ref => ref.kind !== 'file').map(ref => [ref, evidence(ref)]))
+  const folders = ['']
+  let entries = 0
+  let bytes = 0
+  for (const directory of folders) {
+    if (wanted.length === 0) break
+    try {
+      const target = join(root, directory)
+      if (await realpath(target) !== target) { complete = false; continue }
+      for await (const entry of await opendir(target)) {
+        if (signal.aborted || ++entries > 20_000) return false
+        const path = directory ? directory + '/' + entry.name : entry.name
+        if (protectedPath(path) || entry.isSymbolicLink()) continue
+        if (entry.isDirectory()) {
+          if ((!entry.name.startsWith('.') || entry.name === '.github') && !skipped.has(entry.name)) folders.push(path)
+          continue
+        }
+        if (!entry.isFile()) continue
+        let source: string | undefined
+        if (searchable.test(path) && wanted.some(ref => ref.kind !== 'file')) {
+          if (bytes >= 16_000_000) { complete = false }
+          else {
+            try {
+              const contents = readText(join(root, path))
+              if ('text' in contents) { source = contents.text; bytes += Buffer.byteLength(source) }
+            } catch {
+              // Silent: An unreadable file leaves the remaining references unverified.
+              complete = false
+            }
+          }
+        }
+        const flowPath = words(path.replace(/\.[^.\/]+$/, ''))
+        const flowSource = source === undefined ? undefined : words(source)
+        for (let index = wanted.length - 1; index >= 0; index--) {
+          const ref = wanted[index]!
+          const check = checks.get(ref)
+          const matches = ref.kind === 'file' ? (ref.name.includes('/') ? path : basename(path)) === ref.name
+            : check?.path?.test(flowPath) || (source !== undefined && check?.source.test(ref.kind === 'flow' ? flowSource! : source))
+          if (matches) wanted.splice(index, 1)
+        }
+        if (wanted.length === 0) return true
+      }
+    } catch {
+      // Silent: An unreadable directory leaves the scan incomplete, but other directories can still be checked.
+      complete = false
+    }
+  }
+  return complete
+}
+
+/** Only report names from the proposed text. Repository contents never go into chat. */
+export async function proposalReferenceNote(folder: string | undefined, actions: readonly ProposedAction[], signal: AbortSignal): Promise<string | undefined> {
+  const unique = new Map<string, Reference>()
+  for (const action of actions) {
+    if (action.kind !== 'create' && action.kind !== 'update') continue
+    for (const ref of references(action)) unique.set(ref.kind + ':' + ref.name, ref)
+  }
+  const wanted = [...unique.values()].slice(0, 40)
+  if (!wanted.length) return undefined
+  // Silent: If the local folder cannot be opened, report unverified references and keep the proposal available.
+  const complete = folder !== undefined && await search(folder, wanted, signal).catch(() => false)
+  const names = wanted.map(ref => ref.kind + ' ' + ref.name).join(', ')
+  const note = !names ? '' : complete ? 'Not found in the local project folder: ' + names + '.'
+    : 'Could not verify in the local project folder: ' + names + '.'
+  return [note, unique.size > 40 ? 'Some references were beyond the proposal check limit.' : ''].filter(Boolean).join(' ') || undefined
+}

@@ -27,7 +27,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  */
 import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
-import { ActivityThrottle, AGENT_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
+import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -37,7 +37,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -69,6 +69,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A task was queued, started, progressed or finished. */
     'work/changed'(work: WorkState[], assignmentsChanged: boolean): void
+    'work/finished'(): void
     'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
@@ -444,6 +445,7 @@ export class Work extends Service {
     const builderSettings = readJson(this.builderSettings, {})
     const setting = field(builderSettings, 'limit')
     this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= 8 ? setting : 'auto'
+    ctx.get('log')?.write('info', 'work.builder_limit_loaded', { data: { setting: this.builderLimit } })
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart
     this.github = config.github ?? hostGithub
@@ -610,7 +612,7 @@ export class Work extends Service {
         this.ctx.nodes.updater?.noteHeld?.('reviews', review.taskId)
         this.ctx.projects.recordReview(review, { state: 'cancelled', note: REVIEW_UPDATE_DRAINING, finishedAt: Date.now() })
       }
-      this.runs.delete(id)
+      this.removeRun(id)
     }
     const codes: string[] = []
     if (pause) for (const [id, run] of this.runs) {
@@ -666,7 +668,10 @@ export class Work extends Service {
     const previous = this.editOperations.get(taskId)
     // Silent: the earlier edit's caller gets its error; this one only waits for it to end.
     const next = (previous?.catch(() => undefined) ?? Promise.resolve()).then(operation).finally(() => {
-      if (this.editOperations.get(taskId) === next) this.editOperations.delete(taskId)
+      if (this.editOperations.get(taskId) === next) {
+        this.editOperations.delete(taskId)
+        this.workFinished()
+      }
     })
     this.editOperations.set(taskId, next)
     return next
@@ -755,7 +760,37 @@ export class Work extends Service {
 
   computerBusy(): boolean {
     return this.editOperations.size > 0 || this.shipping.size > 0 || this.retryingPullRequests.size > 0
-      || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+      || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0
+      || this.checking !== undefined || checkLine.running > 0
+  }
+
+  updateBlockers(): string[] {
+    const code = (id: string): string => this.ctx.projects.task(id)?.code ?? id
+    const named = (kind: string, ids: Iterable<string>): string[] => Array.from(ids, id => kind + ' ' + code(id))
+    return [...new Set([
+      ...Array.from(this.runs.values(), run => {
+        const { taskId, taskLabel, projectId } = run.state
+        const reviewed = run.review ? this.ctx.projects.reviewRecord(projectId, taskId)?.taskId : undefined
+        return (run.review ? 'review ' : 'builder ') + (this.ctx.projects.task(reviewed ?? taskId)?.code ?? taskLabel ?? taskId)
+      }),
+      ...named('review', this.reviewing),
+      ...checkLine.runningCodes().map(taskCode => 'check ' + taskCode),
+      ...named('check', this.mergeCheckStops.keys()),
+      ...(this.checking === undefined ? [] : [this.checkingMergeTask ? 'check ' + code(this.checkingMergeTask) : 'pull request scan']),
+      ...named('merge', this.mergeBusy),
+      ...named('merge', this.merging),
+      ...named('approval', this.shipping.keys()),
+      ...named('pull request retry', this.retryingPullRequests),
+      ...named('edit', this.editOperations.keys()),
+    ])]
+  }
+
+  private workFinished(): void {
+    if (!this.gone()) this.ctx.emit('work/finished')
+  }
+
+  private removeRun(taskId: string): void {
+    if (this.runs.delete(taskId)) this.workFinished()
   }
 
   /** @returns the reachable reviewer agents and their runtimes, as one string to compare. */
@@ -965,7 +1000,7 @@ export class Work extends Service {
     } else if (limit === 0 && this.builderLimit === 0) {
       hold = { kind: 'limit', limit: this.builderLimit }
     }
-    return { cores, limit, running, queued, ...(hold === undefined ? {} : { hold }) }
+    return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
@@ -1029,7 +1064,7 @@ export class Work extends Service {
       if (run.state.state !== 'queued' || run.review) continue
       const task = this.ctx.projects.task(id)
       if (!task || !this.ctx.projects.owns(task)) continue
-      this.runs.delete(id)
+      this.removeRun(id)
       this.deferred.add(id)
       this.noteReady(task, 'updating')
       this.ctx.projects.record(id, { dispatchState: 'after_update' })
@@ -1149,7 +1184,7 @@ export class Work extends Service {
       run.controller.abort()
       return
     }
-    this.runs.delete(taskId)
+    this.removeRun(taskId)
     this.slotWaits.delete(taskId)
     if (run.state.activityAt !== undefined) this.activity.forget(taskId)
     this.note()
@@ -1203,8 +1238,10 @@ export class Work extends Service {
       return this.ctx.projects.record(taskId, { reviewNotice: commitSecretNotice(locations, repairable) })
     } finally {
       const remaining = (this.shipping.get(taskId) ?? 1) - 1
-      if (remaining === 0) this.shipping.delete(taskId)
-      else this.shipping.set(taskId, remaining)
+      if (remaining === 0) {
+        this.shipping.delete(taskId)
+        this.workFinished()
+      } else this.shipping.set(taskId, remaining)
     }
   }
 
@@ -1265,6 +1302,7 @@ export class Work extends Service {
       }
     } finally {
       this.retryingPullRequests.delete(taskId)
+      this.workFinished()
     }
   }
 
@@ -1327,7 +1365,7 @@ export class Work extends Service {
       const fields = { ...mergeJournal(local), by }
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
-      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
+      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
@@ -1409,6 +1447,8 @@ export class Work extends Service {
     // One look at a time; a look asked for during one shares it.
     this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
+      this.checkingMergeTask = undefined
+      this.workFinished()
       for (const folder of this.updatedRepositories) {
         if (this.gone()) break
         await this.ctx.nodes.checkUpdateFor(folder)
@@ -1418,6 +1458,7 @@ export class Work extends Service {
     return this.checking
   }
 
+  private checkingMergeTask?: string
   private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
   private readonly mergeLookedAt = new Map<string, number>()
@@ -1515,7 +1556,10 @@ export class Work extends Service {
       const reason = error instanceof Error ? error.message : String(error)
       history.blockedBeforeChecks(request.head, reason)
       this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', blockedAt: Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput } : {}), reason }, by)
-    } finally { this.mergeBusy.delete(taskId) }
+    } finally {
+      this.mergeBusy.delete(taskId)
+      this.workFinished()
+    }
   }
 
   mergeCardReasonSince(task: Task): number {
@@ -1613,7 +1657,10 @@ export class Work extends Service {
         : Date.now()
       this.ctx.projects.recordMerge(current, request, LOOKING)
       this.ctx.get('projectChat')?.manualMerge(current, request.reason)
-    } finally { this.mergeBusy.delete(task.id) }
+    } finally {
+      this.mergeBusy.delete(task.id)
+      this.workFinished()
+    }
   }
 
   private reviewerMergeHistory(task: Task, review: TaskReview) {
@@ -1676,7 +1723,10 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
         }
       } catch { /* the projects service has stopped, or the task was removed */ }
-    } finally { this.merging.delete(task.id) }
+    } finally {
+      this.merging.delete(task.id)
+      this.workFinished()
+    }
     // The owner brings the latest main in itself once the reviewer's merge stopped at a conflict.
     if (catchUp && !this.gone()) await this.catchUp(task.id, catchUp).catch(this.caught('work.review', 'work.ts reviewer ship catch-up', undefined, { taskId: task.id }))
   }
@@ -2003,6 +2053,7 @@ export class Work extends Service {
       } catch { /* the projects service has stopped, or the task was removed */ }
     } finally {
       this.merging.delete(taskId)
+      this.workFinished()
       if (reviewAgain && !this.gone()) {
         const repair = task.repair ?? { version: this.ctx.nodes.self().version ?? 'unknown', count: 0, done: [], times: [], note: '' }
         this.repairReview(taskId, { ...repair, note: 'The latest main was merged into it, so it is reviewed again.' })
@@ -2161,6 +2212,7 @@ export class Work extends Service {
       const noticeAt = project.review === 'reviewer' && board.some(task => task.status === 'Review') ? this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice') : new Map<string, string>()
       for (const task of board) {
         if (this.gone()) return merged
+        this.checkingMergeTask = task.id
         const since = this.mergeAgainSince(project, task, noticeAt)
         if (since !== undefined) {
           if (await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
@@ -2582,7 +2634,7 @@ export class Work extends Service {
           this.reviewWaits.delete(record.id)
           const run = this.runs.get(record.id)
           run?.controller.abort()
-          if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }
+          if (run?.state.state === 'queued') { this.removeRun(record.id); this.push(true) }
           if (active) {
             const note = textEdited && why?.reason !== 'waited 60 seconds' ? REVIEW_AGAIN : `${CANCELLED_REVIEW}.`
             this.ctx.projects.recordReview(record, { state: 'cancelled', note, finishedAt: Date.now() }, REVIEWER, why)
@@ -2774,7 +2826,10 @@ export class Work extends Service {
             && !this.reviewing.has(snapshot.id) && !this.ctx.nodes.updater?.updating) {
             this.reviewing.add(snapshot.id)
             void this.retryBuildSize(project, snapshot).catch(this.caught('work.step', 'work.ts retryBuildSize', undefined, { taskId: snapshot.id }))
-              .finally(() => this.reviewing.delete(snapshot.id))
+              .finally(() => {
+                this.reviewing.delete(snapshot.id)
+                this.workFinished()
+              })
           }
           continue
         }
@@ -2798,7 +2853,10 @@ export class Work extends Service {
         // Still inside its pause since it last found no reviewer.
         if (waiting && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
         this.reviewing.add(task.id)
-        try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
+        try { await this.reviewTask(task, project) } finally {
+          this.reviewing.delete(task.id)
+          this.workFinished()
+        }
         if (this.gone()) return
       }
       const queuedTasks = new Map<string, Task | undefined>()
@@ -3398,11 +3456,11 @@ export class Work extends Service {
       run.controller.abort()
       if (review !== undefined) {
         if (review.state === 'queued' || review.state === 'reviewing') this.ctx.projects.recordReview(review, { state: 'cancelled', note: reason, finishedAt: Date.now() })
-        if (run.state.state === 'queued') this.runs.delete(id)
+        if (run.state.state === 'queued') this.removeRun(id)
         continue
       }
       if (run.state.state === 'queued') {
-        this.runs.delete(id)
+        this.removeRun(id)
         this.activity.forget(id)
         const task = this.ctx.projects.task(id)
         if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
@@ -3600,8 +3658,10 @@ export class Work extends Service {
   }
 
   setBuilderLimit(limit: BuilderLimit): BuilderLimit {
+    const before = this.builderLimit
     writeJson(this.builderSettings, { limit, lastStart: this.lastBuilderStart })
     this.builderLimit = limit
+    this.ctx.get('log')?.write('info', 'work.builder_limit_changed', { data: { before, after: limit } })
     this.next()
     return limit
   }
@@ -3646,7 +3706,7 @@ export class Work extends Service {
       const task = this.ctx.projects.task(id)
       const agent = this.ctx.bots.get(agentId)
       if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || agent === undefined) {
-        this.runs.delete(id)
+        this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
         if (task !== undefined && this.ctx.projects.owns(task) && task.status === 'In progress') {
@@ -3657,7 +3717,7 @@ export class Work extends Service {
         continue
       }
       if (cannotRunCommands(agent)) {
-        this.runs.delete(id)
+        this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
         this.queueCommandRetry(task, agent)
@@ -3691,7 +3751,7 @@ export class Work extends Service {
       if (active.has(agentId)) continue
       const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
       if (review === undefined) {
-        this.runs.delete(run.state.taskId)
+        this.removeRun(run.state.taskId)
         this.note()
         this.push(true)
         queueMicrotask(() => this.next())
@@ -3700,7 +3760,7 @@ export class Work extends Service {
       const task = this.ctx.projects.task(review.taskId)
       if (task?.reviewAttempt !== (review.part?.group ?? review.id) || review.state !== 'queued' || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' ||
           task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== review.source || this.ctx.projects.project(review.projectId)?.review !== 'reviewer') {
-        this.runs.delete(review.id)
+        this.removeRun(review.id)
         this.push(true)
         // Silent: reviewTasks journals reconciliation errors as scheduler.failed.
         void this.reviewTasks().catch(() => undefined)
@@ -3715,7 +3775,9 @@ export class Work extends Service {
     const full = working >= limit
       ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
       : undefined
-    const slotWait = working >= limit || spacing > 0
+    const slotNotice = full ?? (spacing > 0
+      ? `${BUILDER_SPACING_WAIT}${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
+      : undefined)
     let changed = false
     let logged = false
     let refreshWait = false
@@ -3724,10 +3786,10 @@ export class Work extends Service {
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
       const text = blocker === undefined
-        ? full ?? (slotWait ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined)
+        ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
-      if (slotWait && !this.slotWaits.has(task.id)) {
+      if (slotNotice !== undefined && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
         logged = true
         this.ctx.get('log')?.write('info', 'work.slot_wait', { taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: run.state.agentId, data: { working, limit, loadPerCore } })
@@ -3784,7 +3846,7 @@ export class Work extends Service {
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, observedRuntime: null })
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)
@@ -3817,7 +3879,7 @@ export class Work extends Service {
         if (task && this.ctx.get('log')) this.ctx.projects.recordWorkDuration(task.id, Math.round(performance.now() - runStarted))
       }
       // A finished run never stays listed, even once Work is gone; nothing else is said then.
-      this.runs.delete(run.state.taskId)
+      this.removeRun(run.state.taskId)
       this.slotWaits.delete(run.state.taskId)
       if (this.gone()) return
       if (run.retrySize) {
@@ -4026,7 +4088,10 @@ export class Work extends Service {
         })
       }
       // The project's own checks run on the work before the person sees it.
-      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields)
+      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields, {
+        taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
+        attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
+      })
       if (this.gone()) return
       const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
@@ -4132,7 +4197,7 @@ export class Work extends Service {
    * Run the project's checks on a task's worktree, showing each on its card.
    * A check list that cannot be read is a failed check, not lost work.
    */
-  private async check(run: Run, worktree: string, project: Project, fields: LogFields): Promise<TaskProof[]> {
+  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun): Promise<TaskProof[]> {
     const onFinished = checkJournal(this.ctx.get('log'), fields)
     try {
       return await checkLine.run({
@@ -4170,7 +4235,7 @@ export class Work extends Service {
         // Silent: a tree that cannot be read again counts as changed, so the proof stays unpinned.
         const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
           && await reviewedTree(worktree).catch(() => undefined) === tree
-        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
       })
     } finally {
       if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)

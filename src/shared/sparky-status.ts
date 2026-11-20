@@ -84,6 +84,7 @@ export interface SparkyStatus {
   waitingGroups?: WaitingGroup[]
   computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
   failures?: string
+  mainThreadWarning?: string
   summary?: {
     counts: Record<TaskStatus, number>
     doneLastDay: number
@@ -455,8 +456,9 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   }
 
   const taskIds = new Set(tasks.map(task => task.id))
+  const groupedItems = [...items.values()].filter(item => item.taskId === undefined || taskIds.has(item.taskId))
   const groups: StatusGroup[] = DECISIONS.flatMap(decision => {
-    const all = [...items.values()].filter(item => item.decision === decision && (item.taskId === undefined || taskIds.has(item.taskId)))
+    const all = groupedItems.filter(item => item.decision === decision)
       .map(({ decision: _decision, ...item }) => item).sort(byCode)
     return all.length === 0 ? [] : [{ decision, label: DECISION_LABELS[decision], items: details?.complete ? all : all.slice(0, MOST_ITEMS), more: details?.complete ? 0 : Math.max(0, all.length - MOST_ITEMS) }]
   })
@@ -485,7 +487,7 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     }).length,
     mergedCount: allMerged.filter(item => item.at > since).length,
     ...(input.since === undefined ? {} : { since: input.since }),
-    needsYou: [...items.values()].filter(item => item.decision !== 'running').sort(byCode)
+    needsYou: groupedItems.filter(item => item.decision !== 'running').sort(byCode)
       .map(item => item.taskId === undefined ? item.reason : item.code ?? item.name),
     open: openTasks, freeComputers: input.freeComputers ?? [],
   }
@@ -550,9 +552,9 @@ export function statusLines(status: SparkyStatus) {
 
 export function statusText(status: SparkyStatus): string {
   const lines = statusLines(status)
-  if (lines === undefined) return ''
+  if (lines === undefined) return status.mainThreadWarning ?? ''
   const latest = lines.recent.map(item => `${cut(label(item))}${pullOf(item.pr)}`).join(', ')
-  return [lines.counts, lines.needs, lines.idle, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers]
+  return [lines.counts, lines.needs, lines.idle, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers, status.mainThreadWarning]
     .filter(Boolean).join('\n')
 }
 

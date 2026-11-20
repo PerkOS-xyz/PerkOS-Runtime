@@ -21,6 +21,7 @@ export interface BuilderStatus {
   limit: number
   running: number
   queued: number
+  setting?: BuilderLimit
   hold?: BuilderHold
 }
 
@@ -247,11 +248,28 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
+export interface ProofShot {
+  size: string
+  view: string
+  chat?: 'open' | 'closed'
+  team?: 'open' | 'closed' | 'minimized'
+  density?: 'full' | 'compact'
+}
+
+export interface ProofCaptureRun {
+  taskId: string
+  taskCode?: string
+  attemptId: string
+  runNumber: number
+  computer: string
+}
+
 export interface TaskProof {
   timedOut?: true
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
+  capture?: ProofCaptureRun & { shot: ProofShot }
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** Git tree verified by this passing project check. */
@@ -1154,6 +1172,7 @@ export interface WindowErrorReport {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]
   day?: HealthDay
@@ -1427,7 +1446,7 @@ export interface NodeLoadSample {
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
-  limits?: { builders?: number; checks: number }
+  limits?: { builders?: number; builderSetting?: BuilderLimit; checks: number }
 }
 
 export interface NodeLoad {

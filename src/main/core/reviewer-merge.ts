@@ -3,6 +3,7 @@ import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
 import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
+import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -104,7 +105,7 @@ export interface MergeAttempt {
   attempt: number
   head: string | null
   durationMs: number
-  outcome: 'merged' | 'blocked' | 'stopped' | 'already_merged'
+  outcome: MergeAttemptOutcome
   reason: string | null
   permanent: boolean
   retryAt: number | null
@@ -224,7 +225,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         retryAt: retryMs === undefined ? null : Date.now() + retryMs,
       })
     }
-    let notice: string
+    let result: Awaited<ReturnType<typeof mergeOnce>>
     try {
       const run = () => {
         startedAt = performance.now()
@@ -236,7 +237,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           branch ??= { head: localHead, diff }
         })
       }
-      notice = await (options.runAttempt ? options.runAttempt(run) : run())
+      result = await (options.runAttempt ? options.runAttempt(run) : run())
     } catch (error) {
       if (signal?.aborted) {
         finished('stopped', 'Merge stopped by the person.')
@@ -303,13 +304,13 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       attempt += 1
       continue
     }
-    finished(notice === 'Already merged' ? 'already_merged' : 'merged', null)
-    return notice
+    finished(result.outcome, result.outcome === 'blocked' ? result.notice : null)
+    return result.notice
   }
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<string> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<{ outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -341,7 +342,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const pr = JSON.parse(await github(['api', prRoute]))
     if (pr.number !== Number(task.pr!.split('/').pop()) || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
     observedHead(pr.head.sha)
-    if (pr.state === 'closed' && pr.merged === true) return 'Already merged'
+    if (pr.state === 'closed' && pr.merged === true) return { outcome: 'already_merged', notice: 'Already merged' }
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
@@ -508,7 +509,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         return wait(`checks: ${labels.join(', ')}`)
       })
       signal?.throwIfAborted()
-      if (blocked !== undefined) return blocked
+      if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
       if ((await runGit(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
     }
     // Never merge a different head, or knowingly merge against a newer base.
@@ -521,7 +522,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     options.checkTurn?.signal?.throwIfAborted()
     const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
     if (result.merged !== true) wait('GitHub refused the merge')
-    return `Merged by PerkOS Runtime after ${review.agentName}'s review`
+    return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {
     const remove = async (path: string | undefined) => {
       if (path === undefined) return

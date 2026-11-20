@@ -1,5 +1,5 @@
 [
-  {"size":"1280x800","view":"board","chat":"closed"},
+  {"chat":"closed","size":"1280x800","view":"board"},
   {"size":"1280x800","view":"nodes"},
   {"chat":"closed","size":"1440x1050","view":"home"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
@@ -13,7 +13,6 @@
   {"size":"1440x900","view":"desk-project-chat"},
   {"size":"520x900","team":"minimized","view":"desk-sparky"},
   {"size":"520x900","team":"minimized","view":"desk-project-chat"},
-  {"size":"1280x800","view":"nodes"},
   {"size":"520x900","view":"nodes"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x1000","view":"home"},
@@ -36,5 +35,6 @@
   {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
   {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
-  {"size":"1440x1050","view":"home"}
+  {"size":"1440x1050","view":"home"},
+  {"size":"1280x800","view":"health"}
 ]

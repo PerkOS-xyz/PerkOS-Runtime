@@ -1,6 +1,7 @@
 import { type CSSProperties, useEffect, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
+import { builderAllowance } from '../builder-allowance'
 import { builderHoldLine } from '../nodes/builderHoldLine'
 
 type Waiting = HomeSummary['review'][number]
@@ -51,7 +52,8 @@ function ProjectDonut({ project, onOpen }: { project: ProjectProgress; onOpen: (
 function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id: string) => void) | undefined }) {
   const load = computer.loadPerCorePercent?.[0]
   const level = load == null ? 'unknown' : load < 70 ? 'healthy' : load < 100 ? 'high' : 'full'
-  const { used, allowed } = computer.builderSlots
+  const { used, allowed, setting } = computer.builderSlots
+  const allowance = builderAllowance(allowed, setting)
   const hold = builderHoldLine(computer.builderHold, allowed)
   return <li className="home-computer" data-load={level}>
     {onOpen === undefined ? <strong>{computer.name}</strong> :
@@ -67,7 +69,7 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
     <small>{load == null ? computer.reason ?? computer.errors?.['nodes.load'] ?? 'No load sample yet.' : 'Load per core'}</small>
     {used != null && allowed != null && <div className="home-slots">
       <span aria-hidden="true">{Array.from({ length: Math.max(used, allowed) }, (_, index) => <i key={index} data-used={index < used} />)}</span>
-      <small><b>{used}/{allowed}</b> builder slots</small>
+      <small><b>{used}/{allowed}</b> builder slots{allowance && ` · ${allowance}`}</small>
     </div>}
     {hold !== undefined && <small>{hold}</small>}
     {computer.idleReason !== undefined && <small>{computer.idleReason}</small>}
