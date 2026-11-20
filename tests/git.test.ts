@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setTimeout as delay } from 'node:timers/promises'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
@@ -11,16 +12,19 @@ import { runShots } from '../src/main/core/proof'
 
 import { scratchPush } from './scratch-push'
 
+vi.mock('node:timers/promises', { spy: true })
+
+let seed: string
 let dir: string
 let origin: string
 let repo: string
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' })
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-git-'))
-  origin = join(dir, 'origin.git')
-  repo = join(dir, 'cafe-site')
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'perkos-git-seed-'))
+  const origin = join(seed, 'origin.git')
+  const repo = join(seed, 'cafe-site')
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin])
   execFileSync('git', ['clone', '-q', origin, repo], { stdio: 'ignore' })
   sh(repo, 'config', 'user.name', 'Test Person')
@@ -31,6 +35,18 @@ beforeEach(() => {
   sh(repo, 'commit', '-q', '-m', 'Start')
   sh(repo, 'push', '-q', '-u', 'origin', 'main')
   sh(repo, 'remote', 'set-head', 'origin', 'main')
+  sh(repo, 'remote', 'set-url', 'origin', '../origin.git')
+})
+
+afterAll(() => {
+  if (seed) rmSync(seed, { recursive: true, force: true })
+})
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-git-'))
+  origin = join(dir, 'origin.git')
+  repo = join(dir, 'cafe-site')
+  cpSync(seed, dir, { recursive: true })
 })
 
 afterEach(() => {
@@ -170,12 +186,21 @@ if (args.includes(${JSON.stringify(command)})) {
 }
 `
     writeFileSync(wrapper, readFileSync(wrapper, 'utf8').replace('try { process.stdout', fail + 'try { process.stdout'))
-    if (command === 'fetch') {
-      expect(await git(repo, ['fetch', 'origin'])).toMatchObject({ code: 0 })
-    } else {
-      const pushed = gitPush(repo, { github: 'test/cafe', branch: 'topic' })
-      if (failures === attempts) await expect(pushed).rejects.toThrow(/cannot lock ref/i)
-      else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
+    const backoff = vi.mocked(delay)
+    backoff.mockClear()
+    backoff.mockImplementation(async (_ms, value) => value)
+    try {
+      if (command === 'fetch') {
+        expect(await git(repo, ['fetch', 'origin'])).toMatchObject({ code: 0 })
+      } else {
+        const pushed = gitPush(repo, { github: 'test/cafe', branch: 'topic' })
+        if (failures === attempts) await expect(pushed).rejects.toThrow(/cannot lock ref/i)
+        else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
+      }
+      const pauses = output.includes('Could not resolve host') ? [500, 1_000, 2_000] : [100, 200, 400]
+      expect(backoff.mock.calls.map(([ms]) => ms)).toEqual(pauses.slice(0, attempts - 1))
+    } finally {
+      backoff.mockReset()
     }
     expect(readFileSync(count, 'utf8')).toBe(String(attempts))
   }, 15_000)
