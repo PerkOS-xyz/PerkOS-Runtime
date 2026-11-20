@@ -46,9 +46,17 @@ const field = name => container.querySelector(`[name="${name}"]`)
 it('applies the filters, expands data, loads more and exports the applied selection', async () => {
   const api = fixture()
   await act(async () => { root.render(<LogsSection api={api} />) })
-  expect(field('computer').selectedOptions[0].text).toBe('This computer')
-  expect([...field('computer').options].map(option => option.text)).toEqual(['This computer', 'All computers', 'Studio'])
-  expect(field('time').selectedOptions[0].text).toBe('Last 24 hours')
+  const trigger = label => container.querySelector(`button[aria-label="${label}"]`)
+  const options = () => [...container.querySelectorAll('[role="option"]')]
+  const choose = async (label, value) => {
+    await act(async () => { trigger(label).click() })
+    await act(async () => { options().find(option => option.textContent === value).click() })
+  }
+  expect(trigger('Computer').textContent).toBe('This computer')
+  await act(async () => { trigger('Computer').click() })
+  expect(options().map(option => option.textContent)).toEqual(['This computer', 'All computers', 'Studio'])
+  await act(async () => { options()[0].click() })
+  expect(trigger('Time').textContent).toBe('Last 24 hours')
   const [initial, targets] = api.logs.queryAll.mock.calls[0]
   expect(targets).toEqual(['local'])
   expect(Date.parse(initial.to) - Date.parse(initial.from)).toBe(86_400_000)
@@ -56,16 +64,13 @@ it('applies the filters, expands data, loads more and exports the applied select
   expect(container.textContent).toContain('Retry scheduled')
   expect(container.querySelector('time').textContent).toBe(new Date(first.ts).toLocaleString())
 
-  await act(async () => {
-    field('time').value = 'custom'
-    field('time').dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  await choose('Time', 'Custom range')
+  await choose('Computer', 'All computers')
+  await choose('Minimum level', 'warn')
   expect(button('Export').disabled).toBe(true)
   await act(async () => {
-    field('computer').value = 'all'
     field('from').value = '2026-11-18T00:00'
     field('to').value = '2026-11-18T23:00'
-    field('level').value = 'warn'
     field('eventPrefix').value = 'task.'
     field('taskCode').value = 'RT-42'
     field('projectId').value = 'runtime'
