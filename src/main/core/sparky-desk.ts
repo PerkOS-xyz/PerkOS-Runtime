@@ -20,7 +20,7 @@ import { needsYou } from '../../shared/needs-you'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
@@ -528,10 +528,12 @@ export class SparkyDesk extends Service {
       const { cycleId, ...rest } = plan
       this.saveProposal(scope, { ...rest, id, checked, ...(cycleId === undefined ? {} : { cycleId }) })
       const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
-      const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
+      const buttonOnly = checked.some(action => action.call[0] === FINISH_REVIEW)
+      const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'
+      const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. ' + confirmation
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
       const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
-      return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true } }
+      return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) } }
     } catch (error) {
       return { ...message, content: [text, 'No proposal was made. ' + (error instanceof Error ? error.message : String(error))].filter(Boolean).join('\n\n') }
     }
@@ -551,6 +553,7 @@ export class SparkyDesk extends Service {
     const history = this.ctx.chats.history(chatId)
     const proposal = this.activeProposal(scope, home ? history.slice(-1) : history)
     if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    if (via === 'voice' && proposal.checked.some(action => action.call[0] === FINISH_REVIEW)) throw new Error('Choose Do it on the proposal card.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
     this.saveProposal(scope)
     this.executing.add(scope)

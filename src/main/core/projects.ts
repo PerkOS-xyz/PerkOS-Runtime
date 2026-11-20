@@ -113,6 +113,7 @@ export type WorkRecord = Partial<{
   editedFiles: string[]
   lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
+  reviewClosed: true
   result: string | null
   changeSummary: string | null
   error: string | null
@@ -1125,6 +1126,7 @@ export class Projects extends Service {
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
       fields.status = record.status
       fields.statusAt = Date.now()
+      if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
@@ -1145,6 +1147,23 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     this.transition(current, this.task(id)!, by, merge)
     return this.task(id) as Task
+  }
+
+  /** Keep the closure note with the status change, then retire any pending merge card. */
+  finishReplacedReview(task: Task, reason: string, by: Initiator): void {
+    const note = { id: randomUUID(), text: reason, author: initiatorText(by), at: Date.now(), state: 'recorded' as const }
+    this.record(task.id, {
+      status: 'Done', reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
+      reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
+      mergeCheckOutput: null, catchUps: null, catchUp: null, error: null,
+    }, by)
+    const request = task.mergeRequest
+    if (request !== undefined && request.state !== 'merged' && request.state !== 'dismissed') {
+      this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
+        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null,
+      })
+    }
+    this.ctx.get('log')?.write('info', 'task.note', { ...mergeJournal(task), by, data: { noteId: note.id, text: reason } })
   }
 
   /**
@@ -1300,7 +1319,7 @@ export class Projects extends Service {
     const approved = after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
     if (approved) this.recordApproval(after, by ?? { kind: after.approvalBy === 'reviewer' ? 'reviewer' : 'person' })
     const sentBack = before.status === 'Review' && (after.status === 'Backlog' || (after.status === 'In progress' && after.feedbackBy === 'person'))
-    const decision = approved || after.status === 'Done' ? 'approved' : sentBack ? 'sent-back' : undefined
+    const decision = after.reviewClosed ? 'dismissed' : approved || after.status === 'Done' ? 'approved' : sentBack ? 'sent-back' : undefined
     this.recordPersonWait(after.projectId, { taskId: after.id, decision, by })
     if (before.status !== after.status) {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined

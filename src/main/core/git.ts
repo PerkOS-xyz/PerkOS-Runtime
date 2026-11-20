@@ -582,6 +582,26 @@ export async function baseBranch(folder: string): Promise<string | undefined> {
   return undefined
 }
 
+/** Check the task branch against current main without changing either local branch. */
+export async function gitBranchInMain(folder: string, branch: string): Promise<boolean> {
+  const head = 'refs/heads/' + branch
+  const main = 'refs/heads/main'
+  if (head === main) return false
+  const unreadable = 'Could not verify the task branch against main.'
+  if ((await git(folder, ['check-ref-format', head])).code !== 0) throw new Error(unreadable)
+  const origin = await git(folder, ['config', '--get', 'remote.origin.url'])
+  if (origin.code !== 0 && origin.code !== 1) throw new Error(unreadable)
+  const target = origin.code === 0 ? 'refs/remotes/origin/main' : main
+  if (origin.code === 0) {
+    const fetched = await git(folder, ['fetch', '--no-tags', 'origin', '+' + main + ':' + target], NETWORK_MS)
+    if (fetched.code !== 0) throw new Error(unreadable)
+  }
+  const comparison = await git(folder, ['merge-base', '--is-ancestor', head, target])
+  if (comparison.code === 0) return true
+  if (comparison.code === 1) return false
+  throw new Error(unreadable)
+}
+
 /**
  * @param folder - a project's folder.
  * @param path - one file, or every change when absent.
