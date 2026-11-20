@@ -21,6 +21,7 @@ import { Welcome } from './welcome/Welcome'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
 import { reportLongTasks } from './long-tasks'
+import { watchDecorativeMotion } from './decorative-motion'
 import { listenToWindowErrors, reportWindowError, viewNow } from './ViewBoundary'
 import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
@@ -29,6 +30,7 @@ if (root !== null) {
   const params = new URLSearchParams(location.search)
   const shot = params.get('shot')
   const start = windowStart()
+  watchDecorativeMotion(window)
   // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
   listenToWindowErrors()
   if ('perkos' in window) reportLongTasks(viewNow, report => window.perkos.diagnostics.report(report))
