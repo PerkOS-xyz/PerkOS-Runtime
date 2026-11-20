@@ -23,6 +23,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
+import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
@@ -580,8 +581,8 @@ export class Work extends Service {
       for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'reviewing' || this.runs.has(record.id)) continue
         // A restart cut this review: it goes back in this computer's queue and runs again, once. A second cut,
-        // or one past the owner's deadline, is cancelled and the owner hears about it.
-        const fresh = Date.now() - record.createdAt < REVIEW_RESUME_MS
+        // or one past the owner's deadline, is a failure the owner hears about.
+        const fresh = Date.now() - (record.part ? record.startedAt ?? record.createdAt : record.createdAt) < REVIEW_RESUME_MS
         if (record.note !== REVIEW_RESUMED && fresh) this.ctx.projects.recordReview(record, { state: 'queued', note: REVIEW_RESUMED })
         else this.ctx.projects.recordReview(record, { state: 'cancelled', note: 'Review was interrupted. The person needs to review this task.', finishedAt: Date.now() })
       }
@@ -1738,6 +1739,16 @@ export class Work extends Service {
     } finally { this.baseChecking.delete(projectId) }
   }
 
+  private approvedReview(task: Task): TaskReview | undefined {
+    if (task.reviewedAt === undefined) return undefined
+    const records = this.ctx.projects.reviewSummaries(task.projectId)
+    const last = records.findLast(record => record.taskId === task.id && record.state === 'approved' && record.finishedAt === task.reviewedAt)
+    if (!last?.part) return last
+    const group = records.find(record => record.id === last.part!.group && record.taskId === task.id)
+    if (group?.parts?.length !== last.part.total || !group.parts.every(part => part.state === 'approved')) return undefined
+    return { ...group, state: 'approved', finishedAt: task.reviewedAt, agentName: task.reviewedBy ?? group.agentName, nodeName: task.reviewedOn ?? group.nodeName }
+  }
+
   /**
    * The owner merges a task again that a reviewer approved, after main moved, a check failed under load or a restart
    * cut the merge. Every gate and the full merge checks run again; nothing is approved here.
@@ -1752,7 +1763,7 @@ export class Work extends Service {
       || !(task.approvalBy === 'reviewer' || (task.approvalBy === undefined && task.dispatchState === undefined))
       || task.worktree === undefined || task.pushRepo === undefined || task.reviewAttempt !== undefined
       || this.merging.has(taskId) || this.mergeBusy.has(taskId) || this.shipping.has(taskId)) return false
-    const record = this.ctx.projects.reviewSummaries(project.id).filter(each => each.taskId === taskId && each.state === 'approved' && each.finishedAt !== undefined && each.finishedAt === task.reviewedAt).at(-1)
+    const record = this.approvedReview(task)
     if (record === undefined) return false
     const notice = task.reviewNotice
     const tries = (task.mergeAgain?.tries ?? 0) + 1
@@ -1870,7 +1881,7 @@ export class Work extends Service {
         // What the approval covered, kept so that only the resolved files are reviewed again.
         const base = (await baseBranch(task.worktree)) ?? 'main'
         const main = await git(task.worktree, ['rev-parse', `refs/remotes/origin/${base}`])
-        const approval = this.ctx.projects.reviewSummaries(project.id).filter(each => each.taskId === taskId && each.state === 'approved' && each.finishedAt !== undefined && each.finishedAt === task.reviewedAt).at(-1)
+        const approval = this.approvedReview(task)
         if (task.approvedHead !== undefined && task.reviewTree !== undefined && task.reviewedAt !== undefined && main.code === 0 && main.stdout.trim() !== '') {
           this.ctx.projects.record(taskId, { catchUp: { from: task.approvedHead, tree: task.reviewTree, main: main.stdout.trim(), files: result.files, reviewer: task.reviewedBy, reviewedAt: task.reviewedAt, ...(approval?.diffLimit === undefined ? {} : { diffLimit: approval.diffLimit }) } })
         }
@@ -1897,7 +1908,7 @@ export class Work extends Service {
       }
       if (this.gone()) return
       const fresh = this.ctx.projects.task(taskId)
-      const record = fresh === undefined ? undefined : this.ctx.projects.reviewSummaries(project.id).filter(each => each.taskId === taskId && each.state === 'approved' && each.finishedAt !== undefined && each.finishedAt === fresh.reviewedAt).at(-1)
+      const record = fresh === undefined ? undefined : this.approvedReview(fresh)
       if (fresh === undefined || record === undefined || fresh.worktree === undefined) { reviewAgain = true; return }
       await this.reviewerMerge(project, fresh, record, history)
     } catch (error) {
@@ -2223,8 +2234,8 @@ export class Work extends Service {
     }
   }
 
-  /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity) => void): Promise<string> {
+  /** A read-only turn, executed locally from the shared queue. */
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity) => void, folder?: string): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -2263,30 +2274,33 @@ export class Work extends Service {
       const limit = this.ctx.get('usage')?.check(agent)
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
-      const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
+      const window = await modelWindow(picked.runtime, picked.model)
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
       const trims = Array.isArray(promptTrims) ? [...promptTrims] : []
       const capture = (trim: ContextTrim) => trims.push(trim)
       if (!summaryOnly) {
         const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
-        const evidence = data === undefined ? undefined : JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
-        const diff = fullDiff ?? evidence?.diff
+        const evidence = data === undefined ? undefined : JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string; reviewPart?: ReviewPartContext; resolution?: ReviewResolution }
+        const diff = fullDiff !== undefined && fullDiff.length >= (evidence?.diff?.length ?? 0) ? fullDiff : evidence?.diff
         const alreadyCut = fullDiff === undefined && reviewDiffWasCut(prompt)
         if (!alreadyCut && typeof diff === 'string' && typeof evidence?.name === 'string') {
           sentRules = evidence.rules ?? ''
-          prompt = reviewPrompt(evidence, diff, window, agent.runtime, capture)
+          prompt = evidence.reviewPart
+            ? renderReviewPart(evidence, diff, window, agent.runtime, evidence.reviewPart)
+            : reviewPrompt(evidence, diff, window, agent.runtime, capture)
         }
         if (reviewDiffWasCut(prompt)) throw new Error(window === undefined
           ? 'Waiting for you: diff too large for the runtime’s default model'
           : `Waiting for you: diff too large for this reviewer's model (${diff?.length ?? 0} characters; it reads ${diffBudget(window)} characters)`)
       }
-      const modelTokens = await modelWindow(picked.runtime, picked.model)
-      if (this.gone()) throw new Error('Review stopped.')
+      const readsFolder = folder !== undefined && agent.runtime === 'claude-code'
+      const instructions = readsFolder ? REVIEW_INSTRUCTIONS.replace('Use no tools.', 'You may use read-only tools to read any file in the task folder to check context, including definitions in other review parts. Do not write files.') : REVIEW_INSTRUCTIONS
+      if (readsFolder) prompt = prompt.replace('Read only. No tools.', 'You may read any file in the task folder to check context across parts. Use only the Read tool. Do not write files.')
       const reviewParts = buildContext([
-        { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
+        { name: 'Instructions', priority: 0, required: true, text: instructions },
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
-      ], modelTokens, undefined, capture)
+      ], window, undefined, capture)
       prompt = reviewParts[1]!
       if (!summaryOnly) {
         this.ctx.get('knowledge')?.journal(sentRules, { ...subject, agentId: agent.id, data: { phase: 'review' } })
@@ -2300,12 +2314,12 @@ export class Work extends Service {
       signal.throwIfAborted()
       onStart?.(picked.runtime.id, identity)
       journal?.()
-      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
+      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true, ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || signal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
         if (chunk.type === 'identity') observe(chunk.identity)
         if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
-        if (chunk.type === 'tool' || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
+        if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read')) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
       }
@@ -2386,7 +2400,7 @@ export class Work extends Service {
   /** Why this computer's copy of the task no longer matches a review record, and whether it may still catch up. */
   private cancelReason(task: Task | undefined, project: Project, record: TaskReview, source: string): { reason: 'attempt mismatch' | 'source mismatch' | 'left Review' | 'waited 60 seconds'; wait: boolean; half?: 'work' | 'text' } {
     if (task === undefined || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || project.review !== 'reviewer') return { reason: 'left Review', wait: false }
-    if (task.reviewAttempt != null && task.reviewAttempt !== record.id) return { reason: 'attempt mismatch', wait: false }
+    if (task.reviewAttempt != null && task.reviewAttempt !== (record.part?.group ?? record.id)) return { reason: 'attempt mismatch', wait: false }
     if (task.reviewAttempt == null) return { reason: 'attempt mismatch', wait: true }
     const [work, text] = source.split(':')
     const [oldWork, oldText] = record.source.split(':')
@@ -2400,15 +2414,15 @@ export class Work extends Service {
   private async reviewPass(): Promise<void> {
     if (this.gone() || this.braked() || this.ctx.nodes.updater?.applying) return
     for (const project of this.ctx.projects.list()) {
-      for (const record of this.ctx.projects.reviewSummaries(project.id)) {
+      for (let record of this.ctx.projects.reviewSummaries(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
-        const pending = task !== undefined && project.review === 'reviewer' && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewAttempt === record.id
+        const pending = task !== undefined && project.review === 'reviewer' && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewAttempt === (record.part?.group ?? record.id)
         const source = pending ? reviewSource(task) : ''
         const settling = task?.reviewNotice === REVIEW_AGAIN
         const valid = pending && !settling && source === record.source
         const textEdited = pending && !valid && record.source.includes(':') && source.split(':')[0] === record.source.split(':')[0]
         if (valid) this.reviewWaits.delete(record.id)
-        if (record.nodeId === this.ctx.nodes.self().id && !valid) {
+        if (record.nodeId === this.ctx.nodes.self().id && (!valid || record.expiredAt !== undefined)) {
           const active = record.state === 'queued' || record.state === 'reviewing'
           const why = active ? this.cancelReason(task, project, record, source) : undefined
           // A copy of the task that has not caught up yet is given up to 60 seconds before the review is cancelled.
@@ -2425,6 +2439,70 @@ export class Work extends Service {
           if (active) {
             const note = textEdited && why?.reason !== 'waited 60 seconds' ? REVIEW_AGAIN : `${CANCELLED_REVIEW}.`
             this.ctx.projects.recordReview(record, { state: 'cancelled', note, finishedAt: Date.now() }, REVIEWER, why)
+          }
+        }
+        if (record.part && valid && task && this.ctx.projects.owns(task)) {
+          if (record.id !== record.part.group) continue
+          const group = this.ctx.projects.reviews(project.id).filter(each => each.part?.group === record.part!.group)
+          const failedPart = (each: ReviewRecord): boolean => each.state === 'failed' || each.state === 'cancelled' || each.state === 'not started'
+          for (const each of group) {
+            if (each.state === 'approved' && coverage(each) === 'unproved') {
+              each.state = 'failed'
+              each.note = 'Reviewer did not confirm reading this part.'
+            }
+          }
+          const now = Date.now()
+          const expired = group.filter((each, index) => {
+            if (each.finishedAt !== undefined) return false
+            if (each.state === 'reviewing' && each.startedAt !== undefined) {
+              return now - each.startedAt > (each.deadlineMs ?? 16 * 60_000)
+            }
+            if (this.runs.get(each.id)?.state.state === 'queued') return false
+            // Remote parts share a reviewer queue. Start the wait after preceding parts leave it.
+            const ahead = group.slice(0, index).filter(other => other.nodeId === each.nodeId && other.agentId === each.agentId)
+            if (ahead.some(other => other.finishedAt === undefined)) return false
+            const readyAt = Math.max(each.createdAt, ...ahead.map(other => other.finishedAt!))
+            return now - readyAt > 30 * 60_000
+          })
+          if (expired.length > 0) {
+            for (const each of expired) this.ctx.projects.expireReviewPart(each)
+            continue
+          }
+          for (const failed of group.filter(each => failedPart(each) && !each.part?.retry && each.alternate)) {
+            const retryId = `${failed.id}:retry`
+            if (group.some(each => each.id === retryId)) continue
+            const alternate = failed.alternate!
+            this.ctx.projects.createReview({
+              ...failed, ...alternate, observedRuntime: undefined, firstLineMs: undefined, starts: undefined, reasons: undefined, decision: undefined, look: undefined, parts: undefined, read: undefined, id: retryId, part: { ...failed.part!, retry: true },
+              alternate: undefined, expiredAt: undefined, state: 'queued', note: '',
+              createdAt: Date.now(), startedAt: undefined, finishedAt: undefined,
+            })
+          }
+          const byIndex = new Map(group.map(each => [each.part!.index, each]))
+          const latest = Array.from({ length: record.part.total }, (_, index) => byIndex.get(index + 1))
+          if (latest.some(each => !each || each.finishedAt === undefined || (failedPart(each) && !each.part?.retry && each.alternate))) continue
+          const results = latest as ReviewRecord[]
+          const parts = results.map(each => ({
+            files: each.part!.files, state: each.state, reviewer: each.agentName, node: each.nodeName,
+            durationMs: Math.max(0, each.finishedAt! - (each.startedAt ?? each.createdAt)), note: each.note,
+          }))
+          this.ctx.projects.recordReviewParts(record, parts)
+          const state = results.some(each => each.state === 'sent back') ? 'sent back'
+            : results.some(failedPart) ? 'failed'
+            : results.some(each => each.state === 'asked the person') ? 'asked the person' : 'approved'
+          const matching = results.filter(each => state === 'failed' ? failedPart(each) : each.state === state)
+          const looks = matching.filter(each => each.look).map(each => `[${each.part!.files.join(', ')}] ${each.look}`)
+          record = {
+            ...record, parts, state,
+            look: looks.length ? looks.join('\n\n') : undefined,
+            decision: matching.find(each => each.decision)?.decision,
+            reasons: state === 'sent back' && matching.every(each => !countsAsRound(each, task.proof))
+              ? [...new Set(matching.flatMap(each => each.reasons ?? []))] : undefined,
+            agentName: [...new Set(results.map(each => each.agentName))].join(', '),
+            nodeName: [...new Set(results.map(each => each.nodeName))].join(', '),
+            finishedAt: Math.max(...results.map(each => each.finishedAt!)),
+            note: matching
+              .map(each => `[${each.part!.files.join(', ')}] ${each.note}`).join('\n\n'),
           }
         }
         if (task === undefined || !this.ctx.projects.owns(task) || task.reviewAttempt !== record.id) continue
@@ -2515,6 +2593,10 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: OLD_LOOK_VERDICT, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: true } }) })
           this.ctx.get('log')?.write('info', 'review.failed', { ...reviewJournal(record, task), msg: OLD_LOOK_VERDICT, data: { ...reviewTiming(record, record.startedAt, record.firstLineMs, record.finishedAt), ...reviewResult(OLD_LOOK_VERDICT, task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP) } })
         } else if ((record.state === 'failed' || record.state === 'not started' || record.state === 'cancelled') && record.finishedAt !== undefined) {
+          if (record.part) {
+            this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: `Multipart review failed. The person needs to review this task.\n${record.note}`, reviewRetry: null })
+            continue
+          }
           const retry = task.reviewRetry
           if (this.refusedLargeReview(record)) {
             this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: null,
@@ -2578,7 +2660,7 @@ export class Work extends Service {
           continue
         }
         const task = this.ctx.projects.task(record.taskId)
-        if (task?.reviewAttempt !== record.id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
+        if (task?.reviewAttempt !== (record.part?.group ?? record.id) || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
         this.runs.set(record.id, { state: { taskId: record.id, taskLabel: task.code ?? task.name, phase: 'review', projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController(), review: true })
         this.push(true)
         this.next()
@@ -2644,7 +2726,7 @@ export class Work extends Service {
       const retry = task.reviewRetry
       return !(retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= 3)
     }
-    if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
+    if (/^(Multipart review failed\.|Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (task.reviewNotice?.startsWith(CANCELLED_REVIEW) === true) {
       // Cancelled by a copy that was behind: the same work and text are reviewed again, within the usual limit.
       const cancelled = this.lastCancelledReview(task)
@@ -2910,16 +2992,18 @@ export class Work extends Service {
         if (eligible.length === 0) throw storageNotice()
       }
       if (!largeDiff) this.reviewerWait.delete(task.id)
+      const evidence = { ...task, rules: this.ctx.get('knowledge')?.rules(project.id), ...(resolution === undefined ? {} : { resolution: { reviewer: resolution.reviewer, at: resolution.at, files: resolution.files } }) }
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
         const route = await this.reviewerRoute(candidate, project)
         if (this.gone() || route === undefined) return undefined
         const { picked, window } = route
         const promptTrims: ContextTrim[] = []
-        const prompt = reviewPrompt({ ...task, rules: this.ctx.get('knowledge')?.rules(project.id), ...(resolution === undefined ? {} : { resolution: { reviewer: resolution.reviewer, at: resolution.at, files: resolution.files } }) }, diff, window, candidate.agent.runtime, trim => promptTrims.push(trim))
+        const prompt = reviewPrompt(evidence, diff, window, candidate.agent.runtime, trim => promptTrims.push(trim))
         return { candidate, picked, window, prompt, promptTrims }
       }
-      const queue = ({ candidate, picked, window, prompt, promptTrims }: NonNullable<Awaited<ReturnType<typeof resolve>>>): void => {
+      type ReviewOption = NonNullable<Awaited<ReturnType<typeof resolve>>>
+      const queue = ({ candidate, picked, window, prompt, promptTrims }: ReviewOption, multipart?: { parts: NonNullable<ReturnType<typeof splitReviewDiff>>; options: ReviewOption[] }): void => {
         const version = self.version ?? 'unknown'
         const identity = `${candidate.node.nodeId}:${candidate.agent.id}`
         const key = retrySource({ ...task, reviewTree: tree })
@@ -2938,10 +3022,37 @@ export class Work extends Service {
         const round = rounds + 1
         const id = attempt ?? `${task.id}:review:${randomUUID()}`
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
-        const create = (source: string) => this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, ...(promptTrims.length ? { promptTrims } : {}), tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), ...(resolution === undefined
+        const create = (requestSource: string): void => {
+          if (multipart) {
+            const { parts, options } = multipart
+            for (const [index, part] of parts.entries()) {
+              const alternate = options.find(option => option.candidate !== candidate && !reviewDiffWasCut(reviewPartPrompt(evidence, part.diff, option.window, option.candidate.agent.runtime, part.files, index + 1, parts.length, diff)))
+              const changedLines = changedLineCount(part.diff)
+              this.ctx.projects.createReview({
+                id: index === 0 ? id : `${id}:part:${index + 1}`, projectId: project.id, taskId: task.id, round,
+                agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name,
+                source: requestSource, tree, covers: diffDigest(part.diff), runtime: candidate.agent.runtime,
+                prompt: reviewPartPrompt(evidence, part.diff, window, candidate.agent.runtime, part.files, index + 1, parts.length, diff),
+                ...(resolution === undefined ? {} : { resolves: { from: resolution.from, files: resolution.files }, diffLimit: resolution.diffLimit }),
+                part: { group: id, index: index + 1, total: parts.length, files: part.files },
+                alternate: alternate ? {
+                  agentId: alternate.candidate.agent.id, agentName: alternate.candidate.agent.name,
+                  nodeId: alternate.candidate.node.nodeId, nodeName: alternate.candidate.node.name,
+                  prompt: reviewPartPrompt(evidence, part.diff, alternate.window, alternate.candidate.agent.runtime, part.files, index + 1, parts.length, diff),
+                  runtime: alternate.candidate.agent.runtime,
+                  deadlineMs: reviewDeadline(historyOf(alternate.candidate), alternate.candidate.agent.runtime ?? '', changedLines),
+                } : undefined,
+                changedLines, deadlineMs: reviewDeadline(historyOf(candidate), candidate.agent.runtime ?? '', changedLines),
+                state: 'queued', note: '', createdAt: Date.now(),
+              })
+            }
+            return
+          }
+          this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source: requestSource, prompt, ...(promptTrims.length ? { promptTrims } : {}), tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), ...(resolution === undefined
           ? { diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), covers: diffDigest(diff) }
           // The merge's diff gate measures the whole change, which the earlier reviewer read: it keeps that reader's limit.
           : { resolves: { from: resolution.from, files: resolution.files }, diffLimit: resolution.diffLimit ?? Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF) }), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+        }
         const sendFirst = largeDiff && candidate.node.nodeId !== self.id
         // A rejected large write leaves the task and its retry count untouched.
         if (sendFirst) create(reviewSource({ ...fresh, reviewTree: tree }))
@@ -2955,6 +3066,7 @@ export class Work extends Service {
       while (eligible[0] !== undefined) {
         const chosen = eligible[0]
         let selected = await resolve(chosen)
+        const options = selected ? [selected] : []
         let largest = selected?.window ?? 0
         if (selected === undefined || reviewDiffWasCut(selected.prompt)) {
           const alternatives = []
@@ -2967,9 +3079,28 @@ export class Work extends Service {
           // A computer whose update waits still goes last; the largest window wins within each group.
           const sentBack = (candidate: (typeof candidates)[number]): number => Number(uncounted !== undefined && candidate.node.nodeId === uncounted.nodeId && candidate.agent.id === uncounted.agentId)
           alternatives.sort((a, b) => cancelledNode(a.candidate) - cancelledNode(b.candidate) || group(a.candidate) - group(b.candidate) || sentBack(a.candidate) - sentBack(b.candidate) || Number(updateWaits.has(a.candidate.node.nodeId)) - Number(updateWaits.has(b.candidate.node.nodeId)) || (b.window ?? 0) - (a.window ?? 0))
+          options.push(...alternatives)
           largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
           selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
         }
+        let multipart: Parameters<typeof queue>[1]
+        if (selected === undefined) {
+          options.sort((a, b) => (b.window ?? 60_000) - (a.window ?? 60_000))
+          for (const option of options) {
+            let parts
+            for (const alternate of options) {
+              if (alternate === option) continue
+              parts = splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime, { window: alternate.window, runtime: alternate.candidate.agent.runtime })
+              if (parts !== undefined) break
+            }
+            parts ??= splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime)
+            if (parts === undefined) continue
+            selected = option
+            multipart = { parts, options }
+            break
+          }
+        }
+
         if (this.disposed) return
         const fresh = this.ctx.projects.task(task.id)
         if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
@@ -2979,7 +3110,7 @@ export class Work extends Service {
           throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters, ${changedLineCount(diff)} changed lines; ${largest === 0 ? "no reviewer's reading size is known" : `the largest reviewer reads ${diffBudget(largest)} characters in all`}). Split the task or review it yourself.`)
         }
         try {
-          queue(selected)
+          queue(selected, multipart)
           this.reviewerWait.delete(task.id)
           return
         } catch (error) {
@@ -3029,6 +3160,8 @@ export class Work extends Service {
     try {
       const project = this.ctx.projects.project(record.projectId)
       if (project !== undefined && !localRuntimeAccess(this.ctx, runtime ?? '').includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
+      const task = this.ctx.projects.task(record.taskId)
+      const folder = record.part && task?.ownerNode === this.ctx.nodes.self().id ? task.worktree : undefined
       let answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => {
         // Journal how long the reviewer took to its first line of output.
         if (!firstLine && began !== undefined && text.length > 0) {
@@ -3038,7 +3171,7 @@ export class Work extends Service {
           this.ctx.get('log')?.write('info', 'review.first_line', { ...reviewJournal(record), data: { reviewerNode: record.nodeId, firstLineMs } })
         }
         run.state.text += text; this.push(false)
-      }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start)
+      }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder)
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -3247,7 +3380,7 @@ export class Work extends Service {
     }
     // A person sending work back or a conflict on a person-approved card gives the reviewer fresh rounds.
     this.ctx.projects.record(taskId, { mergeAgain: null, ...(conflictFiles === undefined ? {} : { conflictFiles, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null }),
-      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && this.ctx.projects.task(taskId)?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 300) } })
     const agent = this.ctx.bots.get(task.agentId ?? '')
@@ -3412,7 +3545,7 @@ export class Work extends Service {
         continue
       }
       const task = this.ctx.projects.task(review.taskId)
-      if (task?.reviewAttempt !== review.id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' ||
+      if (task?.reviewAttempt !== (review.part?.group ?? review.id) || review.state !== 'queued' || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' ||
           task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== review.source || this.ctx.projects.project(review.projectId)?.review !== 'reviewer') {
         this.runs.delete(review.id)
         this.push(true)
@@ -4166,6 +4299,74 @@ const DIFF_CUT_NOTICE = 'The diff was cut to fit the review limit; missing chang
 /** gitDiff's own marker at the end of a diff it shortened. */
 const DIFF_TOO_LONG = '… (the rest is too long to show here)\n'
 
+interface ReviewPartContext {
+  files: string[]
+  index: number
+  total: number
+  manifest: string
+}
+type ReviewEvidence = Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution }
+
+function diffFiles(diff: string): Array<{ file: string; diff: string }> {
+  return diff.split(/(?=^diff --git )/m).filter(Boolean).map(text => {
+    const header = text.split('\n')[0]!
+    const destination = / ("b\/.*"|b\/.*)$/.exec(header)?.[1]
+    let file = destination ?? header
+    if (file.startsWith('"')) {
+      try { file = JSON.parse(file) as string } catch { /* Keep Git's quoted spelling. */ }
+    }
+    return { file: file.replace(/^b\//, ''), diff: text }
+  })
+}
+
+function renderReviewPart(task: ReviewEvidence, diff: string, window: number | undefined, runtime: string | undefined, part: ReviewPartContext): string {
+  return reviewPrompt(task, diff, window ?? 60_000, runtime, undefined, part)
+}
+
+function reviewPartPrompt(task: ReviewEvidence, diff: string, window: number | undefined, runtime: string | undefined, files: string[], index: number, total: number, wholeDiff: string): string {
+  const manifest = diffFiles(wholeDiff).map(file => `${file.file}: ${diffSize(file.diff)}`).join('\n')
+  return renderReviewPart(task, diff, window, runtime, { files, index, total, manifest })
+}
+
+/** Preserve whole files where possible, and never split an individual hunk. */
+export function splitReviewDiff(task: ReviewEvidence, diff: string, window?: number, runtime?: string, alternate?: { window?: number; runtime?: string }): Array<{ files: string[]; diff: string }> | undefined {
+  if (!diff.startsWith('diff --git ') || diff.endsWith(DIFF_TOO_LONG)) return undefined
+  const files = diffFiles(diff)
+  const manifest = files.map(file => `${file.file}: ${diffSize(file.diff)}`).join('\n')
+  // Use the maximum possible part number while packing so the final numbering always fits.
+  const maximum = Math.max(1, diff.split('\n').length)
+  const fits = (text: string, names: string[]): boolean => {
+    const context = { files: names, index: maximum, total: maximum, manifest }
+    return !reviewDiffWasCut(renderReviewPart(task, text, window, runtime, context))
+      && (!alternate || !reviewDiffWasCut(renderReviewPart(task, text, alternate.window, alternate.runtime, context)))
+  }
+  const units: Array<{ files: string[]; diff: string }> = []
+  for (const file of files) {
+    if (fits(file.diff, [file.file])) {
+      units.push({ files: [file.file], diff: file.diff })
+      continue
+    }
+    const hunks = file.diff.split(/(?=^@@ )/m)
+    const header = hunks.shift()!
+    if (hunks.length === 0) return undefined
+    for (const hunk of hunks) {
+      const text = header + hunk
+      if (!fits(text, [file.file])) return undefined
+      units.push({ files: [file.file], diff: text })
+    }
+  }
+  const parts: typeof units = []
+  for (const unit of units) {
+    const last = parts.at(-1)
+    const names = [...new Set([...(last?.files ?? []), ...unit.files])]
+    if (last && fits(last.diff + unit.diff, names)) {
+      last.diff += unit.diff
+      last.files = names
+    } else parts.push({ ...unit })
+  }
+  return parts.length > 0 ? parts : undefined
+}
+
 /**
  * True only when reviewPrompt itself wrote the cut notice. The task text and
  * diff sit inside one JSON paragraph with escaped line breaks, so a diff that
@@ -4206,7 +4407,7 @@ function lastUncountedReview(task: Pick<Task, 'reviews' | 'uncountedReviews'>) {
 /** What a review of only the resolved files carries into its prompt. */
 export interface ReviewResolution { reviewer: string; at: number; files: string[] }
 
-export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
+export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void, part?: ReviewPartContext): string {
   const uncounted = lastUncountedReview(task)
   const untouched = typeof task.proof === 'string' ? [] : task.proof?.find(check => check.label === 'Tests')?.untouchedFailedFiles ?? []
   const previousReasons = [uncounted?.reasons?.includes('commit-pr') ? 'a commit or pull request' : '', uncounted?.reasons?.includes('untouched-tests') ? `untouched test files (${untouched.join(', ')})` : ''].filter(Boolean).join(' and ')
@@ -4218,6 +4419,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     result: task.result?.slice(0, 12_000),
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image, ownFailedFiles, untouchedFailedFiles }) => ({ status, label, command, note, at, ownFailedFiles, untouchedFailedFiles, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
+    ...(part === undefined ? {} : { reviewPart: part }),
     diff: diff.slice(0, budget),
   }
   // A reviewer with a very small window keeps to two verdicts: the third costs words its diff needs.
@@ -4227,8 +4429,9 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   let proofEntriesOmitted = 0
   const render = (): string => [
     task.resolution === undefined
-      ? 'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.'
+      ? (part === undefined ? 'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.' : '')
       : `${task.resolution.reviewer} approved the rest of this change on ${new Date(task.resolution.at).toISOString().slice(0, 10)} and it has not changed. Main changed the same lines, and the builder resolved the conflicts in ${task.resolution.files.join(', ')}. The diff holds only those files: first against main, then against the approved change. Check only whether the approved change and main's change both still work in those files, and send back only for a problem in the resolution.`,
+    ...(part === undefined ? [] : [`Review part ${part.index} of ${part.total}. Judge the supplied changes against the task. Check result claims and tests relevant to this part. Other parts will be reviewed separately, so an omission from this part alone is not a defect.`]),
     ...(task.splitFrom === undefined ? [] : [`Part of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`, ...(task.splitFrom.acceptance === undefined ? [] : [`The whole task was done when: ${task.splitFrom.acceptance}`]), 'Judge the current part. Work already in the folder that belongs to the whole task is not a reason to send it back.']),
     PROOF_IS_THE_APPS,
     // The system instructions already carry this rule. Leave more room for evidence on small models.
@@ -4250,7 +4453,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       'Correct approve answer:\nChecked the diff and test evidence.\nVERDICT: approve',
       'Correct send back answer:\nAdd evidence for the missing test.\nREASON: evidence\nVERDICT: send back',
     ] : []),
-  ].join('\n\n')
+  ].filter(Boolean).join('\n\n')
   const limit = diffBudget(contextWindow, 56_000)
   // Measure the final text on every pass, including JSON escaping and instructions.
   if (typeof evidence.proof === 'string') {
@@ -4265,7 +4468,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       }
     }
   }
-  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result'] as const)) {
+  for (const key of (part === undefined && contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result'] as const)) {
     while (render().length > limit && evidence[key]) {
       evidence[key] = evidence[key]!.slice(0, Math.floor(evidence[key]!.length * 0.8))
     }
@@ -4282,6 +4485,10 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       else high = mid - 1
     }
     evidence.diff = remaining.slice(0, low)
+  }
+  if (part !== undefined) {
+    const prompt = render()
+    return prompt.length <= limit ? prompt : DIFF_CUT_NOTICE
   }
   if (contextWindow !== undefined) {
     // Keep the request and review rules; let optional evidence yield to the

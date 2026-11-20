@@ -14,7 +14,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, splitReviewDiff, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Health } from '../src/main/core/health'
@@ -316,7 +316,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   const remote = reviewer(c, 'Studio reviewer')
   c.runtimes.get('builtin')!.contextWindow = () => 262_144
   await c.roster.announce()
-  reviewer(b, 'Unsupported reviewer', 'codex')
+  reviewer(b, 'Codex reviewer', 'codex')
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
@@ -936,7 +936,7 @@ it('review usage limits stop work before invoking the runtime', async () => {
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('tokens for today')
   expect(asked).toHaveLength(0)
 })
-it('pins vendor review arguments with empty tools and rejects Codex', () => {
+it('pins read-only vendor review arguments', () => {
   const input = { system: 'system', prompt: 'prompt', model: 'model', cwd: '/tmp' }
   expect(reviewArgs(CLAUDE_CODE, input)).toEqual({ args: ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt=system', '--model', 'model'], stdin: 'prompt' })
   expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--include-partial-messages', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
@@ -2514,6 +2514,242 @@ it('breaks ties between equal remote reviewers by preferring a different runtime
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
   expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote2', agentId: 'r-diff' })
+})
+
+function largeReviewDiff(): string {
+  return ['first.css', 'second.css', 'third.css'].map(file =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+${'color: var(--token); '.repeat(1600)}\n`,
+  ).join('')
+}
+
+it('splits an oversized diff into fitting prompts with task text and the whole file manifest', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const diff = largeReviewDiff()
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  const records = ctx.projects.reviews(t.projectId)
+  expect(records).toHaveLength(3)
+  expect(records[0]?.parts).toEqual(expect.arrayContaining([expect.objectContaining({ files: ['first.css'], state: 'approved', reviewer: 'Reviewer', durationMs: expect.any(Number) })]))
+  for (const [index, record] of records.entries()) {
+    expect(record.part).toMatchObject({ index: index + 1, total: 3, files: [`${['first', 'second', 'third'][index]}.css`] })
+    expect(record.state).toBe('approved')
+    expect(record.covers).toEqual(record.read)
+    expect(record.finishedAt).toBeGreaterThanOrEqual(record.startedAt!)
+    expect(record.prompt.length).toBeLessThanOrEqual(diffBudget(60000, 56000))
+    expect(reviewDiffWasCut(record.prompt)).toBe(false)
+    const evidence = JSON.parse(record.prompt.split('\n\n').find(text => text.startsWith('{'))!)
+    expect(record.prompt).toContain('Check result claims and tests relevant to this part.')
+    expect(evidence.prompt).toBe(t.prompt)
+    for (const file of ['first.css', 'second.css', 'third.css']) expect(evidence.reviewPart.manifest).toContain(`${file}: 1 file, +1/-1`)
+  }
+  expect(vi.mocked(git.gitWorkDiff)).toHaveBeenCalledWith(machines.at(-1)!.dir, Infinity)
+  expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
+})
+
+it('reviews a 200,000-character diff in parts with two 200,000-token reviewers', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx, 'First'); reviewer(ctx, 'Alternate')
+  const window = 200_000
+  ctx.runtimes.get('builtin')!.contextWindow = () => window
+  const diff = Array.from({ length: 3 }, (_, index) =>
+    `diff --git a/${index}.css b/${index}.css\n--- a/${index}.css\n+++ b/${index}.css\n@@ -1 +1 @@\n-old\n+${'x'.repeat(67_000)}\n`,
+  ).join('')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('First')
+  const records = ctx.projects.reviews(t.projectId)
+  expect(records).toHaveLength(2)
+  expect(records[0]?.parts?.map(part => part.state)).toEqual(['approved', 'approved'])
+  for (const record of records) {
+    expect(record.state).toBe('approved')
+    expect(reviewDiffWasCut(record.prompt)).toBe(false)
+    expect(record.alternate?.prompt.length).toBeGreaterThan(64 * 1024)
+    expect(record.alternate?.prompt.length).toBeLessThanOrEqual(diffBudget(window, 56_000))
+  }
+})
+
+it('splits one file by hunks and preserves every hunk', () => {
+  const task = { name: 'Tokens', prompt: 'Replace colors' } as import('../src/shared/contract').Task
+  const header = 'diff --git a/style.css b/style.css\n--- a/style.css\n+++ b/style.css\n'
+  const hunks = Array.from({ length: 5 }, (_, i) => `@@ -${i + 1} +${i + 1} @@\n-old\n+${'x'.repeat(28000)}\n`)
+  const parts = splitReviewDiff(task, header + hunks.join(''), 60000)!
+  expect(parts.length).toBeGreaterThan(1)
+  expect(parts.every(part => part.files.join() === 'style.css')).toBe(true)
+  for (const hunk of hunks) expect(parts.filter(part => part.diff.includes(hunk))).toHaveLength(1)
+  expect(splitReviewDiff(task, header + '@@ -1 +1 @@\n+' + 'x'.repeat(80000), 60000)).toBeUndefined()
+})
+
+it('reserves room for the full acceptance criteria before packing parts', () => {
+  const task = { name: 'Tokens', prompt: 'Replace colors', acceptance: 'x'.repeat(8000) } as import('../src/shared/contract').Task
+  const diff = ['one.css', 'two.css'].map(file =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+${'x'.repeat(27000)}\n`,
+  ).join('')
+  expect(splitReviewDiff(task, diff, 60000)?.map(part => part.files)).toEqual([['one.css'], ['two.css']])
+})
+
+it('combines every objection with its files and sends the whole review back', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(id => { ctx.projects.record(id, { status: 'In progress' }) })
+  answer = async request => request.messages[0]!.content.includes('"index":2')
+    ? 'Restore --missing-token.\nVERDICT: send back' : 'Checked.\nVERDICT: approve'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(largeReviewDiff())
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  expect(sendBack.mock.calls[0]).toEqual([t.id, '[second.css] Restore --missing-token.', 'reviewer'])
+  expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
+  expect(ctx.projects.reviews(t.projectId).filter(record => record.state === 'approved')).toHaveLength(2)
+})
+
+it('retries a failed part once with another reviewer and retains the attempts', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const first = reviewer(ctx, 'First'); reviewer(ctx, 'Alternate')
+  answer = async request => {
+    if (request.bot.id === first.id && request.messages[0]!.content.includes('"index":2')) throw new Error('Reviewer did not finish before the deadline.')
+    return 'Checked.\nVERDICT: approve'
+  }
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(largeReviewDiff())
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  const records = ctx.projects.reviews(t.projectId)
+  expect(records).toHaveLength(4)
+  expect(records.filter(record => record.part?.retry)).toEqual([expect.objectContaining({ agentName: 'Alternate', state: 'approved', part: expect.objectContaining({ index: 2 }) })])
+  expect(records.filter(record => record.state === 'failed')).toHaveLength(1)
+})
+
+it('hands a failed part to the person after its alternate fails', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'First'); reviewer(ctx, 'Alternate')
+  answer = async request => {
+    if (request.messages[0]!.content.includes('"index":2')) throw new Error('Reviewer did not finish before the deadline.')
+    return 'Checked.\nVERDICT: approve'
+  }
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(largeReviewDiff())
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Multipart review failed.')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(4)
+  expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
+})
+
+it.each(['claude-code'])('gives %s read-only context access to the task folder', async runtime => {
+  const ctx = await machine(); const reader = reviewer(ctx, 'Reader', runtime)
+  const folder = machines.at(-1)!.dir
+  let request: RuntimeChatRequest | undefined
+  vi.spyOn(ctx.chats, 'pick').mockResolvedValue({ model: 'm', runtime: {
+    id: runtime, contextWindow: () => 60000,
+    async *chat(input: RuntimeChatRequest) {
+      request = input
+      yield { type: 'tool', tool: { name: 'read' } } as never
+      yield { type: 'text', delta: 'Checked definitions.\nVERDICT: approve' }
+    },
+  } } as unknown as Awaited<ReturnType<typeof ctx.chats.pick>>)
+  await ctx.work.reviewAnswer(reader.id, reviewPrompt({ name: 'Tokens', prompt: 'Replace colors' } as import('../src/shared/contract').Task, 'diff', 60000), undefined, undefined, false, undefined, undefined, 0, undefined, undefined, undefined, undefined, undefined, folder)
+  expect(request?.workspace).toEqual({ folder, access: 'ask' })
+  expect(request?.bot.instructions).toContain('read any file in the task folder')
+  expect(request?.messages[0]?.content).toContain('context across parts')
+})
+
+it('expires a disconnected remote part and retries it once on another reviewer', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const alternate = reviewer(ctx, 'Alternate')
+  const prompt = reviewPrompt(t, 'diff', 60000)
+  pending(ctx, t, {
+    createdAt: Date.now() - 31 * 60_000,
+    part: { group: 'pending', index: 1, total: 1, files: ['tokens.css'] },
+    alternate: { agentId: alternate.id, agentName: alternate.name, nodeId: ctx.nodes.self().id, nodeName: ctx.nodes.self().name, prompt },
+    prompt,
+  })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Alternate')
+  const records = ctx.projects.reviews(t.projectId)
+  expect(records).toHaveLength(2)
+  expect(records[0]).toMatchObject({ state: 'failed', expiredAt: expect.any(Number), parts: [expect.objectContaining({ reviewer: 'Alternate', state: 'approved' })] })
+  expect(records[1]).toMatchObject({ state: 'approved', part: { group: 'pending', index: 1, total: 1, files: ['tokens.css'], retry: true } })
+})
+
+it('gives each part its full deadline after earlier parts occupy the reviewer for over 30 minutes', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const now = Date.now()
+  const createdAt = now - 42 * 60_000
+  const part = { group: 'pending', index: 1, total: 3, files: ['first.css'] }
+  const first = pending(ctx, t, { createdAt, part })
+  ctx.projects.createReview({ ...first, id: 'pending:part:2', part: { ...part, index: 2 } })
+  ctx.projects.createReview({ ...first, id: 'pending:part:3', part: { ...part, index: 3 } })
+  // Simulate progress synced from a remote reviewer.
+  vi.spyOn(ctx.projects, 'reviews').mockImplementation(() => [first,
+    { ...first, id: 'pending:part:2', part: { ...part, index: 2 } },
+    { ...first, id: 'pending:part:3', part: { ...part, index: 3 } },
+  ].map((record, index) => ({ ...record, ...[
+    { state: 'approved' as const, startedAt: createdAt, finishedAt: now - 20 * 60_000 },
+    { state: 'reviewing' as const, startedAt: now - 20 * 60_000, deadlineMs: 25 * 60_000 },
+    {},
+  ][index] })))
+  const expire = vi.spyOn(ctx.projects, 'expireReviewPart')
+  await ctx.work.reviewTasks()
+  expect(expire).not.toHaveBeenCalled()
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBe('pending')
+})
+
+it('retains all file-labeled objections even when their combined notes exceed the usual feedback limit', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  vi.spyOn(ctx.work, 'start').mockImplementation(id => { ctx.projects.record(id, { status: 'In progress' }) })
+  const objection = 'Restore the missing token. '.repeat(100)
+  answer = async request => request.messages[0]!.content.includes('"index":1')
+    ? 'Checked.\nVERDICT: approve' : `${objection}\nVERDICT: send back`
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(largeReviewDiff())
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.feedback).toBe(`[second.css] ${objection.trim()}\n\n[third.css] ${objection.trim()}`)
+  expect(ctx.projects.reviews(t.projectId)[0]?.parts?.filter(part => part.state === 'sent back')).toHaveLength(2)
+})
+
+it('keeps the existing waiting message when a single real hunk cannot fit any reviewer', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const diff = 'diff --git a/style.css b/style.css\n--- a/style.css\n+++ b/style.css\n@@ -1 +1 @@\n-old\n+' + 'x'.repeat(80000) + '\n'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(`Waiting for you: diff too large for every reviewer (${diff.length} characters, 2 changed lines; the largest reviewer reads 60000 characters in all). Split the task or review it yourself.`)
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+})
+
+it('keeps the complete supplied diff when the saved remote diff is capped', async () => {
+  const ctx = await machine()
+  const reader = reviewer(ctx)
+  ctx.runtimes.get('builtin')!.contextWindow = () => 1_000_000
+  const diff = 'x'.repeat(250_000)
+  const prompt = reviewPrompt({ name: 'Large review', prompt: 'Check it' } as import('../src/shared/contract').Task, diff, 1_000_000)
+  await ctx.work.reviewAnswer(reader.id, prompt, undefined, undefined, false, diff.slice(0, 200_000))
+  const evidence = JSON.parse(asked.at(-1)!.messages[0]!.content.split('\n\n').find(text => text.startsWith('{'))!)
+  expect(evidence.diff).toBe(diff)
+})
+
+it('saves the complete diff for a compatible remote reviewer', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  remoteOnline(ctx, 'remote')
+  const remote = remoteRosterNode('remote', 'remote-r', 'Remote reviewer')
+  remote.agents[0]!.contextWindow = 1_000_000
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remote])
+  vi.spyOn(ctx.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(250_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+  const record = ctx.projects.reviews(t.projectId)[0]!
+  expect(record.part).toBeUndefined()
+  expect(record.diff).toHaveLength(250_000)
+})
+
+it('packs small changed files together with room for the task and manifest', () => {
+  const task = { name: 'Tokens', prompt: 'Replace every literal color. '.repeat(100) } as import('../src/shared/contract').Task
+  const diff = Array.from({ length: 12 }, (_, index) =>
+    `diff --git a/${index}.css b/${index}.css\n--- a/${index}.css\n+++ b/${index}.css\n@@ -1 +1 @@\n-old\n+${'x'.repeat(8000)}\n`,
+  ).join('')
+  const parts = splitReviewDiff(task, diff, 60000)!
+  expect(parts.length).toBeGreaterThan(1)
+  expect(parts.length).toBeLessThan(12)
+  expect(parts.map(part => part.diff).join('')).toBe(diff)
+  expect(parts.flatMap(part => part.files)).toHaveLength(12)
+  const retryable = splitReviewDiff(task, diff, 60000, 'builtin', { window: 24000, runtime: 'ollama' })!
+  expect(retryable.length).toBeGreaterThan(parts.length)
+  expect(retryable.map(part => part.diff).join('')).toBe(diff)
+  expect(retryable.every(part => part.diff.length < 24000)).toBe(true)
 })
 
 // Finished reviews of one local reviewer, as the shared records of the last day would hold them.

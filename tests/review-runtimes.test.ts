@@ -14,3 +14,17 @@ it('forwards review effort to Claude and keeps Codex review-only runs blocked', 
   expect(reviewArgs(CLAUDE_CODE, { cwd: process.cwd(), system: 'Review', prompt: 'Diff', model: 'sonnet', effort: 'high' }).args).toEqual(expect.arrayContaining(['--effort', 'high']))
   expect(() => reviewArgs(CODEX, { cwd: process.cwd(), system: 'Review', prompt: 'Diff', model: 'codex', effort: 'high' })).toThrow('cannot guarantee a review')
 })
+
+it('denies Claude review reads outside the task working directory', () => {
+  const input = { cwd: '/work/Task Folder', system: 'Review', prompt: 'Diff', model: 'sonnet' }
+  const { args } = reviewArgs(CLAUDE_CODE, input, true)
+  expect(args[args.indexOf('--tools') + 1]).toBe('Read')
+  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read(/**)')
+  expect(args[args.indexOf('--permission-mode') + 1]).toBe('dontAsk')
+  expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
+  expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({
+    permissions: { blockReadsOutsideWorkingDirectories: true },
+  })
+  const folderless = reviewArgs(CLAUDE_CODE, input).args
+  expect(folderless[folderless.indexOf('--tools') + 1]).toBe('')
+})

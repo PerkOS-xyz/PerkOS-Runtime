@@ -134,7 +134,7 @@ export interface Project {
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
 /** A review as a task carries it to windows and other computers: without the review evidence. */
-export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims'>
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims' | 'alternate'>
 
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
@@ -149,6 +149,13 @@ export interface TaskAttempt {
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export interface ReviewRecord {
+  /** Requests in one multipart review share its first request id. */
+  part?: { group: string; index: number; total: number; files: string[]; retry?: boolean }
+  /** Final results of a multipart review, retained on its first request. */
+  parts?: Array<{ files: string[]; state: ReviewRecord['state']; reviewer: string; node: string; durationMs: number; note: string }>
+  alternate?: { agentId: string; agentName: string; nodeId: string; nodeName: string; prompt: string; runtime?: string; deadlineMs?: number }
+  /** Owner deadline, authoritative even if a disconnected reviewer answers later. */
+  expiredAt?: number
   attempt?: TaskAttempt
   taskCode?: string
   observedRuntime?: RuntimeIdentity

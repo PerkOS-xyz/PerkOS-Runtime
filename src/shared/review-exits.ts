@@ -171,6 +171,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^The reviewer ran out of time twice/, kind: 'person', reason: 'the reviewer ran out of time twice' },
   { match: NETWORK_RETRIES_EXHAUSTED, kind: 'person', reason: 'GitHub or git still cannot connect' },
   { match: GITHUB_SIGN_IN_FAILED, kind: 'person', reason: 'GitHub refused the request' },
+  { match: /^Multipart review failed\./, kind: 'person', reason: 'a review part could not be completed' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },
@@ -183,6 +184,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /did not confirm reading the whole diff/, kind: 'another reviewer', reason: 'the reviewer did not confirm it read the whole diff', waitMs: 0 },
   { match: /larger than what the reviewer read/, kind: 'retry', reason: 'the change grew after the review', waitMs: 0 },
   { match: /reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
+  { match: /^Waiting for you: multipart review approval incomplete$/, kind: 'retry', reason: 'the review must run again before merging', waitMs: 0 },
   { match: /diff too large for the reviewer/, kind: 'retry', reason: 'the review must run again to record what the reviewer read', waitMs: 0 },
   { match: /GitHub is still checking whether the pull request can merge/, kind: 'retry', reason: 'GitHub was still checking the pull request' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
@@ -247,6 +249,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
+  'a review part could not be completed': 'Review it yourself or split the change.',
   'the reviewer round limit was reached': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'diff too large for every reviewer': 'Split the task or review it yourself.',

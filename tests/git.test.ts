@@ -38,6 +38,14 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('lets review read past the display cap without losing the tail', async () => {
+    writeFileSync(join(repo, 'large.css'), 'color: red;\n'.repeat(20000) + 'last-rule\n')
+    expect(await gitDiff(repo)).toContain('the rest is too long to show here')
+    const full = await gitDiff(repo, undefined, 'HEAD', Infinity)
+    expect(full).toContain('+last-rule\n')
+    expect(full).not.toContain('the rest is too long to show here')
+  })
+
   it('reads the whole work diff with Infinity and cuts it by default', async () => {
     const change = 'x'.repeat(250_000)
     writeFileSync(join(repo, 'README.md'), `${change}\n`)
