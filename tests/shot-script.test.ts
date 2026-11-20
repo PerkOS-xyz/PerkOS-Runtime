@@ -6,6 +6,9 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'full', chat: 'open', measure: true },
+  { view: 'board', density: 'full', chat: 'open', measure: true, pause: true },
+  { view: 'board', density: 'full', chat: 'open', measure: true, pause: true, missingTarget: true },
+  { view: 'board', density: 'full', chat: 'open', measure: true, wrongFixture: true },
   { view: 'board', density: 'full', chat: 'open', measure: true, missingAnimations: 'before' },
   { view: 'board', density: 'full', chat: 'open', measure: true, missingAnimations: 'after' },
   { view: 'board', density: 'compact', chat: 'closed' },
@@ -32,16 +35,18 @@ it.each([
   { view: 'home-knowledge', density: undefined, chat: 'closed' },
   { view: 'home-knowledge-maximized', density: undefined, chat: 'closed' },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density (missing animations: $missingAnimations)', async ({ view, density, chat, measure, missingAnimations, readySelector }) => {
+])('loads the $view fixture with density $density (pause: $pause, missing target: $missingTarget, wrong fixture: $wrongFixture, missing animations: $missingAnimations)', async ({ view, density, chat, measure, pause, missingTarget, wrongFixture, missingAnimations, readySelector }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn()
   if (measure) {
-    const running = { foreground: true, names: ['tool-pulse', 'card-working'] }
+    const running = { foreground: true, names: pause ? ['tool-pulse'] : ['tool-pulse', 'card-working'] }
     const empty = { foreground: true, names: [] }
     executeJavaScript.mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce(missingAnimations === 'before' ? empty : running)
+      .mockResolvedValueOnce(!wrongFixture)
+    if (pause) executeJavaScript.mockResolvedValueOnce(missingTarget ? 0 : 4)
+    executeJavaScript.mockResolvedValueOnce(missingAnimations === 'before' ? empty : running)
       .mockResolvedValueOnce(missingAnimations === 'after' ? empty : running)
   }
   const log = vi.fn()
@@ -74,7 +79,7 @@ it.each([
   }
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
-    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : [])], env: {} },
+    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : []), ...(pause ? ['--pause-animation', 'card-working'] : [])], env: {} },
     console: { log, error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
     performance: { now: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(10_000) },
   })
@@ -89,7 +94,19 @@ it.each([
     expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
     })
-    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('document.getAnimations()')
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain("[['working', 4], ['reviewing', 2], ['merging', 1]]")
+    if (wrongFixture || missingTarget) {
+      const message = wrongFixture ? 'four working, two reviewing and one merging' : 'No running animation named card-working'
+      expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining(message) }))
+      expect(delay).not.toHaveBeenCalled()
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1)
+      return
+    }
+    if (pause) {
+      expect(executeJavaScript.mock.calls[2]?.[0]).toContain('animation.animationName === "card-working"')
+      expect(log).toHaveBeenCalledWith('Paused 4 instance(s) of card-working')
+    }
+    expect(executeJavaScript.mock.calls[pause ? 3 : 2]?.[0]).toContain('document.getAnimations()')
     if (missingAnimations) {
       expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Running animations: []') }))
       expect(delay).toHaveBeenCalledTimes(missingAnimations === 'before' ? 0 : 1)
@@ -100,7 +117,7 @@ it.each([
     expect(delay).toHaveBeenCalledWith(10_000)
     expect(getAppMetrics).toHaveBeenCalledTimes(2)
     expect(log).toHaveBeenCalledWith('CPU over 10.00s: renderer 85.00% of one core, GPU 5.00% of one core')
-    expect(log).toHaveBeenCalledWith('Running animations:', '["tool-pulse","card-working"]')
+    expect(log).toHaveBeenCalledWith('Running animations:', pause ? '["tool-pulse"]' : '["tool-pulse","card-working"]')
     expect(writeFile).not.toHaveBeenCalled()
     expect(capturePage).not.toHaveBeenCalled()
     expect(exit).toHaveBeenCalledWith(0)

@@ -9,6 +9,8 @@ const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const measuring = args.includes('--measure-cpu')
 const seconds = Number(option('--measure-cpu'))
+const pausing = args.includes('--pause-animation')
+const pausedAnimation = option('--pause-animation')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
 const activeBoard = measuring && (view === 'board' || maximized)
@@ -18,8 +20,8 @@ const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
-if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds)`); app.exit(1)
+if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name])`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -199,6 +201,20 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
       }
       if (measuring) {
         const contents = window.webContents
+        if (activeBoard && !await contents.executeJavaScript(
+          `[['working', 4], ['reviewing', 2], ['merging', 1]].every(([state, count]) =>
+            document.querySelectorAll('.board-card .board-state-pill[data-state="' + state + '"]').length === count)`
+        )) throw new Error('CPU measurement requires the full board fixture with four working, two reviewing and one merging card.')
+        if (pausing) {
+          const paused = await contents.executeJavaScript(`(() => {
+            const matches = document.getAnimations().filter(animation =>
+              animation.playState === 'running' && animation.animationName === ${JSON.stringify(pausedAnimation)})
+            matches.forEach(animation => animation.pause())
+            return matches.length
+          })()`)
+          if (!paused) throw new Error(`No running animation named ${pausedAnimation}`)
+          console.log(`Paused ${paused} instance(s) of ${pausedAnimation}`)
+        }
         const runningAnimations = async () => {
           const { foreground, names } = await contents.executeJavaScript(`({
             foreground: !document.hidden && document.hasFocus(),

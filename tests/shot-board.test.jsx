@@ -10,6 +10,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', 'full', 'board', false, 'closed', true],
+  ['closed', undefined, 'board', false, 'open', true],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s, chat: %s, active: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', active = false) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${active ? '&active=true' : ''}`)
   const previousApi = window.perkos
@@ -45,7 +46,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
         expect(host.querySelectorAll(`.board-card .board-state-pill[data-state="${state}"]`)).toHaveLength(count)
       }
       expect(host.querySelectorAll('.board-card-current[data-moving="true"]')).toHaveLength(4)
-      expect(host.querySelector('.desk-right[data-open="false"] .desk-rail-orb')).toBeTruthy()
+      expect(Boolean(host.querySelector('.desk-right[data-open="false"] .desk-rail-orb'))).toBe(chat === 'closed')
       return
     }
     if (view.startsWith('desk-')) {
