@@ -72,7 +72,9 @@ async function readComputer(client: Pick<Coordinator, "call">, computer: Compute
   }
 }
 
-function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self: string, now: number) {
+type OpenTask = Pick<Task, 'id' | 'name' | 'code' | 'status'>
+
+function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self: string, now: number, openTasks?: Map<string, OpenTask[]>) {
   const midnight = new Date(now).setHours(0, 0, 0, 0)
   const group = (computerId: string, name: string) => ({
     computerId, name, byColumn: counts(), doneToday: 0,
@@ -86,6 +88,11 @@ function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self
     const computer = totals.get(computerId) ?? group(computerId, task.ownerName ?? computerId)
     totals.set(computerId, computer)
     computer.byColumn[task.status]++
+    if (openTasks && task.status !== 'Done') {
+      const items = openTasks.get(computerId) ?? []
+      items.push({ id: task.id, name: task.name, code: task.code, status: task.status })
+      openTasks.set(computerId, items)
+    }
     const at = task.statusAt ?? task.mergeRequest?.mergedAt ?? task.updatedAt
     if (task.status === 'Done' && at >= midnight && at <= now) computer.doneToday++
     const agentId = task.agentId ?? null
@@ -96,7 +103,7 @@ function taskCounts(tasks: readonly Task[], computers: readonly Computer[], self
   return [...totals.values()].map(({ agents, ...computer }) => ({ ...computer, agents: [...agents.values()] }))
 }
 
-export async function workload(client: Pick<Coordinator, "call">, project?: string) {
+export async function workload(client: Pick<Coordinator, "call">, project?: string, includeOpenTasks = false) {
   const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
   const projectIds = project === undefined
     ? client.call<Pick<Project, 'id'>[]>('projects.list').then(projects => projects.map(p => p.id))
@@ -144,7 +151,8 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     }
   })
 
-  const totals = taskCounts(tasks, nodes, nodes[0]!.id, Date.now())
+  const openTasksByComputer = includeOpenTasks ? new Map<string, OpenTask[]>() : undefined
+  const totals = taskCounts(tasks, nodes, nodes[0]!.id, Date.now(), openTasksByComputer)
   const openTasks = totals.map(({ name, byColumn }) => ({
     label: name,
     value: byColumn.Backlog + byColumn['In progress'] + byColumn.Review,
@@ -181,5 +189,12 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     pieChart('Open tasks by computer', openTasks),
     pieChart('Agent status across computers', agentStatus),
   ] as const
-  return { project: project ?? null, computers, tasks: totals, charts, ...(activityBoardErrors.length > 0 && { activityBoardErrors }) }
+  const openTaskGroups = openTasksByComputer && totals.map(({ computerId, name }) => ({
+    computerId, name, tasks: openTasksByComputer.get(computerId) ?? [],
+  }))
+  return {
+    project: project ?? null, computers, tasks: totals, charts,
+    ...(openTaskGroups && { openTaskGroups }),
+    ...(activityBoardErrors.length > 0 && { activityBoardErrors }),
+  }
 }
