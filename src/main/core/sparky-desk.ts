@@ -23,9 +23,9 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
-import { splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
+import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { isMergingComputer, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, isMergingComputer, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
@@ -47,6 +47,7 @@ import type {} from './projects'
 import type {} from './work'
 import type {} from '../milestones'
 import type {} from '../plugins/desks'
+import type {} from '../plugins/router/hand'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -98,6 +99,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
+    builderBrief,
     input.canShowWorkload ? workloadBrief : '',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `For a general project status question in English, reply with only ${STATUS_REPLY}. The app will supply the status lines below. In other languages, translate those lines in order, keeping their counts and one line per task. For a specific question, answer that question directly.`,
@@ -293,6 +295,9 @@ export class SparkyDesk extends Service {
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
+    const wantsBuilders = builderQuestion.test(text)
+    const wantsDashboard = dashboardRequested.test(text)
+    const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || generalStatus.test(text.trim())
     let snapshot: SparkyStatus | undefined
     let peers = new Map<string, PeerStatus>()
     let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
@@ -301,20 +306,25 @@ export class SparkyDesk extends Service {
       botId: sparky.id,
       readOnly: true,
       finish: async (message, id, signal) => {
-        if (readWorkload !== undefined) {
-          const { text, selected } = splitWorkload(message.content)
-          if (selected && message.partial !== true) {
-            try {
-              const charts = await readWorkload()
-              signal.throwIfAborted()
-              return { ...message, id, content: text || 'Here is the current workload.', card: { kind: 'workload', charts } }
-            } catch {
-              return { ...message, content: signal.aborted ? 'Stopped.' : 'The workload dashboard is unavailable. Please try again.', ...(signal.aborted && { partial: true }) }
-            }
+        const reply = splitWorkload(message.content)
+        const builders = message.partial !== true && (wantsBuilders || reply.builders)
+        if (builders && !readsRouting) peers = await this.peerStatus(asking, { routing: true })
+        const content = builders ? this.liveBuilderAnswer(this.projectOf(projectId), peers) : reply.text
+        const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
+        if (readWorkload !== undefined && showWorkload && message.partial !== true) {
+          try {
+            const charts = await readWorkload()
+            signal.throwIfAborted()
+            return { ...message, id, content: content || 'Here is the current workload.', card: { kind: 'workload', charts } }
+          } catch {
+            if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
+            const unavailable = 'The workload dashboard is unavailable. Please try again.'
+            return { ...message, content: builders ? content + '\n\n' + unavailable : unavailable }
           }
-          message = { ...message, content: text }
-          if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
         }
+        message = { ...message, content }
+        if (builders) return { ...message, id }
+        if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
         if (snapshot !== undefined && message.partial !== true
           && (message.content.trim() === STATUS_REPLY || generalStatus.test(text.trim()))) {
           this.post(projectId, snapshot, 'status-refresh-' + id)
@@ -330,7 +340,7 @@ export class SparkyDesk extends Service {
         const aboutPullRequest = /\bpull[ -]request\b|\bPR\b|\bretry\b|\btry again\b|\breintentar\b/i.test(text)
         const [failures, live, evidence, diagnosis] = await Promise.all([
           sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal),
-          this.peerStatus(asking, { memory: true, routing: canPropose || generalStatus.test(text.trim()) }),
+          this.peerStatus(asking, { memory: true, routing: readsRouting }),
           namedTaskRunEvidence(this.ctx, named, asking),
           canPropose && aboutPullRequest ? this.diagnosePullRequest(named.length ? named : initialBoard, asking) : undefined,
         ])
@@ -341,7 +351,6 @@ export class SparkyDesk extends Service {
         const status = this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         snapshot = status
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
-        if (readWorkload === undefined) this.postChanged(projectId, status, 'status-refresh-' + turnId)
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(board, namedTasks(board, text))
         return {
@@ -538,6 +547,27 @@ export class SparkyDesk extends Service {
     return ['Current cycle: ' + (cycle?.number ?? 1),
       'Current project settings: ' + JSON.stringify(settings),
       this.buildContext(project, peers)].join('\n')
+  }
+
+  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+    const self = this.ctx.nodes.self()
+    const local = this.ctx.get('router')?.status()
+    const statuses = Object.fromEntries([...peers].flatMap(([id, peer]) =>
+      peer.routing === undefined ? [] : [[id, peer.routing]]))
+    if (local !== undefined) statuses[self.id] = local
+    const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: this.ctx.projects.board(project.id), promised: {} }
+    return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
+      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
+      const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
+      const { builders, reason } = buildAvailability(node.id, input)
+      if (status === undefined || reason === 'old status' || reason === 'other version') {
+        return node.name + ': slots unknown (' + reason + ').'
+      }
+      const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
+      return node.name + ': ' + slots + (builders === undefined
+        ? ' (' + reason + ').'
+        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.')
+    }).join('\n')
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
