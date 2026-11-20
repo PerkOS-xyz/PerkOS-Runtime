@@ -11,6 +11,19 @@ import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 
+export type BuilderHold =
+  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'limit'; limit: number }
+  | { kind: 'installing' }
+
+export interface BuilderStatus {
+  cores: number
+  limit: number
+  running: number
+  queued: number
+  hold?: BuilderHold
+}
+
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
@@ -1789,7 +1802,7 @@ export interface PerkosApi {
     updateNow(): Promise<void>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
-    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
+    builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
