@@ -48,6 +48,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   rmSync(dataDir, { recursive: true, force: true })
 })
 
@@ -73,7 +74,10 @@ async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequ
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(ProjectChat)
   if (lead) {
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests })
+    await ctx.plugin(Work, {
+      github: async () => { throw new Error('Fake GitHub: unexpected call') },
+      dataDir, pullRequests, reviewSpacingMs: 0,
+    })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
   }
@@ -142,6 +146,7 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 describe("a project's own chat with Sparky", () => {
   it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
     const ctx = await core(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
       const { project, task } = stoppedReviewFixture(ctx, 'Bash was denied for the 20-run loop.')
       ctx.projects.setReviewRoundLimit(project.id, 3)
@@ -150,7 +155,7 @@ describe("a project's own chat with Sparky", () => {
       finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
       watchMilestones(ctx, dataDir)
       await ctx.work.reviewTasks()
-      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(1)
       const [report] = ctx.sparkyDesk.history(project.id)
       expect(report?.content).toContain(task.code)
       expect(report?.content).toContain('reached the reviewer round limit')
@@ -164,7 +169,7 @@ describe("a project's own chat with Sparky", () => {
       await expect(decide(project.id, report!.id, true, 'voice')).rejects.toThrow('Choose Do it')
       await ctx.work.reviewTasks()
       ctx.projects.record(task.id, { feedback: 'Rechecked the same stop.' })
-      await wait(40)
+      await vi.advanceTimersByTimeAsync(250)
       expect(ctx.sparkyDesk.history(project.id)).toEqual([report])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
       await decide(project.id, report!.id, true, 'button')
@@ -178,6 +183,7 @@ describe("a project's own chat with Sparky", () => {
 
   it('explains a reviewer decision and an exhausted review retry once each', async () => {
     const ctx = await core(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
       watchMilestones(ctx, dataDir)
       const { project, task } = stoppedReviewFixture(ctx)
@@ -190,7 +196,7 @@ describe("a project's own chat with Sparky", () => {
       })
       finishReview(ctx, retrying, { state: 'failed', note: 'The reviewer could not read the diff from its computer.' })
       await ctx.work.reviewTasks()
-      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 2)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(2)
       const stopReports = () => ctx.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
       const reports = stopReports()
       const decision = reports.find(message => message.content.startsWith(task.code + ' '))
@@ -213,7 +219,7 @@ describe("a project's own chat with Sparky", () => {
       })
       await ctx.work.reviewTasks()
       ctx.projects.record(retrying.id, { feedback: 'Same failed review.' })
-      await wait(275)
+      await vi.advanceTimersByTimeAsync(275)
       expect(ctx.sparkyDesk.history(project.id)).toEqual(history)
       expect(ctx.projects.board(project.id)).toHaveLength(2)
       ctx.projects.record(retrying.id, { status: 'Backlog', reviewNotice: null })
