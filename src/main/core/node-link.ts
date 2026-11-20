@@ -28,10 +28,11 @@ export interface LinkEvents {
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
+  share?(share: Extract<CoreEvent, { type: 'link/share' }>['share']): boolean
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
-  reset(): void
+  reset(sharingChanged?: true): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
@@ -389,7 +390,15 @@ export class NodeLink {
         this.lastSeq = data.seq
       }
       const event = data.event
-      if (event.type === 'tasks/delta' || event.type === 'tasks') {
+      if (event.type === 'link/share') {
+        const { share } = event
+        const selection = (value: unknown) => value === 'all' || (Array.isArray(value) && value.every(id => typeof id === 'string'))
+        if (share == null || !selection(share.agents) || !selection(share.projects) || typeof share.syncWrites !== 'boolean') return
+        if (this.on.share?.(share)) {
+          this.boards.clear()
+          this.on.reset(true)
+        }
+      } else if (event.type === 'tasks/delta' || event.type === 'tasks') {
         const board = applyBoardEvent(this.boards.get(event.projectId), event)
         if (board === undefined) return
         this.boards.set(event.projectId, board)

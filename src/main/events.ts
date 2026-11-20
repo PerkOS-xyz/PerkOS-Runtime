@@ -61,7 +61,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
     // NodeLink reconstructs linked boards for consumers of the node/event envelope.
     ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event: snapshot ?? event })),
-    ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),
+    ctx.on('nodes/reset', (nodeId, sharingChanged) => send({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => send({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),

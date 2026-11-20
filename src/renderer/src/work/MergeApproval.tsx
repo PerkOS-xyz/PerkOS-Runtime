@@ -1,7 +1,8 @@
 import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { mergeBlockedOnBase, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
+import { canRetryMergeCard, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
+import { isMergeBaseMoved, MERGE_BASE_MOVED } from '../../../shared/review-exits'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
@@ -17,10 +18,11 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     catch (error) { setError(String(error)) }
     finally { setBusy(false) }
   }
-  const reason = request.reason.includes('Unsupported host GitHub operation')
+  const movingBase = request.reason === MERGE_BASE_MOVED || isMergeBaseMoved(request.reason)
+  const reason = movingBase ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
-  const state = request.state === 'merged' ? (request.mergedBy || 'Already merged')
+  const state = movingBase ? MERGE_BASE_MOVED : request.state === 'merged' ? (request.mergedBy || 'Already merged')
     : request.state === 'ready' ? `Ready to merge ${pr}`
     : request.state === 'blocked' ? 'Merge blocked'
     : request.state === 'merging' ? `Merging ${pr}`
@@ -31,7 +33,7 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     {request.summary && <span className="board-card-prompt">{request.summary}</span>}
     {error && <p role="alert">{error}</p>}
     {request.state === 'ready' && <div className="review-actions"><button className="primary" disabled={busy} onClick={() => void decide(true)}>Merge</button><button disabled={busy} onClick={() => void decide(false)}>Not now</button></div>}
-    {mergeBlockedOnBase(request) && <button disabled={busy} onClick={() => void decide(true)}>Try the merge again</button>}
+    {canRetryMergeCard(request) && <button disabled={busy} onClick={() => void decide(true)}>Try the merge again</button>}
     {request.state === 'dismissed' && <button disabled={busy} onClick={() => void decide(false)}>Ask again</button>}
   </div>
 }

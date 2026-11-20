@@ -237,6 +237,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
           : (
             <Conversation
               compact
+              projectComposer
               draftKey={'project:' + project.id}
               speaker={sparky}
               history={history}

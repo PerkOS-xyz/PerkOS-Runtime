@@ -41,7 +41,7 @@ it.each([
 })
 
 it.each([true, false])('Approve discovers an existing PR: %s', async exists => {
-  vi.spyOn(git, 'git').mockResolvedValue({ code: 0, stdout: 'approved-head\n', stderr: '' })
+  vi.spyOn(git, 'gitFresh').mockResolvedValue({ code: 0, stdout: 'approved-head\n', stderr: '' })
   vi.spyOn(git, 'gitExclude').mockResolvedValue()
   vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, branch: 'task/menu', ahead: 1, behind: 0, files: [] })
   vi.spyOn(git, 'gitCommitsAhead').mockResolvedValue(1)

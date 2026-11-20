@@ -1490,6 +1490,14 @@ export interface NodeLoad {
   series: NodeLoadSample[]
 }
 
+/** A sharing computer replaces its previous view of this link with this one. */
+export interface LinkShare {
+  agents: LinkPermission['agents']
+  projects: LinkPermission['projects']
+  roster?: RosterNode
+  syncWrites: boolean
+}
+
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; stopKey?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
@@ -1540,7 +1548,8 @@ export type CoreEvent =
   | { type: 'activity/link'; online: boolean }
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
-  | { type: 'node/reset'; nodeId: string }
+  | { type: 'node/reset'; nodeId: string; sharingChanged?: true }
+  | { type: 'link/share'; share: LinkShare }
 
 /** How a device chooses a folder on the computer that owns it. */
 export interface FolderInfo {
