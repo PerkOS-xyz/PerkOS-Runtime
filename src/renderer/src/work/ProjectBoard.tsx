@@ -875,7 +875,7 @@ const TaskCard = memo(function TaskCard({
   const failed = checks.filter(line => line.status === 'failed').length
   const stopped = checks.find(line => line.timedOut)
   const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
-  const merged = finished !== undefined && !task.reviewClosed
+  const merged = finished !== undefined && task.pr !== undefined && !task.reviewClosed
   const request = task.mergeRequest
   const mergePassed = merged
     ? (request?.state === 'merged' && request.pr === task.pr ? request.checksPassed : undefined)
