@@ -2213,7 +2213,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-focus-meta > b { font-size: 18px; }
 .home-focus-meta .home-chip { margin-inline-start: auto; }
 .home-segments { display: flex; gap: 2px; height: 7px; overflow: hidden; border-radius: 4px; background: var(--line); }
-.home-segments i, .home-flow-counts i { background: var(--step, var(--line-strong)); }
+.home-segments i, .home-flow-counts i, .home-donut-legend i { background: var(--step, var(--line-strong)); }
 .home-data [data-step='Building'] { --step: var(--ember); }
 .home-data [data-step='Review'] { --step: var(--ember-soft); }
 .home-data [data-step='Done'] { --step: var(--ok); }
@@ -2234,9 +2234,16 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-slots span { display: flex; flex-wrap: wrap; justify-content: center; gap: 3px; }
 .home-slots i { border: 1px solid var(--text-muted); }
 .home-slots i[data-used='true'] { background: var(--ember); border-color: var(--ember); }
-.home-active button { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(20px, 1fr) auto auto; gap: 7px; align-items: center; width: 100%; text-align: left; }
-.home-active li + li { margin-top: 3px; }
-.home-active i { --progress-ink: var(--ok); }
+.home-active { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 6px; }
+.home-active button { display: grid; grid-template-columns: minmax(0, 90px) minmax(0, 1fr); gap: 10px; align-items: center; width: 100%; height: 100%; padding: 8px; text-align: left; }
+.home-donut { position: relative; }
+.home-donut svg { display: block; width: 100%; fill: none; stroke-width: 12; }
+.home-donut circle { stroke: var(--step, var(--line-strong)); }
+.home-donut-center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; line-height: 1.1; }
+.home-donut-center b { font-size: 22px; }
+.home-donut-details, .home-donut-legend { display: grid; gap: 4px; }
+.home-donut-legend > span { display: grid; grid-template-columns: 8px 1fr auto; align-items: center; gap: 5px; font-size: 11px; }
+.home-donut-legend i { width: 8px; height: 8px; border-radius: 2px; }
 @container (max-width: 360px) {
   .home-headlines { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .home-attention li { grid-template-columns: 1fr auto; }

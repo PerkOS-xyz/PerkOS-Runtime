@@ -1,5 +1,4 @@
-import { type CSSProperties, useEffect, useState } from 'react'
-import { ArrowRight } from 'lucide-react'
+import { type CSSProperties, useEffect, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
 
@@ -9,6 +8,44 @@ const day = 86_400_000
 const percent = ({ done, total }: ProjectProgress) => total === 0 ? 0 : Math.round(done / total * 100)
 const width = (value: number) => ({ '--progress': `${value}%` } as CSSProperties)
 const plural = (value: number, noun: string) => `${value} ${noun}${value === 1 ? '' : 's'}`
+const activeProjectLimit = 6
+
+function taskCounts({ done, review, working, total }: ProjectProgress) {
+  return [
+    ['Done', done], ['Review', review], ['Building', working],
+    ['Waiting', Math.max(0, total - done - review - working)],
+  ] as const
+}
+
+function ProjectDonut({ project, onOpen }: { project: ProjectProgress; onOpen: () => void }) {
+  const nameId = useId()
+  const chartId = useId()
+  const counts = taskCounts(project)
+  const donePercent = percent(project)
+  let offset = 0
+
+  return <button type="button" aria-labelledby={nameId} aria-describedby={chartId} onClick={onOpen}>
+    <span className="home-donut">
+      <svg viewBox="0 0 100 100" role="img" aria-labelledby={chartId}>
+        <title id={chartId}>{`${donePercent}% done. ${counts.map(([label, count]) => `${label} ${count}`).join(', ')}.`}</title>
+        {counts.filter(([, count]) => count > 0).map(([label, count]) => {
+          const length = count / project.total * 100
+          const segment = <circle key={label} data-step={label} cx="50" cy="50" r="44" pathLength={100}
+            strokeDasharray={length === 100 ? undefined : `${length} 100`} strokeDashoffset={-offset}
+            transform="rotate(-90 50 50)" />
+          offset += length
+          return segment
+        })}
+      </svg>
+      <span className="home-donut-center" aria-hidden="true"><b>{donePercent}%</b><small>done</small></span>
+    </span>
+    <span className="home-donut-details">
+      <strong id={nameId}>{project.name}</strong>
+      <span className="home-donut-legend">{counts.map(([label, count]) =>
+        <span key={label} data-step={label}><i aria-hidden="true" />{label} <b>{count}</b></span>)}</span>
+    </span>
+  </button>
+}
 
 function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id: string) => void) | undefined }) {
   const load = computer.loadPerCorePercent?.[0]
@@ -42,6 +79,7 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
 }) {
   const [selected, setSelected] = useState('')
   const [expanded, setExpanded] = useState(false)
+  const [showAllProjects, setShowAllProjects] = useState(false)
   const [now, setNow] = useState(Date.now)
   const [computers, setComputers] = useState<Computer[] | 'failed'>()
   useEffect(() => {
@@ -73,10 +111,7 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
     ['In review', total(project => project.review), `${plural(total(project => project.home?.pullRequests ?? 0), 'pull request')} open`],
     ['Merged today', total(project => project.home?.mergedToday ?? 0), ''],
   ] as const
-  const flow = focus === undefined ? [] : [
-    ['Waiting', Math.max(0, focus.total - focus.working - focus.review - focus.done)],
-    ['Building', focus.working], ['Review', focus.review], ['Done', focus.done],
-  ] as const
+  const flow = focus === undefined ? [] : taskCounts(focus).toReversed()
   const problems = focus?.home?.problems
   const issues = problems === undefined ? [] : ([
     [problems.failed, 'failed'], [problems.sentBack, 'sent back'], [problems.mergeBlocked, 'merge blocked'],
@@ -153,12 +188,12 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
     </section>
     <section aria-label="Active projects">
       <h2>Active projects</h2>
-      {active.length > 0 && <ul className="home-active">{active.map(project => <li key={project.projectId}>
-        <button type="button" onClick={() => onOpenProject(project.projectId, project.orgId)}>
-          <span>{project.name}</span><i aria-hidden="true" style={width(percent(project))} />
-          <b>{percent(project)}%</b><ArrowRight size={14} aria-hidden="true" />
-        </button>
+      {active.length > 0 && <ul className="home-active">{active.slice(0, showAllProjects ? undefined : activeProjectLimit).map(project => <li key={project.projectId}>
+        <ProjectDonut project={project} onOpen={() => onOpenProject(project.projectId, project.orgId)} />
       </li>)}</ul>}
+      {active.length > activeProjectLimit && <button type="button" aria-expanded={showAllProjects} onClick={() => setShowAllProjects(!showAllProjects)}>
+        {showAllProjects ? 'Show fewer' : `More (${active.length - activeProjectLimit})`}
+      </button>}
       {empty > 0 ? <p>{plural(empty, 'project')} with no tasks</p> : active.length === 0 && <p>No active projects.</p>}
     </section>
   </section>
