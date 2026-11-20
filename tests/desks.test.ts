@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, readDesk } from '../src/shared/desks'
+import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, parseDownloadedDesk, readDesk, serializeDeskForPublish } from '../src/shared/desks'
 
 const file = (): Record<string, unknown> => JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')) as Record<string, unknown>
 /** The Development desk with one thing changed, as a desk from somewhere else might arrive. */
@@ -17,6 +17,16 @@ describe('reading a desk theme', () => {
     expect(readDesk(file())).not.toHaveProperty('theme')
   })
 
+  it.each([file(), { ...file(), theme }])('preserves a valid descriptor across publication and download', descriptor => {
+    const published = serializeDeskForPublish(descriptor)
+    expect(JSON.parse(published)).toEqual(readDesk(descriptor))
+    expect(parseDownloadedDesk(published)).toEqual(readDesk(descriptor))
+  })
+
+  it('gives a readable error for a malformed download', () => {
+    expect(() => parseDownloadedDesk('{')).toThrow('The downloaded desk: must be valid JSON.')
+  })
+
   it.each([
     [null, 'Desk theme: The theme must be a palette object.'],
     [{ ...theme, script: 'alert(1)' }, 'Desk theme: Use only a name, color scheme, format version and token values.'],
@@ -26,6 +36,8 @@ describe('reading a desk theme', () => {
   ])('refuses an invalid theme in a descriptor', (invalid, message) => {
     const descriptor = { ...file(), theme: invalid }
     expect(() => readDesk(descriptor)).toThrow(message)
+    expect(() => serializeDeskForPublish(descriptor)).toThrow(message)
+    expect(() => parseDownloadedDesk(JSON.stringify(descriptor))).toThrow(message)
   })
 })
 

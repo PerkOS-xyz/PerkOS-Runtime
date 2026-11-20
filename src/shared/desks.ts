@@ -318,6 +318,22 @@ export function readDesk(value: unknown): Desk {
   }
 }
 
+/** Check the descriptor, including its theme, before producing a publish payload. */
+export function serializeDeskForPublish(value: unknown): string {
+  return JSON.stringify(readDesk(value))
+}
+
+/** Read a downloaded JSON payload before making the desk available. */
+export function parseDownloadedDesk(json: string): Desk {
+  let value: unknown
+  try {
+    value = JSON.parse(json)
+  } catch {
+    return fail('The downloaded desk', 'must be valid JSON.')
+  }
+  return readDesk(value)
+}
+
 /** @returns the desk as a list shows it. */
 export function deskCard(desk: Desk): DeskCard {
   return { id: desk.id, version: desk.version, tier: desk.tier, name: desk.name, description: desk.description, seats: desk.seats.length }
