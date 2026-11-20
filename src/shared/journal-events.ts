@@ -4,6 +4,9 @@ const reviewFields = ['verdict', 'reason', 'durationMs', 'queuedMs', 'deadlineMs
 const checkWaitFields = ['phase', 'kind', 'tasksAhead'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
+/** Only a successful pull request merge produces the 'merged' attempt outcome. */
+export type MergeAttemptOutcome = 'merged' | 'blocked' | 'stopped' | 'already_merged' | 'committed'
+
 export const journalEvents = {
   'account.key_lost': [],
   'account.session_ended': [],
@@ -187,6 +190,8 @@ export const journalEvents = {
   'window.unresponsive': ['version', 'commit'],
   'work.dispatch_failed': [],
   'work.run_failed': [],
+  'work.builder_limit_loaded': ['setting'],
+  'work.builder_limit_changed': ['before', 'after'],
   'work.slot_wait': ['working', 'limit', 'loadPerCore'],
   'work.start_time_not_saved': [],
 } as const satisfies Record<string, readonly string[]>
