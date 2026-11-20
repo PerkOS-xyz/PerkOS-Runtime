@@ -202,7 +202,7 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const published = vi.fn()
   const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { root, updater, run, log, relaunch, published, newer: () => { target = 'newer-commit'; return target } }
+  return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
 
 it('records the two blocking runs once for an update target', async () => {
@@ -603,6 +603,52 @@ function advanceClock(ms: number): void {
 }
 
 describe('settling and bounded draining', () => {
+  it.each([14, 15])('handles a new merge after %s minutes pending', async minute => {
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, {
+      checkingMerges: () => true,
+    })
+    await f.updater.check(true)
+    const pendingSince = Date.now()
+    advanceClock(8 * 60_000)
+    f.newer()
+    await f.updater.check(true, true)
+    advanceClock((minute - 8) * 60_000)
+    f.newer('latest-commit')
+    await f.updater.check(true, true)
+    advanceClock((18 - minute) * 60_000)
+    expect(await f.updater.beforeWork()).toBe(minute === 15)
+    expect(f.updater.status).toMatchObject({
+      updatingTo: 'latest-',
+      updatePendingSince: pendingSince,
+      updateWaitReason: minute === 15 ? 'merge check' : 'settling',
+    })
+  })
+
+  it('starts installing the latest merge when a 45-minute wait for work ends', async () => {
+    let checkingMerges = true
+    // Keep the check running and isolate the settle deadline from the separate maximum-age deadline.
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 60 * 60_000 }, () => checkingMerges, {
+      updateEvenWhenBusy: false,
+      drainMs: 60 * 60_000,
+      checkingMerges: () => checkingMerges,
+    })
+    await f.updater.check(true)
+    const pendingSince = Date.now()
+    let latest = ''
+    for (let minute = 5; minute <= 45; minute += 5) {
+      advanceClock(5 * 60_000)
+      latest = f.newer(`merge-at-minute-${minute}`)
+      await f.updater.check(true, true)
+      if (minute === 20) expect(await f.updater.beforeWork()).toBe(true)
+    }
+    expect(f.updater.status).toMatchObject({ updatePendingSince: pendingSince, updateWaitReason: 'merge check' })
+    expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+    checkingMerges = false
+    await f.updater.check(true)
+    expect(f.run).toHaveBeenCalledWith(expect.any(String), 'git', ['pull', '--ff-only', f.root, latest])
+    expect(f.run).toHaveBeenCalledWith(expect.any(String), 'npm', ['run', 'build'])
+  })
+
   it('holds nothing until settled, releases after the limit, and retries later', async () => {
     const f = await setup(false, undefined, { settleMs: 100, drainMs: 200, retryMs: 300 })
     f.busy()
