@@ -28,6 +28,11 @@ export function sparkyChatProject(chatId: string): string | undefined {
   return chatId.startsWith('sparky-') ? chatId.slice('sparky-'.length) : undefined
 }
 
+/** Whether a proposal belongs to a stopped task and can be confirmed independently. */
+export function isTaskStopProposal(id: string | undefined): boolean {
+  return id?.startsWith('task-stop-') === true
+}
+
 /** A chat line the app or Sparky wrote, as opposed to one somebody said: only these are put together when they repeat. */
 interface Line { role: 'user' | 'assistant'; content: string; at: number; source?: string }
 const fromTheApp = (line: Line): boolean => line.role === 'assistant' && (line.source === 'Sparky' || line.source === 'PerkOS Runtime')

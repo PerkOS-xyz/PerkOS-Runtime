@@ -57,12 +57,23 @@ const workloadMessage: ChatMessage = {
   id: 'workload-demo', role: 'assistant', content: 'Mac Studio is carrying most of the open work.', at: now,
   card: { kind: 'workload', charts: workloadCharts },
 }
+const stopMessage: ChatMessage = {
+  id: 'task-stop-demo', role: 'assistant', source: 'Sparky', at: now,
+  content: 'TASK-284 reached the reviewer round limit. Bash was denied for the 20-run loop.',
+  card: {
+    kind: 'proposal', available: true, buttonOnly: true,
+    intro: 'TASK-284 reached the reviewer round limit. Bash was denied for the 20-run loop, leaving the checks incomplete. The reviewer asked to check the other tasks’ diffs first.',
+    rows: [{ label: 'Create Check the related diffs for TASK-284', details: ['Compare the other tasks’ diffs and report what still needs work.'] }],
+  },
+}
 const shot = new URLSearchParams(location.search).get('shot')
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
+const stopShot = shot === 'sparky-task-stop'
+const sparkyShot = workloadShot || stopShot
 // The isolated screenshot page has no connection to real data or agents.
-if (shot === 'board' || workloadShot) {
+if (shot === 'board' || sparkyShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
-  if (workloadShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({ files: false, sparky: true, width: shot === 'sparky-workload-light' ? 320 : 360 }))
+  if (sparkyShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({ files: false, sparky: true, width: shot === 'sparky-workload-light' ? 320 : 360 }))
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
     folders: { info: async () => ({ home: '/demo', picker: false }) },
@@ -83,7 +94,7 @@ if (shot === 'board' || workloadShot) {
       },
     } : {} },
     coordination: { get: async () => ({ messages }) },
-    projects: { sparky: { history: async () => [workloadMessage], workload: async () => workloadCharts } },
+    projects: { sparky: { history: async () => [stopShot ? stopMessage : workloadMessage], workload: async () => workloadCharts } },
     onEvent: () => () => {},
   } as unknown as PerkosApi
 }
@@ -99,7 +110,7 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard {...(workloadShot ? { desk: {
+      <ProjectBoard {...(sparkyShot ? { desk: {
         sparky: collapse => <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} onCollapse={collapse} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />

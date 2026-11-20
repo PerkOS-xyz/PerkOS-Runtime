@@ -24,7 +24,8 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
-import { Work } from '../src/main/core/work'
+import { retrySource, taskStop } from '../src/main/core/task-stop'
+import { reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import type { PullRequests } from '../src/main/core/ship'
 import { Milestones, watchMilestones } from '../src/main/milestones'
@@ -115,7 +116,131 @@ function recordRun(ctx: Context, task: Task, source: string, output: string): vo
   })
 }
 
+function stoppedReviewFixture(ctx: Context, result?: string) {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Demo run' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Run the demo loop', ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { status: 'Review', ...(result === undefined ? {} : { result }) })
+  return { project, task }
+}
+
+function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'state' | 'note' | 'decision'>) {
+  const current = ctx.projects.task(task.id)!
+  const id = 'stop-review-' + task.id
+  const record: ReviewRecord = {
+    id, projectId: task.projectId, taskId: task.id, round: (current.reviewRounds ?? 0) + 1,
+    agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: ctx.nodes.self().name,
+    state: 'queued', note: '', createdAt: Date.now(), source: reviewSource(current), prompt: '', diff: '',
+  }
+  ctx.projects.record(task.id, { reviewAttempt: id })
+  ctx.projects.createReview(record)
+  ctx.projects.recordReview(record, { ...verdict, finishedAt: Date.now() })
+}
+
 describe("a project's own chat with Sparky", () => {
+  it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
+    const ctx = await core(true)
+    try {
+      watchMilestones(ctx, dataDir)
+      const { project, task } = stoppedReviewFixture(ctx, 'Bash was denied for the 20-run loop.')
+      ctx.projects.setReviewRoundLimit(project.id, 3)
+      ctx.projects.setSelfRepair(project.id, false)
+      ctx.projects.record(task.id, { reviewRounds: 2, sendBackNotes: ['Earlier send-back: confirm which tasks cover the demo fixes.'] })
+      finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
+      await ctx.work.reviewTasks()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      const [report] = ctx.sparkyDesk.history(project.id)
+      expect(report?.content).toContain(task.code)
+      expect(report?.content).toContain('reached the reviewer round limit')
+      expect(report?.content).toContain('Bash was denied for the 20-run loop')
+      expect(report?.content).toContain('Check the other tasks’ diffs first.')
+      expect(report?.content).toContain('Earlier send-back')
+      expect(report?.card).toMatchObject({ kind: 'proposal', available: true, buttonOnly: true,
+        rows: [{ label: 'Create Check the related diffs for ' + task.code }] })
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+      const decide = api['projects.sparky.decideProposal']!
+      await expect(decide(project.id, report!.id, true, 'voice')).rejects.toThrow('Choose Do it')
+      await ctx.work.reviewTasks()
+      ctx.projects.record(task.id, { feedback: 'Rechecked the same stop.' })
+      await wait(40)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([report])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      await decide(project.id, report!.id, true, 'button')
+      expect(ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'Check the related diffs for ' + task.code, status: 'Backlog' }),
+      ]))
+      expect(ctx.projects.task(task.id)?.reviewNotice).toContain('Stopped after 3 reviewer rounds')
+      await expect(decide(project.id, report!.id, true, 'button')).rejects.toThrow('no longer available')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('explains a reviewer decision and an exhausted review retry once each', async () => {
+    const ctx = await core(true)
+    try {
+      watchMilestones(ctx, dataDir)
+      const { project, task } = stoppedReviewFixture(ctx)
+      finishReview(ctx, task, { state: 'asked the person', decision: 'direction', note: 'Should the report use calendar days or workdays?' })
+      await ctx.work.reviewTasks()
+      const retrying = ctx.projects.createTask({ projectId: project.id, name: 'Crew schedule', ownerNode: ctx.nodes.self().id })
+      const review = ctx.projects.record(retrying.id, { status: 'Review', result: 'Added the crew schedule.' })
+      ctx.projects.record(retrying.id, {
+        reviewRetry: { version: ctx.nodes.self().version ?? 'unknown', attempts: 3, reviewer: ctx.nodes.self().id + ':reviewer', source: retrySource(review) },
+      })
+      finishReview(ctx, retrying, { state: 'failed', note: 'The reviewer could not read the diff from its computer.' })
+      await ctx.work.reviewTasks()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 2)
+      const [decision, retry] = ctx.sparkyDesk.history(project.id)
+      expect(decision?.content).toContain('Should the report use calendar days or workdays?')
+      expect(decision?.content).toContain('builder’s last result is missing')
+      expect(decision?.card).toMatchObject({ available: true, rows: [{ label: expect.stringContaining('Prepare decision options') }] })
+      expect(retry?.content).toContain('stopped retrying')
+      expect(retry?.content).toContain('The reviewer could not read the diff from its computer.')
+      expect(retry?.card).toMatchObject({ available: true, rows: [{ label: expect.stringContaining('Investigate what stopped') }] })
+      await ctx.work.reviewTasks()
+      ctx.projects.record(retrying.id, { feedback: 'Same failed review.' })
+      await wait(40)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([decision, retry])
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+      ctx.projects.record(retrying.id, { status: 'Backlog', reviewNotice: null })
+      expect(ctx.sparkyDesk.history(project.id)[1]?.card).toMatchObject({ available: false })
+      const invoke = vi.fn()
+      await ctx.sparkyDesk.decideProposal(project.id, retry!.id!, true, 'button', AT_THE_WINDOW.for, invoke)
+      expect(invoke).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('waits for a linked task’s evidence when its stop arrives before its board update', async () => {
+    const ctx = await core()
+    const peerDir = join(dataDir, 'linked-stop')
+    mkdirSync(peerDir)
+    const peer = await core(false, peerDir)
+    try {
+      const project = peer.projects.create({ orgId: peer.orgs.active(), name: 'Linked demo' })
+      const node = peer.nodes.self()
+      const task = peer.projects.createTask({ projectId: project.id, name: 'Run the demo loop', ownerNode: node.id })
+      ctx.projects.adopt(project)
+      const scope = 'project:' + project.id
+      const sync = () => ctx.oplog.apply(scope, peer.oplog.since(scope, ctx.oplog.vector(scope)))
+      sync()
+      const stopped = peer.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The builder’s connection closed twice.' })
+      const event: CoreEvent = {
+        type: 'task/milestone', milestone: 'needs-you', projectId: project.id, taskId: task.id, at: stopped.updatedAt,
+        stopKey: taskStop(stopped, node.version ?? 'unknown')!.key,
+      }
+      ctx.emit('nodes/event', node.id, event)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([])
+      sync()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(ctx.sparkyDesk.history(project.id)[0]?.content).toContain('The builder’s connection closed twice.')
+      ctx.emit('nodes/event', node.id, event)
+      expect(ctx.sparkyDesk.history(project.id)).toHaveLength(1)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally {
+      await peer.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('uses the shared workload charts when Sparky selects the dashboard and completes the live turn', async () => {
     const ctx = await core(true)
     try {
