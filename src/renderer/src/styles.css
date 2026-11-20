@@ -1546,6 +1546,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
 .board-card-waits { font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--text); }
 .board-card-waits::before { content: '◷ '; }
+.board-card-waits > button { display: block; max-width: 100%; text-align: left; white-space: normal; }
 .board-card-repair { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.4; color: var(--ember-soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .board-card-repair::before { content: '↻ '; }
 /* Runs on its own: lit like the board's other live states while it is on. */
