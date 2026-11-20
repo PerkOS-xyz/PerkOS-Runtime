@@ -1,6 +1,6 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
-import { APPROVE_AFTER_MAIN, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -70,6 +70,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number, roundLimit = REVIEW_ROUND_CAP): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
+  if (task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)) return task.reviewNotice
   if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
