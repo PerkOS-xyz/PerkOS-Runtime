@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isMergeBaseMoved, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -25,7 +25,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
   if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest
   if (merge?.state === 'ready') return 'Ready to merge'
-  if (merge?.state === 'blocked') return (!publicReasons && merge.reason) || 'Merge blocked'
+  if (merge?.state === 'blocked') return isMergeBaseMoved(merge.reason) ? undefined : (!publicReasons && merge.reason) || 'Merge blocked'
   if (merge?.state === 'dismissed') return (!publicReasons && merge.reason) || 'Merge dismissed'
   if (task.status !== 'Review' || waiting || task.dispatchState === 'working' || task.dispatchState === 'queued' || merge?.state === 'merging' || merge?.state === 'merged' || merge?.state === 'retry') return undefined
   if (task.reviewAttempt !== undefined) {

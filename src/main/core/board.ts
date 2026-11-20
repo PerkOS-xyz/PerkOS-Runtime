@@ -18,6 +18,25 @@ import { MAX_VALUE } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 
 export const TASK = 'task'
+export const BUILD_MOVE = 'buildMove'
+
+interface BuildAssignment { ownerNode: string | null; agentId: string | null }
+export interface BuildMove {
+  id: string
+  from: BuildAssignment
+  to: BuildAssignment
+  state: 'waiting' | 'running'
+}
+
+export function readBuildMove(value: unknown): BuildMove | undefined {
+  const move = value as Partial<BuildMove> | null | undefined
+  const assignment = (each: BuildAssignment | undefined): boolean => !!each
+    && (each.ownerNode === null || typeof each.ownerNode === 'string')
+    && (each.agentId === null || typeof each.agentId === 'string')
+  if (typeof move?.id === 'string' && (move.state === 'waiting' || move.state === 'running')
+      && assignment(move.from) && assignment(move.to)) return move as BuildMove
+  return undefined
+}
 /** A project's board settings, shared like its tasks: one entity per project, named by its id. */
 export const PROJECT = 'project'
 
@@ -78,7 +97,8 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
     const capture = readCapture(taskId, raw.capture)
-    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
+    return [{ ...failedFiles, ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }

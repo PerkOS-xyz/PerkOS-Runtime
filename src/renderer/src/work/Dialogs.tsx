@@ -2,7 +2,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
-import { mergeBlockedOnBase, mergeFailureOutput } from '../../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -193,6 +193,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
             <div className="proof-row">
               <Icon className="proof-icon" aria-label={line.status} />
               <span className="proof-label">{line.label}</span>
+              {line.captureToolFailure && <span title={line.captureToolFailure}>Could not capture (tool)</span>}
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
@@ -367,7 +368,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
-  const baseBlock = mergeBlockedOnBase(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const baseBlock = canRetryMergeCard(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const retryMerge = task && (canRetryOwnerMerge(task) ? task.id : baseBlock?.id)
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
@@ -468,6 +470,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
               {inReview && note === undefined && (
@@ -479,8 +482,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {merging !== undefined && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
               )}
-              {merging !== undefined && note === undefined && baseBlock && !onDevice && (
-                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, baseBlock.id, true))}>Try the merge again</button>
+              {merging !== undefined && note === undefined && retryMerge && !onDevice && (
+                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, retryMerge, true))}>Try the merge again</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (

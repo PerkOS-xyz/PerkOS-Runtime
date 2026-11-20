@@ -318,8 +318,12 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
-              <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
-              {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
+              <button type="button" className="ghost" disabled={node.state !== 'online' || node.permissionEnded !== undefined}
+                aria-describedby={node.state !== 'online' || node.permissionEnded !== undefined ? `add-agent-${node.id}` : undefined}
+                onClick={() => setDialog({ node })}>Add an agent</button>
+              {node.permissionEnded !== undefined
+                ? <p id={`add-agent-${node.id}`}>This link’s permission ended on {new Date(node.permissionEnded).toLocaleString()}.</p>
+                : node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
             <AgentList stats={statsFor(node)} node={node} team={shownTeams[node.id]} agents={linkedComputers[index]!.agents} showTaskCounts={activity?.[node.id] !== undefined} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>

@@ -38,7 +38,7 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { ProjectSettings, type ProjectSettingsHandle } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
-import { checksOf, pullNumber } from '../../../shared/proof'
+import { checksOf, missingCaptureSummary, pullNumber } from '../../../shared/proof'
 import { waitingFor, waitingLabel } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
@@ -877,10 +877,14 @@ const TaskCard = memo(function TaskCard({
   const working = (run?.state ?? task.dispatchState) === 'working'
   const model = working && task.observedRuntime !== undefined ? identityLabel(task.observedRuntime) : agent?.model
   const afterUpdate = task.dispatchState === 'after_update'
+  const queuedNotice = (task.dispatchState === 'queued' || afterUpdate) ? task.waitNotice : undefined
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
   const linkedPr = run === undefined ? task.pr : undefined
   const checks = checksOf(task.proof).filter(line => line.status !== 'skipped' || line.timedOut)
+  const missingCaptures = missingCaptureSummary(task.proof)
+  const captureStatus = missingCaptures && run === undefined && away === undefined && (task.status === 'Review' || task.status === 'Done')
+    && <span className="board-card-checks">{missingCaptures}</span>
   const blockers = task.status === 'Backlog' ? waiting ?? [] : []
   const failed = checks.filter(line => line.status === 'failed').length
   const stopped = checks.find(line => line.timedOut)
@@ -921,7 +925,7 @@ const TaskCard = memo(function TaskCard({
       : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
     const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
     const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
-      : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
+      : queuedNotice || afterUpdate ? <span className="board-card-live" role="status">{queuedNotice ?? 'Starts after the update'}</span>
       : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
       : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
       : (task.reviewNotice === REVIEW_AGAIN || task.reviewNotice === APPROVE_AFTER_MAIN) ? <span className="board-card-review">{reviewText}</span>
@@ -936,7 +940,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{captureStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -961,8 +965,8 @@ const TaskCard = memo(function TaskCard({
         {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
-        {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
-        {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
+        {(queuedNotice || afterUpdate) && <span className="board-card-live" role="status">{queuedNotice ?? 'Starts after the update'}</span>}
+        {!queuedNotice && boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
         {task.status !== 'In progress' && away !== undefined && (
           <span className="board-card-live" role="status">
             {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
@@ -988,6 +992,7 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
         )}
+        {captureStatus}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}

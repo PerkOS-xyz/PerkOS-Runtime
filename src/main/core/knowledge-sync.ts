@@ -20,6 +20,7 @@ import { GLOBAL_SCOPE, hashOf } from './knowledge'
 import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
+import { linkGrants, readsScope, sharesScope } from '../link-permission'
 import { journalSync } from './sync-journal'
 
 declare module '@deepseek-ai/cordis' {
@@ -64,6 +65,9 @@ export class KnowledgeSync extends Service {
     ctx.on('nodes/changed', nodes => this.watch(nodes))
     ctx.on('nodes/event', (nodeId, event) => {
       if (event.type === 'knowledge') this.schedule(nodeId, SETTLE_MS)
+    })
+    ctx.on('nodes/reset', (nodeId, sharingChanged) => {
+      if (sharingChanged && this.online.has(nodeId)) this.schedule(nodeId, SETTLE_MS)
     })
     ctx.on('knowledge/changed', () => {
       for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS)
@@ -133,8 +137,13 @@ export class KnowledgeSync extends Service {
     if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
+    const share = this.ctx.nodes.sharingFrom?.(nodeId)
     const scopes = [GLOBAL_SCOPE, ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
-    for (const scopeId of scopes) reports.push(await this.syncScope(nodeId, scopeId))
+    for (const scopeId of scopes) {
+      if (!readsScope(share, scopeId)) continue
+      const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+      if (grant === undefined || sharesScope(grant, scopeId)) reports.push(await this.syncScope(nodeId, scopeId))
+    }
     return reports
   }
 
@@ -178,17 +187,24 @@ export class KnowledgeSync extends Service {
     const remote = new Map((Array.isArray(remoteList) ? remoteList.filter(isEntry) : []).map(entry => [entry.id, entry]))
     const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
     const base = new Map(Object.values(stored).filter(isEntry).map(entry => [entry.id, entry]))
-    const steps = planSync(local, remote, base)
+    const canPush = () => {
+      const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+      return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesScope(grant, scopeId))
+    }
+    const writable = canPush()
+    const steps = planSync(local, remote, base).filter(step => writable || step.kind === 'pull')
 
     // Read what each side must send, in one call each.
     const needRemote = steps.filter(step => (step.kind === 'pull' || step.kind === 'merge') && remote.get(step.id)?.deleted !== true).map(step => step.id)
     const needLocal = steps.filter(step => step.kind !== 'drop' && local.get(step.id) !== undefined && local.get(step.id)?.deleted !== true).map(step => step.id)
+    const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+    if (grant !== undefined && !sharesScope(grant, scopeId)) return report
     const fromRemote = new Map(((await call('knowledge.sync.read', [scopeId, needRemote])) as Array<{ id: string; path: string; content: string }>).map(note => [note.id, note]))
     const fromLocal = new Map(this.ctx.knowledge.syncRead(scopeId, needLocal).map(note => [note.id, note]))
 
     const here: Change[] = []
     const there: Change[] = []
-    const next = new Map<string, SyncEntry>()
+    const next = writable ? new Map<string, SyncEntry>() : new Map(base)
     const deleted = (entry: SyncEntry): SyncEntry => ({ id: entry.id, path: entry.path, hash: '', deleted: true })
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
@@ -245,7 +261,10 @@ export class KnowledgeSync extends Service {
       }
     }
     // The peer first: if the link drops now, nothing changed here and the next sync starts over from the same base.
-    if (there.length > 0) await call('knowledge.sync.apply', [scopeId, there])
+    if (there.length > 0) {
+      if (!canPush()) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
+      await call('knowledge.sync.apply', [scopeId, there])
+    }
     this.ctx.knowledge.syncApply(scopeId, here)
     // Both sides now hold this: it is the base the next sync compares with. A note that landed
     // at another path here (its place was taken) shows as a move next time, and settles.

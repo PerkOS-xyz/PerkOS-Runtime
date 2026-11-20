@@ -27,3 +27,28 @@ it('counts executing reviews once even while their dispatch is finishing', () =>
   expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 3, running: 1, queued: 1 })
   expect(Work.prototype.load.call(work)).toEqual({ agents: 1, checks: 0, reviews: 1, merges: 2, queued: 1 })
 })
+
+it('holds queued reviews for the gap while builder reservations and active merges stay busy', () => {
+  const updater = { takingGap: false }
+  const runs = new Map([['review', { review: true, state: { state: 'queued' } }]])
+  const merging = new Set<string>()
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes: { updater } }, runs, merging, reviewing: new Set(), mergeBusy: new Set(),
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+  })
+
+  expect(work.canTakeUpdateGap()).toBe(true)
+  expect(work.computerBusy()).toBe(true)
+  runs.set('builder', { review: false, state: { state: 'working' } })
+  expect(work.canTakeUpdateGap()).toBe(false)
+  expect(work.computerBusy()).toBe(true)
+  runs.delete('builder')
+
+  updater.takingGap = true
+  expect(work.computerBusy()).toBe(false)
+  runs.get('review')!.state.state = 'working'
+  expect(work.computerBusy()).toBe(true)
+  runs.get('review')!.state.state = 'queued'
+  merging.add('approved-task')
+  expect(work.computerBusy()).toBe(true)
+})
