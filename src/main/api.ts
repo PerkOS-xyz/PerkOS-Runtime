@@ -7,6 +7,7 @@ import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
+import { serializeDeskForPublish } from '../shared/desks'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -557,7 +558,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': () => ctx.desks.list(),
-    'desks.get': id => ctx.desks.get(text(id, 'desk')),
+    // Keep the descriptor as an object on the wire for existing clients.
+    'desks.get': id => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk')))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
