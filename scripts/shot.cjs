@@ -6,12 +6,13 @@ const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
+const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'desk-project-chat', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'sparky-workload', 'sparky-workload-light', 'sparky-task-stop', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'desk-project-chat', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'sparky-workload', 'sparky-workload-light', 'sparky-task-stop', 'themes', 'theme-proposal', 'logs', 'devices', 'editor', 'knowledge', 'home', 'welcome', 'desk-wizard'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|editor|knowledge|home|welcome|desk-wizard [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -30,6 +31,7 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'd
     try {
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
+        : view === 'knowledge' ? '[data-shot-ready] .brain canvas'
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
@@ -71,13 +73,30 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'desk-sparky', 'd
             throw new Error('Scrolling must move the code without growing the page')
           }
           scroller.scrollTop = 0
-          if (innerWidth >= 1280) {
+          if (!${editorWithChat} && innerWidth >= 1280) {
             for (const panel of document.querySelectorAll('.desk-side')) {
               panel.dataset.open = 'true'
               if (checkLayout() >= closedWidth) throw new Error('Editor must shrink when a side panel opens')
               panel.dataset.open = 'false'
               if (!matches(checkLayout(), closedWidth)) throw new Error('Editor must expand when a side panel closes')
             }
+          }
+        })()`)
+      }
+      if ((editorWithChat || view === 'knowledge' || view === 'desk-sparky') && Number(size[1]) >= 1280) {
+        await window.webContents.executeJavaScript(`(() => {
+          const workspace = document.querySelector('.desk-workspace')
+          const files = workspace.querySelector('.desk-left')
+          const chat = workspace.querySelector('.desk-right[data-open="true"]')
+          const center = workspace.querySelector('.board-area')
+          const editor = ${editorWithChat}
+          if (!chat || (editor ? files?.dataset.open !== 'true' : files !== null)) {
+            throw new Error('Chat must be open and Files must appear only on Editor')
+          }
+          const left = editor ? files.getBoundingClientRect().right : workspace.getBoundingClientRect().left
+          const bounds = center.getBoundingClientRect()
+          if (Math.abs(bounds.left - left) > 1 || Math.abs(bounds.right - chat.getBoundingClientRect().left) > 1) {
+            throw new Error('The center must fill the space between the visible panels')
           }
         })()`)
       }

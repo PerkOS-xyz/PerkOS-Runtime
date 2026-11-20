@@ -580,12 +580,12 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           <button type="button" className="ghost" onClick={() => showSettings(moreButton.current)}>Project settings</button>
         </section>
       </header>
-      <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': !maximized && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
+      <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': editing && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
         {legacyChat && <div className="project-chat-panel" ref={chatRef}>
           <button type="button" className="ghost project-chat-close" aria-label="Close project chat" onClick={() => { onToggleChat?.(); chatToggleRef.current?.focus() }}><X size={16} aria-hidden="true" /></button>
           {chat}
         </div>}
-        {desk !== undefined && !maximized && (
+        {editing && (
           <aside className="desk-side desk-left" data-open={layout.files} aria-label="Project files">
             {layout.files
               ? <>
@@ -593,7 +593,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                   <span className="desk-side-title">Files</span>
                   <button type="button" className="ghost desk-side-close" aria-label="Hide the left panel" title="Hide the left panel" onClick={() => setLayout({ files: false })}><PanelLeftClose aria-hidden="true" /></button>
                 </div>
-                <div className="desk-side-body"><ProjectFiles projectId={project.id} folder={project.folder} picked={layout.picked} onPick={path => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ picked: path, center: 'editor' }) }} /></div>
+                <div className="desk-side-body"><ProjectFiles projectId={project.id} folder={project.folder} picked={layout.picked} onPick={path => setLayout({ picked: path })} /></div>
               </>
               : <button type="button" className="desk-rail" aria-label="Show the project's files" title="Files" onClick={() => setLayout({ files: true })}><PanelLeftOpen aria-hidden="true" /><span>Files</span></button>}
           </aside>

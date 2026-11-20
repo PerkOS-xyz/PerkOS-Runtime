@@ -21,6 +21,8 @@ it.each([
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },
+  { view: 'editor', density: undefined, chat: 'open' },
+  { view: 'knowledge', density: undefined, chat: 'open' },
   { view: 'welcome', density: undefined, chat: 'closed' },
 ])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
   const loadFile = vi.fn()
@@ -53,7 +55,9 @@ it.each([
   const painted = settings || view === 'nodes-map'
   expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(painted ? 3 : view === 'editor' ? 2 : 1)
+  const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' ? 2 : 1) + Number(deskLayout))
+  if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
