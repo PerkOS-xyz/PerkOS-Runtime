@@ -107,6 +107,11 @@ export class Chats extends Service {
   private readonly runningFile: string
   private readonly githubEpochs = new Map<string, number>()
   private readonly running = new Map<string, AbortController>()
+
+  answeringIn(matches: (chatId: string) => boolean): boolean {
+    for (const chatId of this.running.keys()) if (matches(chatId)) return true
+    return false
+  }
   private readonly briefs = new Set<(bot: Bot, asked: string, runs: string) => string>()
   /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
   private readonly pendingApprovals = new Map<string, (allow: boolean, why?: string) => void>()

@@ -220,8 +220,10 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
     const sparky = sparkyOf(ctx.bots.list())!
+    const answering = () => ctx.chats.answeringIn(chatId => chatId === sparkyChatId(project.id))
     ctx.sparkyDesk.send(project.id, '¿Qué me necesita hoy?')
-    await until(() => ctx.sparkyDesk.history(project.id).length === 3)
+    expect(answering()).toBe(true)
+    await until(() => ctx.sparkyDesk.history(project.id).length === 3 && !answering())
     const [asked, card, answer] = ctx.sparkyDesk.history(project.id)
     expect(asked).toMatchObject({ role: 'user', content: '¿Qué me necesita hoy?' })
     expect(card?.card?.kind).toBe('status')
