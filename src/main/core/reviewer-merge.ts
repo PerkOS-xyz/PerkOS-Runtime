@@ -523,10 +523,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (result.merged !== true) wait('GitHub refused the merge')
     return `Merged by PerkOS Runtime after ${review.agentName}'s review`
   } finally {
-    await Promise.all([temporary, baseWorktree].map(async path => {
+    const remove = async (path: string | undefined) => {
       if (path === undefined) return
       try { await git(folder, ['worktree', 'remove', '--force', path]) }
       finally { await rm(path, { recursive: true, force: true }) }
-    }))
+    }
+    // Both removals update the same repository's worktree metadata.
+    try { await remove(temporary) }
+    finally { await remove(baseWorktree) }
   }
 }
