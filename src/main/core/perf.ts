@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { errorMonitor } from 'node:events'
 import type { LogFields } from '../../shared/logs'
+import { MAIN_THREAD_BUSY, type MainThreadWarning } from '../../shared/main-thread'
 import type { Log } from './log'
 
 export const MINUTE_MS = 60_000
@@ -8,10 +9,13 @@ export const MINUTE_MS = 60_000
 type Outcome = { failed?: boolean; timeout?: boolean }
 type Fields = { projectId?: string; taskCode?: string; thresholdMs?: number }
 type Samples = { durations: number[]; failures: number; timeouts: number; mainThreadMs?: number }
+type BusyRun = { minutes: number; elapsedMs: number; calls: number; mainThreadMs: number }
 
 export class PerfJournal {
   private readonly samples = new Map<string, Samples>()
   private readonly traffic = new Map<string, { count: number; bytes: number }>()
+  private readonly busy = new Map<string, BusyRun>()
+  private lastFlush = performance.now()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
 
@@ -48,7 +52,39 @@ export class PerfJournal {
     }
   }
 
+  private warnAboutBusyOperations(elapsedMs: number): void {
+    // A missed sample cannot establish a streak across the gap.
+    if (elapsedMs >= 2 * MINUTE_MS) {
+      this.busy.clear()
+      return
+    }
+    const thresholdMs = elapsedMs * 0.20
+    for (const op of this.busy.keys()) {
+      if ((this.samples.get(op)?.mainThreadMs ?? 0) <= thresholdMs) this.busy.delete(op)
+    }
+    for (const [op, { durations, mainThreadMs }] of this.samples) {
+      if (mainThreadMs === undefined || mainThreadMs <= thresholdMs) continue
+      const run = this.busy.get(op) ?? { minutes: 0, elapsedMs: 0, calls: 0, mainThreadMs: 0 }
+      this.busy.set(op, run)
+      if (run.minutes === 5) continue
+      run.minutes += 1
+      run.elapsedMs += elapsedMs
+      run.calls += durations.length
+      run.mainThreadMs += mainThreadMs
+      if (run.minutes === 5) {
+        const scale = MINUTE_MS / run.elapsedMs
+        this.log.write('warn', MAIN_THREAD_BUSY, { data: {
+          op, callsPerMinute: run.calls * scale, secondsPerMinute: run.mainThreadMs * scale / 1000,
+        } satisfies Omit<MainThreadWarning, 'at'> })
+      }
+    }
+  }
+
   flush(): void {
+    const now = performance.now()
+    const elapsedMs = now - this.lastFlush
+    this.lastFlush = now
+    this.warnAboutBusyOperations(elapsedMs)
     if (this.samples.size === 0 && this.traffic.size === 0) return
     const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts, mainThreadMs }]) => {
       durations.sort((a, b) => a - b)
@@ -98,14 +134,14 @@ export function timed<T>(op: string, fn: () => Promise<T>, fields?: Fields & { o
 export function timed<T>(op: string, fn: () => T, fields?: Fields & { outcome?: (value: T) => Outcome }): T
 export function timed<T>(op: string, fn: () => T | Promise<T>, fields?: Fields & { outcome?: (value: T) => Outcome }): T | Promise<T> {
   const finish = start(op, fields)
-  const ok = (value: T, synchronous = false): T => { finish(fields?.outcome?.(value), synchronous); return value }
-  const fail = (error: unknown, synchronous = false): never => {
+  const ok = (value: T, synchronous: boolean): T => { finish(fields?.outcome?.(value), synchronous); return value }
+  const fail = (error: unknown, synchronous: boolean): never => {
     finish({ failed: true, timeout: error instanceof Error && error.name === 'TimeoutError' }, synchronous)
     throw error
   }
   let value: T | Promise<T>
   try { value = fn() } catch (error) { return fail(error, true) }
-  return value instanceof Promise ? value.then(ok, fail) : ok(value, true)
+  return value instanceof Promise ? value.then(result => ok(result, false), error => fail(error, false)) : ok(value, true)
 }
 
 const cliRunning = new Map<string, number>()

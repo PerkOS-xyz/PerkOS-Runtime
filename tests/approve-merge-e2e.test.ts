@@ -258,6 +258,15 @@ console.log(JSON.stringify(value));
     }
   } else if (baseFailure) {
     expect(card).toMatchObject({ state: 'blocked', head: approvedHead, reason: `Checks fail without this change: Typecheck: ${error}` })
+    const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
+    expect(entries.filter(line => line.event === 'merge.attempt_finished')).toEqual([
+      expect.objectContaining({ data: {
+        attempt: 1, head: approvedHead, durationMs: expect.any(Number), outcome: 'blocked',
+        reason: card.reason, permanent: true, retryAt: null,
+      } }),
+    ])
+    expect(entries.some(line => line.event === 'merge.blocked')).toBe(true)
+    expect(entries.some(line => line.event === 'merge.merged')).toBe(false)
     expect(card.checksWithout).toMatchObject({ base, checks: ['Typecheck'], firstError: error, key: expect.any(String), at: expect.any(Number) })
     if (automatic) expect(ctx.projects.task(task.id)?.checksWithout).toBeUndefined()
     const before = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })

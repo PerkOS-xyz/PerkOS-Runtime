@@ -21,6 +21,7 @@ it.each([
   { view: 'settings-voice', density: undefined, chat: 'closed', readySelector: '.speech-models' },
   { view: 'settings-profile', density: undefined, chat: 'closed', readySelector: '#computer-name' },
   { view: 'themes', density: undefined, chat: 'closed' },
+  { view: 'health', density: undefined, chat: 'closed' },
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },
