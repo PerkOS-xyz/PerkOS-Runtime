@@ -11,6 +11,8 @@ import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RepairStep, repairStepOf } from '../../shared/self-repair'
 import type { StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
+import { activityStats, type ActivityReview } from '../../shared/activity-stats'
+import { causeOf } from './health'
 import type {} from './bots'
 import type {} from './log'
 import type {} from './nodes'
@@ -25,7 +27,7 @@ declare module '@deepseek-ai/cordis' {
 /** The file names the journal writes (see `Log`). */
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
-const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started))"/
+const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed|not_started|cancelled)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started|abandoned))"/
 /** The events the self-repair score reads (see `src/shared/self-repair.ts`); tested on the raw line before it is parsed. */
 const REPAIR_EVENT = /"event":"(?:repair\.[a-z_]+|review\.asked_(?:person|again)|health\.[a-z_-]+|coordination\.settled|task\.(?:sent_back|approved|stopped))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
@@ -55,12 +57,17 @@ export function stepOf(line: string): StatStep | undefined {
     const data = typeof entry['data'] === 'object' && entry['data'] !== null ? entry['data'] as Record<string, unknown> : {}
     const mergedAt = typeof data['mergedAt'] === 'number' ? data['mergedAt'] : typeof data['mergedAt'] === 'string' ? Date.parse(data['mergedAt']) : NaN
     const step = matched[1] as StatStepName
+    if (step === 'merge.merged' && data['via'] === 'local') return undefined
+    const reviewId = entry['reviewId']
+    if (step !== 'review.not_started' && step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
     return {
       at, step, taskId,
-      // check.* lines carry none; the service fills it from the task.
+      // Older check lines omit the project; the service fills it from the task.
       projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
       ...(typeof entry['agentId'] === 'string' && entry['agentId'] !== '' ? { agentId: entry['agentId'] } : {}),
-      ...(typeof data['durationMs'] === 'number' ? { ms: data['durationMs'] } : {}),
+      ...(typeof reviewId === 'string' ? { reviewId } : {}),
+      ...(data['waited'] === false ? { waited: false } : {}),
+      ...(typeof data['durationMs'] === 'number' ? { ms: data['durationMs'] } : typeof data['waitMs'] === 'number' ? { ms: data['waitMs'] } : {}),
       ...(typeof entry['by'] === 'string' ? { by: entry['by'] } : {}),
       ...(step === 'merge.merged' && typeof entry['msg'] === 'string' && entry['msg'].startsWith('Merged by') ? { app: true } : {}),
       ...(Number.isFinite(mergedAt) ? { mergedAt } : {}),
@@ -83,11 +90,11 @@ export class Stats extends Service {
    * @param range - the range in milliseconds, and one project when given.
    * @returns this computer's facts for the table.
    */
-  facts(range: { from: number; to: number; projectId?: string }): StatFacts {
-    const { from, to, projectId } = range
+  facts(range: { from: number; to: number; projectId?: string; todayFrom?: number }): StatFacts {
+    const { from, to, projectId, todayFrom } = range
     const began = performance.now()
     this.ctx.get('log')?.flush()
-    const dayMs = this.refresh()
+    const { dayMs, unread } = this.refresh()
     const readMs = performance.now() - began
 
     const steps: StatStep[] = []
@@ -98,7 +105,7 @@ export class Stats extends Service {
       for (const step of kept.repairs) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) repairs.push(step)
     }
 
-    // A check line carries no project: take it from the task's other lines, or from the board.
+    // Fill project IDs missing from older journal lines.
     const projectOf = new Map<string, string>()
     for (const step of steps) if (step.projectId !== '') projectOf.set(step.taskId, step.projectId)
     const onBoard = new Map<string, string | undefined>()
@@ -120,10 +127,20 @@ export class Stats extends Service {
 
     const projects = this.ctx.projects.list()
     const reviews: StatReview[] = []
+    const activityReviews: ActivityReview[] = []
     for (const project of projects) {
       if (projectId !== undefined && project.id !== projectId) continue
       for (const record of this.ctx.projects.reviews(project.id)) {
         const at = record.finishedAt ?? record.createdAt
+        if (todayFrom !== undefined && at <= to) {
+          const { id, agentId, nodeId, taskId, projectId, state, createdAt, startedAt, finishedAt } = record
+          activityReviews.push({
+            id, agentId, nodeId, taskId, projectId, state, createdAt,
+            ...(startedAt === undefined ? {} : { startedAt }),
+            ...(finishedAt === undefined ? {} : { finishedAt }),
+            ...(state === 'failed' && at >= from ? { cause: causeOf(record.note, 'unknown review failure') } : {}),
+          })
+        }
         if (at < from || at > to) continue
         reviews.push({
           id: record.id, projectId: record.projectId, taskId: record.taskId, round: record.round, agentId: record.agentId, nodeId: record.nodeId,
@@ -140,7 +157,7 @@ export class Stats extends Service {
     for (const taskId of new Set(reviews.map(record => record.taskId))) {
       const task = this.ctx.projects.task(taskId)
       if (task === undefined) continue
-      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
+      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(task.code === undefined || task.code === '' ? {} : { code: task.code }) })
     }
 
     const self = this.ctx.nodes.self()
@@ -149,6 +166,12 @@ export class Stats extends Service {
       projects: projects.map(project => ({ id: project.id, name: project.name, ...(project.review === undefined ? {} : { review: project.review }) })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
       steps: own, reviews, tasks, repairs,
+      ...(todayFrom === undefined ? {} : {
+        activity: activityStats(self.id, { from, to, todayFrom },
+          projects.filter(project => projectId === undefined || project.id === projectId).flatMap(project => this.ctx.projects.board(project.id)),
+          projectId === undefined ? steps : resolved.filter(step => step.projectId === projectId),
+          activityReviews, !unread.some(day => day === '' || (day <= to && day + 86400_000 > todayFrom))),
+      }),
       readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100, coldDayMs: Math.round(this.coldMs * 100) / 100,
     }
   }
@@ -157,25 +180,28 @@ export class Stats extends Service {
    * Reads what was written since the last call.
    * @returns how long the slowest file took to read, in milliseconds.
    */
-  private refresh(): number {
+  private refresh(): { dayMs: number; unread: Array<number | ''> } {
+    const unread: Array<number | ''> = []
     let names: string[] = []
-    try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch { /* No journal yet. */ }
+    try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unread.push('') }
     for (const name of [...this.kept.keys()]) if (!names.includes(name)) this.kept.delete(name)
     let slowest = 0
     for (const name of names) {
       const began = performance.now()
       const fresh = !this.kept.has(name)
-      if (this.read(name)) {
+      const read = this.read(name)
+      if (read === undefined) unread.push(Date.parse(name.slice(0, 10)))
+      if (read) {
         const took = performance.now() - began
         slowest = Math.max(slowest, took)
         if (fresh) this.coldMs = Math.max(this.coldMs, took)
       }
     }
-    return slowest
+    return { dayMs: slowest, unread }
   }
 
   /** @returns whether bytes were read. */
-  private read(name: string): boolean {
+  private read(name: string): boolean | undefined {
     const path = join(this.dir, name)
     try {
       const stat = statSync(path)
@@ -188,7 +214,9 @@ export class Stats extends Service {
       if (length > 0) {
         const buffer = Buffer.alloc(length)
         const fd = openSync(path, 'r')
-        try { readSync(fd, buffer, 0, length, next.offset) } finally { closeSync(fd) }
+        let bytes: number
+        try { bytes = readSync(fd, buffer, 0, length, next.offset) } finally { closeSync(fd) }
+        if (bytes !== length) return undefined
         const end = buffer.lastIndexOf(0x0a)
         // Only whole lines count; a partial last line waits for the next read.
         if (end >= 0) {
@@ -205,6 +233,6 @@ export class Stats extends Service {
       next.mtimeMs = stat.mtimeMs
       this.kept.set(name, next)
       return length > 0
-    } catch { return false }
+    } catch { return undefined }
   }
 }

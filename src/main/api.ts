@@ -1,5 +1,5 @@
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
-import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -32,9 +32,11 @@ import type {} from './core/sparky-desk'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
+import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
+import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
@@ -82,7 +84,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
+  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile', 'tasks.finishEditing',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -95,14 +97,14 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
  * review to an agent, changing merge safeguards, and internal merge forwarding.
  * Coordination currently has no approval/merge action: coordination.get reads,
- * coordination.done acknowledges a message, and coordination.act supports only
- * drop-wait (remove a dependency) and review-again (request a review).
+ * coordination.done acknowledges a message, and coordination.act carries out
+ * questions without approving work.
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
@@ -161,14 +163,14 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour',
-  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
   'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
@@ -343,10 +345,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const coordinatorAgentFields = async (value: unknown, current?: Bot): Promise<Partial<BotDraft>> => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('An agent needs its fields.')
     const fields = value as Record<string, unknown>
-    const allowed: readonly string[] = COORDINATOR_AGENT_FIELDS
+    const allowed: readonly string[] = current === undefined ? [...COORDINATOR_AGENT_FIELDS, 'avatar', 'effort'] : COORDINATOR_AGENT_FIELDS
     const other = Object.keys(fields).filter(key => !allowed.includes(key))
     if (other.length > 0) {
-      throw new Error(`A coordinator cannot set ${other.join(', ')}. It sets only an agent's name, role, runtime, model, daily limit and instructions; the rest is set in PerkOS Runtime on the computer.`)
+      throw new Error(`A coordinator cannot set ${other.join(', ')}. Configure these fields in PerkOS Runtime on the computer.`)
     }
     const patch: Partial<BotDraft> = {}
     for (const key of ['name', 'role', 'runtime', 'model', 'instructions'] as const) {
@@ -359,6 +361,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       patch.dailyTokens = daily
     }
     if (current === undefined && (patch.name === undefined || patch.runtime === undefined)) throw new Error('A new agent needs a name and a runtime.')
+    if (fields.avatar !== undefined) {
+      if (typeof fields.avatar !== 'number' || !isAgentAvatar(fields.avatar)) throw new Error('Choose an avatar from the PerkOS catalog.')
+      patch.avatar = fields.avatar
+    }
     if (patch.runtime === undefined && patch.model === undefined) return patch
     const statuses = await ctx.runtimes.statuses()
     const runtimeId = patch.runtime ?? current?.runtime ?? ''
@@ -370,6 +376,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     const models = [...new Set([...runtime.models, ...(runtime.modelCatalog ?? []).map(each => each.slug), ...(runtime.defaultModel === '' ? [] : [runtime.defaultModel])])]
     if (model !== '' && !models.includes(model)) {
       throw new Error(`${runtime.label} on this computer has no model ${model}. Choose one of: ${models.join(', ') || 'none listed'}; or leave the model out for its default.`)
+    }
+    if (fields.effort !== undefined) {
+      const effort = text(fields.effort, 'effort')
+      const levels = runtime.modelCatalog?.find(entry => entry.slug === (model || runtime.defaultModel))?.effortLevels ?? runtime.effortLevels
+      if (!levels?.includes(effort)) throw new Error('Choose a reasoning effort supported by this model.')
+      patch.effort = effort
     }
     return patch
   }
@@ -388,7 +400,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   /** Create an agent here for a coordinator the person let manage agents. */
   const coordinatorCreate = async (value: unknown): Promise<Bot> => {
     const patch = await coordinatorAgentFields(value)
-    const bot = ctx.bots.create({ name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '', ...(patch.dailyTokens === undefined ? {} : { dailyTokens: patch.dailyTokens }) })
+    const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
     journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
     return bot
   }
@@ -408,6 +420,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     opened.add(id)
     return id
   }
+  /** The window's own errors: at most 20 a minute, each cut short, journalled as `error.caught`. */
+  const reportWindowError = windowErrors(() => ctx.get('log'))
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -425,6 +439,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.creationOptions': () => ({ avatar: true, effort: true }),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
     'bots.remove': id => ctx.bots.remove(text(id, 'id')),
     'runtimes.list': () => ctx.runtimes.statuses(),
@@ -490,7 +505,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.status': id => gitStatus(folderOf(id)),
     'projects.git.diff': (id, path) => gitDiff(folderOf(id), optionalText(path, 'file')),
     'projects.git.branch': (id, name) => gitBranch(folderOf(id), text(name, 'branch')),
-    'projects.git.commit': (id, message) => gitCommit(folderOf(id), text(message, 'message')),
+    'projects.git.commit': (id, message, paths) => {
+      if (paths !== undefined && !Array.isArray(paths)) throw new Error('Commit paths must be a list.')
+      return gitCommit(folderOf(id), text(message, 'message'), paths?.map(path => text(path, 'path')))
+    },
     'projects.git.push': id => gitPush(folderOf(id)),
     'projects.git.pull': id => gitPull(folderOf(id)),
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
@@ -498,7 +516,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(id, 'project')
+      const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
+      const lines = typeof maxLines === 'number' ? maxLines : 600
+      return maxDiff === undefined
+        ? ctx.projects.setMergePolicy(projectId, globs, lines)
+        : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
+    },
     'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
     'projects.setSelfRepair': (id, on) => {
       onThisComputer()
@@ -512,6 +538,29 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
       return ctx.projects.setMerger(text(id, 'project'), merger)
+    },
+    'projects.setRouter': (id, value) => {
+      const projectId = text(id, 'project')
+      const current = ctx.projects.router(projectId)
+      const moves = field(value, 'moves')
+      const settings = field(value, 'settings')
+      if (moves !== undefined || settings !== undefined) {
+        if (current === undefined) throw new Error('Choose a routing computer first.')
+        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
+        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
+          throw new Error('Choose valid routing settings.')
+        }
+        return ctx.projects.setRouter(projectId, {
+          ...current,
+          ...(typeof moves === 'boolean' ? { moves } : {}),
+          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
+        })
+      }
+      const self = ctx.nodes.self()
+      return ctx.projects.setRouter(projectId, value == null ? null : {
+        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+        ...(current?.settings === undefined ? {} : { settings: current.settings }),
+      })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
@@ -537,7 +586,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const task = ctx.projects.task(taskId)
         return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
       }))
-      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
+      // The chat still says what was done when the owner cannot be read; its words may then be a step behind.
+      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch((error: unknown) => { ctx.get('log')?.error('sync.oplog', 'api.ts projects.sparky.did', error, { expected: true }) })
       ctx.sparkyDesk.did(
         projectId,
         text(action, 'action') as DeskAction,
@@ -562,25 +612,34 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'brakes.get': () => ctx.brakes.state(),
     'brakes.stop': () => ctx.brakes.stop(),
     'brakes.resume': () => ctx.brakes.resume(),
-    'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
-    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message'), by),
+    'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message'), by),
+    'coordination.act': (projectId, messageId) => {
+      const args = [text(projectId, 'project'), text(messageId, 'message')] as const
+      const fromWindow = host.local || (behind?.for.kind === 'person' && behind.for.device === undefined)
+      return ctx.coordinator.act(...args, by, fromWindow || managesAgents ? {
+        forward: nodeId => ctx.nodes.call(nodeId, 'coordination.act', [...args], through()),
+      } : undefined)
+    },
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
-    'tasks.update': (id, patch) => {
+    'tasks.update': (id, patch, project) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
-      if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
+      const projectId = project === undefined ? undefined : text(project, 'project')
+      if (coordinate && update.status !== undefined && update.status !== (projectId === undefined
+        ? ctx.projects.task(taskId)
+        : ctx.projects.resolveTask(projectId, taskId))?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
-      await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch(() => undefined)
+      await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
       ctx.projects.removeTask(text(id, 'task'))
     },
     'tasks.work': () => ctx.work.states(),
@@ -590,15 +649,26 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ? ctx.work.stop(text(id, 'task'), by)
       : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by)),
     // The person asks for another review of a task stuck in Review; its owner starts it.
-    'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], taskId => {
+    'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], async taskId => {
+      const editing = ctx.work.finishTaskEditing(taskId)
+      if (editing) await editing
       const task = ctx.projects.task(taskId)
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
     'tasks.sendBack': (id, note) => {
-      ctx.projects.decide(text(id, 'task'), {})
-      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person', by))
+      const taskId = text(id, 'task')
+      const feedback = text(note, 'note')
+      const task = ctx.projects.task(taskId)
+      // Cancel any review on this computer immediately when the builder is elsewhere.
+      if (task && !ctx.projects.owns(task)) ctx.projects.decide(taskId, {})
+      return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
+        const editing = ctx.work.finishTaskEditing(taskId)
+        if (editing) await editing
+        ctx.projects.decide(taskId, {})
+        ctx.work.sendBack(taskId, feedback, 'person', by)
+      })
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
@@ -655,13 +725,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
     }),
-    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => {
-      const task = ctx.projects.task(taskId)
-      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
-      const refusal = ctx.work.taskFileSaveRefusal(task)
-      if (refusal) throw new Error(refusal)
-      return taskWriteFile(task.worktree, path, hash, contents)
-    }),
+    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
+    'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -805,6 +870,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       health.setWatchdog(enabled)
     },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // An error the app's own window showed or survived. Refused to any other device by WINDOW_ONLY.
+    'diagnostics.report': report => { reportWindowError(report) },
     // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
     'health.saveReport': async () => {
       const health = ctx.get('health')
@@ -836,10 +903,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
-      const { from, to, projectId } = asked
+      const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
-      return ctx.stats.facts({ from, to, ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+      return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
@@ -888,7 +955,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // It has this computer sync with every computer linked to it: not for one of them to set going.
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
       const online = ctx.nodes.list().filter(node => node.state === 'online')
-      return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch(() => []) })))
+      return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch((error: unknown) => {
+        ctx.get('log')?.error('sync.knowledge', 'api.ts knowledge.sync.now', error, { expected: true })
+        return []
+      }) })))
     },
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
@@ -901,6 +971,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
+    },
+    'nodes.updateEvenWhenBusy': enabled => {
+      if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
+      return ctx.nodes.updateEvenWhenBusy(enabled)
     },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
@@ -931,6 +1005,56 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.overview': () => ctx.get('router')?.overview() ?? { projects: [], statuses: {}, decisionsLastHour: 0 },
+    'router.takes': () => {
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.takes
+    },
+    'router.setTakes': takes => {
+      if (typeof takes !== 'boolean') throw new Error('Choose whether to take tasks from other computers.')
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.setTakes(takes)
+    },
+    'router.status': () => {
+      const status = ctx.get('router')?.status()
+      if (status === undefined) throw new Error('The router is off on this computer.')
+      return status
+    },
+    'router.handover': (taskId, target, why) => {
+      if (typeof taskId !== 'string') return { moved: false, reason: 'invalid handover' }
+      const task = ctx.projects.task(taskId)
+      const to = target as Record<string, unknown> | null | undefined
+      const explanation = why as Record<string, unknown> | null | undefined
+      const refuse = (reason: string) => {
+        journalHandover(ctx, taskId, task, typeof to?.ownerNode === 'string' ? to.ownerNode : undefined,
+          typeof explanation?.rule === 'string' ? explanation.rule : undefined, reason, false)
+        return { moved: false, reason }
+      }
+      if (host.local || host.peer === undefined || behind?.for.kind !== 'sparky'
+        || (task !== undefined && ctx.projects.router(task.projectId)?.nodeId !== host.peer)) {
+        const refusal = refuse('only the project router may ask by itself')
+        if (paired && coordinate) throw new Error(refusal.reason)
+        return refusal
+      }
+      if (task === undefined) return refuse('task missing')
+      if (typeof to?.ownerNode !== 'string' || to.ownerNode === '' || typeof to.ownerName !== 'string'
+        || (to.agentId !== undefined && typeof to.agentId !== 'string')
+        || (to.agentName !== undefined && typeof to.agentName !== 'string')
+        || typeof explanation?.rule !== 'string' || typeof explanation.text !== 'string') return refuse('invalid handover')
+      const router = ctx.get('router')
+      if (router === undefined) return refuse('router is off')
+      return router.handover(taskId, {
+        ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName: to.agentName,
+      }, {
+        rule: explanation.rule, text: explanation.text,
+        ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
+        ...(typeof explanation.expectedPlacementAt === 'number' ? { expectedPlacementAt: explanation.expectedPlacementAt } : {}),
+        ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
+          ? { expectedAgentId: explanation.expectedAgentId } : {}),
+      })
+    },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))

@@ -18,7 +18,11 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
-import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
+import { isJournalEvent } from '../../shared/journal-events'
+import { ERROR_EVENT } from '../../shared/error-codes'
+import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
+import { proposeReviewer } from '../../shared/propose-reviewer'
+import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, type WatchedComputer } from '../../shared/computer-watch'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -32,6 +36,8 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './roster'
+import type {} from './work'
+import type {} from './runtimes'
 import { UPDATE_RESTORED } from './update-restore'
 
 declare module '@deepseek-ai/cordis' {
@@ -49,6 +55,9 @@ export interface HealthConfig {
 }
 
 const RECORD = 'health'
+const REVIEWER_PROPOSED = 'reviewer_proposed'
+const REVIEWER_CAUSE = 'no reviewer reachable'
+const REVIEWER_PROPOSAL_MS = 10 * 60_000
 /** How often a cause that keeps happening after it was told is noted again. */
 const STILL_MS = 10 * 60_000
 const DAY_MS = 24 * 60 * 60_000
@@ -92,10 +101,10 @@ function reasonOf(entry: LogEntry): string {
 }
 
 /** The same failure with different numbers, ids or names is one cause. */
-export function causeOf(reason: string): string {
+export function causeOf(reason: string, unknownCause?: string): string {
   const exit = reviewExit(reason)
   if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
-  return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
+  return unknownCause ?? reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
 interface Failure {
@@ -114,7 +123,7 @@ function strings(value: unknown): string[] {
 export const RULES: readonly Rule[] = [
   {
     id: 'no-reviewer',
-    cause: entry => entry.event === 'reviewer.none_reachable' ? 'no reviewer reachable' : undefined,
+    cause: () => undefined, // Retain the wording for records from older versions.
     limit: 20,
     text: (computer, _cause, count) => `${computer} found no reviewer it could reach ${count} times in the last hour, so its tasks wait in Review. Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.`,
     line: computer => `${computer} kept finding no reviewer it could reach, so its tasks waited in Review.`,
@@ -124,7 +133,7 @@ export const RULES: readonly Rule[] = [
   {
     id: 'signed-out',
     cause: entry => {
-      if (entry.event !== 'review.failed') return undefined
+      if (entry.event !== 'review.failed' && entry.event !== 'review.not_started') return undefined
       return /^Sign in to (.+?) to use your plan/.exec(reasonOf(entry))?.[1]
     },
     limit: 3,
@@ -195,7 +204,7 @@ export class Health extends Service {
     })
     const pending: LogEntry[] = []
     let replaying = true
-    this.ready = this.remember().catch(() => {}).then(() => {
+    this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
       replaying = false
       for (const entry of pending) {
         try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
@@ -214,7 +223,7 @@ export class Health extends Service {
       ctx.effect(() => () => clearInterval(timer))
     }
     if (config.everyMs !== 0) {
-      const timer = setInterval(() => { void this.watchComputers().catch(() => {}) }, 60_000)
+      const timer = setInterval(() => { void this.watchComputers().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts watchComputers', error, { expected: true }) }) }, 60_000)
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
@@ -226,6 +235,7 @@ export class Health extends Service {
     this.watching = true
     try {
       await this.ready
+      this.watchReviewers(now)
       const self = this.ctx.nodes.self()
       const nodes = this.ctx.nodes.list()
       const projects = this.ctx.projects.list()
@@ -259,6 +269,66 @@ export class Health extends Service {
     } finally { this.watching = false }
   }
 
+  /** One proposal at a time on the owner computer, even when several projects are waiting. */
+  private watchReviewers(now: number): number {
+    const work = this.ctx.get('work')
+    const bots = this.ctx.get('bots')
+    const orgs = this.ctx.get('orgs')?.list()
+    if (work === undefined || bots === undefined || orgs === undefined || this.ctx.get('coordinator') === undefined
+      || this.ctx.get('brakes')?.stopped === true) return 0
+
+    const self = this.ctx.nodes.self()
+    const projects = this.ctx.projects.list()
+    const waiting: Array<{ project: Project; task: Task; since: number }> = []
+    for (const project of projects) {
+      if (project.review !== 'reviewer') continue
+      const tasks = this.ctx.projects.board(project.id).filter(task => task.status === 'Review'
+        && this.ctx.projects.owns(task) && waitingForReviewer(task.reviewNotice) && !work.hasReviewer(project, task))
+      if (tasks.length === 0) continue
+      const dates = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
+      for (const task of tasks) waiting.push({ project, task, since: Date.parse(dates.get(task.id) ?? '') })
+    }
+
+    let settled = 0
+    if (waiting.length === 0) settled += this.over('no-reviewer', REVIEWER_CAUSE)
+    const previous = projects.find(project => this.reviewerProposal(project, self.id) !== undefined)
+    if (previous !== undefined && !waiting.some(each => reviewBusiness(each.project, orgs) === reviewBusiness(previous, orgs))) {
+      settled += this.over(REVIEWER_PROPOSED, REVIEWER_CAUSE, self.id, 'The wait for a reviewer ended.')
+    }
+    const next = waiting.filter(each => now - each.since >= REVIEWER_PROPOSAL_MS).sort((a, b) => a.since - b.since)[0]
+    if (next === undefined || (previous !== undefined && this.reviewerProposal(previous, self.id) !== undefined)) return settled
+
+    settled += this.over('no-reviewer', REVIEWER_CAUSE)
+    const runtimes = this.ctx.get('runtimes')?.known() ?? []
+    const authorIds = new Set(waiting.flatMap(({ task }) => task.agentId === undefined ? [] : [task.agentId]))
+    const authorRuntime = next.task.agentId === undefined ? undefined : bots.get(next.task.agentId)?.runtime
+    const agent = proposeReviewer(bots.list(), runtimes, authorRuntime, next.project, orgs, authorIds)
+    const count = waiting.length
+    const prefix = `${self.name} has no reviewer it can reach, so ${count} ${count === 1 ? 'task waits' : 'tasks wait'} in Review.`
+    const runtime = runtimes.find(each => each.id === agent?.runtime)?.label ?? agent?.runtime
+    const signIn = runtimes.find(each => each.subscription && supportsReview(each.id))?.label ?? 'Claude Code'
+    const text = agent === undefined
+      ? `${prefix} Sign in to ${signIn} on that computer in Settings under Models.`
+      : `${prefix} ${agent.id === undefined ? 'Add a reviewer there that runs on' : `Switch ${agent.name} there to`} ${runtime}?`
+    this.tellOnce(REVIEWER_PROPOSED, REVIEWER_CAUSE, text, agent === undefined ? undefined : {
+      kind: 'add-reviewer', label: 'Add this reviewer', nodeId: self.id, agent,
+    }, self.id, next.project.id)
+    return settled
+  }
+
+  private reviewerProposal(project: Project, nodeId: string) {
+    return this.ctx.oplog.list(projectScope(project.id), RECORD).find(record =>
+      record.fields['rule'] === REVIEWER_PROPOSED && record.fields['node'] === nodeId && record.fields['quiet'] !== true)
+  }
+
+  hasOpenReviewerProposal(nodeId: string): boolean {
+    const coordinator = this.ctx.get('coordinator')
+    return coordinator !== undefined && this.ctx.projects.list().some(project => {
+      const record = this.reviewerProposal(project, nodeId)
+      return record !== undefined && coordinator.messages(project.id).some(message => message.id === record.fields['messageId'] && message.ok !== true)
+    })
+  }
+
   private window(rule?: { windowMs?: number }): number {
     return rule?.windowMs ?? this.config.windowMs ?? 60 * 60_000
   }
@@ -282,7 +352,7 @@ export class Health extends Service {
       const rule = RULES.find(each => name.startsWith(each.id + '\0'))
       return entries.some(each => now - each.at < this.window(rule))
     })
-    let settled = 0
+    let settled = this.watchReviewers(now)
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
       const records = this.ctx.oplog.list(scope, RECORD)
@@ -316,11 +386,18 @@ export class Health extends Service {
     if (log === undefined) return
     const window = Math.max(...RULES.map(rule => this.window(rule)))
     let oldest = now
+    // Silent: the window read below fails the same way and its caller journals it; this only loses the restore notice.
     const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
     for (const entry of (await this.readWindow(now, window)).reverse()) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= window) continue
       oldest = Math.min(oldest, at)
+      // A line folded by the journal stands for the repeats it counted: they count as often as they happened.
+      if (entry.event.endsWith('.repeated')) {
+        const times = Math.min(200, Number((entry.data as { count?: unknown } | null)?.count) || 0)
+        for (let n = 0; n < times; n++) this.note({ ...entry, event: entry.event.slice(0, -'.repeated'.length), data: null }, false)
+        continue
+      }
       this.note(entry, false)
     }
     this.since = oldest
@@ -360,7 +437,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure'
+        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
@@ -384,6 +461,7 @@ export class Health extends Service {
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
       day: await this.day(now),
       crashes: this.crashes(now),
+      errors: await this.errors(now),
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
@@ -394,16 +472,25 @@ export class Health extends Service {
    * worked and what stopped, which otherwise somebody has to put together by hand.
    */
   private async day(now: number): Promise<HealthDay> {
-    const day: HealthDay = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0, causes: [] }
+    const day = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, reviewsNotStarted: 0, reviewsCancelled: 0, mergesStopped: 0, moved: 0, asked: 0 } satisfies Omit<HealthDay, 'causes'>
     const causes = new Map<string, { count: number; tasks: Set<string> }>()
-    const stopped = (entry: LogEntry): void => {
+    // A failure counts once per task and reason: the same one written again and again is still one failure.
+    const counted = new Set<string>()
+    /** @returns whether this line is a new failure, counted now. */
+    const stopped = (entry: LogEntry): boolean => {
       const data = entry.data as Record<string, unknown> | null
       const raw = [data?.['reason'], data?.['message'], entry.msg].find((each): each is string => typeof each === 'string' && each.trim() !== '') ?? 'No reason recorded'
       const text = causeOf(raw.replace(/^Waiting for you:\s*/i, ''))
+      if (entry.taskId) {
+        const key = `${entry.event}\0${entry.taskId}\0${text}`
+        if (counted.has(key)) return false
+        counted.add(key)
+      }
       const cause = causes.get(text) ?? { count: 0, tasks: new Set<string>() }
       cause.count += 1
       if (entry.taskId) cause.tasks.add(entry.taskId)
       causes.set(text, cause)
+      return true
     }
     // Moved and asked are counted as the self-repair score on Home counts them, so both views agree.
     const repairs: RepairStep[] = []
@@ -415,30 +502,59 @@ export class Health extends Service {
       if (entry.event === 'task.finished') day.finished += 1
       else if (entry.event === 'task.approved') day.approved += 1
       else if (entry.event === 'task.sent_back') day.sentBack += 1
-      else if (entry.event === 'review.failed') { day.reviewsFailed += 1; stopped(entry) }
-      else if (entry.event === 'merge.blocked') { day.mergesStopped += 1; stopped(entry) }
+      else if (entry.event === 'review.failed') { if (stopped(entry)) day.reviewsFailed += 1 }
+      else if (entry.event === 'review.not_started') day.reviewsNotStarted += 1
+      else if (entry.event === 'review.cancelled') day.reviewsCancelled += 1
+      else if (entry.event === 'merge.blocked') { if (stopped(entry)) day.mergesStopped += 1 }
     }
     const reviewers = new Set(this.ctx.projects.list().filter(project => project.review === 'reviewer').map(project => project.id))
     const totals = selfRepairTotals(repairs, reviewers)
     day.moved = totals.repaired
     day.asked = totals.handed
-    day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
-    return day
+    return { ...day, causes: [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6) }
   }
 
-  private async readWindow(now: number, window: number, cap = Infinity): Promise<LogEntry[]> {
+  private async readWindow(now: number, window: number, cap = Infinity, filter: { eventPrefix?: string } = {}): Promise<LogEntry[]> {
     const log = this.ctx.get('log')
     if (!log) return []
     const entries: LogEntry[] = []
     let cursor: string | null = null
     do {
       try {
-        const page = await log.query({ from: new Date(now - window).toISOString(), to: new Date(now).toISOString(), limit: Math.min(2000, cap - entries.length), cursor })
+        const page = await log.query({ from: new Date(now - window).toISOString(), to: new Date(now).toISOString(), limit: Math.min(2000, cap - entries.length), cursor, ...filter })
         entries.push(...page.entries)
         cursor = page.cursor
       } catch { break }
     } while (cursor && entries.length < cap)
     return entries
+  }
+
+  /**
+   * The errors this computer survived in the last 24 hours (`error.caught` lines), one row per code and place.
+   * A line folded into a `.repeated` line counts as often as it repeated.
+   */
+  async errors(now = Date.now()): Promise<HealthError[]> {
+    const rows = new Map<string, HealthError & { tasksSeen: Set<string> }>()
+    // Oldest first, so the last message of a row is the latest.
+    for (const entry of (await this.readWindow(now, DAY_MS, Infinity, { eventPrefix: ERROR_EVENT })).reverse()) {
+      const repeated = entry.event === `${ERROR_EVENT}.repeated`
+      if (entry.event !== ERROR_EVENT && !repeated) continue
+      const data = (entry.data ?? {}) as Record<string, unknown>
+      const at = Date.parse(entry.ts)
+      if (!Number.isFinite(at) || at > now || now - at >= DAY_MS || typeof data['code'] !== 'string' || typeof data['where'] !== 'string') continue
+      const key = `${data['code']}\0${data['where']}`
+      const row = rows.get(key) ?? { code: data['code'], where: data['where'], count: 0, tasks: [], firstAt: at, lastAt: at, message: '', tasksSeen: new Set<string>() }
+      const first = repeated && typeof data['firstAt'] === 'string' ? Date.parse(data['firstAt']) : at
+      const last = repeated && typeof data['lastAt'] === 'string' ? Date.parse(data['lastAt']) : at
+      row.count += repeated ? (typeof data['count'] === 'number' ? data['count'] : 0) : 1
+      row.firstAt = Math.min(row.firstAt, Number.isFinite(first) ? first : at)
+      if (!repeated && at >= row.lastAt) row.message = typeof data['message'] === 'string' ? data['message'] : ''
+      row.lastAt = Math.max(row.lastAt, Number.isFinite(last) ? last : at)
+      const task = entry.taskCode ?? entry.taskId
+      if (task) row.tasksSeen.add(task)
+      rows.set(key, row)
+    }
+    return [...rows.values()].map(({ tasksSeen, ...row }) => ({ ...row, tasks: [...tasksSeen].slice(0, 20) })).sort((a, b) => b.lastAt - a.lastAt).slice(0, 50)
   }
 
   /**
@@ -617,7 +733,7 @@ export class Health extends Service {
           priority: 'High',
           healthCause: cause,
           name,
-          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
+          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.not_started or review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })
       } else {
@@ -627,7 +743,8 @@ export class Health extends Service {
       }
     }
     if (!told) return
-    this.ctx.get('log')?.write('warn', `health.${rule.id}`, { msg: text, data: { cause, count, version } })
+    const event = `health.${rule.id}`
+    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: text, data: { cause, count, version } })
     try {
       const dir = join(this.config.dataDir, 'health')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -635,21 +752,27 @@ export class Health extends Service {
     } catch { /* The report is also in the project. */ }
   }
 
-  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction, nodeId?: string): void {
-    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], { action, nodeId })
+  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction, nodeId?: string, projectId?: string): void {
+    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], { action, nodeId, projectId })
   }
 
-  over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id): void {
-    const self = nodeId
+  over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id, answer = 'It has not happened again.'): number {
+    const coordinator = this.ctx.get('coordinator')
+    let settled = 0
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
       for (const record of this.ctx.oplog.list(scope, RECORD)) {
-        if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== self) continue
+        if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== nodeId) continue
         if (record.fields['quiet'] === true) continue
-        if (typeof record.fields['messageId'] === 'string') this.ctx.get('coordinator')?.close(project.id, record.fields['messageId'], 'It has not happened again.')
+        const id = record.fields['messageId']
+        if (typeof id === 'string' && coordinator?.messages(project.id).some(message => message.id === id && message.ok !== true)) {
+          coordinator.close(project.id, id, answer)
+          settled += 1
+        }
         this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
       }
     }
+    return settled
   }
 
   setWatchdog(enabled: boolean): void {

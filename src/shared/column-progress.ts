@@ -177,6 +177,61 @@ export function reviewLine(input: ColumnProgressInput) {
   }
 }
 
+function finishedReviews(tasks: readonly Task[], now: number) {
+  const computers = new Map<string, { nodeId: string; name: string; count: number }>()
+  for (const task of tasks) {
+    for (const review of task.reviews ?? []) {
+      const { nodeId, nodeName, finishedAt } = review
+      if (finishedAt === undefined || finishedAt < now - HOUR || finishedAt > now) continue
+      const computer = computers.get(nodeId)
+      if (computer) computer.count++
+      else computers.set(nodeId, { nodeId, name: nodeName, count: 1 })
+    }
+  }
+  return [...computers.values()]
+}
+
+function oldestCard(tasks: readonly Task[], status: Column): Task | undefined {
+  let oldest: Task | undefined
+  for (const task of tasks) {
+    if (task.status === status && task.statusAt !== undefined
+      && (oldest?.statusAt === undefined || task.statusAt < oldest.statusAt)) oldest = task
+  }
+  return oldest
+}
+
+export function inProgressDetails(input: InProgressInput, now: number, groups = inProgressLine(input)) {
+  const held = input.project.autoRun === true && reviewHold(input.project, input.tasks).held
+  const waitingByComputer = groups.map(group => group.cells.find(cell => cell.state === 'waiting')?.task)
+  return {
+    computers: groups.map((group, index) => {
+      const waiting = waitingByComputer.find((task, other) => other !== index && task !== undefined)
+      const idleReason = !empty(group) ? undefined : held ? 'New tasks do not start while Review is at its limit'
+        : waiting ? `${waiting.code ?? waiting.name} waits on its own computer: a task runs where its agent is`
+          : 'Nothing ready for it in Backlog'
+      return { ...group, cells: group.cells.map(cell => ({ ...cell, age: cardAge(cell.task, now) })), idleReason }
+    }),
+    reviews: finishedReviews(input.tasks, now),
+    oldest: oldestCard(input.tasks, 'In progress'),
+  }
+}
+
+export function reviewDetails(input: ColumnProgressInput, now: number, line = reviewLine(input)) {
+  const { review, merge } = line
+  return {
+    groups: [
+      { label: 'Needs you', cards: [...review, ...merge].filter(cell => cell.state === 'you') },
+      { label: 'Being reviewed', cards: review.filter(cell => cell.state === 'moving') },
+      { label: 'Waiting for a reviewer', cards: review.filter(cell => cell.state === 'waiting') },
+      { label: 'Merging', cards: merge.filter(cell => cell.state === 'moving') },
+      { label: 'Waiting to merge', cards: merge.filter(cell => cell.state === 'waiting') },
+    ],
+    freePlaces: line.room,
+    reviews: finishedReviews(input.tasks, now),
+    oldest: oldestCard(input.tasks, 'Review'),
+  }
+}
+
 const moveKinds = { started: 'started', finished: 'toReview', 'sent-back': 'back', done: 'done' } as const
 type Milestone = keyof typeof moveKinds
 type Column = 'In progress' | 'Review'
@@ -257,6 +312,10 @@ export class MoveLog {
     return at !== undefined && now - at >= wait
   }
 
+  minutesStill(column: Column, now: number): number {
+    return Math.max(0, Math.floor((now - (this.latest[column] ?? now)) / MINUTE))
+  }
+
   private touch(column: Column, at: number | undefined) {
     if (at !== undefined) this.latest[column] = Math.max(this.latest[column] ?? -Infinity, at)
   }
@@ -302,9 +361,12 @@ export function reviewLabel(line: ReturnType<typeof reviewLine>): string {
   return `Review, ${places}${held}. ${moving || 'None'} being reviewed, ${countCells(line.review, 'waiting')} waiting for a reviewer, ${countCells(line.review, 'you')} waiting for you. Merge, ${merge}${line.why === 'merge' ? ', new tasks wait' : ''}.`
 }
 
-export function cellTitle({ task, reason }: ProgressCell, now: number): string {
+function cardAge(task: Task, now: number): string {
   const seconds = Math.floor(Math.max(0, now - (task.statusAt ?? task.updatedAt)) / 1000)
-  const age = seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m`
+  return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m`
     : seconds < 86400 ? `${Math.floor(seconds / 3600)}h` : `${Math.floor(seconds / 86400)}d`
-  return `${task.code ? task.code + ' ' : ''}${task.name} · ${reason} · ${age}`
+}
+
+export function cellTitle({ task, reason }: ProgressCell, now: number): string {
+  return `${task.code ? task.code + ' ' : ''}${task.name} · ${reason} · ${cardAge(task, now)}`
 }

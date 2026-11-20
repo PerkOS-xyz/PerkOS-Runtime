@@ -8,24 +8,27 @@
  */
 import type { GitPullRequest, Task } from '../../shared/contract'
 import { checksOf } from '../../shared/proof'
-import { git, gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
+import { git, gitChangesNothing, gitClosePullRequest, gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
 
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
 export interface PullRequests {
   open(folder: string, title: string, body: string, destination?: { github: string; branch: string }): Promise<GitPullRequest>
   find(folder: string, destination: { github: string; branch: string }): Promise<GitPullRequest | undefined>
   view(folder: string, ref: string): Promise<GitPullRequest | undefined>
+  close?(repo: string, number: number, head: string, base: string, comment: string): Promise<boolean>
 }
 
-export const githubPullRequests: PullRequests = { open: gitOpenPullRequest, find: gitFindPullRequest, view: gitPullRequestAt }
+export const githubPullRequests: PullRequests = { open: gitOpenPullRequest, find: gitFindPullRequest, view: gitPullRequestAt, close: gitClosePullRequest }
 
 /** What approving did with the work. */
 export type Shipped =
   | { kind: 'pr'; pr: GitPullRequest; head: string; summary?: string }
   /** Committed on its branch; the repository has no GitHub origin to open a pull request on. */
-  | { kind: 'branch'; branch: string }
-  /** The agent changed no file. */
+  | { kind: 'branch'; branch: string; head: string }
+  /** There is no work left to merge. */
   | { kind: 'nothing' }
+  /** The reviewer approval changed while shipping was in progress. */
+  | { kind: 'stale' }
 
 /** @returns the commit message and pull request title: the task's name, on one line. */
 export function commitMessage(task: Pick<Task, 'name'>): string {
@@ -99,6 +102,7 @@ export async function pullRequestText(
     try {
       const reply = await Promise.race([
         (async () => {
+          // Silent: an unreadable diff only leaves it out of the description; the push itself reads it again and says its errors.
           const diff = typeof options.diff === 'function' ? await options.diff(() => expired).catch(() => '') : options.diff ?? ''
           if (expired) throw new Error('PR body timeout')
           return options.consult!(prBodyPrompt(task.name, task.prompt, diff))
@@ -116,6 +120,21 @@ export async function pullRequestText(
   return { title, body: [summary ?? title, checksLine].filter(part => part !== '').join('\n\n'), ...(summary === undefined ? {} : { summary }) }
 }
 
+/** After confirming the local branch is empty, check any different head already on GitHub. */
+export async function closeEmptyPullRequest(
+  folder: string, base: string, head: string, repo: string | undefined,
+  pr: GitPullRequest | undefined, pullRequests: PullRequests, current: () => boolean,
+): Promise<boolean> {
+  if (pr !== undefined) {
+    if (!repo || pr.state !== 'OPEN' || !pr.headRefOid) return false
+    if (pr.headRefOid !== head && !await gitChangesNothing(folder, base, pr.headRefOid)) return false
+    if (!current()) return false
+    if (!pullRequests.close) throw new Error('Closing pull requests is unavailable.')
+    if (!await pullRequests.close(repo, pr.number, pr.headRefOid, base, 'Nothing left to merge: main already has this change.')) return false
+  }
+  return current()
+}
+
 /**
  * Commit, push and open the pull request for a task's worktree.
  * @param folder - the task's worktree.
@@ -124,7 +143,7 @@ export async function pullRequestText(
  * @param consult - calls a model for the PR body; falls back to the task name when absent or when it fails.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number): Promise<Shipped> {
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean): Promise<Shipped> {
   const existing = task.pushRepo && task.branch ? await pullRequests.find(folder, { github: task.pushRepo, branch: task.branch }) : undefined
   task = { ...task, pr: existing?.url }
   // The app's own notes in the worktree (its setup's log) and the agents' proof files never go into the work.
@@ -136,9 +155,17 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   const headResult = await git(folder, ['rev-parse', 'HEAD'])
   if (headResult.code !== 0) throw new Error('Could not read the approved commit')
   const head = headResult.stdout.trim()
-  if (await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
+  const repo = task.pushRepo ?? status.github
+  if (reviewerCurrent && status.base && status.files.length === 0 && (!task.branch || task.branch === status.branch)
+    && status.base !== status.branch && status.github?.toLowerCase() === repo?.toLowerCase()
+    && await gitChangesNothing(folder, status.base, head)) {
+    const pr = repo && !task.pushRepo && status.branch ? await pullRequests.find(folder, { github: repo, branch: status.branch }) : existing
+    if (await closeEmptyPullRequest(folder, status.base, head, repo, pr, pullRequests, reviewerCurrent)) return { kind: 'nothing' }
+  }
+  if ((!reviewerCurrent || existing) && await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
+  if (reviewerCurrent && !reviewerCurrent()) return { kind: 'stale' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
-  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '' }
+  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
   if (!task.branch) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
   const [{ title, body, summary }] = await Promise.all([

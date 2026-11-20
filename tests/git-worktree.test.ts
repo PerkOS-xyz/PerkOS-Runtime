@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { gitDefaultComparisonBase, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 
 let dir: string
 let origin: string
@@ -62,8 +62,14 @@ describe('worktrees', () => {
 
   it('finds the default through ls-remote when origin/HEAD is not set', async () => {
     sh(repo, 'remote', 'set-head', 'origin', '-d')
+    sh(repo, 'branch', 'main')
     const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 't', shortId: 's' })
     expect(result.baseRef).toBe('origin/trunk')
+    commit(repo, 'later.md')
+    sh(repo, 'push', '-q', 'origin', 'trunk')
+    sh(result.worktreePath, 'merge', '--ff-only', 'origin/trunk')
+    commit(result.worktreePath, 'task.md')
+    expect(await gitDefaultComparisonBase(result.worktreePath)).toBe(sh(repo, 'rev-parse', 'origin/trunk'))
   })
 
   it('uses the current HEAD when there is no remote', async () => {

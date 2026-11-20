@@ -112,7 +112,7 @@ it.skipIf(process.platform !== 'darwin')('reports a passed Setup proof with the 
   locks()
   const onFinished = vi.fn()
   await runWorktreeSetup({ projectRoot, worktreePath, allow: () => false, onFinished })
-  expect(onFinished).toHaveBeenCalledWith(expect.objectContaining({ label: 'Setup', status: 'passed', note: "Reused the project's installed dependencies (same lockfile)." }), expect.any(Number), expect.any(String))
+  expect(onFinished).toHaveBeenCalledWith(expect.objectContaining({ label: 'Setup', status: 'passed', note: "Reused the project's installed dependencies (same lockfile)." }), expect.any(Number), expect.any(String), undefined, expect.any(Array))
 })
 
 it('runs setup as before when the project has no lockfile', async () => {

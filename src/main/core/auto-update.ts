@@ -1,3 +1,4 @@
+import { type JournalEvent } from '../../shared/journal-events'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -44,12 +45,17 @@ export class AutoUpdate {
   private running = false
   private installing = false
 
+  get draining(): boolean { return this.forcedAt !== undefined }
   get applying(): boolean { return this.installing }
   constructor(private readonly options: {
     settleMs?: number
     maxDelayMs?: number
     drainMs?: number
     retryMs?: number
+    updateEvenWhenBusy?: boolean
+    lastTurnAt?: number
+    turnTaken?: (at: number) => void
+    drainForUpdate?: (pause: boolean) => string[]
     port: number
     recoveryLog: string
     root: string
@@ -57,13 +63,18 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     busy: () => boolean
+    blockingRuns?: () => string[]
+    waitingSince?: Record<string, number>
+    saveWaitingSince?: (waits: Record<string, number>) => void
     changed: () => void
     relaunch: () => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
-    log?: (event: string, data?: unknown) => void
+    log?: (event: JournalEvent, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
-    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
+    this.lastTurnAt = options.lastTurnAt ?? -Infinity
+    for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
+    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
   }
   /**
    * True while an update waits for the computer to be free or is being put in
@@ -74,6 +85,10 @@ export class AutoUpdate {
     return this.installing || (this.status.keepLatest === true && this.drainingAt !== undefined)
   }
   private target = ''
+  private pendingSince = 0
+  private forcedAt?: number
+  private readonly pausedCodes = new Set<string>()
+  private lastTurnAt: number
   private firstSeen = 0
   private lastSeen = 0
   private drainingAt?: number
@@ -82,11 +97,20 @@ export class AutoUpdate {
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
+  private readonly waitSince = new Map<string, number>()
+  private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
+
+  noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
+    if (this.updating) this.held[kind].add(taskId)
+  }
 
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
     if (!enabled && !this.applying) {
       this.target = ''
+      this.forcedAt = undefined
+      delete this.status.updateDraining
+      this.pausedCodes.clear()
       this.drainingAt = undefined
       this.retryAt = 0
       this.manual = false
@@ -106,6 +130,9 @@ export class AutoUpdate {
     if (this.drainingAt === undefined || this.installing || this.manual) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
     this.drainingAt = undefined
+    this.forcedAt = undefined
+    delete this.status.updateDraining
+    this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
     this.status.updatePending = true
     this.options.changed()
@@ -143,7 +170,21 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
+    if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
+      this.status.updateDraining = true
+      this.forcedAt = this.lastTurnAt = now
+      this.options.turnTaken?.(now)
+      this.drainingAt = now
+      delete this.status.updatePending
+      this.options.drainForUpdate?.(false)
+      this.options.changed()
+    }
+    if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
+      const codes = this.options.drainForUpdate?.(true) ?? []
+      for (const code of codes) this.pausedCodes.add(code)
+    }
+    // Forced turns hold through active reviews, merges and checks until the computer is free.
+    if (this.forcedAt === undefined && this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
       this.deferUpdate()
       return
     }
@@ -164,6 +205,7 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let waiting = false
+    let waitedMs = 0
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
@@ -204,7 +246,10 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.status.keepLatest) return
       if (this.target !== target) {
+        this.held.starts.clear()
+        this.held.reviews.clear()
         if (!this.target) {
+          this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
           if (!this.status.keepLatest) return
           const oldest = Number(commits.split('\n')[0]) * 1000
@@ -232,7 +277,18 @@ export class AutoUpdate {
         this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
-      if (this.drainingAt === undefined || this.options.busy()) return
+      const busy = this.options.busy()
+      if (busy && !this.waitSince.has(target)) {
+        this.waitSince.set(target, now)
+        this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
+        try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
+        catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
+      }
+      if (this.drainingAt === undefined || busy) return
+      waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
+      if (this.forcedAt !== undefined) {
+        this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
+      }
       waiting = false
       this.installing = true
       this.options.changed()
@@ -298,6 +354,7 @@ export class AutoUpdate {
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
+        // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
@@ -305,6 +362,9 @@ export class AutoUpdate {
         delete this.status.updatingTo
         delete this.status.updatePending
         this.drainingAt = undefined
+        this.forcedAt = undefined
+        delete this.status.updateDraining
+        this.pausedCodes.clear()
       }
       this.installing = this.running = ready
       // Publish checkout blocks and their clearance even if the check returns early.
@@ -312,10 +372,11 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
-        this.options.log?.('update.relaunched', { target })
+        this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
         await this.options.relaunch()
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
+        // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
         if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
@@ -324,6 +385,9 @@ export class AutoUpdate {
         delete this.status.updatingTo
         delete this.status.updatePending
         this.drainingAt = undefined
+        this.forcedAt = undefined
+        delete this.status.updateDraining
+        this.pausedCodes.clear()
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.options.changed()
       }
@@ -394,6 +458,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     execFileSync('git', ['reset', '--hard', before], { cwd: root });
     const restartFile = join(dataDir, 'update-window.json');
+    // Silent: the restart note only spares a second relaunch; without it the app starts as after any restart.
     const restart = await fs.readFile(restartFile, 'utf8').then(JSON.parse).catch(() => ({}));
     await fs.writeFile(restartFile, JSON.stringify({ ...restart, relaunched: true })).catch(() => {});
   } finally {

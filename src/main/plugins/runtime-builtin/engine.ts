@@ -13,6 +13,7 @@
  * a time: asking for another stops the one that runs first.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { launchCli } from '../../core/perf'
 import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -193,6 +194,7 @@ export class BuiltinEngine {
     } else if (this.server?.model.id === model.id) {
       return this.server
     }
+    // Silent: the earlier start's caller gets its error; this one only waits for it to end.
     const before = this.starting?.done.catch(() => undefined)
     const done = (async () => {
       await before
@@ -225,7 +227,7 @@ export class BuiltinEngine {
     const log = openSync(logFile, 'w')
     let child: ChildProcess
     try {
-      child = spawn(binary, [
+      child = launchCli('builtin', 'serve', () => spawn(binary, [
         '-m', this.modelPath(model),
         '--alias', model.id,
         '--host', '127.0.0.1',
@@ -238,7 +240,7 @@ export class BuiltinEngine {
         '-ngl', '99',
         '--jinja',
         '--no-ui',
-      ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true })
+      ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true }))
     } finally {
       closeSync(log)
     }
@@ -270,7 +272,7 @@ export class BuiltinEngine {
 
     const deadline = Date.now() + 180_000
     while (this.child?.process === child && !child.killed && Date.now() < deadline) {
-      // A refused connection means the server is still loading the model.
+      // Silent: a refused connection means the server is still loading the model; the deadline below says when it never answers.
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
       if (health?.ok === true && this.child?.process === child && !child.killed) {
         this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, model }

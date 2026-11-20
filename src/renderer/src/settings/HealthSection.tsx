@@ -18,10 +18,13 @@ function computerLine(computer: HealthComputer): string {
 /** The last day of this computer in sentences: what got done, and what stopped and why. */
 export function dayLines(day: HealthDay): string[] {
   const times = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
-  if (day.finished + day.approved + day.sentBack + day.reviewsFailed + day.mergesStopped + day.moved + day.asked === 0) return ['Nothing ran on this computer in the last day.']
+  const notStarted = day.reviewsNotStarted ?? 0
+  const cancelled = day.reviewsCancelled ?? 0
+  if (notStarted + cancelled + day.finished + day.approved + day.sentBack + day.reviewsFailed + day.mergesStopped + day.moved + day.asked === 0) return ['Nothing ran on this computer in the last day.']
   return [
     `Its agents finished ${times(day.finished, 'task', 'tasks')}; ${times(day.approved, 'was', 'were')} approved and ${times(day.sentBack, 'was', 'were')} sent back.`,
     `${times(day.reviewsFailed, 'review', 'reviews')} could not finish and ${times(day.mergesStopped, 'merge', 'merges')} stopped.`,
+    ...(notStarted + cancelled > 0 ? [`${times(notStarted, 'review', 'reviews')} did not start and ${times(cancelled, 'was', 'were')} cancelled.`] : []),
     `Sparky moved stuck work ${times(day.moved, 'time', 'times')} by itself and asked you ${times(day.asked, 'time', 'times')}.`,
   ]
 }
@@ -150,6 +153,28 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
               <span>{saved ?? 'One file with the journal, the crash list and the versions. Crash dumps stay out: they can hold what was in memory.'}</span>
             </div>
           )}
+        </section>
+      )}
+
+      {report.errors !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-errors">
+          <div className="conn-section-head">
+            <h3 id="health-errors">Errors on this computer</h3>
+            <p>Errors the app survived in the last 24 hours, one row for each kind and place. Repeats are counted.</p>
+          </div>
+          {report.errors.length === 0
+            ? <p className="usage-empty">No errors in the last 24 hours.</p>
+            : (
+              <ul className="health-crashes">
+                {report.errors.map(row => (
+                  <li key={`${row.code}\0${row.where}`}>
+                    <b>{row.code} · {row.where}</b>
+                    <small>{row.count} {row.count === 1 ? 'time' : 'times'}{row.tasks.length > 0 ? ` · ${row.tasks.join(', ')}` : ''} · first {when(row.firstAt)} · last {when(row.lastAt)}</small>
+                    {row.message !== '' && <small>{row.message}</small>}
+                  </li>
+                ))}
+              </ul>
+            )}
         </section>
       )}
     </>

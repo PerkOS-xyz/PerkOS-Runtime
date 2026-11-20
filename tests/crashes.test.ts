@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createApi } from '../src/main/api'
-import { CrashKeeper, guardProcess, guardWindow, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
+import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -119,4 +119,26 @@ it('saves the report only from this computer\'s own window, through its save dia
 it('allows three reloads a minute', () => {
   const allow = reloadLimit()
   expect([allow(0), allow(1), allow(2), allow(3), allow(59_999), allow(60_000)]).toEqual([true, true, true, false, false, true])
+})
+
+it('journals app.stopping with reason start-failed and flushes it once the journal is attached', () => {
+  const log = journal()
+  const keeper = new CrashKeeper(build)
+  keeper.attach(log)
+  log.flush.mockClear()
+  recordStartFailure(keeper, new Error('port in use'))
+  expect(log.lines).toHaveLength(1)
+  expect(log.lines[0]).toMatchObject({ level: 'error', event: 'app.stopping', fields: { data: { reason: 'start-failed', version: build.version, commit: build.commit } } })
+  expect(String((log.lines[0]!.fields.data as { message: string }).message)).toContain('port in use')
+  expect(log.flush).toHaveBeenCalledTimes(1)
+})
+
+it('keeps the start-failed line of a failure before the journal exists and writes it when attached', () => {
+  const keeper = new CrashKeeper(build)
+  recordStartFailure(keeper, 'early')
+  recordStartFailure(undefined, 'no keeper')
+  const log = journal()
+  keeper.attach(log)
+  expect(log.lines.map(line => line.event)).toEqual(['app.stopping'])
+  expect(log.flush).toHaveBeenCalled()
 })

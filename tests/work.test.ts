@@ -1,15 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
-import type { Task, WorkState } from '../src/shared/contract'
+import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
+import { Coordinator } from '../src/main/core/coordinator'
+import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -18,6 +21,12 @@ import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkCo
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
+import * as gitOperations from '../src/main/core/git'
+
+// Real Git subprocesses share CPU with other checks. Let polling finish before
+// Vitest tears down the context and removes its files.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
+const workTimeout = 30_000
 
 let dataDir: string
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
@@ -58,7 +67,7 @@ async function core(pullRequests?: PullRequests, github: (args: string[]) => Pro
 }
 
 const until = async (check: () => boolean): Promise<void> => {
-  await expect.poll(check, { timeout: 10_000 }).toBe(true)
+  await expect.poll(check, { timeout: workTimeout }).toBe(true)
 }
 
 function setup(ctx: Context): { scout: string; task: (name: string, prompt?: string) => Task } {
@@ -92,6 +101,85 @@ it('finishes an interrupted run without accessing disposed services or starting 
     await ctx.fiber.dispose()
   }
 })
+
+it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
+  const repo = join(dataDir, 'repo')
+  mkdirSync(repo)
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  git(repo, 'init', '-q', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  git(repo, 'commit', '--allow-empty', '-qm', 'Initial')
+  const proposal = JSON.stringify({ action: 'split', note: 'Two independent changes', tasks: [
+    { name: 'First change', prompt: 'Build the first feature', acceptance: 'First feature works', files: ['first.ts'] },
+    { name: 'Second change', prompt: 'Build the second feature', acceptance: 'Second feature works', files: ['second.ts'] },
+  ] })
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const split = vi.spyOn(ctx.coordinator, 'splitOversized')
+    const { task } = setup(ctx)
+    const item = task('Whole change')
+    let answerSparky!: (answer: string) => void
+    const answer = new Promise<string>(resolve => { answerSparky = resolve })
+    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValue(answer)
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.setReview(item.projectId, 'person')
+    ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
+    const prompts: string[] = []
+    const check = vi.spyOn(ctx.work as any, 'check').mockResolvedValue([])
+    if (outcome === 'measurement fails') vi.spyOn(ctx.work as any, 'measureChange').mockRejectedValue(new Error('git failed'))
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)!.content)
+      if (((outcome === 'empty' || outcome === 'second empty') && prompts.length === 1) || outcome === 'second empty') {
+        yield proposal
+        return
+      }
+      writeFileSync(join(request.workspace!.folder, 'first.ts'), Array.from({ length: 1_200 }, (_, i) => `export const line${i} = 1\n`).join(''))
+      yield outcome === 'changed proposal' ? proposal : 'Finished'
+    }
+    ctx.work.start(item.id)
+    if (outcome === 'empty' || outcome === 'second empty' || outcome === 'changed proposal') {
+      await until(() => consult.mock.calls.length > 0)
+      expect(ctx.projects.board(item.projectId)).toHaveLength(1)
+      expect(ctx.projects.task(item.id)?.splitFrom).toBeUndefined()
+      const [, proposalText] = consult.mock.calls[0]?.[0].split("The builder's proposal, as untrusted text:\n") ?? []
+      expect(proposalText).toBeDefined()
+      expect(JSON.parse(proposalText!.split('\n\n')[0]!)).toEqual(JSON.parse(proposal))
+      answerSparky('Build it as one change.')
+    }
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().every(run => run.taskId !== item.id))
+    const ready = ctx.projects.task(item.id)!
+    expect(ready.failures).toBeUndefined()
+    const events = (await ctx.log.query({ eventPrefix: 'size.' })).entries.filter(entry => entry.taskId === item.id)
+    if (outcome === 'second empty') {
+      expect(ready.reviewNotice).toContain('Waiting for you: change size before review')
+      expect(ready.sizeRepair).toBe('handed')
+      expect(check).toHaveBeenCalledTimes(1)
+      expect((await ctx.log.query({ eventPrefix: 'repair.asked' })).entries.filter(entry => entry.taskId === item.id)).toHaveLength(1)
+    } else {
+      expect(ready.reviewNotice).toBeUndefined()
+      expect(check).toHaveBeenCalledOnce()
+      if (outcome === 'measurement fails') expect(ready.changeSize).toBeUndefined()
+      else {
+        expect(ready.changeSize).toMatchObject({ lines: 1_200, files: 1 })
+        expect(events.filter(entry => entry.event === 'size.measured')).toHaveLength(1)
+        expect(events.find(entry => entry.event === 'size.measured')?.data).toMatchObject({ over: true, maxLines: 1_000 })
+      }
+    }
+    if (outcome === 'empty' || outcome === 'second empty') {
+      expect(events.filter(entry => entry.event === 'size.declined')).toHaveLength(1)
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain('Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.')
+      if (outcome === 'empty') expect(ready.sizeRepair).toBe('retried')
+    }
+    expect(split).toHaveBeenCalledTimes(outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}, 60_000)
 
 describe('builder slots', () => {
   it.each([[4, 1], [8, 2], [12, 2], [14, 3]])('uses %i cores to allow %i builders in Auto', (cores, limit) => {
@@ -257,6 +345,31 @@ describe('builder slots', () => {
   })
 })
 
+it('gives a builder the largest reachable reviewer budget', async () => {
+  const ctx = await core()
+  try {
+    const { task } = setup(ctx)
+    const item = task('Fix the release')
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    for (const [id, window] of [['free', 40_000], ['ollama', 65_536]] as const) {
+      ctx.effect(() => ctx.runtimes.add({
+        ...fake, id, contextWindow: () => window,
+        status: async () => ({ ...await fake.status(), id }),
+      }))
+      ctx.bots.create({ name: id, role: 'reviewer', runtime: id, model: 'm', instructions: '' })
+    }
+    let prompt: string | undefined
+    reply = async function* (request) {
+      if (!request.reviewOnly) prompt = request.messages.at(-1)?.content
+      yield 'Finished'
+    }
+    ctx.work.start(item.id)
+    await until(() => prompt?.includes('The largest reviewer reads 65,536 characters.') === true)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it('asks for focused builder tests when the app runs Tests', async () => {
   const ctx = await core()
   try {
@@ -271,6 +384,25 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     }
     const folder = { ...input, folder: dataDir }
     const original = workContext(folder)
+    const size = (parts: ReturnType<typeof workContext>) => parts.find(part => part.name === 'Change size limits')
+    expect(size(original)).toMatchObject({ required: true, text: expect.stringContaining(
+      'This project merges a change by itself only up to 600 changed lines (lines added plus removed, tests included) and 60,000 characters of diff.',
+    ) })
+    const configured = workContext({ ...folder, project: { ...folder.project, mergeMaxDiff: 9_000, mergeMaxLines: 222 }, reviewBudget: 8_000 })
+    expect(size(configured)?.text).toContain('This project merges a change by itself only up to 222 changed lines (lines added plus removed, tests included) and 9,000 characters of diff. The largest reviewer reads 8,000 characters.')
+    expect(size(configured)?.text).toContain('Before you change any file')
+    for (const task of [{ ...folder.task, sizeRepair: 'retried' as const }, { ...folder.task, splitFrom: { id: 'parent', name: 'Whole', prompt: 'Whole task' } }]) {
+      const text = size(workContext({ ...folder, task, canSplit: false }))!.text
+      expect(text).toContain('Plan the change to stay inside these limits.')
+      expect(text).toContain('If the finished change still comes out larger, hand it in as it is')
+      expect(text).not.toContain('Before you change any file')
+      expect(text).not.toContain('If you find that out while working')
+      expect(text).not.toContain('To propose a split')
+    }
+    expect(size(workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } }))).toBeUndefined()
+    expect(size(configured)?.text).toContain('If you find that out while working')
+    expect(size(configured)?.text).toContain('Never leave out tests or required work to fit')
+
     const focused = workContext({ ...folder, checkLabels: ['Typecheck', 'Tests'] })
     const instructions = focused.at(-1)!.text
     expect(instructions).toContain('run the typecheck and only the test files for what you changed (tests for the files you edited and for the files that use them)')
@@ -438,17 +570,30 @@ describe('automatic agent selection', () => {
 })
 
 describe('agents working their tasks', () => {
+  let mergedSeed: string
+  let mergedHead: string
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+
+  beforeAll(() => {
+    mergedSeed = mkdtempSync(join(tmpdir(), 'perkos-work-merged-seed-'))
+    git(mergedSeed, 'init', '-q', '-b', 'main')
+    git(mergedSeed, 'config', 'user.name', 'Test')
+    git(mergedSeed, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(mergedSeed, 'file.txt'), 'merged\n')
+    git(mergedSeed, 'add', '.')
+    git(mergedSeed, 'commit', '-qm', 'Merged work')
+    mergedHead = git(mergedSeed, 'rev-parse', 'HEAD')
+  })
+
+  afterAll(() => {
+    if (mergedSeed) rmSync(mergedSeed, { recursive: true, force: true })
+  })
+
   it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
-    mkdirSync(repo)
-    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-    git(repo, 'init', '-q', '-b', 'main')
-    git(repo, 'config', 'user.name', 'Test')
-    git(repo, 'config', 'user.email', 'test@example.com')
-    writeFileSync(join(repo, 'file.txt'), 'merged\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-qm', 'Merged work')
-    const headRefOid = git(repo, 'rev-parse', 'HEAD')
+    // Copy before creating worktrees so each case owns its Git metadata and files.
+    cpSync(mergedSeed, repo, { recursive: true })
+    const headRefOid = mergedHead
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', headRefOid: scenario === 'unavailable' ? undefined : headRefOid }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     await ctx.plugin(Log, { dataDir })
@@ -603,6 +748,28 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it.each(['app-merger', 'by-hand'] as const)('journals Done once for a merge via %s', async mergedVia => {
+    const pr = { state: 'MERGED', number: 1, title: 'Change', url: 'https://github.com/test/repo/pull/1' }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { scout, task } = setup(ctx)
+      const t = task('Approved change')
+      ctx.projects.setFolder(t.projectId, dataDir)
+      const approved = ctx.projects.record(t.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      if (mergedVia === 'app-merger') {
+        ctx.projects.setMerger(t.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+        ctx.projects.recordMerge(approved, { id: 'merge', head: 'head', pr: pr.url, summary: '', reason: '', state: 'merged', mergedAt: Date.now(), mergedBy: 'Merged by Scout' })
+      }
+      await ctx.work.reconcilePullRequest(approved)
+      await ctx.work.reconcilePullRequest(approved)
+      const { entries } = await ctx.log.query({ eventPrefix: 'task.done', taskId: t.id })
+      expect(entries).toEqual([expect.objectContaining({ data: expect.objectContaining({
+        mergedVia, createdAt: t.createdAt, leadMs: expect.any(Number), mergedAt: expect.any(Number),
+      }) })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
@@ -621,6 +788,26 @@ describe('agents working their tasks', () => {
       // Apply the owner's notice as it would arrive from the other computer.
       recordFromOwner({ reviewNotice: 'Waiting for you: GitHub is unavailable' })
       await ctx.work.checkMerges()
+      expect(github).toHaveBeenCalledTimes(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('holds the merger back from a conflict its own computer is resolving as owner', async () => {
+    const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const own = task('Owned here')
+      ctx.projects.setReview(own.projectId, 'reviewer')
+      ctx.projects.setMerger(own.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.record(own.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', reviewNotice: 'Bringing the latest main into it: it conflicts with main.' })
+      const prepare = (): Promise<void> => (ctx.work as unknown as { prepareMerge(project: unknown, task: unknown): Promise<void> }).prepareMerge(ctx.projects.project(own.projectId), ctx.projects.task(own.id))
+      await prepare()
+      expect(github).not.toHaveBeenCalled()
+      expect(ctx.projects.task(own.id)?.mergeRequest).toBeUndefined()
+      // Once the owner waits for the person, the merger looks at it again.
+      ctx.projects.record(own.id, { reviewNotice: 'Waiting for you: the latest main could not be brought in: offline.' })
+      await prepare().catch(() => undefined)
       expect(github).toHaveBeenCalledTimes(1)
     } finally { await ctx.fiber.dispose() }
   })
@@ -731,7 +918,7 @@ describe('agents working their tasks', () => {
       const item = task('First')
       ctx.projects.setFolder(item.projectId, repo)
       ctx.work.start(item.id)
-      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: workTimeout }).toBe(true)
       const saved = ctx.projects.task(item.id)!
       expect(saved.pr).toBeUndefined()
       if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
@@ -772,7 +959,7 @@ describe('agents working their tasks', () => {
         yield 'Finished'
       }
       ctx.work.sendBack(item.id, 'Try again')
-      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: workTimeout }).toBe(true)
       expect(prompt).toContain('Try again')
       if (scenario === 'moved' || scenario === 'dirty-moved' || scenario === 'current') {
         if (scenario !== 'dirty-moved') expect(head).toBe(main)
@@ -805,13 +992,14 @@ describe('agents working their tasks', () => {
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
     const command = 'node -e "process.exit(0)"'
-    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ setup: command, checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
     try {
       const { task } = setup(ctx)
       const first = task('First')
@@ -828,7 +1016,7 @@ describe('agents working their tasks', () => {
       }
       ctx.work.start(first.id)
       ctx.work.start(second.id)
-      await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(2)
+      await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(2)
       const a = ctx.projects.task(first.id)!
       const b = ctx.projects.task(second.id)!
       expect(a.worktree).toBe(join(dataDir, 'worktrees', first.projectId, first.id))
@@ -849,20 +1037,67 @@ describe('agents working their tasks', () => {
       releases.forEach(release => release())
       await until(() => ctx.work.states().length === 0)
       expect(existsSync(a.worktree!)).toBe(true)
+      const firstAttempt = ctx.projects.task(a.id)!.attempt!
+      expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
       const reloaded = await core()
+      await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
-        reloaded.work.sendBack(a.id, 'Keep going')
-        await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(3)
+        const reviewer = reloaded.nodes.self()
+        const review = (round: number, state: 'sent back' | 'approved'): void => {
+          const record: ReviewRecord = {
+            id: `review-${round}`, projectId: a.projectId, taskId: a.id, round, agentId: other.id, agentName: other.name,
+            nodeId: reviewer.id, nodeName: reviewer.name, source: reviewSource(reloaded.projects.task(a.id)!),
+            tree: reloaded.projects.task(a.id)?.proof?.find(check => check.label === command)?.tree,
+            prompt: 'Review the change', note: '', state: 'queued', createdAt: Date.now(),
+          }
+          reloaded.projects.createReview(record)
+          reloaded.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
+          reloaded.projects.recordReview(record, { state, finishedAt: Date.now() }, { kind: 'reviewer' })
+        }
+        review(1, 'sent back')
+        reloaded.work.sendBack(a.id, 'Keep going', 'reviewer')
+        await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
         expect(requests[2]?.workspace?.folder).toBe(a.worktree)
         expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
+        review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
         expect(approved.proof).toContainEqual(expect.objectContaining({
           label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
         }))
+        const secondAttempt = approved.attempt!
+        expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
+        expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
+        for (const attempt of [firstAttempt, secondAttempt]) {
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
+          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+            'task.started', 'check.finished', 'task.finished', 'task.run_finished',
+            'review.queued', 'review.started', 'review.verdict',
+            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
+          ]))
+          for (const line of entries) {
+            const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
+            expect(line).toMatchObject({
+              attemptId: attempt.attemptId, runId: attempt.runId, projectId: a.projectId,
+              taskId: a.id, taskCode: a.code, agentId: reviewEvent ? other.id : a.agentId,
+              ...(reviewEvent ? { reviewId: `review-${attempt.runNumber}` } : {}),
+            })
+          }
+          expect(entries.find(line => line.event === 'review.verdict')?.data).toMatchObject({ verdict: attempt.runNumber === 1 ? 'sent back' : 'approved', durationMs: expect.any(Number) })
+          const checks = entries.filter(line => line.event === 'check.finished')
+          expect(checks.map(line => line.data)).toEqual(expect.arrayContaining([
+            expect.objectContaining({ phase: 'work', kind: 'build', startLoad: expect.any(Array) }),
+            ...(attempt.runNumber === 1 ? [expect.objectContaining({ phase: 'setup', kind: 'build', startLoad: expect.any(Array) })] : []),
+          ]))
+          const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
+          expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'merged', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
+          ])
+        }
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
@@ -872,10 +1107,9 @@ describe('agents working their tasks', () => {
       await ctx.fiber.dispose()
     }
     // Real git work, slower when the whole suite runs at once.
-  }, 20_000)
+  }, 60_000)
 
-  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('records a merge of the latest main once the builder resolved its conflicts in the files', { retry: 2, timeout: 30_000 }, async () => {
+  it('records a merge of the latest main once the builder resolved its conflicts in the files', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -888,6 +1122,7 @@ describe('agents working their tasks', () => {
     git(repo, 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
     const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
     try {
       const { task } = setup(ctx)
       const first = task('First')
@@ -920,7 +1155,13 @@ describe('agents working their tasks', () => {
       reply = write('task change\nmain change\n')
       ctx.work.sendBack(first.id, 'Resolve the conflict in shared.txt.')
       await inReview()
-      expect(ctx.projects.task(first.id)?.proof?.[0]).toMatchObject({ status: 'passed', label: 'Latest main' })
+      const resolved = ctx.projects.task(first.id)!
+      expect(resolved.proof?.[0]).toMatchObject({ status: 'passed', label: 'Latest main' })
+      const { entries } = await ctx.log.query({ eventPrefix: 'check.finished', attemptId: resolved.attempt!.attemptId })
+      expect(entries).toContainEqual(expect.objectContaining({
+        taskId: resolved.id, projectId: resolved.projectId, runId: resolved.attempt!.runId,
+        data: expect.objectContaining({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed' }),
+      }))
       expect(git(tree, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ')).toHaveLength(3)
       expect(git(tree, 'show', 'HEAD:shared.txt')).toBe('task change\nmain change')
       expect(git(tree, 'status', '--porcelain')).toBe('')
@@ -940,8 +1181,7 @@ describe('agents working their tasks', () => {
     }
   })
 
-  // Real git against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { retry: 2, timeout: 30_000 }, async () => {
+  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -974,6 +1214,8 @@ describe('agents working their tasks', () => {
 
   it('keeps a non-repository project in its existing folder', async () => {
     const ctx = await core()
+    // A sandbox's temporary folder can be inside the checkout, where Git discovers its parent repository.
+    const status = vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     try {
       const { task } = setup(ctx)
       const item = task('Ordinary folder')
@@ -990,6 +1232,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
     } finally {
       await ctx.fiber.dispose()
+      status.mockRestore()
     }
   })
 
@@ -1009,7 +1252,9 @@ describe('agents working their tasks', () => {
     expect(ctx.projects.task(menu.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(menu.id)?.status === 'Review')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
-    expect(seen.find(({ work }) => work[0]?.state === 'working')?.assignmentsChanged).toBe(true)
+    const started = seen.find(({ work }) => work[0]?.state === 'working')
+    expect(started?.assignmentsChanged).toBe(true)
+    expect(started?.work[0]?.taskLabel).toBe(menu.code ?? menu.name)
     expect(seen.find(({ work }) => work[0]?.text.startsWith('Done:'))?.assignmentsChanged).toBe(false)
     expect(seen.at(-1)).toEqual({ work: [], assignmentsChanged: true })
     expect(ctx.work.states()).toEqual([])
@@ -1237,6 +1482,71 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     await ctx.fiber.dispose()
     vi.restoreAllMocks()
   }
+})
+
+it('pauses a builder for an update and recovers its saved turn after restart', async () => {
+  let ctx = await core()
+  let started = false
+  reply = async function* (request) {
+    started = true
+    await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    throw new Error('Aborted')
+  }
+  try {
+    const fixture = setup(ctx)
+    const item = fixture.task('Interrupted builder')
+    const queued = fixture.task('Queued builder')
+    ctx.work.start(item.id)
+    await until(() => started)
+    ctx.work.start(queued.id)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(ctx.work.drainForUpdate()).toEqual([])
+    expect(ctx.projects.task(queued.id)?.dispatchState).toBe('after_update')
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    // Model a check already running at the grace deadline, then returning to the builder.
+    const checks = (ctx.work as unknown as { checkingForUpdate: Set<string> }).checkingForUpdate
+    checks.add(item.id)
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    checks.delete(item.id)
+    expect(ctx.work.drainForUpdate(true)).toEqual([item.code ?? item.id])
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    await until(() => !ctx.work.computerBusy())
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', error: 'Paused for an app update' })
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
+    await ctx.fiber.dispose()
+    reply = async function* () { yield 'Resumed from the existing folder.' }
+    ctx = await core()
+    ctx.work.recover()
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.projects.task(queued.id)?.status === 'Review')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('posts one project chat line for each paused task in the same project', async () => {
+  const ctx = await core()
+  await ctx.plugin(ProjectChat)
+  let started = 0
+  reply = async function* (request) {
+    started++
+    if (!request.signal.aborted) await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    throw new Error('Aborted')
+  }
+  try {
+    const { task } = setup(ctx)
+    const first = task('First builder')
+    const secondAgent = ctx.bots.create({ name: 'Second builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const second = ctx.projects.createTask({ projectId: first.projectId, name: 'Second builder', prompt: 'Second change', agentId: secondAgent.id })
+    ctx.work.start(first.id)
+    ctx.work.start(second.id)
+    await until(() => started === 2)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false } as never
+    const codes = [first.code ?? first.id, second.code ?? second.id]
+    expect(ctx.work.drainForUpdate(true)).toEqual(codes)
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    const lines = ctx.projectChat.history(first.projectId).map(message => message.content).filter(line => line.includes('paused'))
+    expect(lines.sort()).toEqual(codes.map(code => `${ctx.nodes.self().name} paused ${code} for an app update and will resume it after restart.`).sort())
+    await until(() => !ctx.work.computerBusy())
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('offers no builder place under memory pressure for automatic or fixed limits', () => {

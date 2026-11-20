@@ -1,0 +1,188 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApi, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_ONLY, type ApiHost } from '../src/main/api'
+import { startCore } from '../src/main/core/app'
+import { AutoUpdate } from '../src/main/core/auto-update'
+import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
+import { Chats } from '../src/main/core/chats'
+import { fileBox } from '../src/main/core/file-box'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import * as nodeLoad from '../src/main/plugins/node-load'
+import * as router from '../src/main/plugins/router'
+import { BY_ITSELF } from '../src/shared/initiator'
+import { sharedData } from './shared-data'
+
+const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => undefined }
+const peer: ApiHost = { ...device, peer: 'linked-computer', asking: BY_ITSELF }
+const agent = { role: 'developer', runtime: 'fake', model: '', instructions: 'Private instructions' }
+
+let dataDir: string
+let ctx: Context
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-router-'))
+  ctx = new Context()
+})
+
+afterEach(async () => {
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+async function core(): Promise<void> {
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Brakes)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+  await ctx.plugin(router, { dataDir })
+}
+
+it('reports the builder slots, queue, availability and last finish across businesses', async () => {
+  await core()
+  let finish: (() => void) | undefined
+  const fake: BotRuntime = {
+    id: 'fake',
+    status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) {
+      const reply = await new Promise<string>((resolve, reject) => {
+        finish = () => resolve('Done.')
+        request.signal?.addEventListener('abort', () => reject(new Error('Stopped.')), { once: true })
+      })
+      yield { type: 'text', delta: reply }
+    },
+  }
+  ctx.effect(() => ctx.runtimes.add(fake))
+  ctx.work.setBuilderLimit(1)
+  const orgId = ctx.orgs.active()
+  const otherOrg = ctx.orgs.create('Other business').id
+  const first = ctx.bots.create({ ...agent, name: 'First', orgId })
+  const second = ctx.bots.create({ ...agent, name: 'Second', orgId: otherOrg })
+  const free = ctx.bots.create({ ...agent, name: 'Free', orgId })
+  ctx.bots.create({ ...agent, role: 'Reviewer', name: 'Reviewer', orgId })
+  const project = ctx.projects.create({ orgId, name: 'First project' })
+  const other = ctx.projects.create({ orgId: otherOrg, name: 'Other project' })
+  const running = ctx.projects.createTask({ projectId: project.id, name: 'Private task', agentId: first.id })
+  const queued = ctx.projects.createTask({ projectId: other.id, name: 'Another private task', agentId: second.id })
+  ctx.work.start(running.id)
+  await expect.poll(() => finish).toBeTypeOf('function')
+  ctx.work.start(queued.id)
+
+  const status = ctx.router.status()
+  const self = ctx.nodes.self()
+  expect(status).toMatchObject({ version: 1, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
+  expect(status.builders).toEqual([
+    { id: first.id, name: first.name, runtime: 'fake', free: false },
+    { id: second.id, name: second.name, runtime: 'fake', free: false },
+    { id: free.id, name: free.name, runtime: 'fake', free: true },
+  ])
+  expect(status.projects).toEqual({
+    [project.id]: { folder: false, held: false, builders: [first.id, free.id] },
+    [other.id]: { folder: false, held: false, builders: [second.id] },
+  })
+  expect(status).not.toHaveProperty('load')
+  expect(JSON.stringify(status)).not.toContain('Private')
+
+  const endedAfter = Date.now()
+  finish!()
+  await expect.poll(() => ctx.router.status().builders[0]).toMatchObject({ free: true, idleSince: expect.any(Number) })
+  const idleSince = ctx.router.status().builders[0]!.idleSince!
+  expect(idleSince).toBeGreaterThanOrEqual(endedAfter)
+  expect(idleSince).toBeLessThanOrEqual(Date.now())
+})
+
+it('reports the review hold and whether the project folder exists', async () => {
+  await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project' })
+  const folder = join(dataDir, 'project')
+  mkdirSync(folder)
+  ctx.projects.setFolder(project.id, folder)
+  ctx.projects.setReviewLimit(project.id, 1)
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Review me' })
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(ctx.router.status().projects[project.id]).toEqual({ folder: true, held: true, builders: [] })
+  rmSync(folder, { recursive: true })
+  expect(ctx.router.status().projects[project.id]).toEqual({ folder: false, held: true, builders: [] })
+})
+
+it('reports only the CPU measurement and timestamp from the latest load sample', async () => {
+  await core()
+  await ctx.plugin(nodeLoad, { appLoad: undefined })
+  const latest = {
+    at: Date.now(), cpuBusy: 38, loadAverage: [1, 2, 3] as [number, number, number], cores: 4,
+    memoryUsedBytes: 1024, memoryFreePercent: 60, work: ctx.work.load(),
+  }
+  vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest, series: [latest] })
+  expect(ctx.router.status().load).toEqual({ at: latest.at, cpuBusy: 38 })
+})
+
+it('reports update and emergency stop state', async () => {
+  await core()
+  const updater = new AutoUpdate({
+    port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: 0, enabled: true,
+    busy: () => true, changed: () => {}, relaunch: () => {},
+    run: async (_cwd, _command, args) => {
+      if (args[0] === 'branch') return 'main'
+      if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
+      if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : 'abcdef123'
+      return ''
+    },
+  })
+  ctx.nodes.updater = updater
+  ctx.nodes.version = { updatePending: true }
+  expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: true, stopped: false })
+  ctx.nodes.version = updater.status
+  await updater.beforeWork()
+  expect(ctx.router.status()).toMatchObject({ updating: true, updatePending: false, stopped: false })
+  ctx.brakes.stop()
+  expect(ctx.router.status().stopped).toBe(true)
+})
+
+it('answers a linked computer and refuses a view-only device and an agent run', async () => {
+  await core()
+  expect(createApi(ctx, peer).handlers['router.status']!()).toMatchObject({ nodeId: ctx.nodes.self().id })
+  expect(createApi(ctx, { ...device, scope: 'view' }).handlers['router.status']).toThrow(VIEW_ONLY)
+  expect(createApi(ctx, { ...peer, asking: { for: { kind: 'agent', agentId: 'builder' } } }).handlers['router.status']).toThrow(NOT_FOR_AN_AGENT)
+})
+
+it('leaves the router out when disabled', async () => {
+  ({ ctx } = await startCore({
+    dataDir, defaultName: 'Test', box: fileBox(dataDir), remote: { webRoot: dataDir }, router: false, nodeLoad: false,
+  }))
+  expect(createApi(ctx, peer).handlers['router.status']).toThrow('The router is off on this computer.')
+})
+
+it('saves taking tasks only from the local window and keeps the choice across a core restart', async () => {
+  const start = async () => {
+    await core()
+    return createApi(ctx, { ...device, local: true }).handlers
+  }
+  let local = await start()
+  expect(local['router.takes']!()).toBe(true)
+  for (const host of [device, peer]) {
+    const { handlers } = createApi(ctx, host)
+    expect(() => handlers['router.setTakes']!(false)).toThrow(NOT_FROM_A_DEVICE)
+    expect(handlers['router.takes']).toThrow(NOT_FROM_A_DEVICE)
+  }
+  expect(() => local['router.setTakes']!('false')).toThrow('Choose whether')
+  expect(local['router.setTakes']!(false)).toBe(false)
+  expect(createApi(ctx, peer).handlers['router.status']!()).toMatchObject({ takes: false })
+  await ctx.fiber.dispose()
+  ctx = new Context()
+
+  local = await start()
+  expect(local['router.takes']!()).toBe(false)
+  expect(local['router.status']!()).toMatchObject({ takes: false })
+  expect(local['router.setTakes']!(true)).toBe(true)
+})

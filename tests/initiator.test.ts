@@ -5,6 +5,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -50,8 +52,11 @@ async function call(host: ApiHost, name: string, ...args: unknown[]): Promise<un
   return await handler(...args)
 }
 
-/** The journal's lines for the steps of one task, as `event by`. */
-const steps = async (task: Task): Promise<string[]> => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' })).entries.reverse().map(entry => `${entry.event} ${String(entry.by)}`)
+/** Task lifecycle steps as `event by`, optionally including person-wait events. */
+const steps = async (task: Task, includePersonWait = false): Promise<string[]> =>
+  (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' })).entries.reverse()
+    .filter(entry => includePersonWait || (entry.event !== 'task.needs_person' && entry.event !== 'task.person_decided'))
+    .map(entry => `${entry.event} ${String(entry.by)}`)
 
 const inReview = async (task: Task): Promise<void> => {
   await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
@@ -132,8 +137,9 @@ it.each([
     durationMs: expect.any(Number), reason,
   })
   expect((await data('task.started'))).toEqual({
-    runtime, model: sent || catalog, ...(cliVersion ? { cliVersion } : {}),
+    runtime, model: sent || (runtime === 'codex' ? 'unknown' : catalog || 'unknown'), ...(cliVersion ? { cliVersion } : {}),
     ...(sent ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
+    queuedMs: expect.any(Number), readySince: expect.any(Number), heldBy: null,
   })
 })
 
@@ -221,10 +227,9 @@ it('keeps who set each step of a merge and of a review going', async () => {
   const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
   ctx.projects.createReview(record)
   ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
-  // The person stops the review from a paired device. What the app then records on its own names nobody.
+  // The paired device requests the stop, and the reviewer records the cancellation.
   await call(tablet, 'tasks.stop', task.id)
-  expect((await lines('review.')).slice(0, 3)).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet'])
-  expect((await lines('review.')).slice(3).every(line => line.endsWith(' null'))).toBe(true)
+  expect(await lines('review.')).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet', 'review.cancelled reviewer'])
 })
 
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
@@ -274,7 +279,9 @@ it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but n
   else await ctx.work.approve(approved.id, false, { kind })
   const actor = kind === 'person' ? 'person:window' : kind
   expect(ctx.projects.task(approved.id)?.status).toBe('Done')
-  expect((await steps(approved)).slice(-2)).toEqual([`task.approved ${actor}`, `task.done ${actor}`])
+  expect((await steps(approved, true)).slice(-3)).toEqual([
+    `task.approved ${actor}`, `task.person_decided ${actor}`, `task.done ${actor}`,
+  ])
   expect((await steps(approved)).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
   expect((await ctx.health.report()).day?.approved).toBe(1)
 })
@@ -288,6 +295,48 @@ it('leaves a folder-less task open when a reviewer approves it', async () => {
   expect(ctx.projects.task(task.id)?.status).toBe('Review')
   expect((await steps(task)).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
   expect((await ctx.health.report()).day?.approved).toBe(0)
+})
+
+it('resolves repeated codes and waits only within the coordinator’s project', async () => {
+  const host: ApiHost = { ...tablet, scope: 'coordinate' }
+  const api = createApi(ctx, host)
+  const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
+  try {
+    const orgId = ctx.orgs.active()
+    const projects = ['Cafe', 'Bakery'].map(name => ctx.projects.create({ orgId, name }))
+    const boards = projects.map(project => Array.from({ length: 5 }, (_, index) => ctx.projects.createTask({
+      projectId: project.id, name: `${project.name} ${index}`, prompt: project.name, acceptance: `Check ${project.name}`,
+    })))
+    const first = boards[0]![4]!
+    const second = boards[1]![4]!
+    const parent = boards[0]![3]!
+    const foreignParent = boards[1]![3]!
+    expect(first.code).toBe('TASK-5')
+    expect(second.code).toBe(first.code)
+
+    const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+    const draft = { project: first.projectId, name: 'Later', prompt: 'Continue', agent: cook.id, computer: ctx.nodes.self().id }
+    const made = await callTool(client, 'task_create', { ...draft, waits: ['TASK-5'] }) as { id: string }
+    expect(ctx.projects.task(made.id)?.parents).toEqual([first.id])
+    await expect(callTool(client, 'task_create', { ...draft, waits: [second.id] })).rejects.toThrow(/not found in this project/)
+
+    await callTool(client, 'task_update', {
+      project: first.projectId, task: 'TASK-5', name: 'Updated cafe', prompt: 'New cafe text', acceptance: 'New cafe check', waits: ['TASK-4'],
+    })
+    expect(ctx.projects.task(first.id)).toMatchObject({ name: 'Updated cafe', prompt: 'New cafe text', acceptance: 'New cafe check', parents: [parent.id] })
+    expect(ctx.projects.task(second.id)).toEqual(second)
+
+    await expect(callTool(client, 'task_update', { project: first.projectId, task: second.id, prompt: 'Foreign edit' })).rejects.toThrow(/not found in this project/)
+    await expect(callTool(client, 'task_update', { project: first.projectId, task: first.id, waits: [foreignParent.id] })).rejects.toThrow(/not found in this project/)
+    const warnings = (await ctx.log.query({ level: 'warn', eventPrefix: 'task.code_repeated' })).entries
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]?.msg).toContain(first.projectId)
+    expect(warnings[0]?.msg).toContain(second.projectId)
+
+    ctx.projects.removeTask(second.id)
+    await expect(callTool(client, 'task_update', { project: second.projectId, task: 'TASK-5', prompt: 'Deleted edit' })).rejects.toThrow(/not found in this project/)
+    expect(ctx.projects.task(first.id)?.prompt).toBe('New cafe text')
+  } finally { api.dispose() }
 })
 
 it.each([false, true])('lets a coordinator run tasks and keeps its identity (linked: %s)', async linked => {
@@ -336,7 +385,7 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
 const approvalCalls = [
   { method: 'chats.answer', rest: [true], spy: () => vi.spyOn(ctx.chats, 'answer') },
   { method: 'projects.setReview', rest: ['reviewer'], spy: () => vi.spyOn(ctx.projects, 'setReview') },
-  { method: 'projects.setMergePolicy', rest: [[], 10_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
+  { method: 'projects.setMergePolicy', rest: [[], 1_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
 ]
 
 it.each(approvalCalls)('refuses a paired coordinator calling $method', async ({ method, rest, spy }) => {
@@ -376,7 +425,16 @@ it.each(approvalCalls)('refuses coordinator nodes.call forwarding for $method', 
   }
 })
 
-it.each(approvalCalls)('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
+it('allows merge policy edits in the window and refuses a paired device sending paths and lines', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge policy', goal: '' })
+  await expect(call(tablet, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).rejects.toThrow('on the computer itself')
+  expect(ctx.projects.project(project.id)?.mergeMaxLines).toBe(600)
+  await expect(call(windowHost, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).resolves.toMatchObject({
+    mergeSensitivePaths: ['private/**'], mergeMaxLines: 1500,
+  })
+})
+
+it.each(approvalCalls.filter(({ method }) => method !== 'projects.setMergePolicy'))('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approvals', goal: '' })
   const target = spy()
   try {

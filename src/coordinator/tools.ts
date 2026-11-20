@@ -8,7 +8,7 @@ import type { StatFacts } from '../shared/stats'
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
 const agentFields = { name: string, role: string, runtime: string, model: string, daily_limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, instructions: string }
-const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
+const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, pin: { type: 'boolean' }, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
 function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
@@ -19,7 +19,7 @@ export const tools = [
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
-  tool('task_create', 'Create a task. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt', 'agent', 'computer']),
+  tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
@@ -41,6 +41,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   for (const [key, value] of Object.entries(input)) {
     const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[]; minimum?: number; maximum?: number } | undefined
     if (!schema) throw new Error(`Remove unknown field ${key}.`)
+    if (schema.type === 'boolean' && typeof value !== 'boolean') throw new Error(`Provide a valid ${key}.`)
     const maximum = name === 'digest' && key === 'hours' ? Infinity : schema.maximum ?? 600000
     if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > maximum)) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
@@ -113,18 +114,33 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return data.messages.filter(m => m.to === 'person' && m.ok !== true).map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
   }
   if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
+  if (name === 'task_create') {
+    if (input.agent && !input.computer) throw new Error('Give the computer of that agent too.')
+    if (!input.agent && !input.computer) {
+      const project = (await client.call<Project[]>('projects.list')).find(p => p.id === input.project)
+      if (project?.router?.moves !== true) throw new Error('This project has no router that moves tasks. Give an agent and a computer, or ask the person to choose who routes and turn on Move tasks in Project settings.')
+    }
+  }
   const tasks = await client.call<Task[]>('tasks.list', [input.project])
   const find = (id: string): Task => {
-    const task = tasks.find(t => t.id === id || t.code === id)
+    const task = tasks.find(t => t.id === id) ?? tasks.find(t => t.code === id)
     if (!task) throw new Error(`Task ${id} was not found. Read the board and use its ID or code.`)
     return task
   }
-  const compact = (t: Task & { warning?: string }) => ({ id: t.id, code: t.code, name: t.name, status: t.status, agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode, waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [], notice: t.reviewNotice ?? t.error, ...(t.warning === undefined ? {} : { warning: t.warning }) })
+  const compact = (t: Task & { warning?: string }) => ({
+    id: t.id, code: t.code, name: t.name, status: t.status,
+    agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode,
+    waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [],
+    notice: t.reviewNotice ?? t.error,
+    ...(t.pin ? { pinned: true } : {}),
+    ...(t.rebalanceNotice === undefined ? {} : { moved: t.rebalanceNotice }),
+    ...(t.warning === undefined ? {} : { warning: t.warning }),
+  })
   if (name === 'board') return tasks.map(compact)
-  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: (input.waits as string[] | undefined)?.map(id => find(id).id) }).filter(([, v]) => v !== undefined))
+  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, pin: input.pin, priority: input.priority, parents: input.waits }).filter(([, v]) => v !== undefined))
   if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
+  if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
-  if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [task.id, patch]))
   if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')

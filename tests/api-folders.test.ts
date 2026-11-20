@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -59,6 +59,44 @@ afterEach(async () => {
   await ctx.fiber.dispose()
   vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('sets the router only at the computer’s own window and uses its identity', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const claimed = { nodeId: 'another-node', name: 'Another computer' }
+  for (const host of [device, linkedComputer]) {
+    await expect(call(createApi(ctx, host).handlers, 'projects.setRouter', project.id, claimed)).rejects.toThrow('on the computer itself')
+  }
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+
+  const { handlers } = createApi(ctx, windowHost(site))
+  const self = ctx.nodes.self()
+  await expect(call(handlers, 'projects.setRouter', project.id, claimed)).resolves.toMatchObject({ router: { nodeId: self.id, name: self.name } })
+  ctx.projects.setRouter(project.id, { ...claimed, moves: false })
+  await expect(call(handlers, 'projects.setRouter', project.id, { moves: true }))
+    .resolves.toMatchObject({ router: { ...claimed, moves: true } })
+  const settings = { excluded: ['other'], builders: ['other:builder'], mergerBuilds: 'any' }
+  await expect(call(handlers, 'projects.setRouter', project.id, { settings })).resolves.toMatchObject({
+    router: { ...claimed, moves: true, settings },
+  })
+  for (const invalid of [{ excluded: [1] }, { builders: ['builder'] }, { mergerBuilds: 'always' }]) {
+    await expect(call(handlers, 'projects.setRouter', project.id, { settings: invalid })).rejects.toThrow('Choose')
+  }
+  await call(handlers, 'projects.setRouter', project.id, { settings: { mergerBuilds: 'never' } })
+  await call(handlers, 'projects.setRouter', project.id, { moves: false })
+  expect(ctx.projects.router(project.id)).toMatchObject({ moves: false, settings: { ...settings, mergerBuilds: 'never' } })
+  await call(handlers, 'projects.setRouter', project.id, null)
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+})
+
+it('saves the automatic merge diff limit only from the computer’s own window', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
+  for (const host of [device, linkedComputer]) {
+    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  expect(ctx.projects.project(project.id)?.mergeMaxDiff).toBe(60_000)
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...args)).resolves.toMatchObject({ mergeMaxDiff: 80_000 })
 })
 
 describe('folders by their path', () => {

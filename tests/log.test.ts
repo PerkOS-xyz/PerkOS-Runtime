@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
-import { Log } from '../src/main/core/log'
+import { Log, type LogFields, type LogLevel } from '../src/main/core/log'
 import * as fs from 'node:fs'
 
 vi.mock('node:fs', async importOriginal => {
@@ -12,6 +12,9 @@ vi.mock('node:fs', async importOriginal => {
 })
 
 const roots: string[] = []
+// These fixtures exercise storage with arbitrary historical event names.
+const journalContext = (): Context & { log: { write(level: LogLevel, event: string, fields?: LogFields): void } } => new Context()
+
 const contexts: Context[] = []
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
@@ -21,7 +24,7 @@ afterEach(async () => {
 async function setup(retention?: { days: number; bytes: number }) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-log-'))
   roots.push(dataDir)
-  const ctx = new Context()
+  const ctx = journalContext()
   contexts.push(ctx)
   await ctx.plugin(Log, { dataDir, retention, now: () => new Date('2026-11-11T12:00:00Z') })
   return { ctx, dir: join(dataDir, 'logs') }
@@ -36,19 +39,24 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   await ctx.fiber.dispose()
   const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event !== 'log.sizes')
   expect(entries).toHaveLength(3)
-  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
+  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'attemptId', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
+})
+it('writes both task.finished lines for the same task', async () => {
+  const { ctx } = await setup()
+  for (let n = 0; n < 2; n++) ctx.log.write('info', 'task.finished', { taskId: 'task-1' })
+  expect((await ctx.log.query({ eventPrefix: 'task.finished' })).entries.map(entry => entry.event)).toEqual(['task.finished', 'task.finished'])
 })
 it('redacts nested secrets, short prompt and diff bodies, and long strings', async () => {
   const { ctx, dir } = await setup()
   const secret = 'sk-' + 'a'.repeat(30)
-  ctx.log.write('info', 'task.finished', { attemptId: 'attempt-1', msg: secret, data: { apiKey: 'hidden-value', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
+  ctx.log.write('info', 'task.finished', { attemptId: 'attempt-1', msg: secret, data: { apiKey: 'hidden-value', inputTokens: 1200, token: 'hidden-token', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
   const entry = (await ctx.log.query({ eventPrefix: 'task.finished' })).entries[0]!
   expect(entry.msg).toBe('[redacted]')
   expect(entry.attemptId).toBe('attempt-1')
   const raw = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8')
-  for (const text of [secret, 'hidden-value', 'short prompt', 'short diff', 'private', 'z'.repeat(1001)]) expect(raw).not.toContain(text)
-  expect(entry.data).toMatchObject({ prompt: '[omitted: 12 characters]', diff: '[omitted: 10 characters]' })
+  for (const text of [secret, 'hidden-value', 'hidden-token', 'short prompt', 'short diff', 'private', 'z'.repeat(1001)]) expect(raw).not.toContain(text)
+  expect(entry.data).toMatchObject({ inputTokens: 1200, prompt: '[omitted: 12 characters]', diff: '[omitted: 10 characters]' })
 })
 it('flushes within a second', async () => {
   vi.useFakeTimers()
@@ -98,7 +106,7 @@ it('records task and merge transitions with searchable task identifiers', async 
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'ready', reason: '' })
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'blocked', reason: 'Checks pending' })
   const entries = (await ctx.log.query({ taskCode: task.code })).entries.reverse()
-  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.finished', 'task.sent_back', 'task.finished', 'task.approved', 'merge.prepared', 'merge.ready', 'merge.blocked'])
+  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.needs_person', 'task.finished', 'task.person_decided', 'task.sent_back', 'task.needs_person', 'task.finished', 'task.approved', 'task.person_decided', 'task.needs_person', 'merge.prepared', 'merge.ready', 'merge.blocked'])
   expect(entries.at(-1)?.data).toEqual({ reason: 'Checks pending' })
   expect(entries.every(entry => entry.taskId === task.id && entry.nodeId === ctx.nodes.self().id)).toBe(true)
 })
@@ -200,7 +208,7 @@ it('caps low-level lines, retains warnings and remembers drops across restart', 
   fs.truncateSync(file, 25 * 1024 * 1024)
   // Restart refreshes the retained file size.
   await ctx.fiber.dispose()
-  const next = new Context()
+  const next = journalContext()
   contexts.push(next)
   await next.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
   next.log.write('info', 'dropped.one')
@@ -208,7 +216,7 @@ it('caps low-level lines, retains warnings and remembers drops across restart', 
   next.log.write('error', 'kept.error')
   next.log.flush()
   await next.fiber.dispose()
-  const last = new Context()
+  const last = journalContext()
   contexts.push(last)
   await last.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:00:00Z') })
   last.log.write('debug', 'dropped.two')

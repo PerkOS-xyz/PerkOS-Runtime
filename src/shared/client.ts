@@ -68,18 +68,23 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
       setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
-      setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
+      setMergePolicy: (id, paths, maxLines, maxDiff) => maxDiff === undefined
+        ? call('projects.setMergePolicy', id, paths, maxLines)
+        : call('projects.setMergePolicy', id, paths, maxLines, maxDiff),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
+      setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
         branch: (id, name) => call('projects.git.branch', id, name),
-        commit: (id, message) => call('projects.git.commit', id, message),
+        commit: (id, message, paths) => paths === undefined
+          ? call('projects.git.commit', id, message)
+          : call('projects.git.commit', id, message, paths),
         push: id => call('projects.git.push', id),
         pull: id => call('projects.git.pull', id),
         pullRequest: id => call('projects.git.pullRequest', id),
@@ -138,6 +143,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
       writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
+      finishEditing: id => call('tasks.finishEditing', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
@@ -192,6 +198,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     stats: {
       get: range => call('stats.get', range),
     },
+    diagnostics: {
+      report: async report => { await call('diagnostics.report', report) },
+    },
     health: {
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),
@@ -226,6 +235,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
       updateNow: () => call('nodes.updateNow'),
+      updateEvenWhenBusy: enabled => call('nodes.updateEvenWhenBusy', enabled),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
       builderStatus: () => call('nodes.builderStatus'),
       builderLimit: () => call('nodes.builderLimit'),
@@ -238,6 +248,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
       send: (nodeId, botId, text) => call('nodes.send', nodeId, botId, text),
       cancel: (nodeId, messageId) => call('nodes.cancel', nodeId, messageId),
+    },
+    router: {
+      overview: () => call('router.overview'),
+      takes: () => call('router.takes'),
+      setTakes: takes => call('router.setTakes', takes),
     },
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),

@@ -1,6 +1,12 @@
 import { expect, it } from 'vitest'
 import { canReviewAgain, doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
-import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS } from '../src/shared/review-exits'
+import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS, reviewExit } from '../src/shared/review-exits'
+
+it('offers a repair only while the project has tries left today', () => {
+  const notice = 'Reviewer timed out.'
+  expect(noticeLine(notice, true, undefined, undefined, 3)).toBe('The reviewer timed out. Sparky tries again by itself.')
+  expect(noticeLine(notice, true, undefined, undefined, 20)).toBe('The reviewer timed out. Needs you: review it yourself or send it back.')
+})
 import type { Task } from '../src/shared/contract'
 
 it('says the cause in plain words and what the app does next', () => {
@@ -24,6 +30,12 @@ it('says what the person does when only they can settle it', () => {
   expect(noticeLine('Reviewer timed out.', false)).toBe('The reviewer timed out. Needs you: review it yourself or send it back.')
   // Nothing is stuck: the notice is news, shown as it is.
   expect(noticeLine("Merged by PerkOS Runtime after Reviewer's review")).toBe("Merged by PerkOS Runtime after Reviewer's review")
+})
+
+it('tells the person what to do when tests the task did not change keep failing', () => {
+  const notice = 'Merge checks keep failing in tests this task did not change: tests/a.test.ts'
+  expect(reviewExit(notice)).toMatchObject({ kind: 'person', reason: 'tests it did not change keep failing' })
+  expect(noticeLine(notice)).toBe('Tests it did not change keep failing. Run those tests on main. If they pass there, send it back with what you saw.')
 })
 
 it('has an action for every cause that goes to the person', () => {

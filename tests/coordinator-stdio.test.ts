@@ -20,10 +20,15 @@ let pairs: unknown[]
 let calls: { method: string; args: unknown[] }[]
 let connections: string[]
 let initialSeq: number
+const router = { nodeId: 'router-id', name: 'Router', moves: true }
+let projectRouter: typeof router | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
+const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
+const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
 beforeEach(async () => {
   pairs = []; calls = []; connections = []
   initialSeq = 1
+  projectRouter = undefined
   directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
   server = createServer(async (req, res) => {
     let body = ''
@@ -41,7 +46,14 @@ beforeEach(async () => {
     socket.on('message', raw => {
       const message = JSON.parse(String(raw))
       calls.push(message)
-      const results: Record<string, unknown> = { 'tasks.list': [task], 'nodes.self': { id: 'local-id', name: 'This computer' }, 'nodes.list': [{ id: 'other-id', name: 'Other computer' }], 'bots.list': [{ id: 'agent', name: 'Builder' }], 'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }] }
+      const results: Record<string, unknown> = {
+        'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
+        'tasks.list': [task, movedTask],
+        'nodes.self': { id: 'local-id', name: 'This computer' },
+        'nodes.list': [{ id: 'other-id', name: 'Other computer' }],
+        'bots.list': [{ id: 'agent', name: 'Builder' }],
+        'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }],
+      }
       socket.send(JSON.stringify({ id: message.id, result: results[message.method] ?? task }))
     })
   })
@@ -65,15 +77,64 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
   expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
   expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
 })
-it('sends task_create and task_send_back using the existing calls and resolved waits', async () => {
+it('sends task_create and task_send_back using project-scoped waits', async () => {
   await client.pair('123456')
   await callTool(client, 'task_create', { project: 'project', name: 'Next', prompt: 'Do it', agent: 'agent', computer: 'computer', priority: 'High', waits: ['TASK-1'] })
   await callTool(client, 'task_note', { project: 'project', task: 'TASK-1', note: 'Use blue' })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.note', args: ['task-id', 'Use blue'] }))
   await callTool(client, 'task_send_back', { project: 'project', task: 'TASK-1', note: 'Fix it' })
-  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['task-id'] }] }))
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['TASK-1'] }] }))
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))
 })
+it('lets a router that moves tasks place a task with no assignment', async () => {
+  projectRouter = router
+  await client.pair('123456')
+  await callTool(client, 'task_create', draft)
+  expect(calls).toContainEqual(expect.objectContaining({
+    method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it' }],
+  }))
+})
+
+it.each([
+  { label: 'has no router', settings: undefined },
+  { label: 'has moves off', settings: { ...router, moves: false } },
+])('refuses an unassigned task when the project $label', async ({ settings }) => {
+  projectRouter = settings
+  await client.pair('123456')
+  await expect(callTool(client, 'task_create', draft)).rejects.toThrow(
+    'This project has no router that moves tasks. Give an agent and a computer, or ask the person to choose who routes and turn on Move tasks in Project settings.',
+  )
+  expect(calls.map(call => call.method)).toEqual(['projects.list'])
+})
+
+it('accepts a computer alone and passes explicit pin and unpin choices', async () => {
+  await client.pair('123456')
+  await callTool(client, 'task_create', { ...draft, computer: 'computer' })
+  await callTool(client, 'task_create', { ...draft, agent: 'agent', computer: 'computer', pin: true })
+  await callTool(client, 'task_update', { project: 'project', task: 'TASK-1', pin: false })
+  expect(calls.filter(call => call.method === 'tasks.create').map(call => call.args)).toEqual([
+    [{ projectId: 'project', name: 'Next', prompt: 'Do it', ownerNode: 'computer' }],
+    [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', pin: true }],
+  ])
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.update', args: ['TASK-1', { pin: false }, 'project'] }))
+  await expect(callTool(client, 'task_update', { project: 'project', task: 'TASK-1', pin: 'false' })).rejects.toThrow('Provide a valid pin.')
+})
+
+it('refuses an agent without its computer', async () => {
+  projectRouter = router
+  await client.pair('123456')
+  await expect(callTool(client, 'task_create', { ...draft, agent: 'agent' })).rejects.toThrow('Give the computer of that agent too.')
+  expect(calls).toEqual([])
+})
+
+it('shows pins and move notices on the board when present', async () => {
+  await client.pair('123456')
+  const board = await callTool(client, 'board', { project: 'project' }) as Array<Record<string, unknown>>
+  expect(board[0]).not.toHaveProperty('pinned')
+  expect(board[0]).not.toHaveProperty('moved')
+  expect(board[1]).toMatchObject({ code: 'TASK-2', computer: 'Other computer', pinned: true, moved: movedTask.rebalanceNotice })
+})
+
 it('waits for a matching milestone, leaves unmatched events queued and times out', async () => {
   await client.pair('123456')
   await client.connect()
@@ -149,6 +210,9 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   send(3, 'tools/call', { name: 'wait_for', arguments: { milestones: ['merged'], timeout_ms: 2000 } })
   send(4, 'tools/list')
   const listed: Array<{ name: string; description: string }> = (await response(4)).result.tools
+  expect(listed.find(t => t.name === 'task_create')).toMatchObject({
+    inputSchema: { required: ['project', 'name', 'prompt'], properties: { pin: { type: 'boolean' } } },
+  })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()

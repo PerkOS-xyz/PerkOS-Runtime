@@ -1,10 +1,14 @@
 import type { WorkState } from './contract'
 
 /** Fields consumed by board counts, assignment summaries, and busy indicators. */
-export type RunAssignment = Pick<WorkState, 'projectId' | 'taskId' | 'agentId' | 'state'>
+export type RunAssignment = Pick<WorkState, 'projectId' | 'taskId' | 'agentId' | 'state' | 'taskLabel' | 'phase'>
 
 export function runAssignments(work: readonly WorkState[]): RunAssignment[] {
-  return work.map(({ projectId, taskId, agentId, state }) => ({ projectId, taskId, agentId, state }))
+  return work.map(({ projectId, taskId, agentId, state, taskLabel, phase }) => ({
+    projectId, taskId, agentId, state,
+    ...(taskLabel === undefined ? {} : { taskLabel }),
+    ...(phase === undefined ? {} : { phase }),
+  }))
 }
 
 export function sameAssignments(previous: readonly RunAssignment[], next: readonly RunAssignment[]): boolean {

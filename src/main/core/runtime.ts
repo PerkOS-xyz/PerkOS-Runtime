@@ -12,7 +12,7 @@ export type RuntimeChunk =
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */
-  | { type: 'usage'; prompt: number; output: number; route?: string }
+  | { type: 'usage'; prompt: number; output: number; cached?: number; turns?: number; route?: string }
   /** A tool the agent used while working in a folder; the same id comes again when it ends. */
   | { type: 'tool'; tool: ToolView }
   /**

@@ -22,6 +22,8 @@ const teams = {
 let root, container, call
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  // These tests cover the list; the map has its own file.
+  localStorage.setItem('perkos.nodes.mode', 'list')
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {
@@ -38,9 +40,123 @@ beforeEach(() => {
     onEvent: () => () => {},
   }
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
+afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+
+function routerOverview() {
+  const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
+    id, { name, limit: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },
+  ]))
+  return {
+    computer: { id: 'here', name: 'Here' },
+    statuses,
+    projects: [{
+      id: 'runtime', name: 'Runtime', moves: false,
+      whyNot: { here: null, studio: null, laptop: null },
+      reviewHold: { held: [], open: ['here', 'studio'] },
+    }],
+    lastLook: { at: Date.now() - 12_000, durationMs: 40, ready: 6, unanswered: [] },
+    decisionsLastHour: 8,
+  }
+}
+
+it('shows builders and routing on every computer and summarizes the last look', async () => {
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(routerOverview()) }
+  await render()
+  const computers = [...container.querySelectorAll('.computer')]
+  expect(computers).toHaveLength(3)
+  for (const computer of computers) {
+    expect(computer.textContent).toContain('2 of 3 builders working, 4 agents free')
+    expect(computer.textContent).toContain('Takes moved tasks')
+  }
+  const summary = container.querySelector('[aria-label="Router"]')
+  expect(summary.textContent).toContain('Router: this computer, for Runtime')
+  expect(summary.textContent).toContain('Here')
+  expect(summary.textContent).toContain('only writes what it would move')
+  expect(summary.textContent).toContain('12 s ago, took 40 ms · 6 tasks ready · 8 decisions in the last hour')
+  expect(summary.querySelector('.router-hold')).toBeNull()
+})
+
+it.each([
+  ['not answering', 'not answering'],
+  ['old status', 'not answering'],
+  ['other version', 'another version of the app'],
+  ['stopped', 'everything is stopped'],
+  ['updating', 'it is updating'],
+  ['takes none', 'switched off on that computer'],
+  ['excluded', 'excluded from Runtime'],
+  ['merger never builds', 'it merges Runtime and never builds'],
+  ['no folder', 'Runtime has no folder there'],
+  ['held there', 'Runtime holds new tasks there'],
+  ['no builder', 'no builder for Runtime there'],
+  ['on trial', 'on trial, one moved task at a time until one is Done'],
+  ['no free slot', null],
+  ['no free builder', null],
+])('explains the %s routing code', async (code, reason) => {
+  const overview = routerOverview()
+  overview.projects[0].whyNot.studio = code
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(overview) }
+  await render()
+  expect(container.querySelector('[aria-label="Studio Mac"] .computer-routing').textContent)
+    .toContain(reason === null ? 'Takes moved tasks, none free now' : `Takes no moved task: ${reason}`)
+})
+
+it('warns about a Review hold only while two computers disagree', async () => {
+  vi.useFakeTimers()
+  const overview = routerOverview()
+  overview.projects[0].moves = true
+  overview.projects[0].reviewHold = { held: ['here'], open: ['studio'] }
+  const read = vi.fn().mockResolvedValueOnce(overview).mockResolvedValue({
+    ...overview, projects: [{ ...overview.projects[0], reviewHold: { held: ['here', 'studio'], open: [] } }],
+  })
+  window.perkos.router = { overview: read }
+  await render()
+  expect(container.querySelector('.router-summary').textContent).toContain('moves tasks')
+  expect(container.querySelector('.router-hold').textContent)
+    .toBe('Here holds new tasks for Review and Studio Mac does not. Their boards differ until the next sync.')
+  await act(async () => vi.advanceTimersByTimeAsync(15_000))
+  expect(container.querySelector('.router-hold')).toBeNull()
+})
+
+it('reads the overview on open and every 15 seconds until Nodes closes', async () => {
+  vi.useFakeTimers()
+  const overview = vi.fn().mockResolvedValue(routerOverview())
+  window.perkos.router = { overview }
+  const tick = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  await tick(30_000)
+  expect(overview).not.toHaveBeenCalled()
+  await render()
+  expect(overview).toHaveBeenCalledTimes(1)
+  await tick(14_999)
+  expect(overview).toHaveBeenCalledTimes(1)
+  await tick(15_001)
+  expect(overview).toHaveBeenCalledTimes(3)
+  await act(async () => root.render(null))
+  await tick(30_000)
+  expect(overview).toHaveBeenCalledTimes(3)
+  await render()
+  expect(overview).toHaveBeenCalledTimes(4)
+})
+
+it('keeps Nodes unchanged when the router plugin is off', async () => {
+  await render()
+  const original = container.innerHTML
+  await act(async () => root.render(null))
+  window.perkos.router = { overview: vi.fn().mockResolvedValue({ projects: [], statuses: {}, decisionsLastHour: 0 }) }
+  await render()
+  expect(container.innerHTML).toBe(original)
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
+it('shows routing details in the selected map panel', async () => {
+  localStorage.setItem('perkos.nodes.mode', 'map')
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  window.perkos.router = { overview: vi.fn().mockResolvedValue(routerOverview()) }
+  await render()
+  expect(container.querySelector('.netmap-panel .computer-routing').textContent).toContain('2 of 3 builders working, 4 agents free')
+  expect(container.querySelector('.router-summary').textContent).toContain('Router: this computer, for Runtime')
+})
 it('renders all load levels and dates the last sample of an offline computer', async () => {
   const at = Date.UTC(2026, 10, 17, 12)
   const makeLoad = (cpuBusy, memoryFreePercent) => {
@@ -112,6 +228,11 @@ const renderAgents = (computers = nodes, current = teams, onDevice = false) => a
 ))
 const button = text => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === text)
 const click = text => act(async () => button(text).click())
+const addAgent = computer => act(async () => {
+  const section = container.querySelector(`[aria-label="${computer}"]`)
+  const add = [...section.querySelectorAll('button')].find(item => item.textContent === 'Add an agent')
+  add.click()
+})
 const change = async (selector, value) => {
   const field = container.querySelector(selector)
   const prototype = field.tagName === 'SELECT' ? window.HTMLSelectElement.prototype : field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
@@ -120,6 +241,43 @@ const change = async (selector, value) => {
     field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
   })
 }
+
+it('opens the shared creation dialog for this computer and saves locally', async () => {
+  await act(async () => root.render(<NodesView nodes={[]} teams={{}}
+    local={{ id: 'here', name: 'Here', bots: [], runtimes: [runtime] }} onChat={() => {}} />))
+  await addAgent('This computer')
+  expect(container.querySelector('[role="dialog"] h2').textContent).toBe('New agent')
+  await change('#bot-name', 'Local builder')
+  await click('Create agent')
+  expect(window.perkos.bots.create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Local builder', runtime: runtime.id }))
+  expect(call).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="dialog"]')).toBeNull()
+})
+
+it('counts the activity shown on each computer’s cards and omits offline totals', async () => {
+  const work = [
+    { agentId: existing.id, state: 'working', phase: 'review', taskLabel: 'TASK-7', activity: 'Thinking' },
+    { agentId: existing.id, state: 'queued', taskLabel: 'TASK-8' },
+    { agentId: existing.id, state: 'queued', taskLabel: 'TASK-9' },
+    { agentId: 'checker', state: 'working', phase: 'checks', taskLabel: 'TASK-10' },
+  ]
+  const snapshot = { work, loads: [], live: new Set() }
+  const studio = { ...teams.studio, bots: [existing, { ...existing, id: 'checker' }, { ...existing, id: 'idle' }] }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{ ...teams, studio }}
+    local={{ id: 'here', name: 'Here', bots: [existing], runtimes: [runtime],
+      activity: { ...snapshot, work: [{ agentId: existing.id, state: 'working', taskLabel: 'TASK-6' }] } }}
+    activity={{ studio: snapshot, laptop: snapshot }} onChat={() => {}} />))
+  const online = container.querySelector('[aria-label="Studio Mac"]')
+  const here = container.querySelector('[aria-label="This computer"]')
+  const offline = container.querySelector('[aria-label="Laptop"]')
+  expect([...online.querySelectorAll('.agent-card-doing')].map(card => card.textContent)).toEqual([
+    'Reviewing TASK-7 · +2 queued', 'Checks for TASK-10', 'Free',
+  ])
+  expect(online.querySelector('header').textContent).toContain('1 working · 1 reviewing · 1 free')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Working on TASK-6')
+  expect(here.querySelector('header').textContent).toContain('1 working · 0 reviewing · 0 free')
+  expect(offline.querySelector('header').textContent).not.toContain('reviewing')
+})
 
 it('offers creation on each linked computer, disabling it offline with an explanation', async () => {
   await render()
@@ -180,7 +338,7 @@ it.each(['Studio Mac went offline.', 'Studio Mac refused the update.'])('keeps r
 
 it('offers the target computer runtimes, sends the typed fields there, and shows its agent immediately', async () => {
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   expect(container.querySelector('[role="dialog"] h2').textContent).toBe('New agent on Studio Mac')
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
   expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual(['remote-model'])
@@ -205,7 +363,7 @@ it('offers the target computer runtimes, sends the typed fields there, and shows
 
 it('shows the remote refusal and keeps the draft for retry', async () => {
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   await change('#bot-name', 'Keep this name')
   await change('#bot-instructions', 'Keep these instructions')
   call.mockRejectedValueOnce(new Error('Studio Mac refuses: agent limit reached.'))
@@ -260,9 +418,12 @@ it('retains a saved Codex model that the CLI no longer lists', async () => {
 })
 
 it('shows a runtime-list failure in the dialog and prevents saving without target runtimes', async () => {
-  call.mockRejectedValueOnce(new Error('Studio Mac is no longer connected.'))
+  const invoke = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'runtimes.list'
+    ? Promise.reject(new Error('Studio Mac is no longer connected.'))
+    : invoke(id, method, args))
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   await change('#bot-name', 'Waiting agent')
   expect(container.querySelector('[role="alert"]').textContent).toBe('Studio Mac is no longer connected.')
   expect(button('Create agent').disabled).toBe(true)

@@ -5,10 +5,11 @@
  */
 import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
-import { spawn } from 'node:child_process'
+import { launchCli } from './perf'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, fstatSync, constants, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { rcompare, satisfies, valid } from 'semver'
 
 /**
@@ -151,6 +152,19 @@ export interface CliResult {
   stderr: string
 }
 
+const cliRuntimes = new Map([['claude', 'claude-code'], ['codex', 'codex'], ['grok', 'grok']])
+const cliCommands = new Map([
+  ['--version', 'version'], ['--help', 'help'], ['auth status', 'auth.status'], ['auth logout', 'logout'],
+  ['login status', 'login.status'], ['debug models', 'debug.models'], ['models', 'models'], ['logout', 'logout'], ['update', 'update'],
+])
+
+function trackedLaunch<T extends ChildProcess>(binary: string, args: readonly string[], spawn: () => T, completionSignal?: AbortSignal): T {
+  const runtime = cliRuntimes.get(basename(binary).replace(/\.(?:exe|cmd|bat)$/i, ''))
+  if (runtime === undefined) return spawn()
+  const command = cliCommands.get(args.slice(0, 2).join(' ')) ?? cliCommands.get(args[0] ?? '') ?? 'turn'
+  return launchCli(runtime, command, spawn, completionSignal)
+}
+
 /**
  * Run a CLI to completion and collect what it printed.
  * @param binary - path to the CLI.
@@ -162,7 +176,8 @@ export interface CliResult {
 export async function runCli(binary: string, args: readonly string[], timeoutMs = 15_000, env: NodeJS.ProcessEnv = {}): Promise<CliResult> {
   return new Promise(resolve => {
     const invocation = commandFor(binary, args)
-    const child = spawn(invocation.command, invocation.args, { env: { ...envFor(binary), ...env }, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(timeoutMs) })
+    const signal = AbortSignal.timeout(timeoutMs)
+    const child = trackedLaunch(binary, args, () => spawn(invocation.command, invocation.args, { env: { ...envFor(binary), ...env }, stdio: ['ignore', 'pipe', 'pipe'], signal }), signal)
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
@@ -186,7 +201,7 @@ export async function* cliLines(binary: string, args: readonly string[], options
   const isolated = agentEnvironment(envFor(binary, options.cwd), options.keep)
   try {
     const invocation = commandFor(binary, args)
-    const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
+    const child = trackedLaunch(binary, args, () => spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal }))
     if (options.input !== undefined && child.stdin !== null) {
       // A CLI that exits before reading its input closes the pipe; its exit code says why.
       child.stdin.on('error', () => undefined)

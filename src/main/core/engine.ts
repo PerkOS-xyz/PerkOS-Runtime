@@ -48,7 +48,7 @@ export interface EngineTurn {
   onTool(tool: ToolView): void
   onApproval(approval: ApprovalView): void
   /** Tokens one model call took, on the route that answered. */
-  onUsage(route: EngineRoute, prompt: number, output: number): void
+  onUsage(route: EngineRoute, prompt: number, output: number, cached?: number): void
 }
 
 /** A provider error that another provider may not have. */
@@ -75,6 +75,7 @@ export class Engine extends Service {
     super(ctx, 'engine')
     this.file = join(config.dataDir, 'engine', 'conversations.json')
     ctx.effect(() => () => {
+      // Silent: the engine is stopping; a kernel that failed to start said so to its caller, and one that cannot close is gone with the app.
       void this.kernel?.then(async kernel => kernel.dispose()).catch(() => undefined)
     })
   }
@@ -96,6 +97,7 @@ export class Engine extends Service {
     if (this.kernel === undefined) {
       onStatus('Starting the agent engine…')
       this.kernel = DshKernel.start(this.config.dataDir)
+      // Silent: the caller awaiting the kernel gets the error; this only lets the next run start it again.
       this.kernel.catch(() => {
         this.kernel = undefined
       })
@@ -173,7 +175,7 @@ export class Engine extends Service {
               return
             }
             case 'usage':
-              turn.onUsage(answering, event.prompt, event.output)
+              turn.onUsage(answering, event.prompt, event.output, event.cached)
               return
           }
         },

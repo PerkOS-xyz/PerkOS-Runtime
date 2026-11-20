@@ -3,17 +3,18 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectSettings, reviewMergeSummary } from '../src/renderer/src/work/ProjectSettings'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { CloseCycleConfirm } from '../src/renderer/src/work/CloseCycleConfirm'
 
 let root, container, api, close
 const project = { id: 'p', key: 'TASK', folder: '/work', review: 'person', mergeSensitivePaths: ['a/**', 'b/**', 'c/**', 'd/**', 'e/**'], mergeMaxLines: 600 }
-const crews = [{ nodeId: 'mac', short: 'Mac Studio · fba0101', agents: [{ id: 'codex', name: 'Codex' }] }]
+const crews = [{ nodeId: 'mac', short: 'Mac Studio · fba0101', agents: [{ id: 'codex', name: 'Codex', role: 'developer' }] }]
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -76,8 +77,16 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   expect(api.setMergeAfterApproval).toHaveBeenCalledWith('p', true)
   await change(field('Sensitive paths'), 'private/**\n.env', true)
   expect(api.setMergePolicy).toHaveBeenCalledWith('p', ['private/**', '.env'], 600)
-  await change(field('Maximum changed lines'), '900', true)
+  const maxLines = field('Maximum changed lines')
+  expect(maxLines.max).toBe('5000')
+  expect(maxLines.parentElement.textContent).toContain('Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
+  await change(maxLines, '900', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 900)
+  const maxDiff = field('Maximum diff size')
+  expect(maxDiff.value).toBe('60000')
+  expect(maxDiff.parentElement.textContent).toContain('In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.')
+  await change(maxDiff, '80000', true)
+  expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 600, 80_000)
   expect(field('Review limit').value).toBe('5')
   await change(field('Review limit'), '3', true)
   expect(api.setReviewLimit).toHaveBeenCalledWith('p', 3)
@@ -124,4 +133,93 @@ it('enables moving waiting tasks by default and saves the switch', async () => {
   expect(api.setRebalanceWaiting).toHaveBeenCalledWith('p', false)
   await render({ project: { ...project, rebalanceWaiting: false } })
   expect(field('Move waiting tasks to free agents').checked).toBe(false)
+})
+
+it('saves this computer or nobody as the project router', async () => {
+  await render({ localId: 'mac' })
+  expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
+  await change(field('Who routes'), 'here')
+  expect(api.setRouter).toHaveBeenCalledWith('p', true)
+
+  await render({ localId: 'mac', project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
+  expect(field('Who routes').selectedOptions[0].text).toBe('This computer')
+  await change(field('Who routes'), 'nobody')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', null)
+})
+
+it('shows Move tasks only with a router and saves both switch positions', async () => {
+  await render({ localId: 'mac' })
+  expect(container.querySelector('[role="switch"]')).toBeNull()
+  const router = { nodeId: 'studio', name: 'Studio' }
+  await render({ localId: 'mac', project: { ...project, router } })
+  expect(field('Move tasks').checked).toBe(false)
+  await act(async () => field('Move tasks').click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: true })
+  await render({ localId: 'mac', project: { ...project, router: { ...router, moves: true } } })
+  expect(field('Move tasks').checked).toBe(true)
+  await act(async () => field('Move tasks').click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: false })
+})
+
+it('shows the selected remote router on a paired device with the control disabled', async () => {
+  const shared = { ...project, router: { nodeId: 'kitchen', name: 'Kitchen Mac' } }
+  await act(async () => root.render(<OnDevice.Provider value>
+    <ProjectSettings project={shared} crews={crews} localId="mac" readOnly={false} onCloseCycle={close} />
+  </OnDevice.Provider>))
+  expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
+  expect(field('Who routes').disabled).toBe(true)
+  for (const label of ['Sensitive paths', 'Maximum changed lines', 'Maximum diff size']) {
+    expect(field(label).disabled).toBe(true)
+  }
+})
+
+it('warns once per unlinked task owner when this computer routes', async () => {
+  const projectTasks = [
+    { projectId: 'p', ownerNode: 'studio', ownerName: 'Studio Mac' },
+    { projectId: 'p', ownerNode: 'kitchen', ownerName: 'Kitchen Mac' },
+    { projectId: 'p', ownerNode: 'kitchen', ownerName: 'Kitchen Mac' },
+    { projectId: 'p', ownerNode: 'mac', ownerName: 'Mac Studio' },
+  ]
+  const props = { localId: 'mac', linkedNodes: [{ id: 'studio', state: 'offline' }], projectTasks }
+  const warning = 'Kitchen Mac is not linked to this computer, so its tasks are not routed.'
+  await render(props)
+  expect(container.textContent).not.toContain(warning)
+
+  await render({ ...props, project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
+  expect([...container.querySelectorAll('p')].filter(line => line.textContent.includes('its tasks are not routed.')).map(line => line.textContent)).toEqual([warning])
+})
+
+it('shows and saves the three routing choices only when a router is set', async () => {
+  const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
+    { id: 'codex', name: 'Codex', role: 'developer' },
+    { id: 'review', name: 'Reviewer', role: 'reviewer' },
+  ] }
+  const props = { crews: [...crews, linkedCrew] }
+  const labels = ['Computers that take moved tasks', 'Builders the router may use', 'The merging computer builds']
+  await render(props)
+  for (const label of labels) expect(container.textContent).not.toContain(label)
+
+  const router = { nodeId: 'mac', name: 'Mac Studio', moves: true }
+  await render({ ...props, project: { ...project, router } })
+  const computers = field(labels[0]).querySelectorAll('input')
+  const builders = field(labels[1]).querySelectorAll('input')
+  const merger = field(labels[2])
+  expect([...computers, ...builders].map(input => input.checked)).toEqual([true, true, true, true])
+  expect([...field(labels[1]).querySelectorAll('[role="group"]')].map(group => group.getAttribute('aria-label')))
+    .toEqual([crews[0].short, 'Studio'])
+  expect(merger.value).toBe('last')
+  expect([...merger.options].map(option => option.text)).toEqual(['Only when no other computer can', 'Never', 'Like any other'])
+  await act(async () => computers[1].click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { excluded: ['studio'] } })
+  await act(async () => builders[0].click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { builders: ['studio:codex'] } })
+  await change(merger, 'never')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { mergerBuilds: 'never' } })
+  await render({ ...props, project: { ...project, router: { ...router, settings: {
+    excluded: ['studio'], builders: ['studio:codex'], mergerBuilds: 'never',
+  } } } })
+  expect([...computers, ...builders].map(input => input.checked)).toEqual([true, false, false, true])
+  expect(merger.value).toBe('never')
+  await change(merger, 'any')
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { mergerBuilds: 'any' } })
 })

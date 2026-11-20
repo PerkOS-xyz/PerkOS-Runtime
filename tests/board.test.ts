@@ -31,15 +31,15 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function core(): Promise<Context> {
+async function core(dataDirForComputer = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await ctx.plugin(Chats, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+  await ctx.plugin(Orgs, { dataDir: dataDirForComputer })
+  await ctx.plugin(Bots, { dataDir: dataDirForComputer })
+  await ctx.plugin(Chats, { dataDir: dataDirForComputer })
+  await sharedData(ctx, dataDirForComputer)
+  await ctx.plugin(Projects, { dataDir: dataDirForComputer })
+  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir: dataDirForComputer })
   return ctx
 }
 
@@ -50,6 +50,36 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('the board in the shared change log', () => {
+  it('shares the project router and clearing it with the other computers', async () => {
+    const ctx = await core()
+    const other = await core(mkdtempSync(join(dataDir, 'other-')))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      const scope = `project:${project.id}`
+      other.projects.adopt(project)
+      const { id: nodeId, name } = ctx.nodes.self()
+      const router = { nodeId, name, moves: false }
+      expect(other.nodes.self().id).not.toBe(nodeId)
+
+      const changes: unknown[] = []
+      ctx.on('projects/changed', projects => { changes.push(projects.find(item => item.id === project.id)?.router) })
+      const sync = () => other.oplog.apply(scope, ctx.oplog.since(scope, other.oplog.vector(scope)))
+
+      expect(ctx.projects.setRouter(project.id, router).router).toEqual(router)
+      sync()
+      expect(other.projects.router(project.id)).toEqual(router)
+      expect(other.projects.list().find(item => item.id === project.id)?.router).toEqual(router)
+
+      expect(ctx.projects.setRouter(project.id, null)).not.toHaveProperty('router')
+      sync()
+      expect(other.projects.project(project.id)).not.toHaveProperty('router')
+      expect(changes).toEqual([router, undefined])
+    } finally {
+      await other.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('moves the boards kept in tasks.json into the log once, and keeps the file as a copy', async () => {
     writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
       { id: 'a', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'free', model: '', instructions: '', createdAt: 1 },

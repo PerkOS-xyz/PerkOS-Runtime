@@ -1,3 +1,4 @@
+import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
@@ -9,7 +10,8 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { reviewAgainAt, taskSummary } from '../../../shared/review'
+import { editedSinceReview, reviewAgainAt, taskSummary } from '../../../shared/review'
+import { repairsToday } from '../../../shared/review-exits'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -206,7 +208,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: string; working?: boolean; editBlocked?: string }) {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles }: { taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[] }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
@@ -224,17 +226,22 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
       const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
       setVersionIndex(initialIndex)
       const files = value.versions?.[initialIndex]?.files ?? value.files
-      setSelected(previous => files.some(file => file.path === previous) ? previous : files[0]?.path ?? '')
+      setSelected(previous => files.some(file => file.path === previous) ? previous : '')
     }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
   const version = diff?.versions?.[versionIndex]
-  const files = version?.files ?? diff?.files ?? []
+  const resolved = new Set(conflictFiles)
+  const files = (version?.files ?? diff?.files ?? []).toSorted((a, b) => Number(resolved.has(b.path)) - Number(resolved.has(a.path)))
   const file = files.find(each => each.path === selected) ?? files[0]
   // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
   const isCurrent = version === undefined || version.name === 'Now in the folder'
   const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
   const rows = file ? diffRowLines(file.diff) : []
   return <section className="task-changes" aria-label="Task changes">
+    {!working && resolved.size > 0 && <section aria-label="Resolved after a conflict with main">
+      <h3>Resolved after a conflict with main</h3>
+      <ul>{[...resolved].map(path => <li key={path}>{path}</li>)}</ul>
+    </section>}
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
     {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} jump={jump} /> : <>
@@ -309,8 +316,10 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, router }: {
+  router?: Project['router']
   sparky?: boolean
+  reviewTypical?: number
   onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
@@ -333,7 +342,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [choice, setChoice] = useState(task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
+  const routed = router?.moves === true
+  const [awaitingPlacement] = useState(routed && task?.placement !== undefined)
+  const [choice, setChoice] = useState(awaitingPlacement ? '' : task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
   const [parents, setParents] = useState<string[]>(task?.parents ?? [])
   const [parentText, setParentText] = useState((task?.parents ?? []).map(id => tasks.find(each => each.id === id)?.code ?? '').filter(Boolean).join(', '))
   const [parentError, setParentError] = useState<string>()
@@ -356,7 +367,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
-  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
+  const routerChoice = routed && choice === ''
+  const fields = {
+    name, prompt, priority, status: column,
+    ...(routerChoice && (task === undefined || awaitingPlacement) ? {} : { agentId }),
+    ...(ownerNode === '' ? {} : { ownerNode }),
+  }
   const commitParents = (): string[] | undefined => {
     try {
       const resolved = resolveTaskParents(parentText, tasks.filter(each => each.projectId === projectId), task?.id)
@@ -408,7 +424,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
-  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
+  const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
+  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
+  const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now()) : undefined
+  const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
@@ -432,7 +451,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         <div className="task-dialog-header">
           <div className="task-dialog-title-block">
             <h2 id="work-dialog-title" title={heading}>{heading}</h2>
-            {summary !== undefined && <p className="task-summary-line" role="status" title={summary.line}>{summary.line}</p>}
+            {summaryLine && <p className="task-summary-line" data-review-pace={pace !== undefined} role="status" title={summaryLine}>{summaryLine}</p>}
           </div>
         </div>
 
@@ -460,6 +479,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <SquareTerminal aria-hidden="true" />Terminal
                 </button>
               )}
+              {task !== undefined && editedSinceReview(task) && <span title="Edited after the review">Edited</span>}
               {task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
@@ -566,7 +586,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   )}
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
-                    const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const headline = reviewRoundLine(review)
+                    const date = new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
                     const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
                     const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
@@ -581,12 +602,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )
                     return isLatest ? (
                       <div key={review.id} className="review-round">
-                        <p title={identityLabel(review.observedRuntime)}>{heading}</p>
+                        <p title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</p>
                         {body}
                       </div>
                     ) : (
                       <details key={review.id} className="review-round-folded">
-                        <summary title={identityLabel(review.observedRuntime)}>{heading}</summary>
+                        <summary title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</summary>
                         {body}
                       </details>
                     )
@@ -607,7 +628,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'
@@ -617,7 +638,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <summary>Failed merge check output</summary>
                 <pre className="proof-output">{mergeOutput}</pre>
               </details>}
-              {task && <ManualMerge task={task} sparky={sparky} />}
+              {task && <ManualMerge task={task} sparky={sparky} today={today} />}
             </div>
 
             <div className="task-dialog-side">
@@ -628,22 +649,22 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     ? <span className="task-agent-empty" aria-hidden="true">?</span>
                     : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
                   <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
-                    <option value="">Nobody yet</option>
+                    <option value="">{routed ? 'Router decides' : 'Nobody yet'}</option>
                     {crews.length === 1
                       ? (
                         <>
-                          <option value={pick(crews[0]?.nodeId ?? '', '')}>Sparky picks</option>
+                          <option value={pick(crews[0]?.nodeId ?? '', '')}>{routed ? `Picked on ${crews[0]?.short} when it starts` : 'Sparky picks'}</option>
                           {crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
                         </>
                       )
                       : crews.map(each => (
                         <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
-                          <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
+                          <option value={pick(each.nodeId, '')}>{routed ? `Picked on ${each.short} when it starts` : `Sparky picks${each.local ? '' : ` on ${each.short}`}`}</option>
                           {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
                         </optgroup>
                       ))}
                     {task?.agentId === undefined && task?.ownerNode !== undefined && crew === undefined && choice === pick(task.ownerNode, '') && (
-                      <option value={choice}>Sparky picks{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+                      <option value={choice}>{routed ? `Picked on ${task.ownerName ?? task.ownerNode} when it starts` : `Sparky picks${task.ownerName === undefined ? '' : ` on ${task.ownerName}`}`}</option>
                     )}
                     {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
                       <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
@@ -654,9 +675,13 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
                 </p>}
-                {sparkyPicks
-                  ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
+                {routerChoice && <p className="field-hint">The router gives it to a free agent when it is ready. Choose an agent to pin it to that agent.</p>}
+                {sparkyPicks && !routed
+                  ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+                {task?.route?.last && [...task.route.last].sort((a, b) => b.at - a.at).map(move =>
+                  <p key={move.at} className="field-hint">Moved from {move.fromName} to {move.toName}{move.agentName === undefined ? '' : `, ${move.agentName}`}: {move.text}</p>
+                )}
               </div>
 
               {task !== undefined && ['Predecessors', 'Successors'].map(label => {

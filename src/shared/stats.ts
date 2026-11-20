@@ -8,6 +8,8 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import type { ReviewRecord } from './contract'
+import type { ActivityStats } from './activity-stats'
 import { REVIEW_REASON_LABELS } from './review-reasons'
 import type { RepairStep } from './self-repair'
 
@@ -15,7 +17,7 @@ import type { RepairStep } from './self-repair'
 export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
   | 'merge.ready' | 'merge.merging' | 'merge.blocked' | 'merge.merged'
-  | 'check.finished' | 'check.waiting' | 'check.started'
+  | 'review.started' | 'review.verdict' | 'review.failed' | 'review.resumed' | 'review.not_started' | 'review.cancelled' | 'check.abandoned' | 'check.finished' | 'check.waiting' | 'check.started'
 
 /** One journal line, reduced to what the table needs. */
 export interface StatStep {
@@ -25,6 +27,9 @@ export interface StatStep {
   taskId: string
   projectId: string
   agentId?: string
+  reviewId?: string
+  /** False when a check started immediately. */
+  waited?: boolean
   /** `data.durationMs` of a run, a check, or a wait for a check. */
   ms?: number
   /** Who set the step going, as the journal writes it. */
@@ -43,7 +48,7 @@ export interface StatReview {
   round: number
   agentId: string
   nodeId: string
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  state: ReviewRecord['state']
   reasons?: string[]
   /** A failed record whose note says the reviewer ran out of time; decided where the note is read. */
   timedOut: boolean
@@ -59,6 +64,8 @@ export interface StatTaskState {
   status: string
   dispatchState?: string
   ownerNode?: string
+  /** The task's short code, such as TASK-117. */
+  code?: string
 }
 
 /** One computer's answer. */
@@ -75,6 +82,7 @@ export interface StatFacts {
   tasks: StatTaskState[]
   /** The lines the self-repair score reads (`src/shared/self-repair.ts`), in the range. Missing from an older computer. */
   repairs?: RepairStep[]
+  activity?: ActivityStats
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
@@ -83,7 +91,7 @@ export interface StatFacts {
   coldDayMs?: number
 }
 
-export interface StatSpread { median: number; p90: number }
+export interface StatSpread { median: number; p90: number; n: number }
 export type StatCell = number | StatSpread | null
 export interface StatColumn { id: string; name: string }
 export interface StatRow {
@@ -93,6 +101,8 @@ export interface StatRow {
   kind: 'count' | 'ms' | 'spread'
   values: Record<string, StatCell>
   combined: StatCell
+  /** Sample counts for rows that sum durations. */
+  n?: { values: Record<string, number>; combined: number }
 }
 export interface StatAgent { id: string; name: string; busyMs: number; share: number }
 export interface StatsTable { columns: StatColumn[]; rows: StatRow[]; agents: StatAgent[] }
@@ -122,7 +132,7 @@ const when = (record: StatReview): number => record.finishedAt ?? record.created
 const verdictOrder = (a: StatReview, b: StatReview): number => when(a) - when(b) || a.round - b.round
 
 /** @returns every record once by id, preferring a finished copy and its categories when available. */
-function mergedRecords(facts: readonly StatFacts[]): StatReview[] {
+export function mergedRecords(facts: readonly StatFacts[]): StatReview[] {
   const byId = new Map<string, StatReview>()
   for (const fact of facts) for (const record of fact.reviews) {
     const kept = byId.get(record.id)
@@ -132,6 +142,36 @@ function mergedRecords(facts: readonly StatFacts[]): StatReview[] {
     }
   }
   return [...byId.values()]
+}
+
+/** What the table knows of one task's merge. */
+interface MergeInfo { at: number; node: string; project: string; app: boolean }
+
+/** @param all - every journal line, oldest first. @returns each merged task once: where its merge line was written, and whether the app merged it. */
+function taskMerges(all: readonly Line[]): Map<string, MergeInfo> {
+  const mergeStates = new Set<StatStepName>(['merge.ready', 'merge.merging', 'merge.blocked', 'merge.merged'])
+  const merged = new Map<string, MergeInfo>()
+  const tasksWithMerge = new Set<string>()
+  for (const item of all) if (item.step.step === 'task.pr_merged' || item.step.step === 'merge.merged') tasksWithMerge.add(item.step.taskId)
+  for (const taskId of tasksWithMerge) {
+    const mine = all.filter(item => item.step.taskId === taskId)
+    const states = mine.filter(item => mergeStates.has(item.step.step))
+    let app = false
+    states.forEach((item, index) => {
+      if (item.step.step === 'merge.merged' && (item.step.app === true || states[index - 1]?.step.step === 'merge.merging')) app = true
+    })
+    const pr = mine.find(item => item.step.step === 'task.pr_merged')
+    const mergedLine = mine.find(item => item.step.step === 'merge.merged')
+    const mergedAt = pr?.step.mergedAt
+    if (!app && mergedAt !== undefined) {
+      states.forEach((item, index) => {
+        if (item.step.step === 'merge.merging' && mergedAt >= item.step.at && mergedAt < (states[index + 1]?.step.at ?? Infinity)) app = true
+      })
+    }
+    const source = mergedLine ?? pr!
+    merged.set(taskId, { at: source.step.at, node: source.node, project: source.step.projectId, app })
+  }
+  return merged
 }
 
 /**
@@ -164,10 +204,14 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
       : list.reduce((sum, sample) => sum + sample.v, 0)
     const values: Record<string, StatCell> = {}
     for (const column of columns) values[column.id] = total(samples.filter(sample => columnOf(sample) === column.id))
-    rows.push({ metric, label, kind, values, combined: total(samples) })
+    const n = kind === 'ms' ? {
+      values: Object.fromEntries(columns.map(column => [column.id, samples.filter(sample => columnOf(sample) === column.id).length])),
+      combined: samples.length,
+    } : undefined
+    rows.push({ metric, label, kind, values, combined: total(samples), ...(n === undefined ? {} : { n }) })
   }
   const spreadRow = (metric: string, label: string, samples: Sample[]): void => {
-    const cell = (list: Sample[]): StatCell => list.length === 0 ? null : { median: median(list.map(sample => sample.v))!, p90: p90(list.map(sample => sample.v))! }
+    const cell = (list: Sample[]): StatCell => list.length === 0 ? null : { median: median(list.map(sample => sample.v))!, p90: p90(list.map(sample => sample.v))!, n: list.length }
     const values: Record<string, StatCell> = {}
     for (const column of columns) values[column.id] = cell(samples.filter(sample => columnOf(sample) === column.id))
     rows.push({ metric, label, kind: 'spread', values, combined: cell(samples) })
@@ -188,6 +232,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('approved', 'Approved', states('approved'))
   countRow('askedPerson', 'Asked the person', states('asked the person'))
   countRow('failed', 'Failed', states('failed'))
+  countRow('cancelled', 'Cancelled', states('cancelled'))
   countRow('timedOut', 'Timed out', recordsInRange.filter(record => record.state === 'failed' && record.timedOut).map(record => ofRecord(record)))
 
   // A task's rows count in the column of the computer that gave its latest verdict.
@@ -227,6 +272,8 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   const ofStep = (item: Line, extra: Partial<Sample> = {}): Sample => ({ project: item.step.projectId, node: item.node, v: 1, ...extra })
   const lines = (name: StatStepName, test: (step: StatStep) => boolean = () => true): Line[] => all.filter(item => item.step.step === name && inRange(item.step.at) && test(item.step))
 
+  const refused = lines('review.not_started', step => step.reviewId === undefined).map(item => ofStep(item))
+  countRow('notStarted', 'Not started', [...states('not started'), ...refused])
   countRow('created', 'Tasks created', lines('task.created').map(item => ofStep(item)))
   countRow('startedTasks', 'Tasks started', lines('task.started').map(item => ofStep(item, { key: item.step.taskId })))
   countRow('runs', 'Runs', lines('task.started').map(item => ofStep(item)))
@@ -234,28 +281,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('sentBackByPerson', 'Sent back by the person', lines('task.sent_back', step => step.by === 'person' || (step.by?.startsWith('person:') ?? false)).map(item => ofStep(item)))
 
   // ----- Merges, once per task across all computers.
-  const mergeStates = new Set<StatStepName>(['merge.ready', 'merge.merging', 'merge.blocked', 'merge.merged'])
-  const merged = new Map<string, { at: number; node: string; project: string; app: boolean }>()
-  const tasksWithMerge = new Set<string>()
-  for (const item of all) if (item.step.step === 'task.pr_merged' || item.step.step === 'merge.merged') tasksWithMerge.add(item.step.taskId)
-  for (const taskId of tasksWithMerge) {
-    const mine = all.filter(item => item.step.taskId === taskId)
-    const states = mine.filter(item => mergeStates.has(item.step.step))
-    let app = false
-    states.forEach((item, index) => {
-      if (item.step.step === 'merge.merged' && (item.step.app === true || states[index - 1]?.step.step === 'merge.merging')) app = true
-    })
-    const pr = mine.find(item => item.step.step === 'task.pr_merged')
-    const mergedLine = mine.find(item => item.step.step === 'merge.merged')
-    const mergedAt = pr?.step.mergedAt
-    if (!app && mergedAt !== undefined) {
-      states.forEach((item, index) => {
-        if (item.step.step === 'merge.merging' && mergedAt >= item.step.at && mergedAt < (states[index + 1]?.step.at ?? Infinity)) app = true
-      })
-    }
-    const source = mergedLine ?? pr!
-    merged.set(taskId, { at: source.step.at, node: source.node, project: source.step.projectId, app })
-  }
+  const merged = taskMerges(all)
   const mergeSamples = (app: boolean): Sample[] => [...merged].filter(([, merge]) => merge.app === app && inRange(merge.at)).map(([taskId, merge]) => ({ project: merge.project, node: merge.node, v: 1, key: taskId }))
   countRow('mergedByApp', 'Merged by the app', mergeSamples(true))
   countRow('mergedByHand', 'Merged by hand', mergeSamples(false))
@@ -282,7 +308,9 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('busyMs', 'Agent busy time', busySamples, 'ms')
 
   countRow('checkWaits', 'Check waits', lines('check.waiting').map(item => ofStep(item)))
-  const waitSamples = lines('check.started').filter(item => item.step.ms !== undefined).map(item => ofStep(item, { v: item.step.ms! }))
+  countRow('checkWaitsAbandoned', 'Abandoned check waits', lines('check.abandoned').map(item => ofStep(item)))
+  const waitSamples = [...lines('check.started', step => step.waited !== false), ...lines('check.abandoned')]
+    .filter(item => item.step.ms !== undefined).map(item => ofStep(item, { v: item.step.ms! }))
   countRow('checkWaitMs', 'Time waiting for checks', waitSamples, 'ms')
 
   // ----- Timings: an end pairs with the latest earlier start of the same task, from any computer.
@@ -319,6 +347,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   spreadRow('waitForReviewer', 'Waiting for a reviewer', waitingForReviewer)
   spreadRow('reviewing', 'Reviewing', reviewing)
   spreadRow('reviewToApproval', 'Review to approval', pair('task.approved', 'task.finished'))
+  spreadRow('inReview', 'In Review', pair('task.done', 'task.finished'))
   spreadRow('approvalToDone', 'Approval to Done', pair('task.done', 'task.approved'))
   spreadRow('startToDone', 'Start to Done', pair('task.done', 'task.started'))
 
@@ -326,4 +355,184 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   const span = Math.max(1, Math.min(to, now) - from)
   const agents = [...busy].map(([id, busyMs]) => ({ id, name: agentNames.get(id) ?? id, busyMs, share: busyMs / span })).sort((a, b) => b.busyMs - a.busyMs)
   return { columns, rows, agents }
+}
+
+/** Reviews one computer gave of another's tasks, over the range. */
+export interface FlowPair { builder: string; reviewer: string; count: number }
+/** Merges of one builder computer's tasks, over the range. */
+export interface FlowMerge { builder: string; byApp: number; byHand: number }
+export interface FlowNode {
+  nodeId: string
+  done: number
+  reviews: number
+  /** Merges written by this computer; only the merger has any. */
+  merged: number
+  /** The share of this computer's reviewed tasks whose first verdict was not a send-back; null with none. */
+  firstPass: number | null
+  building: number | null
+  waitForReviewer: number | null
+}
+export interface FlowAgent { agentId: string; done: number; reviews: number; sentBack: number; firstPass: number | null; busyMs: number }
+export interface FlowLiveReview { id: string; taskId: string; code: string; builder?: string; reviewer: string; agentId: string; state: 'queued' | 'reviewing' }
+export interface FlowLiveMerge { taskId: string; code: string; builder: string; merger: string }
+export interface NetworkFlows {
+  /** The builder computer of each task that has one. */
+  builders: Record<string, string>
+  pairs: FlowPair[]
+  merges: FlowMerge[]
+  nodes: FlowNode[]
+  agents: FlowAgent[]
+  live: { reviews: FlowLiveReview[]; merges: FlowLiveMerge[] }
+}
+
+const UNNAMED_TASK = 'a task'
+
+/**
+ * @param facts - the answers of the computers, each one this computer's own.
+ * @param options - `mergerId` is the computer that merges into main; `now` is the clock.
+ * @returns the flows of work between computers over the range.
+ */
+export function networkFlows(facts: readonly StatFacts[], options: { mergerId: string; now?: number }): NetworkFlows {
+  const from = facts[0]?.from ?? 0
+  const to = facts[0]?.to ?? 0
+  const inRange = (at: number): boolean => at >= from && at <= to
+
+  // Builder: the owner named by the owner's own copy, else by any copy, else the computer whose journal started the task.
+  const board = new Map<string, StatTaskState & { mine: boolean }>()
+  const codes = new Map<string, string>()
+  for (const fact of facts) for (const task of fact.tasks) {
+    const mine = task.ownerNode === fact.nodeId
+    const kept = board.get(task.taskId)
+    if (kept === undefined || (mine && !kept.mine)) board.set(task.taskId, { ...task, mine })
+    if (task.code !== undefined && task.code !== '' && !codes.has(task.taskId)) codes.set(task.taskId, task.code)
+  }
+  const startedOn = new Map<string, { at: number; node: string; agentId?: string }>()
+  const assigned = new Map<string, string>()
+  for (const fact of facts) for (const item of fact.steps) {
+    if (item.step === 'task.started') {
+      const kept = startedOn.get(item.taskId)
+      if (kept === undefined || item.at < kept.at) startedOn.set(item.taskId, { at: item.at, node: fact.nodeId, ...(item.agentId === undefined ? {} : { agentId: item.agentId }) })
+    } else if (item.step === 'task.created' && item.agentId !== undefined && !assigned.has(item.taskId)) assigned.set(item.taskId, item.agentId)
+  }
+  const builderOf = (taskId: string): string | undefined => board.get(taskId)?.ownerNode ?? startedOn.get(taskId)?.node
+  const builders: Record<string, string> = {}
+  for (const taskId of new Set([...board.keys(), ...startedOn.keys()])) {
+    const builder = builderOf(taskId)
+    if (builder !== undefined) builders[taskId] = builder
+  }
+  const codeOf = (taskId: string): string => codes.get(taskId) ?? UNNAMED_TASK
+
+  // Reviews: each record once, only verdicts in the range.
+  const records = mergedRecords(facts)
+  const verdicts = records.filter(record => VERDICTS.has(record.state) && inRange(when(record)))
+  const pairCounts = new Map<string, FlowPair>()
+  for (const record of verdicts) {
+    const builder = builders[record.taskId]
+    if (builder === undefined || builder === record.nodeId) continue
+    const key = `${builder}\u0000${record.nodeId}`
+    const pair = pairCounts.get(key) ?? { builder, reviewer: record.nodeId, count: 0 }
+    pair.count++
+    pairCounts.set(key, pair)
+  }
+
+  // First pass: per task, was the first verdict not a send-back.
+  const byTask = new Map<string, StatReview[]>()
+  for (const record of verdicts) byTask.set(record.taskId, [...(byTask.get(record.taskId) ?? []), record])
+  const firstPassOf = (tally: Map<string, { total: number; clean: number }>, key: string | undefined, clean: boolean): void => {
+    if (key === undefined) return
+    const entry = tally.get(key) ?? { total: 0, clean: 0 }
+    entry.total++
+    if (clean) entry.clean++
+    tally.set(key, entry)
+  }
+  const nodeTally = new Map<string, { total: number; clean: number }>()
+  const agentTally = new Map<string, { total: number; clean: number }>()
+  for (const [taskId, list] of byTask) {
+    const first = [...list].sort(verdictOrder)[0]!
+    const clean = first.state !== 'sent back'
+    firstPassOf(nodeTally, builders[taskId], clean)
+    firstPassOf(agentTally, startedOn.get(taskId)?.agentId ?? assigned.get(taskId), clean)
+  }
+  const share = (tally: Map<string, { total: number; clean: number }>, key: string): number | null => {
+    const entry = tally.get(key)
+    return entry === undefined || entry.total === 0 ? null : entry.clean / entry.total
+  }
+
+  // Merges, once per task, by the builder computer.
+  const all: Line[] = []
+  for (const fact of facts) for (const item of fact.steps) all.push({ step: item, node: fact.nodeId })
+  all.sort((a, b) => a.step.at - b.step.at)
+  const taskMerged = taskMerges(all)
+  const mergeCounts = new Map<string, FlowMerge>()
+  const mergedOn = new Map<string, number>()
+  for (const [taskId, merge] of taskMerged) {
+    if (!inRange(merge.at)) continue
+    mergedOn.set(merge.node, (mergedOn.get(merge.node) ?? 0) + 1)
+    const builder = builders[taskId]
+    if (builder === undefined) continue
+    const entry = mergeCounts.get(builder) ?? { builder, byApp: 0, byHand: 0 }
+    if (merge.app) entry.byApp++
+    else entry.byHand++
+    mergeCounts.set(builder, entry)
+  }
+
+  // Per computer and per agent.
+  const table = statsTable(facts, { by: 'computer', ...(options.now === undefined ? {} : { now: options.now }) })
+  const cell = (metric: string, node: string): StatCell => table.rows.find(item => item.metric === metric)?.values[node] ?? null
+  const medianOf = (metric: string, node: string): number | null => {
+    const value = cell(metric, node)
+    return value !== null && typeof value === 'object' ? value.median : null
+  }
+  const doneOn = new Map<string, Set<string>>()
+  const doneBy = new Map<string, Set<string>>()
+  for (const fact of facts) for (const item of fact.steps) {
+    if (item.step !== 'task.done' || !inRange(item.at)) continue
+    doneOn.set(fact.nodeId, (doneOn.get(fact.nodeId) ?? new Set()).add(item.taskId))
+    if (item.agentId !== undefined) doneBy.set(item.agentId, (doneBy.get(item.agentId) ?? new Set()).add(item.taskId))
+  }
+  const given = new Map<string, number>()
+  const agentReviews = new Map<string, { reviews: number; sentBack: number }>()
+  for (const record of verdicts) {
+    given.set(record.nodeId, (given.get(record.nodeId) ?? 0) + 1)
+    const entry = agentReviews.get(record.agentId) ?? { reviews: 0, sentBack: 0 }
+    entry.reviews++
+    if (record.state === 'sent back') entry.sentBack++
+    agentReviews.set(record.agentId, entry)
+  }
+  const nodes: FlowNode[] = facts.map(fact => ({
+    nodeId: fact.nodeId,
+    done: doneOn.get(fact.nodeId)?.size ?? 0,
+    reviews: given.get(fact.nodeId) ?? 0,
+    merged: mergedOn.get(fact.nodeId) ?? 0,
+    firstPass: share(nodeTally, fact.nodeId),
+    building: medianOf('building', fact.nodeId),
+    waitForReviewer: medianOf('waitForReviewer', fact.nodeId),
+  }))
+  const busy = new Map(table.agents.map(agent => [agent.id, agent.busyMs]))
+  const agentIds = new Set<string>([...doneBy.keys(), ...agentReviews.keys(), ...agentTally.keys(), ...busy.keys()])
+  const agents: FlowAgent[] = [...agentIds].map(agentId => ({
+    agentId,
+    done: doneBy.get(agentId)?.size ?? 0,
+    reviews: agentReviews.get(agentId)?.reviews ?? 0,
+    sentBack: agentReviews.get(agentId)?.sentBack ?? 0,
+    firstPass: share(agentTally, agentId),
+    busyMs: busy.get(agentId) ?? 0,
+  }))
+
+  // Live: reviews not yet decided, and merges that began and have neither finished nor been blocked.
+  const liveReviews: FlowLiveReview[] = records
+    .filter((record): record is StatReview & { state: 'queued' | 'reviewing' } => record.state === 'queued' || record.state === 'reviewing')
+    .map(record => ({
+      id: record.id, taskId: record.taskId, code: codeOf(record.taskId), reviewer: record.nodeId, agentId: record.agentId, state: record.state,
+      ...(builders[record.taskId] === undefined ? {} : { builder: builders[record.taskId]! }),
+    }))
+  const lastMerge = new Map<string, StatStep>()
+  for (const item of all) if (item.step.step === 'merge.merging' || item.step.step === 'merge.merged' || item.step.step === 'merge.blocked') lastMerge.set(item.step.taskId, item.step)
+  const liveMerges: FlowLiveMerge[] = []
+  for (const [taskId, last] of lastMerge) {
+    const builder = builders[taskId]
+    if (last.step === 'merge.merging' && builder !== undefined) liveMerges.push({ taskId, code: codeOf(taskId), builder, merger: options.mergerId })
+  }
+
+  return { builders, pairs: [...pairCounts.values()], merges: [...mergeCounts.values()], nodes, agents, live: { reviews: liveReviews, merges: liveMerges } }
 }

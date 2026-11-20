@@ -1,8 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -252,17 +253,90 @@ it('treats the same failure with other numbers or ids as one cause', () => {
   expect(causeOf('Diff too large: 31200 chars in 4f60a52')).toBe(causeOf('Diff too large: 30010 chars in cbd8283'))
 })
 
-it('tells the person once when no reviewer was reachable 20 times in an hour', async () => {
-  const { ctx, dir } = await machine(); const { project: made } = project(ctx)
-  for (let n = 0; n < 19; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  expect(questions(ctx, made.id)).toHaveLength(0)
-  for (let n = 0; n < 5; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  const found = questions(ctx, made.id)
-  expect(found).toHaveLength(1)
-  expect(found[0]!.text).toContain('found no reviewer it could reach 20 times in the last hour')
-  expect(existsSync(join(dir, 'health', 'reports.jsonl'))).toBe(true)
-  expect(readFileSync(join(dir, 'health', 'reports.jsonl'), 'utf8')).toContain('"rule":"no-reviewer"')
+const NO_REVIEWER = 'No reachable reviewer other than the author. The person needs to review this task.'
+
+it('proposes one reviewer after ten minutes across projects and versions, then closes it when a reviewer is reachable', async () => {
+  const { ctx, dir } = await machine()
+  vi.spyOn(ctx.runtimes, 'known').mockReturnValue([{
+    id: 'ollama', label: 'Ollama', where: 'Here', local: true, state: 'ready',
+    detail: '', models: ['model'], defaultModel: 'model', actions: [],
+  }])
+  const journal = vi.spyOn(ctx.log, 'write')
+  const first = project(ctx)
+  const another = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  for (const entry of [first, another]) {
+    ctx.projects.setReview(entry.project.id, 'reviewer')
+    ctx.projects.record(entry.tasks[0]!.id, { status: 'Review', reviewNotice: NO_REVIEWER })
+  }
+
+  const open = () => [first, another].flatMap(entry => questions(ctx, entry.project.id))
+  ctx.health.settle(start + 599_999)
+  expect(open()).toEqual([])
+  ctx.health.settle(start + 600_000)
+  expect(open()).toEqual([expect.objectContaining({
+    text: expect.stringContaining('2 tasks wait in Review. Add a reviewer there that runs on Ollama?'),
+    action: { kind: 'add-reviewer', label: 'Add this reviewer', nodeId: ctx.nodes.self().id,
+      agent: { name: 'Reviewer', role: 'Reviewer', runtime: 'ollama', model: 'model', orgId: first.project.orgId } },
+  })])
+  const proposalId = open()[0]!.id
+  expect(ctx.bots.list().some(bot => bot.role === 'Reviewer')).toBe(false)
+  ctx.nodes.version = { version: 'next-version' }
+  await health.dispose()
+  health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
+  ctx.health.settle(start + 660_000)
+  expect(open().map(message => message.id)).toEqual([proposalId])
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.reviewer_proposed')).toHaveLength(1)
+
+  ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'ollama', model: 'model', instructions: '' })
+  expect(ctx.health.settle(start + 660_000)).toBe(1)
+  expect(open()).toEqual([])
 })
+
+it('adds a reachable reviewer from the window when an adopted project has no matching local business', async () => {
+  const { ctx, dir } = await machine()
+  vi.spyOn(ctx.runtimes, 'known').mockReturnValue([{
+    id: 'ollama', label: 'Ollama', where: 'Here', local: true, state: 'ready',
+    detail: '', models: ['model'], defaultModel: 'model', actions: [],
+  }])
+  const review = vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const adopted = ctx.projects.adopt({ id: 'legacy-project', name: 'Project' })
+  ctx.oplog.write(`project:${adopted.id}`, 'project', adopted.id, { business: 'Shared business' })
+  ctx.projects.setReview(adopted.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: adopted.id, name: 'Task', ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { status: 'Review', reviewNotice: NO_REVIEWER })
+  const project = ctx.projects.project(adopted.id)!
+  expect(project).toMatchObject({ orgId: ctx.orgs.defaultOrg().id, sharedBusiness: 'Shared business' })
+  expect(ctx.work.hasReviewer(project, task)).toBe(false)
+
+  ctx.health.settle(Date.now() + 600_000)
+  const question = questions(ctx, project.id)[0]!
+  expect(question.action).toMatchObject({ kind: 'add-reviewer', agent: { runtime: 'ollama' } })
+  const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+  await window.handlers['coordination.act']?.(project.id, question.id)
+  expect(ctx.work.hasReviewer(project, task)).toBe(true)
+  expect(review).toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(JSON.parse(readFileSync(join(dir, 'bots.json'), 'utf8'))).toContainEqual(
+    expect.objectContaining({ role: 'Reviewer', orgId: null }),
+  )
+})
+
+it('gives sign-in instructions without a button when no review runtime is ready', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx)
+  ctx.projects.setReview(made.id, 'reviewer')
+  ctx.projects.record(tasks[0]!.id, { status: 'Review', reviewNotice: NO_REVIEWER })
+  ctx.health.settle(Date.now() + 600_000)
+  expect(questions(ctx, made.id)[0]?.text).toContain('Sign in to Claude Code')
+  expect(questions(ctx, made.id)[0]?.action).toBeUndefined()
+})
+
+function signedOut(ctx: Context, projectId: string): void {
+  ctx.log.write('warn', 'review.failed', { projectId, msg: 'Sign in to Claude Code to use your plan here.' })
+}
 
 it('reports a vendor that keeps reading as signed out', async () => {
   const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
@@ -307,12 +381,12 @@ it('settles its notice when the cause stays away for an hour, and tells again wh
   const { ctx } = await machine(); const { project: made } = project(ctx)
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
-  const none = (times: number): void => { for (let n = 0; n < times; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id }) }
-  none(20)
+  const failures = (times: number): void => { for (let n = 0; n < times; n++) signedOut(ctx, made.id) }
+  failures(3)
   expect(questions(ctx, made.id)).toHaveLength(1)
   // It happened again 50 minutes in: an hour after the notice, it is still true.
   vi.setSystemTime(start + 50 * 60_000)
-  none(1)
+  failures(1)
   vi.setSystemTime(start + 61 * 60_000)
   expect(ctx.health.settle()).toBe(0)
   expect(questions(ctx, made.id)).toHaveLength(1)
@@ -322,18 +396,18 @@ it('settles its notice when the cause stays away for an hour, and tells again wh
   expect(questions(ctx, made.id)).toHaveLength(0)
   expect(ctx.coordinator.messages(made.id)[0]).toMatchObject({ ok: true, answer: 'It has not happened again.' })
   // It comes back in the same version: the person hears about it again.
-  none(20)
+  failures(3)
   expect(questions(ctx, made.id)).toHaveLength(1)
 })
 
 it('keeps one open notice per cause when a new version reports it again', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
-  for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  for (let n = 0; n < 3; n++) signedOut(ctx, made.id)
   const first = questions(ctx, made.id)
   expect(first).toHaveLength(1)
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
-  ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  signedOut(ctx, made.id)
   const open = questions(ctx, made.id)
   expect(open).toHaveLength(1)
   expect(open[0]!.id).toBe(first[0]!.id)
@@ -345,12 +419,12 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   const { ctx, dir } = await machine(); const { project: made } = project(ctx)
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
-  const none = (times: number): void => { for (let n = 0; n < times; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id }) }
-  none(20)
+  const failures = (times: number): void => { for (let n = 0; n < times; n++) signedOut(ctx, made.id) }
+  failures(3)
   expect(questions(ctx, made.id)).toHaveLength(1)
   // The app restarts 30 minutes in, as it does after every update.
   vi.setSystemTime(start + 30 * 60_000)
-  none(1)
+  failures(1)
   await health.dispose()
   vi.setSystemTime(start + 40 * 60_000)
   await ctx.plugin(Health, { dataDir: dir })
@@ -363,7 +437,7 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   expect(ctx.health.settle()).toBe(1)
   expect(questions(ctx, made.id)).toHaveLength(0)
   // Coming back, it is told again, counting what the log already held.
-  none(20)
+  failures(3)
   expect(questions(ctx, made.id)).toHaveLength(1)
 })
 
@@ -374,18 +448,18 @@ it('reports each computer and what kept failing on it, what still happens first'
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
   expect((await ctx.health.report()).problems).toEqual([])
-  for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  for (let n = 0; n < 3; n++) signedOut(ctx, made.id)
   const report = (await ctx.health.report())
   const self = ctx.nodes.self()
   expect(report.computers).toEqual([expect.objectContaining({ nodeId: self.id, name: self.name, local: true, online: true, reviewers: ['Reader'] })])
   expect(report.problems).toEqual([expect.objectContaining({
     nodeId: self.id, computer: self.name, over: false, projects: ['Project'],
-    text: `${self.name} kept finding no reviewer it could reach, so its tasks waited in Review.`,
-    fix: 'Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.',
+    text: `Reviews on ${self.name} kept failing because Claude Code read as signed out.`,
+    fix: 'On that computer, open Settings, Models, and press Test connection for Claude Code; sign in again if it fails.',
   })])
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)
-  ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  signedOut(ctx, made.id)
   expect((await ctx.health.report()).problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
   // Once it stops for an hour, it stays in the list as over.
   vi.setSystemTime(start + 76 * 60_000)
@@ -484,12 +558,60 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[2]!.id, data: { message: 'default branch changed during checks' } })
   ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
+  ctx.log.write('info', 'merge.again', { projectId: made.id, taskId: tasks[1]!.id, data: { reason: 'the work changed during the review', attempt: 1, stuckMs: 120_000 } })
+  ctx.log.write('info', 'merge.checks_back', { projectId: made.id, taskId: tasks[0]!.id, data: { key: 'types', waitedMs: 600_000, tasks: [tasks[0]!.id] } })
   expect((await ctx.health.report()).day).toEqual({
-    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
+    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, reviewsNotStarted: 0, reviewsCancelled: 0, mergesStopped: 1, moved: 3, asked: 1,
     causes: [{ text: 'the diff was too large for the reviewer', count: 2, tasks: 2 }, { text: 'the work changed during the review', count: 1, tasks: 1 }],
   })
 })
 
+it('counts a failure once per task and reason in the day, not once per line', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  // 208 lines of one task and one reason; only the number in them changes.
+  for (let n = 0; n < 208; n++) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, data: { reason: `Waiting for you: diff too large for every reviewer (${30_000 + n} characters)` } })
+  for (let n = 0; n < 5; n++) ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[1]!.id, data: { message: `default branch changed during checks (${n})` } })
+  const day = (await ctx.health.report()).day!
+  expect(day.reviewsFailed).toBe(1)
+  expect(day.mergesStopped).toBe(1)
+  expect(day.causes.map(cause => [cause.count, cause.tasks])).toEqual([[1, 1], [1, 1]])
+  // Another task with the same reason is another failure.
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[2]!.id, data: { reason: 'Waiting for you: diff too large for every reviewer (31000 characters)' } })
+  expect((await ctx.health.report()).day!.reviewsFailed).toBe(2)
+})
+
+it('lists the errors of the last 24 hours in one row for each code and place, repeats counted', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start - 30 * 60 * 60_000 })
+  // Older than a day: not listed.
+  ctx.log.error('sync.oplog', 'oplog-sync.ts sync', new Error('old one'))
+  vi.setSystemTime(start - 3 * 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('first'), { projectId: made.id, taskId: tasks[0]!.id })
+  vi.setSystemTime(start - 2 * 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('second'), { projectId: made.id, taskId: tasks[1]!.id })
+  vi.setSystemTime(start - 60_000)
+  ctx.log.error('work.reconcile', 'work.ts reviewTasks', new Error('third'), { projectId: made.id, taskId: tasks[1]!.id })
+  ctx.log.error('link.socket', 'node-link.ts socket', new Error('dropped'), { expected: true })
+  vi.setSystemTime(start)
+  const errors = (await ctx.health.report()).errors!
+  expect(errors.map(row => `${row.code} ${row.where}`).sort()).toEqual(['link.socket node-link.ts socket', 'work.reconcile work.ts reviewTasks'])
+  const row = errors.find(each => each.code === 'work.reconcile')!
+  // The message is part of the line, so each of the three is its own line and the row shows the last message.
+  expect(row).toMatchObject({ count: 3, message: 'third', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
+  expect(row.tasks.sort()).toEqual([tasks[0]!.id, tasks[1]!.id].sort())
+})
+
+it('counts the repeats folded into one line in the errors list', async () => {
+  const { ctx } = await machine()
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start - 20 * 60_000 })
+  // The same error again and again: one line is written, the rest are counted.
+  for (let n = 0; n < 40; n++) ctx.log.error('work.merge_check', 'work.ts checkMerges', new Error('same'))
+  vi.setSystemTime(start)
+  const [row] = (await ctx.health.report()).errors!
+  expect(row).toMatchObject({ code: 'work.merge_check', where: 'work.ts checkMerges', count: 40, message: 'same' })
+})
 
 
 it('uses the exit reason for different reviewers', () => {

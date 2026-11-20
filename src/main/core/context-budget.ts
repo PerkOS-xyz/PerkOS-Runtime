@@ -1,4 +1,7 @@
+import type { ContextTrim } from '../../shared/contract'
+export type { ContextTrim } from '../../shared/contract'
 import type { BotRuntime } from './runtime'
+import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 
 /** The same estimate for every turn, including rendered separators. */
@@ -11,7 +14,6 @@ export interface ContextPart {
   required?: boolean
   count?: number
 }
-export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export async function modelWindow(runtime: BotRuntime, model: string): Promise<number | undefined> {
   return runtime.contextWindow?.(model) ?? (await runtime.route?.(model))?.contextWindow
@@ -59,8 +61,8 @@ export function buildContext(parts: readonly ContextPart[], window: number | und
   return texts
 }
 
-export function journalTrim(log: Log | undefined, fields: { agentId?: string; taskId?: string; runId?: string } = {}): (data: ContextTrim) => void {
-  return data => log?.write('info', 'context.trimmed', { ...fields, data })
+export function journalTrim(log: Log | undefined, fields: LogFields = {}, chatId?: string): (data: ContextTrim) => void {
+  return data => log?.write('info', 'context.trimmed', { ...fields, data: chatId === undefined ? data : { ...data, chatId } })
 }
 
 

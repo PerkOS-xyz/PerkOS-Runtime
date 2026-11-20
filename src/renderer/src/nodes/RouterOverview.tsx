@@ -1,0 +1,85 @@
+import { useEffect, useState } from 'react'
+import { whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
+
+type ActiveOverview = RouterOverview & { computer: NonNullable<RouterOverview['computer']> }
+
+export function useRouterOverview(): ActiveOverview | undefined {
+  const [overview, setOverview] = useState<ActiveOverview>()
+  useEffect(() => {
+    let active = true
+    let newestRead = 0
+    const read = async (): Promise<void> => {
+      const request = ++newestRead
+      try {
+        const value = await window.perkos.router?.overview?.()
+        if (active && request === newestRead) setOverview(value?.computer === undefined ? undefined : { ...value, computer: value.computer })
+      } catch {
+        // Older paired computers may not have this read.
+        if (active && request === newestRead) setOverview(undefined)
+      }
+    }
+    void read()
+    const timer = setInterval(() => void read(), 15_000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [])
+  return overview
+}
+
+function takesLine(code: DestinationReason | null | undefined, project?: string): string {
+  if (code == null) return 'Takes moved tasks'
+  if (code === 'no free slot' || code === 'no free builder') return 'Takes moved tasks, none free now'
+  const reasons = {
+    'not answering': 'not answering',
+    'old status': 'not answering',
+    'other version': 'another version of the app',
+    stopped: 'everything is stopped',
+    updating: 'it is updating',
+    'takes none': 'switched off on that computer',
+    excluded: `excluded from ${project}`,
+    'merger never builds': `it merges ${project} and never builds`,
+    'no folder': `${project} has no folder there`,
+    'held there': `${project} holds new tasks there`,
+    'no builder': project === undefined ? 'no builder there' : `no builder for ${project} there`,
+    'on trial': 'on trial, one moved task at a time until one is Done',
+  }
+  return `Takes no moved task: ${reasons[code]}`
+}
+
+export function ComputerRouting({ overview, id }: { overview: RouterOverview; id: string }) {
+  const status = Object.hasOwn(overview.statuses, id) ? overview.statuses[id] : undefined
+  const projects = overview.projects.filter(project => Object.hasOwn(project.whyNot, id))
+  if (status === undefined && projects.length === 0) return null
+  return <section className="computer-routing" aria-label="Moved tasks">
+    {status === undefined
+      ? <div>Builder slots and free agents unavailable</div>
+      : <div>{status.working} of {status.limit} builders working, {status.builders.filter(builder => builder.free).length} agents free</div>}
+    {projects.length === 0 && status !== undefined && <div>{takesLine(whyNotComputer(status, Date.now()))}</div>}
+    {projects.map(project => <div key={project.id}>
+      {projects.length > 1 && <strong>{project.name} · </strong>}
+      {takesLine(project.whyNot[id], project.name)}
+    </div>)}
+  </section>
+}
+
+export function RouterSummary({ overview }: { overview: ActiveOverview }) {
+  const { computer, projects, lastLook, decisionsLastHour, statuses } = overview
+  const name = (id: string): string => statuses[id]?.name ?? id
+  const seconds = lastLook === undefined ? 0 : Math.max(0, Math.floor((Date.now() - lastLook.at) / 1000))
+  return <section className="router-summary" aria-label="Router">
+    {projects.length === 0 && <h2>No project has a router.</h2>}
+    {projects.map(project => <div key={project.id}>
+      <h2>Router: this computer, for {project.name}</h2>
+      <div>{computer.name}</div>
+      <div>{project.moves ? 'moves tasks' : 'only writes what it would move'}</div>
+      {project.reviewHold.held.length > 0 && project.reviewHold.open.length > 0 && <p className="router-hold">
+        {project.reviewHold.held.map(name).join(', ')} {project.reviewHold.held.length === 1 ? 'holds' : 'hold'} new tasks for Review and {project.reviewHold.open.map(name).join(', ')} {project.reviewHold.open.length === 1 ? 'does' : 'do'} not. Their boards differ until the next sync.
+      </p>}
+    </div>)}
+    {projects.length > 0 && <div>
+      {lastLook === undefined ? 'No look yet' : `${seconds} s ago, took ${lastLook.durationMs} ms · ${lastLook.ready} tasks ready`} · {decisionsLastHour} decisions in the last hour
+    </div>}
+  </section>
+}

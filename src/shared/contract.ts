@@ -1,3 +1,4 @@
+import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
@@ -5,6 +6,7 @@ import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
 import type { Digest } from './reports'
 import type { StatFacts } from './stats'
+import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 
@@ -61,6 +63,13 @@ export interface Org {
 /** A project inside a business. Its tasks live on the project's board. */
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
+export interface RouterSettings {
+  excluded?: readonly string[]
+  /** Computer and agent IDs joined by a colon. Omit to allow every builder. */
+  builders?: readonly string[]
+  mergerBuilds?: 'last' | 'never' | 'any'
+}
+
 export interface Project {
   /** Business name retained in the shared project log. */
   sharedBusiness?: string
@@ -90,7 +99,15 @@ export interface Project {
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
+  /** Maximum diff size in characters for automatic merge after reviewer approval. */
+  mergeMaxDiff?: number
   merger?: { nodeId: string; agentId: string; name: string }
+  router?: {
+    nodeId: string
+    name: string
+    moves?: boolean
+    settings?: RouterSettings
+  }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -106,11 +123,20 @@ export interface Project {
 
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
-/** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
-export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'alternate'>
+/** A review as a task carries it to windows and other computers: without the review evidence. */
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims' | 'alternate'>
 
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+
+export interface TaskAttempt {
+  attemptId: string
+  runId: string
+  runNumber: number
+  agentId: string
+}
+
+export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export interface ReviewRecord {
   /** Requests in one multipart review share its first request id. */
@@ -120,6 +146,8 @@ export interface ReviewRecord {
   alternate?: { agentId: string; agentName: string; nodeId: string; nodeName: string; prompt: string; runtime?: string; deadlineMs?: number }
   /** Owner deadline, authoritative even if a disconnected reviewer answers later. */
   expiredAt?: number
+  attempt?: TaskAttempt
+  taskCode?: string
   observedRuntime?: RuntimeIdentity
   id: string
   projectId: string
@@ -137,7 +165,7 @@ export interface ReviewRecord {
   firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed' | 'cancelled' | 'not started'
   /** Feedback, or the actual failure reason for the person. */
   note: string
   /** On a send-back: reason categories, main reason first. Absent on older records. */
@@ -160,10 +188,18 @@ export interface ReviewRecord {
   deadlineMs?: number
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
+  /** Reductions made to the queued review evidence before delivery. */
+  promptTrims?: ContextTrim[]
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
+  /** A review of only the files the builder resolved after main conflicted with the approved change `from`. */
+  resolves?: { from: string; files: string[] }
+  /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
+  covers?: { chars: number; sha: string } | null
+  /** Reviewer’s digest of the diff supplied to its model. */
+  read?: { chars: number; sha: string }
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
 }
@@ -275,6 +311,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -300,12 +337,31 @@ export interface Task {
   ownerName?: string
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
+  placement?: { at: number }
+  route?: {
+    moves: number
+    at: number
+    runtime?: string
+    last: Array<{
+      at: number
+      from: string
+      fromName: string
+      to: string
+      toName: string
+      agentName?: string
+      rule: string
+      text: string
+    }>
+  }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
+  /** Automatic size recovery already attempted for this change. */
+  changeSize?: { chars: number; lines: number; files: number }
+  sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
-  splitFrom?: { name: string; prompt: string }
+  splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
@@ -319,6 +375,10 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** After main conflicted with the approved change: what the approval covered, until the resolution is reviewed. */
+  catchUp?: { from: string; tree: string; main: string; files: string[]; reviewer: string; reviewedAt: number; diffLimit?: number }
+  /** Builder run and time captured when this head was approved. */
+  mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
@@ -326,10 +386,18 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number }
   reviews?: TaskReview[]
+  /** Merge checks that also failed on the default branch. */
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
+  /** Times the owner merged this reviewer-approved task again by itself, and when last. Clears with the approval. */
+  mergeAgain?: { tries: number; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
+  conflictFiles?: string[]
+  conflictCardRepair?: string
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string
@@ -357,6 +425,8 @@ export interface Task {
   reviewedOn?: string
   /** Approval time in Unix milliseconds. */
   reviewedAt?: number
+  editedAt?: number
+  editedFiles?: string[]
   /** What the approving reviewer said to look at after the merge: a report for the person, never a question. */
   lookAfterMerge?: { note: string; reviewer: string; at: number }
   /** Fields changed on two computers at once, waiting for the person. */
@@ -390,10 +460,16 @@ export interface Task {
 
 /** A task an agent is on now, or waiting for its turn. Gone once the run ends. */
 export interface WorkState {
+  attemptId?: string
+  runId?: string
   taskId: string
   projectId: string
   agentId: string
   state: 'queued' | 'working'
+  /** The task code, or its name for older tasks. */
+  taskLabel?: string
+  /** The kind of work, independent of the latest tool action. */
+  phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */
@@ -450,6 +526,8 @@ export interface KnowledgeDraft {
 /** A file that changed in a project's repository. */
 export interface GitFile {
   path: string
+  /** Original path of a rename. */
+  oldPath?: string
   status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'
   /** Already staged for the next commit. */
   staged: boolean
@@ -582,6 +660,8 @@ export interface TaskRepair {
   done: string[]
   /** When each recent repair happened, for the project's daily budget. */
   times: number[]
+  /** Files already sent back after a commit secret check refused them. */
+  secretFiles?: string[]
   /** What Sparky did last, in one sentence, shown on the card. */
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
@@ -595,6 +675,7 @@ export interface TaskRepair {
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
+  | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
@@ -607,11 +688,13 @@ export interface CoordinationMessage {
   /** `lead` for whoever leads, `person` for the person. */
   to: 'lead' | 'person'
   taskId?: string
+  key?: string
   text: string
   /** Settled: the lead decided, or the person dealt with it. */
   ok?: boolean
   /** What was decided, in one sentence. */
   answer?: string
+  settledBy?: string
   /** One action Sparky can take when the person presses it. */
   action?: CoordinationAction
   /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */
@@ -623,6 +706,8 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Forced update drain; relayed so indirect peers do not assign new reviews. */
+  updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
@@ -936,6 +1021,8 @@ export interface HealthDay {
   sentBack: number
   /** Reviews that could not finish, and merges that stopped. */
   reviewsFailed: number
+  reviewsNotStarted?: number
+  reviewsCancelled?: number
   mergesStopped: number
   /** Times Sparky moved stuck work by itself, and times it asked the person. */
   moved: number
@@ -962,10 +1049,36 @@ export interface HealthCrash {
   versions: number
 }
 
+/** An error the app survived (`error.caught` in the last 24 hours), one row per code and place. */
+export interface HealthError {
+  code: string
+  where: string
+  /** Times it happened, repeats counted. */
+  count: number
+  /** Codes of the tasks it touched. */
+  tasks: string[]
+  firstAt: number
+  lastAt: number
+  /** The last message, already redacted and cut. */
+  message: string
+}
+
+/** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowErrorReport {
+  code: 'window.render' | 'window.uncaught' | 'window.rejection'
+  /** The main view it happened in, such as `board`. */
+  view: string
+  message: string
+  /** Names of the components, with no props. */
+  components: string[]
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** This computer's survived errors of the last 24 hours, the latest first. */
+  errors?: HealthError[]
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
@@ -1044,7 +1157,9 @@ export interface ComputerVersion {
   versionDate?: string
   version?: string
   updatesSupported?: boolean
+  updateEvenWhenBusy?: boolean
   keepLatest?: boolean
+  updateDraining?: boolean
   updatePending?: boolean
   updatingTo?: string
   updateError?: string
@@ -1359,13 +1474,14 @@ export interface PerkosApi {
     setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
-    setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
+    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
+    setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
@@ -1377,8 +1493,8 @@ export interface PerkosApi {
       /** The diff against the last commit, new files included; one file, or all. */
       diff(id: string, path?: string): Promise<string>
       branch(id: string, name: string): Promise<GitStatus>
-      /** Commit every change with this message. */
-      commit(id: string, message: string): Promise<GitStatus>
+      /** Commit the listed paths with this message, or every change when no list is given. */
+      commit(id: string, message: string, paths?: string[]): Promise<GitStatus>
       push(id: string): Promise<GitStatus>
       /** Bring the branch up to date from origin, when it can move forward without a merge. */
       pull(id: string): Promise<GitStatus>
@@ -1476,6 +1592,7 @@ export interface PerkosApi {
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
+    finishEditing(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
@@ -1553,7 +1670,11 @@ export interface PerkosApi {
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
-    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+    get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
+  }
+  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  diagnostics: {
+    report(report: WindowErrorReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
@@ -1589,6 +1710,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
     builderLimit(): Promise<BuilderLimit>
@@ -1607,6 +1729,11 @@ export interface PerkosApi {
     send(nodeId: string, botId: string, text: string): Promise<QueuedMessage>
     /** Drop a message that has not gone yet, or one the computer refused. */
     cancel(nodeId: string, messageId: string): Promise<void>
+  }
+  router: {
+    overview(): Promise<RouterOverview>
+    takes(): Promise<boolean>
+    setTakes(takes: boolean): Promise<boolean>
   }
   /**
    * What the system knows, as Markdown notes in this node's knowledge folder: a
