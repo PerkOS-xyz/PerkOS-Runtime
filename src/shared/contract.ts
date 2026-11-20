@@ -1420,7 +1420,8 @@ export interface NodeLoadSample {
   memoryUsedBytes: number
   swapUsedPercent?: number
   memoryFreePercent: number
-  app?: { cpuPercent: number; memoryBytes: number }
+  /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
+  app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
   limits?: { builders?: number; checks: number }
 }
