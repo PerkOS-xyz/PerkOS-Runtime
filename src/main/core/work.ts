@@ -39,7 +39,7 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
@@ -1702,6 +1702,33 @@ export class Work extends Service {
     this.ctx.get('log')?.write('info', 'task.push_repaired', { ...taskJournal(task), data: repair })
   }
 
+  /** Recover once from a catch-up failure that the remote command has not already settled. */
+  private async updateFromMain(taskId: string, keep: boolean, repaired: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+    const update = () => this.bringUpToDate(taskId, keep, repaired)
+    const terminal = (reason: string) => /Network retries exhausted:/i.test(reason) || isGitRemoteRefusal(reason)
+    try {
+      return await update()
+    } catch (error) {
+      if (this.gone()) return { kind: 'unavailable' }
+      if (terminal(error instanceof Error ? error.message : String(error))) throw error
+    }
+    const result = await update()
+    if (result.kind !== 'current' || this.gone()) return result
+    // The first try may have merged locally before its push failed.
+    const task = this.ctx.projects.task(taskId)
+    if (task?.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return { kind: 'unavailable' }
+    const local = (await git(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
+    const remote = await git(task.worktree, ['ls-remote', 'origin', `refs/heads/${task.branch}`])
+    if (remote.code === 0 && remote.stdout.split(/\s/)[0] === local) return result
+    const reason = remote.stderr.trim() || remote.stdout.trim()
+    if (remote.code !== 0 && terminal(reason)) throw new Error(reason)
+    await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
+      this.journalPushRepair(task, repair)
+      repaired(repair)
+    })
+    return { kind: 'merged' }
+  }
+
   /**
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
    * checks and nothing else in it: only then the reviewer's approval still covers it.
@@ -1750,7 +1777,9 @@ export class Work extends Service {
       const capped = (task.catchUps ?? 0) >= CATCH_UP_LIMIT
       let repair: TaskPushRepair | undefined
       const result = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
-        () => this.bringUpToDate(taskId, !capped, next => { repair = next }))
+        () => this.updateFromMain(taskId, !capped, next => {
+          repair = { from: repair?.from ?? next.from, to: next.to }
+        }))
       if (this.gone()) return
       if (result.kind === 'unavailable') return waiting('the task is not ready to be updated here')
       if (result.kind === 'dirty') return waiting(result.reason ?? 'its folder has changes that are not saved')

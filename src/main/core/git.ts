@@ -67,10 +67,14 @@ function refLockFailure(result: Run): boolean {
   return result.code !== 0 && /cannot lock ref|unable to update local ref/i.test(result.stderr + '\n' + result.stdout)
 }
 
+export function isGitRemoteRefusal(output: string): boolean {
+  return /\b(?:HTTP(?: error)?[ :]+|returned error: )(?:401|409)\b|bad credentials|authentication failed|not (?:logged|signed) in|gh auth login|permission denied|could not read Username|non-fast-forward|\[(?:remote )?rejected\]|GitHub refused the push:|merge conflicts?|\bCONFLICT \(/i.test(output)
+}
+
 function transientNetworkError(result: Run): string | undefined {
   if (result.code === 0) return undefined
   const output = result.stderr || result.stdout
-  if (/\b(?:HTTP(?: error)?[ :]+|returned error: )(?:401|409)\b|bad credentials|authentication failed|not (?:logged|signed) in|gh auth login|permission denied|non-fast-forward|merge conflicts?|\bCONFLICT \(/i.test(output)) return undefined
+  if (isGitRemoteRefusal(output)) return undefined
   const line = output.split('\n').find(line => /x509:|SSL certificate|failed to verify certificate|certificate (?:verification|verify) failed|could not resolve (?:host|proxy|hostname)|temporary failure in name resolution|no such host|EAI_AGAIN|ENOTFOUND|timed?\s*out|\b(?:ETIMEDOUT|(?:i\/o|TLS handshake|connection|operation|request) timeout|timeout was reached)\b|deadline exceeded/i.test(line))
   return line?.trim().replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@') || (result.timedOut ? 'The command timed out.' : undefined)
 }

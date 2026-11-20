@@ -84,7 +84,7 @@ export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did n
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
-const GITHUB_SIGN_IN_FAILED = /^Waiting for you: .*\b(?:HTTP 401|returned error: 401|gh auth login|bad credentials|authentication failed)\b/i
+const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
 
 /**
  * How long an approved task's merge waits before its owner merges it again by itself, or undefined when it does not.
@@ -170,7 +170,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
   { match: /^The reviewer ran out of time twice/, kind: 'person', reason: 'the reviewer ran out of time twice' },
   { match: NETWORK_RETRIES_EXHAUSTED, kind: 'person', reason: 'GitHub or git still cannot connect' },
-  { match: GITHUB_SIGN_IN_FAILED, kind: 'person', reason: 'GitHub sign-in failed' },
+  { match: GITHUB_SIGN_IN_FAILED, kind: 'person', reason: 'GitHub refused the request' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },
@@ -264,6 +264,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',
   'tests it did not change keep failing': 'Run those tests on main. If they pass there, send it back with what you saw.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
+  'GitHub or git still cannot connect': 'Check the connection to GitHub on that computer, then try again.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
 }
 

@@ -17,9 +17,16 @@ it.each([
   'Waiting for you: GitHub could not read pull request: Network retries exhausted: The command timed out.',
   'Waiting for you: fetch: The requested URL returned error: 401',
   'Waiting for you: GitHub could not read pull request: Run gh auth login.',
+  'Waiting for you: gh: gh is not signed in.',
 ])('stops scheduling automatic merges after %s', notice => {
   expect(reviewExit(notice).kind).toBe('person')
   expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+})
+
+it('keeps the checks exit when a check reports an authentication error', () => {
+  expect(reviewExit('Waiting for you: checks: Package registry returned HTTP 401')).toMatchObject({
+    kind: 'send back', reason: 'checks failed',
+  })
 })
 
 it('gives the wait before an approved task is merged again by itself', () => {

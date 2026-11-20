@@ -477,7 +477,28 @@ it('gives the person the fourth conflict found before a review, without sending 
   noRepairTry(now())
 }, 60_000)
 
-it.each(['Could not resolve host: github.com', 'HTTP 401: bad credentials'])('does not replay catch-up after Git stops with %s', async reason => {
+it('keeps the approval and pushes nothing when the first fetch fails and the pushed branch already holds main', async () => {
+  const fixture = await approved({ notice: CATCH_UP_NOTICE })
+  const { ctx: work, now, task, repo, origin, head } = fixture
+  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main'); git(repo, 'push', '-q', 'origin', 'task')
+  const pushed = git(origin, 'rev-parse', 'task')
+  const original = work.work.bringUpToDate.bind(work.work)
+  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
+  await work.work.catchUp(task.id)
+  expect(update).toHaveBeenCalledTimes(2)
+  expect(git(origin, 'rev-parse', 'task')).toBe(pushed)
+  expect(caught(fixture.journal, 'merge.caught_up')).toHaveLength(0)
+  expect(now().approvedHead).toBe(head)
+  expect(now().reviewedBy).toBe('Reviewer')
+  noRepairTry(now())
+}, 60_000)
+
+it.each([
+  'Network retries exhausted: Could not resolve host: github.com',
+  'HTTP 401: bad credentials',
+  'CONFLICT (content): Merge conflict in app.ts',
+  'GitHub refused the push: the branch on GitHub has commits this one does not have',
+])('does not replay catch-up after Git stops with %s', async reason => {
   const { ctx: work, now, task, repo, origin, head } = await approved({ notice: CATCH_UP_NOTICE })
   const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValue(new Error(reason))
   await work.work.catchUp(task.id)
@@ -623,6 +644,20 @@ it('picks up a task that shows the old manual-merge conflict line at the merge l
   expect(puts).toHaveLength(1)
   expect(now().mergeRequest).toBeUndefined()
   noRepairTry(now())
+}, 60_000)
+
+it('tries the update once more after a failed fetch, and pushes what the folder holds', async () => {
+  const fixture = await approved({ notice: CATCH_UP_NOTICE })
+  const { ctx: work, now, task, repo, origin } = fixture
+  // Main is already in the local branch but was never pushed: the first try fails, the second finds it current.
+  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main')
+  const original = work.work.bringUpToDate.bind(work.work)
+  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
+  await work.work.catchUp(task.id)
+  expect(update).toHaveBeenCalledTimes(2)
+  expect(git(origin, 'rev-parse', 'task')).toBe(git(repo, 'rev-parse', 'HEAD'))
+  // The head is git's own merge of main into the approved head, so the approval is carried to it.
+  expect(now().approvedHead).toBe(git(repo, 'rev-parse', 'HEAD'))
 }, 60_000)
 
 it('records each task and keeps one project question for a shared base failure', async () => {
