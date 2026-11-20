@@ -2,17 +2,14 @@ import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
-import { HealthSection } from './HealthSection'
-import { LogsSection } from './LogsSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
-import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
@@ -21,10 +18,9 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup, shot }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot }: {
   shot?: boolean
   tab: SettingsTab
-  bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
   cliComparison?: CliComparison
@@ -154,9 +150,6 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
-      usage: [{ names: ['Usage'], content: <UsageSection bots={bots} /> }],
-      health: [{ names: ['Restart the app when it stops answering or ends by itself'], content: <HealthSection /> }],
-      logs: [{ names: ['Computer', 'Time', 'Minimum level', 'Event prefix', 'Task code', 'Project'], content: <LogsSection /> }],
     }} />
 }
 

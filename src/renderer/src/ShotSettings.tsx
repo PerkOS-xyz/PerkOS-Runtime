@@ -103,6 +103,6 @@ if (shotSettingsTab !== undefined && !window.perkos) {
 
 export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
   return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
-    runtimes={runtimes} connections={connections} bots={[]}
+    runtimes={runtimes} connections={connections}
     profile={profile} onProfile={noop} onRunSetup={noop} />
 }

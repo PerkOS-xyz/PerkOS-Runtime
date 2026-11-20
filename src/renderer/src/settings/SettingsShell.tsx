@@ -1,4 +1,4 @@
-import { Activity, ChartColumn, Cpu, List, Mic, Monitor, Palette, Search, Settings, Smartphone, UserRound } from 'lucide-react'
+import { Cpu, Mic, Monitor, Palette, Search, Settings, Smartphone, UserRound } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { hasVoice } from './SpeechSetting'
 
@@ -10,9 +10,6 @@ const SECTIONS = [
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'themes', label: 'Themes', Icon: Palette },
   { id: 'account', label: 'Account', Icon: UserRound },
-  { id: 'usage', label: 'Usage', Icon: ChartColumn },
-  { id: 'health', label: 'Health', Icon: Activity },
-  { id: 'logs', label: 'Logs', Icon: List },
 ] as const
 
 export type SettingsTab = typeof SECTIONS[number]['id']
@@ -63,7 +60,7 @@ export function SettingsShell({ tab, onTab, entries, summary, voice = hasVoice()
         </label>
         <nav aria-label="Settings sections">
           {sections.map(({ id, label, Icon }) => <button key={id} type="button" className="settings-tab"
-            data-utility={id === 'usage' || undefined} aria-current={!term && tab === id} onClick={() => { setSearch(''); onTab(id) }}>
+            aria-current={!term && tab === id} onClick={() => { setSearch(''); onTab(id) }}>
             <Icon aria-hidden="true" />{label}
           </button>)}
         </nav>

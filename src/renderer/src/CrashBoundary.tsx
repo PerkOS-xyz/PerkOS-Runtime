@@ -20,7 +20,7 @@ export function ReloadPage({ text }: { text: string }) {
     <main className="crash-page" role="alert">
       <h1>The window stopped</h1>
       <p>{text}</p>
-      <p>Your work and your agents keep going on this computer. Settings, Health lists the crash.</p>
+      <p>Your work and your agents keep going on this computer. Activity, Health lists the crash.</p>
       <button type="button" className="primary" onClick={() => location.reload()}>Reload</button>
     </main>
   )
@@ -32,7 +32,7 @@ export function ReloadedNotice() {
   if (!shown) return null
   return (
     <div className="crash-notice" role="status">
-      <span>The window stopped and was reloaded. Settings, Health lists the crash.</span>
+      <span>The window stopped and was reloaded. Activity, Health lists the crash.</span>
       <button type="button" className="ghost" onClick={() => setShown(false)}>Dismiss</button>
     </div>
   )
