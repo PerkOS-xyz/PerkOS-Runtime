@@ -111,7 +111,8 @@ it('journals behind and busy notices once and routes them to the computer owning
   for (const task of completed) ctx.projects.record(task.id, { status: 'Done' })
   const series = Array.from({ length: 331 }, (_, index) => ({
     at: now - 600_000 + index * 2000,
-    app: { cpuPercent: 90, memoryBytes: 0 },
+    cores: 12,
+    app: { cpuUnit: 'percentOfOneCore', cpuPercent: 90, memoryBytes: 0 },
     work: { agents: 0, checks: 1, reviews: 0, merges: 0, queued: 0 },
   }))
   const load = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: series.slice(0, 301), latest: null })

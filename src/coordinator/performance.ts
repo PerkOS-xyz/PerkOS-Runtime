@@ -1,5 +1,5 @@
 import type { Coordinator } from './client'
-import { logTimeBounds, type LogPage, type LogQuery } from '../shared/logs'
+import { logTimeBounds, normalizeNodeLoadCpu, type LogPage, type LogQuery } from '../shared/logs'
 
 type Computer = { id: string; name: string }
 const minuteMs = 60_000
@@ -41,7 +41,7 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
     for (const entry of page.entries) {
       const data = record(entry.data)
       switch (entry.event) {
-        case 'node.load': load.push(data); break
+        case 'node.load': load.push(record(normalizeNodeLoadCpu(entry).data)); break
         case 'run.finished': counts.runsFinished++; break
         case 'task.sent_back': counts.sendBacks++; break
         case 'check.finished':
@@ -77,12 +77,7 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
 
   const topOperations = [...operations].sort(([first, a], [second, b]) => b.mainThreadMs - a.mainThreadMs || first.localeCompare(second))
     .slice(0, 3).map(([operation, stats]) => ({ operation, ...stats, callsPerMinute: minutes > 0 ? stats.calls / minutes : null }))
-  // Electron reports window and GPU CPU as a share of all cores.
-  const electronCpu = (process: string) => distribution(load.map(sample => {
-    const cpu = numeric(record(sample[process]).cpuPct)
-    const cores = numeric(sample.cores)
-    return cpu === undefined || !cores ? undefined : cpu * cores
-  }))
+  const processCpu = (name: 'main' | 'window' | 'gpu') => distribution(load.map(sample => numeric(record(sample[name]).cpuPct)))
   return {
     loadSamples: load.length,
     cpuBusyPercent: distribution(load.map(sample => {
@@ -97,9 +92,9 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
     memoryFreePercent: distribution(load.map(sample => numeric(sample.memFreePct))),
     runningAgents: distribution(load.map(sample => numeric(sample.runningAgents))),
     processCpuPercentOfOneCore: {
-      main: distribution(load.map(sample => numeric(record(sample.main).cpuPct))),
-      window: electronCpu('window'),
-      gpu: electronCpu('gpu'),
+      main: processCpu('main'),
+      window: processCpu('window'),
+      gpu: processCpu('gpu'),
     },
     eventLoopLagMs: {
       medianP99: distribution(load.map(sample => numeric(record(sample.eventLoopLagMs).p99))).median,

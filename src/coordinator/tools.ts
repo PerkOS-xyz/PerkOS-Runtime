@@ -2,7 +2,7 @@ import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVe
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
-import type { LogPage, LogQuery } from '../shared/logs'
+import { normalizeNodeLoadCpu, type LogPage, type LogQuery } from '../shared/logs'
 import { selfRepairScore } from '../shared/self-repair'
 import type { StatFacts } from '../shared/stats'
 import { workload } from './workload'
@@ -81,7 +81,11 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     const results = await Promise.all(nodes.map(async node => {
       try {
         const page = await client.call<LogPage>(node.id === self.id ? 'logs.query' : 'nodes.call', node.id === self.id ? [filter] : [node.id, 'logs.query', [filter]])
-        return { computer: node.id, answered: true, truncated: page.truncated, entries: page.entries.map(({ ts, level, event, taskCode, msg, data }) => ({ ts, computer: node.id, level, event, taskCode, msg, data })) }
+        const entries = page.entries.map(entry => {
+          const { ts, level, event, taskCode, msg, data } = normalizeNodeLoadCpu(entry)
+          return { ts, computer: node.id, level, event, taskCode, msg, data }
+        })
+        return { computer: node.id, answered: true, truncated: page.truncated, entries }
       } catch (error) { return { computer: node.id, answered: false, error: error instanceof Error ? error.message : String(error), entries: [] } }
     }))
     return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
