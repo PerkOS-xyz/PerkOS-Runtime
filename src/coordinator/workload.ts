@@ -67,7 +67,11 @@ async function readComputer(client: Pick<Coordinator, 'call'>, computer: Compute
     cpuBusyPercent: rounded(latest?.cpuBusy ?? routing?.load?.cpuBusy),
     memoryFreePercent: rounded(latest?.memoryFreePercent),
     swapUsedPercent: rounded(latest?.swapUsedPercent),
-    builderSlots: { used: slots?.running ?? routing?.working ?? null, allowed: slots?.limit ?? routing?.limit ?? null },
+    builderSlots: {
+      used: slots?.running ?? routing?.working ?? null,
+      allowed: slots?.limit ?? routing?.limit ?? null,
+      setting: slots?.setting ?? routing?.builderSetting ?? latest?.limits?.builderSetting ?? null,
+    },
     ...(builderHold === undefined ? {} : { builderHold }),
     agents: bots ?? routing?.builders ?? [],
     work,

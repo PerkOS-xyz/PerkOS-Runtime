@@ -391,7 +391,7 @@ describe('bringing a task branch up to date with main', () => {
     writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { shot: 'node shot.cjs' } }))
     // Exercise the app's manifest reader with a synthetic PNG and no desktop capture.
     writeFileSync(join(repo, 'shot.cjs'), "require('fs').writeFileSync(process.argv.at(-1), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))")
-    const proof = await runShots(repo, join(dir, 'data'))
+    const proof = await runShots(repo, join(dir, 'data'), { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:1', runNumber: 1, computer: 'studio' })
     expect(proof.map(line => line.status)).toEqual(Array(8).fill('passed'))
     const captured = [{ size: '1280x800', view: 'home' }, ...mainShots.slice(0, 7)]
     for (const [i, shot] of captured.entries()) {

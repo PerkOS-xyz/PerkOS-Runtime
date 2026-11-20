@@ -125,11 +125,14 @@ it('receives age from a sender five minutes behind and bounds untrusted packets'
   expect(store.get('t')).toEqual(previous)
 })
 
-it('keeps the full linked queue line for the card and status until it is cleared', async () => {
+it.each([
+  'Waits for a free slot on this computer (2 of 2 slots in use) · Verify the runtime on a linked computer, Capture the full board and status layout',
+  'This computer is at its builder limit (2 of 2 slots in use) · Verify the runtime on a linked computer, Capture the full board and status layout',
+  'Starts in about 30 seconds: builders start one at a time',
+])('keeps the linked queue line until it is cleared: %s', async text => {
   const { ctx } = await machine()
   const store = new ActivityStore()
   ctx.on('nodes/event', (nodeId, event) => store.handle({ type: 'node/event', nodeId, event }))
-  const text = 'This computer is at its builder limit (2 of 2 slots in use) · Verify the runtime on a linked computer, Capture the full board and status layout'
   const send = (line?: string) => ctx.nodes.receiveActivity('studio', { type: 'activity', taskId: 'queued', ageMs: 0, text: line })
   send(text)
   store.handle({ type: 'tasks/delta', projectId: 'project', version: 1, revision: 1, added: [], removed: [], changed: [{ id: 'queued', fields: { dispatchState: 'queued' }, unset: [] }] })

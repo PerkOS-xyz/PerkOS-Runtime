@@ -150,7 +150,7 @@ export class AutoUpdate {
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
     if (!enabled && !this.applying) {
-      this.target = ''
+      this.clearTarget()
       this.forcedAt = undefined
       delete this.status.updateDraining
       this.pausedCodes.clear()
@@ -189,6 +189,19 @@ export class AutoUpdate {
     this.publishStatus()
   }
 
+  /** Recheck after any in-flight look has finished reading the current work state. */
+  async workFinished(mayCheck = () => true): Promise<void> {
+    if (!this.updating || this.applying) return
+    await this.checking
+    if (this.updating && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
+  }
+
+  private clearTarget(): void {
+    this.target = ''
+    this.held.starts.clear()
+    this.held.reviews.clear()
+  }
+
   private checking?: Promise<void>
   private lastFetch = -Infinity
   private fetchedTarget = ''
@@ -212,7 +225,7 @@ export class AutoUpdate {
   }
 
   async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
-    if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
+    if (!requested && !this.updating && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
     this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => {
       this.checking = undefined
@@ -289,7 +302,7 @@ export class AutoUpdate {
       if (this.target !== target) this.manual = false
       if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       if (target === before) {
-        this.target = ''
+        this.clearTarget()
         this.retryAt = 0
         this.manual = false
         return
@@ -302,8 +315,6 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.status.keepLatest) return
       if (this.target !== target) {
-        this.held.starts.clear()
-        this.held.reviews.clear()
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -35,6 +35,36 @@ it('validates ids and task membership, fetches from the owner, verifies and cach
     await expect(peer('task', id)).rejects.toThrow('unavailable')
     expect(call).not.toHaveBeenCalled()
   } finally { await rm(dataDir, { recursive: true, force: true }) }
+})
+
+it('carries a project-scoped coordinator read to the capture computer after reassignment', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'proof-remote-'))
+  try {
+    const png = Buffer.from('89504e470d0a1a0a0000000049484452', 'hex')
+    const id = createHash('sha256').update(png).digest('hex')
+    const task = {
+      id: 'task', projectId: 'project', ownerNode: 'laptop',
+      proof: [{
+        image: { id, name: `${id}.png`, width: 1280, height: 800 },
+        capture: { computer: 'studio' },
+      }],
+    }
+    const host = { local: false, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const projects = { task: () => task }
+    const studioDir = join(root, 'studio')
+    await mkdir(join(studioDir, 'proof-images'), { recursive: true })
+    await writeFile(join(studioDir, 'proof-images', `${id}.png`), png)
+    const studio = { db: { dataDir: studioDir }, projects } as unknown as Context
+    const asking = { for: { kind: 'coordinator', name: 'agent' }, scope: 'coordinate' } as const
+    const remote = createApi(studio, { ...host, peer: 'laptop', asking }).handlers['proof.image']!
+    const call = vi.fn(async (_node, _method, args: unknown[]) => remote(...args))
+    const laptop = { db: { dataDir: join(root, 'laptop') }, projects, nodes: { self: () => ({ id: 'laptop' }), call } } as unknown as Context
+    const image = createApi(laptop, { ...host, scope: 'coordinate', device: 'agent' }).handlers['proof.image']!
+    await expect(image(task.id, id, 'other')).rejects.toThrow('not found in this project')
+    expect(call).not.toHaveBeenCalled()
+    await expect(image(task.id, id, task.projectId)).resolves.toBe(png.toString('base64'))
+    expect(call).toHaveBeenCalledExactlyOnceWith('studio', 'proof.image', [task.id, id, task.projectId], asking)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 it('lists all three dialog shots with pixel dimensions and no image payloads in review evidence', () => {
