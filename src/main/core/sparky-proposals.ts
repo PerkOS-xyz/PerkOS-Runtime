@@ -13,6 +13,7 @@ import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
+import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
@@ -51,7 +52,7 @@ type WindowCall =
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
   | ['tasks.note' | 'tasks.sendBack', string, string]
   | ['projects.closeCycle', string, string]
-  | ['projects.update', string, { goal: string }]
+  | ['projects.update', string, { goal: string } | { theme: Project['theme'] | null }]
   | SettingCall
   | ['bots.copy', string, string[]]
   | ['nodes.call', string, 'bots.copy', [string, string[]]]
@@ -183,6 +184,8 @@ export function checkSetting(project: Project, computers: readonly Assignment[],
   const row = (label: string, current: string, proposed: string, call: SettingCall, before?: unknown): CheckedAction & { call: SettingCall } =>
     ({ label: 'Change ' + label, details: ['Current: ' + current, 'Proposed: ' + proposed], setting: true, call, before })
   switch (field) {
+    case 'theme':
+      throw new Error('Propose project theme changes in Sparky chat for confirmation.')
     case 'review':
       return row('who reviews', reviewLabel(project.review), reviewLabel(value), ['projects.setReview', id, value])
     case 'reviewLimit':
@@ -406,6 +409,18 @@ export function checkActions(
         case 'setting':
           if (settings.has(action.field)) throw new Error('Propose only one change per setting.')
           settings.add(action.field)
+          if (action.field === 'theme') {
+            const current = project.theme ?? null
+            const proposed = action.value
+            const label = (theme: typeof proposed) => typeof theme === 'string' ? builtInThemes[theme]!.label : theme?.name ?? 'No project theme'
+            return {
+              label: 'Change the project theme',
+              details: ['Current: ' + label(current), 'Proposed: ' + label(proposed)],
+              setting: true,
+              call: ['projects.update', project.id, { theme: proposed }],
+              theme: { current, proposed },
+            }
+          }
           return checkSetting(project, computers, action)
         case 'goal':
           return { label: 'Change the project goal', details: [action.goal || 'Clear the goal'], call: ['projects.update', project.id, { goal: action.goal }] }
@@ -455,7 +470,11 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
       while (actions[end]?.call[0] === 'tasks.create' && actions[end]?.group === first.group) end++
     }
     const batch = actions.slice(index, end)
-    rows.push(batch.length === 1 ? { label: first.label, details: first.details, ...(first.setting ? { setting: true } : {}) } : {
+    rows.push(batch.length === 1 ? {
+      label: first.label, details: first.details,
+      ...(first.setting ? { setting: true } : {}),
+      ...(first.theme === undefined ? {} : { theme: first.theme }),
+    } : {
       label: 'Create ' + batch.length + ' tasks' + (first.group === undefined ? '' : ' ' + first.group),
       details: batch.map(each => [each.label, ...each.details].join('\n')),
     })

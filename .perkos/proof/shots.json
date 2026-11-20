@@ -10,5 +10,6 @@
   {"chat":"open","size":"1280x800","view":"home"},
   {"size":"1280x800","view":"devices"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board"},
-  {"size":"520x760","view":"home"}
+  {"size":"520x760","view":"home"},
+  {"size":"520x760","view":"theme-proposal"}
 ]
