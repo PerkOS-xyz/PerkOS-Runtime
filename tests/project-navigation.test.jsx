@@ -6,6 +6,7 @@ import { App } from '../src/renderer/src/App'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcrossNodes'
+import { UserMenu } from '../src/renderer/src/settings/UserMenu'
 
 vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: ({ bot, onSaved }) => <button data-save-agent onClick={() => onSaved(bot ?? { id: 'new', name: 'New' })}>save</button> }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
@@ -14,7 +15,7 @@ vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ speak
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ tab }) => <i data-settings={tab} /> }))
-vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }))
+vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: vi.fn(() => null) }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
@@ -92,7 +93,10 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion) {
     chats: { live: vi.fn(() => liveOf()), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
-    nodes: { self: resolved({ id: 'here', name: 'Mac', version: welcomeVersion ?? 'test' }), watchLoad: resolved(undefined) },
+    nodes: { self: resolved({ id: 'here', name: 'Mac', version: welcomeVersion ?? 'test' }), list: resolved([]), watchLoad: resolved(undefined) },
+    usage: { report: resolved({ today: [], week: { agents: [], models: [], days: [] }, cooling: [] }) },
+    health: { report: resolved({ computers: [], problems: [] }) },
+    logs: { queryAll: resolved({ entries: [], computers: [] }) },
     onEvent: fn => { listeners.push(fn); return () => { listeners = listeners.filter(listener => listener !== fn) } },
   }
   container = document.createElement('div')
@@ -772,6 +776,38 @@ it('passes the Home computer to Nodes', async () => {
   await start()
   await act(async () => { container.querySelector('[data-home-node]').click() })
   expect(container.querySelector('[data-node-focus]').dataset.nodeFocus).toBe('studio')
+})
+
+it('opens Activity from the sidebar and switches between the three reports', async () => {
+  await start()
+  const sidebar = [...container.querySelectorAll('#app-sidebar .rail-tab')].find(button => button.textContent === 'Activity')
+  await act(async () => sidebar.click())
+  expect(sidebar.getAttribute('aria-current')).toBe('page')
+  expect(container.querySelector('main h1').textContent).toBe('Activity')
+  expect(container.querySelector('.usage-days')).not.toBeNull()
+  const sections = [...container.querySelectorAll('nav[aria-label="Activity sections"] button')]
+  expect(sections.map(button => button.textContent)).toEqual(['Usage', 'Health', 'Logs'])
+  await act(async () => sections[1].click())
+  expect(container.querySelector('.health-computers')).not.toBeNull()
+  await act(async () => sections[2].click())
+  expect(window.perkos.logs.queryAll).toHaveBeenCalled()
+  expect(container.querySelector('.logs-filters')).not.toBeNull()
+  expect(container.querySelector('main select, main input[type="checkbox"]')).toBeNull()
+})
+
+it.each([
+  ['usage', 'Usage'],
+  ['health', 'Health'],
+  ['logs', 'Logs'],
+])('routes the former Settings target %s to Activity', async (target, label) => {
+  await start()
+  const [{ onSettings }] = UserMenu.mock.lastCall
+  await act(async () => onSettings('models'))
+  expect(container.querySelector('[data-settings]').dataset.settings).toBe('models')
+  await act(async () => onSettings(target))
+  expect(container.querySelector('main h1').textContent).toBe('Activity')
+  expect(container.querySelector('nav[aria-label="Activity sections"] [aria-current="page"]').textContent).toBe(label)
+  expect(container.querySelector('[data-settings]')).toBeNull()
 })
 
 it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {

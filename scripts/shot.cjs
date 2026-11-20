@@ -14,7 +14,7 @@ const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
+const views = 'board|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -48,6 +48,9 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
         : view === 'settings-computer-held' ? '[data-shot-ready] .computer-pressure-notice'
         : view === 'settings-computer' ? '[data-shot-ready] .computer-load-card[data-measured="true"]'
         : view === 'account' || view === 'settings-profile' ? '[data-shot-ready] #profile-name[value]:not([value=""])'
+        : view === 'usage' ? '[data-shot-ready] .usage-days'
+        : view === 'health' ? '[data-shot-ready] .health-computers'
+        : view === 'logs' ? '[data-shot-ready] .logs-table'
         : view === 'knowledge' ? '[data-shot-ready] .brain canvas'
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'

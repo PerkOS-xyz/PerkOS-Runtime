@@ -22,6 +22,7 @@ import { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } from './ch
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
+import { ActivityView, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
 import { AppShell, TABS } from './AppShell'
@@ -64,7 +65,7 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
-type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
+type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'activity' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -149,6 +150,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
   const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
+  const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
   const [profile, setProfile] = useState<Profile>({ name: 'You', introduced: true })
   // The app opens on the welcome and then on Home. The first time on a computer, Sparky first asks the names and
@@ -423,7 +425,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     }
   }, [projectId, projectSpeaker, mergeHistoryVersion])
 
-  // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the sections from anywhere.
+  // Number shortcuts move between sidebar sections from anywhere.
   useEffect(() => {
     if (screen !== 'app') return
     const onKey = (event: KeyboardEvent): void => {
@@ -683,9 +685,14 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     })
   }
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
-  const openSettings = (tab: SettingsTab): void => navigate(() => {
-    setSettingsTab(tab)
-    setView('settings')
+  const openSettings = (tab: SettingsTab | ActivityTab): void => navigate(() => {
+    if (isActivityTab(tab)) {
+      setActivityTab(tab)
+      setView('activity')
+    } else {
+      setSettingsTab(tab)
+      setView('settings')
+    }
   })
   // The app's menus lead here: Settings on the tab last seen, and Help to Sparky on Home, the help this app has.
   // Not during the first run, which has no Settings to show yet.
@@ -1066,11 +1073,13 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         ? (remoteChat !== undefined && remoteChatNode !== undefined
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
+        : view === 'activity'
+        ? <ActivityView tab={activityTab} onTab={setActivityTab} bots={bots} />
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
           computer: computer.name ?? "this computer",
           peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
-        }} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        }} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>
