@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
+import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
+import { runShots } from '../src/main/core/proof'
 
 import { scratchPush } from './scratch-push'
 
@@ -301,6 +303,57 @@ describe('bringing a task branch up to date with main', () => {
     expect(readFileSync(join(repo, 'menu.md'), 'utf8')).toBe('# Menu\n')
     expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD')).toContain(before)
     expect(await gitMergeBase(repo)).toEqual({ kind: 'current' })
+  })
+
+  function conflictingShots(otherConflict = false) {
+    mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
+    if (otherConflict) writeFileSync(join(repo, 'README.md'), 'task readme\n')
+    behind(SHOT_MANIFEST, '[{"size":"520x900","view":"nodes"},{"view":"home","size":"1280x800"}]\n')
+    mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
+    writeFileSync(join(repo, SHOT_MANIFEST), '[{"size":"1280x800","view":"home"},{"size":"1280x800","view":"home"}]\n')
+    sh(repo, 'add', '--', SHOT_MANIFEST)
+    sh(repo, 'commit', '-qm', 'Task shots')
+    if (otherConflict) {
+      sh(repo, 'switch', '-q', '--detach', 'origin/main')
+      writeFileSync(join(repo, 'README.md'), 'main readme\n')
+      sh(repo, 'commit', '-qam', 'Main readme')
+      sh(repo, 'push', '-q', 'origin', 'HEAD:main')
+      sh(repo, 'switch', '-q', 'task')
+    }
+  }
+
+  it.each([false, true])('records a deduplicated screenshot union automatically (keep conflicts: %s)', async keep => {
+    conflictingShots()
+    expect(await gitMergeBase(repo, keep)).toEqual({ kind: 'merged' })
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ')).toHaveLength(3)
+    expect(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`)).toBe([
+      '[',
+      '  {"size":"1280x800","view":"home"},',
+      '  {"size":"520x900","view":"nodes"}',
+      ']', '',
+    ].join('\n'))
+    mkdirSync(join(repo, 'out/renderer'), { recursive: true })
+    writeFileSync(join(repo, 'out/renderer/index.html'), '')
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { shot: 'node shot.cjs' } }))
+    // Exercise the app's manifest reader with a synthetic PNG and no desktop capture.
+    writeFileSync(join(repo, 'shot.cjs'), "require('fs').writeFileSync(process.argv.at(-1), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))")
+    const proof = await runShots(repo, join(dir, 'data'))
+    expect(proof.map(line => line.status)).toEqual(['passed', 'passed'])
+    expect(proof[0]?.command).toContain('--size 1280x800 --view home')
+    expect(proof[1]?.command).toContain('--size 520x900 --view nodes')
+  })
+
+  it('reports only the remaining conflicts and preserves both existing conflict modes', async () => {
+    conflictingShots(true)
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'conflicts', files: ['README.md'] })
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(await gitMergeBase(repo, true)).toEqual({ kind: 'conflicts', files: ['README.md'], kept: true })
+    expect(sh(repo, 'diff', '--name-only', '--diff-filter=U')).toBe('README.md\n')
+    expect(readFileSync(join(repo, 'README.md'), 'utf8')).toContain('<<<<<<<')
+    writeFileSync(join(repo, 'README.md'), 'task readme\nmain readme\n')
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'merged' })
+    expect(JSON.parse(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`))).toHaveLength(2)
   })
 
   it('undoes a merge with conflicts and names the files', async () => {

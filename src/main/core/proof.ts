@@ -18,6 +18,7 @@ import type { TaskProof } from '../../shared/contract'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
+import { MAX_SHOTS, SHOT_MANIFEST } from './proof-manifest'
 
 export interface Check {
   label: string
@@ -415,25 +416,26 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
   const startLoad = onFinished && loadavg()
   try {
     if (!await hasShotScript(folder)) return proof
-    const manifestPath = join(folder, '.perkos/proof/shots.json')
+    const manifestPath = join(folder, SHOT_MANIFEST)
     if (!existsSync(manifestPath)) return proof
     const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
     if (manifestRel === '..' || manifestRel.startsWith(`..${sep}`) || isAbsolute(manifestRel)) throw new Error('shots.json must be inside the worktree')
     const manifest = await readJsonFile(manifestPath)
     if (manifest === undefined) return proof
-    if (!Array.isArray(manifest) || manifest.length > 8) throw new Error('shots.json must list at most 8 shots')
+    if (!Array.isArray(manifest)) throw new Error('shots.json must contain an array')
+    const shots = manifest.slice(0, MAX_SHOTS)
     const root = await realpath(folder)
     const outputDir = join(root, '.perkos/proof')
     const rel = relative(root, await realpath(outputDir))
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')
     const run = (command: string) => runShell({ command, cwd: folder, timeoutMs: SHOT_TIMEOUT_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
     let buildError = ''
-    if (manifest.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
+    if (shots.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
       const build = await run('npm run build')
       if (build.code !== 0 || build.timedOut) buildError = `Build failed${build.timedOut ? ' (timed out)' : ''}: ${noteOf(build.output)}`
     }
     const names: string[] = []
-    for (const [index, raw] of manifest.entries()) {
+    for (const [index, raw] of shots.entries()) {
       const started = performance.now()
       const startLoad = onFinished && loadavg()
       const label = `Screenshot ${index + 1}`

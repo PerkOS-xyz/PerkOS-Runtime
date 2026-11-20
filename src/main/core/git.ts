@@ -18,6 +18,7 @@ import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
 import { timed } from './perf'
+import { SHOT_MANIFEST, unionShotManifests } from './proof-manifest'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -808,6 +809,25 @@ export function mergeBaseMessage(result: MergeBaseResult): string {
   }
 }
 
+async function resolveShotConflict(folder: string): Promise<boolean> {
+  const stages = await git(folder, ['ls-files', '--unmerged', '--', SHOT_MANIFEST])
+  if (stages.code !== 0) return false
+  const sides = stages.stdout.trimEnd().split('\n').filter(line => /^\d+ [a-f0-9]+ [23]\t/.test(line))
+  if (sides.length === 0 || sides.some(line => !/^100(644|755) /.test(line))) return false
+  const blobs = await Promise.all(sides.map(line => git(folder, ['cat-file', 'blob', line.split(' ')[1]!])))
+  if (blobs.some(blob => blob.code !== 0)) return false
+  const manifest = unionShotManifests(blobs.map(blob => blob.stdout))
+  if (manifest === undefined || looksSecret(manifest)) return false
+
+  const root = realpathSync(folder)
+  const path = join(root, SHOT_MANIFEST)
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile() || realpathSync(path) !== path) return false
+  await writeFile(path, manifest)
+  const added = await git(folder, ['add', '--', SHOT_MANIFEST])
+  if (added.code !== 0) throw failure(added, 'Git could not stage the merged screenshot list.')
+  return true
+}
+
 /**
  * Bring a task's branch up to date with its base by merging the latest base into it. A merge, not a rebase: the
  * pull request is never rewritten, so the push that follows is a plain one. Uncommitted work is never touched, and
@@ -829,6 +849,21 @@ export async function gitMergeBase(folder: string, keepConflicts = false): Promi
   const merged = await git(folder, ['merge', '--no-edit', '-m', `Merge the latest ${base} into this task`, `origin/${base}`])
   if (merged.code === 0) return { kind: 'merged' }
   const files = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
+  if (files.includes(SHOT_MANIFEST)) {
+    try {
+      if (await resolveShotConflict(folder)) {
+        files.splice(files.indexOf(SHOT_MANIFEST), 1)
+        if (files.length === 0) {
+          const committed = await git(folder, ['commit', '-q', '--no-edit'])
+          if (committed.code !== 0) throw failure(committed, 'Git could not record the merge.')
+          return { kind: 'merged' }
+        }
+      }
+    } catch (error) {
+      await git(folder, ['merge', '--abort'])
+      throw error
+    }
+  }
   if (keepConflicts && files.length > 0) return { kind: 'conflicts', files, kept: true }
   await git(folder, ['merge', '--abort'])
   return { kind: 'conflicts', files }
