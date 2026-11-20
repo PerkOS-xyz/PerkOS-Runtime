@@ -729,6 +729,12 @@ export interface RosterNode {
   busy: number
 }
 
+export interface BuildWait {
+  ownerNode: string
+  notice: string
+  move?: { ownerNode: string; ownerName: string; agentId: string; agentName: string } | undefined
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -1616,6 +1622,8 @@ export interface PerkosApi {
   }
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
+    buildWaits(projectId: string): Promise<Record<string, BuildWait>>
+    moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
