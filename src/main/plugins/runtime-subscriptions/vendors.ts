@@ -679,8 +679,9 @@ export const CODEX: Vendor = {
       const changes = field(item, 'changes')
       const paths = Array.isArray(changes) ? changes.map(change => text(field(change, 'path'))).filter((path): path is string => path !== undefined) : []
       const name = itemType === 'command_execution' ? 'bash' : itemType === 'file_change' ? 'edit' : itemType === 'web_search' ? 'search' : 'tool'
+      const command = itemType === 'command_execution' ? unwrapShell(text(field(item, 'command')) ?? '').trim() : undefined
       const title = itemType === 'command_execution'
-        ? toolTitle('bash', { command: unwrapShell(text(field(item, 'command')) ?? '') }, state.folder)
+        ? toolTitle('bash', { command }, state.folder)
         : itemType === 'file_change' ? paths.map(path => toolTitle('edit', { path }, state.folder)).join(', ') || 'Changed files'
         : text(field(item, 'query')) ?? text(field(item, 'tool')) ?? name
       state.tools ??= new Map()
@@ -693,7 +694,7 @@ export const CODEX: Vendor = {
       const exit = field(item, 'exit_code')
       const failed = field(item, 'status') === 'failed' || (typeof exit === 'number' && exit !== 0)
       const output = text(field(item, 'aggregated_output')) ?? ''
-      const chunks: RuntimeChunk[] = [{ type: 'tool', tool: { id, name, title, state: failed ? 'failed' : 'done', ...(output === '' ? {} : { output: shortOutput(output) }) } }]
+      const chunks: RuntimeChunk[] = [{ type: 'tool', tool: { id, name, title, ...(command ? { command } : {}), state: failed ? 'failed' : 'done', ...(output === '' ? {} : { output: shortOutput(output) }) } }]
       if (itemType === 'command_execution' && typeof exit === 'number') chunks.push({ type: 'command', outcome: 'ran' })
       return chunks
     }
