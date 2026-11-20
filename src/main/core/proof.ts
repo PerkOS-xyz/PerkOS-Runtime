@@ -388,12 +388,16 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
   return proof
 }
 
-/** Only projects that supply capture tooling receive screenshot instructions. */
-export async function hasShotScript(folder: string): Promise<boolean> {
+async function shotScripts(folder: string): Promise<Record<string, unknown> | undefined> {
   try {
     const pkg = await readJsonFile(join(folder, 'package.json')) as { scripts?: Record<string, unknown> } | undefined
-    return typeof pkg?.scripts?.shot === 'string'
-  } catch { return false }
+    return pkg?.scripts
+  } catch { return undefined }
+}
+
+/** Only projects that supply capture tooling receive screenshot instructions. */
+export async function hasShotScript(folder: string): Promise<boolean> {
+  return typeof (await shotScripts(folder))?.shot === 'string'
 }
 
 /** Freeze explicit PNGs locally. Validation is shared with the earlier attachment reader. */
@@ -432,7 +436,8 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
   const started = performance.now()
   const startLoad = onFinished && loadavg()
   try {
-    if (!await hasShotScript(folder)) return proof
+    const scripts = await shotScripts(folder)
+    if (typeof scripts?.shot !== 'string') return proof
     const manifestPath = join(folder, SHOT_MANIFEST)
     if (!existsSync(manifestPath)) return proof
     const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
@@ -447,7 +452,8 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')
     const run = (command: string) => runShell({ command, cwd: folder, timeoutMs: SHOT_TIMEOUT_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
     let buildError = ''
-    if (shots.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
+    // An existing renderer can predate the task changes or the merge being reviewed.
+    if (shots.length && (typeof scripts.build === 'string' || !existsSync(join(folder, 'out/renderer/index.html')))) {
       const build = await run('npm run build')
       if (build.code !== 0 || build.timedOut) buildError = `Build failed${build.timedOut ? ' (timed out)' : ''}: ${noteOf(build.output)}`
     }
