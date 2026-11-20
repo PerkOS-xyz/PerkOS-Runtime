@@ -142,6 +142,7 @@ it.each(['linux', 'win32', 'darwin'] as const)('samples package temperature and 
     ctx.provide('log', { write })
     ctx.provide('health', { tellOnce, over })
     ctx.provide('work', {
+      getBuilderLimit: () => 2,
       builderSlots: () => builderCapacity(2, 1, 0, ctx.nodeLoad.pressure).limit,
       load: () => ({ agents: 0, reviews: 0, checks: 0, merges: 0, queued: 0 }),
     })

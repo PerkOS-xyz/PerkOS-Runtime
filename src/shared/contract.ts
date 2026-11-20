@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 

@@ -225,7 +225,7 @@ it('blocks local models under memory pressure and prefers builders over reviewer
 
   pressure.mockRestore()
   const thermalPressure = vi.spyOn(ctx.nodeLoad, 'thermalPressure', 'get').mockReturnValue(true)
-  expect(ctx.router.status().limit).toBe(0)
+  expect(ctx.router.status()).toMatchObject({ limit: 0, hold: { kind: 'pressure', reason: 'temperature' } })
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([])
   expect(ctx.router.pick(task)).toBeUndefined()
   thermalPressure.mockRestore()
