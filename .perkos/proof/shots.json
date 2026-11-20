@@ -33,5 +33,6 @@
   {"size":"1440x960","view":"settings-models"},
   {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
-  {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"}
+  {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
+  {"size":"1440x1050","view":"home"}
 ]

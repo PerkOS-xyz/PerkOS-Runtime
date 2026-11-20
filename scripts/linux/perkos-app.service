@@ -1,0 +1,13 @@
+[Unit]
+Description=PerkOS app supervisor
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=%h/.local/bin/perkos-app-supervisor
+EnvironmentFile=-%h/.config/perkos-app/supervisor.env
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

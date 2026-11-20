@@ -291,6 +291,22 @@ it('offers the first day its own starts until there is a project', async () => {
 })
 
 
+it('shows each reported reason beside the computer’s builder count', async () => {
+  const cases = [
+    [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
+    [0, { kind: 'limit', limit: 0 }, 'Builder limit set to 0'],
+    [3, { kind: 'installing' }, 'Installing an update'],
+    [3, undefined, undefined],
+  ]
+  window.perkos.home = { workload: async () => ({ computers: cases.map(([allowed, builderHold], index) => ({
+    id: `c${index}`, name: `Computer ${index}`, loadPerCorePercent: [22], builderSlots: { used: 0, allowed }, builderHold,
+  })) }) }
+  await home([], undefined, { summary })
+  expect([...container.querySelectorAll('.home-computer')].map(card =>
+    [...card.querySelectorAll('small')].map(label => label.textContent),
+  )).toEqual(cases.map(([allowed, , line]) => ['Load per core', `0/${allowed} builder slots`, ...(line === undefined ? [] : [line])]))
+})
+
 it('shows global totals, project flow and computer gauges at the load thresholds', async () => {
   const baseline = summary.projects[0]
   const projects = [
