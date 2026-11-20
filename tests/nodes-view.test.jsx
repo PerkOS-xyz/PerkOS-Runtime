@@ -140,6 +140,17 @@ it('shows builders and routing on every computer and summarizes the last look', 
   expect(summary.querySelector('.router-hold')).toBeNull()
 })
 
+it('shows the idle reason under the builder count only on online computers', async () => {
+  const idleReason = '5 builders free: no task is ready to build'
+  window.perkos.home = { workload: async () => ({ computers: ['studio', 'laptop'].map(id => ({
+    id, builderSlots: { used: 3, allowed: 8 }, idleReason,
+  })) }) }
+  await render()
+  const rows = [...container.querySelectorAll('#node-studio .computer-routing > div')]
+  expect(rows.map(row => row.textContent)).toEqual(['3 of 8 builders working', idleReason])
+  expect(container.querySelector('#node-laptop').textContent).not.toContain(idleReason)
+})
+
 it.each([
   ['not answering', 'not answering'],
   ['old status', 'not answering'],
