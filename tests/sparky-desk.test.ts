@@ -1376,19 +1376,21 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('moves an unstarted task to a linked builder missing from its roster announcement after confirmation', async () => {
+  it.each(['Backlog', 'In progress'] as const)('moves a waiting task in %s to a linked builder after confirmation', async status => {
     const ctx = await core(true)
     try {
       const { project, task: started } = stuck(ctx)
       const builder = ctx.bots.create({ name: 'Studio builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      if (status === 'In progress') ctx.projects.record(task.id, { status, dispatchState: 'queued' })
       linkPeer(ctx)
       const update = { kind: 'update' as const, task: task.code!, computer: peer.id, agent: 'codex' }
       expect(() => checkActions(project, ctx.projects.board(project.id), assignments(ctx, project), [{ ...update, task: started.id }])).toThrow('already started')
       const proposal = await offer(ctx, project.id, [update])
       expect(ctx.projects.task(task.id)?.agentId).toBe(builder.id)
       await proposal.decide(true)
-      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex', agentName: 'Codex', status: 'Backlog' })
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex', agentName: 'Codex', status })
+      if (status === 'In progress') expect(ctx.projects.task(task.id)?.dispatchState).toBe('queued')
       expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Move ' + task.code + ' Menu to Codex on Omarchy.')
     } finally { await ctx.fiber.dispose() }
   })
@@ -2131,8 +2133,11 @@ it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: tr
     expect(check('local')?.assignmentReason).toContain(`Studio is ${reason}`)
 
     const waiting = ['One', 'Two'].map(name => ctx.projects.createTask({
-      projectId: project.id, name, ownerNode: studio.id, pin: name === 'One',
+      projectId: project.id, name, ownerNode: studio.id, agentId: 'local', pin: name === 'One', status: 'In progress',
     }))
+    for (const task of waiting) {
+      ctx.oplog.write('project:' + project.id, 'task', task.id, { dispatchState: 'queued' })
+    }
     const waits = await api.handlers['tasks.buildWaits']!(project.id)
     for (const task of waiting) {
       expect(waits).toMatchObject({ [task.id]: {
@@ -2141,7 +2146,7 @@ it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: tr
       } })
     }
     await api.handlers['tasks.moveWaitingBuild']!(waiting[0]!.id, mini.id, 'builder')
-    expect(ctx.projects.task(waiting[0]!.id)).toMatchObject({ ownerNode: mini.id, agentId: 'builder' })
+    expect(ctx.projects.task(waiting[0]!.id)).toMatchObject({ ownerNode: mini.id, agentId: 'builder', dispatchState: 'queued' })
 
     ctx.projects.createTask({ projectId: project.id, name: 'Building', ownerNode: mini.id, agentId: 'builder', status: 'In progress' })
     expect(() => api.handlers['tasks.moveWaitingBuild']!(waiting[1]!.id, mini.id, 'builder')).toThrow('This move is no longer available')
@@ -2151,7 +2156,8 @@ it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: tr
 
     studio.pressure = false
     delete studio.thermalPressure
-    expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
     expect(await api.handlers['tasks.buildWaits']!(project.id)).toEqual({})
+    ctx.oplog.write('project:' + project.id, 'task', waiting[1]!.id, { status: 'Done', dispatchState: null })
+    expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
   } finally { api.dispose(); await ctx.fiber.dispose() }
 })
