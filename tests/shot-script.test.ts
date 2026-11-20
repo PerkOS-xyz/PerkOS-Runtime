@@ -49,8 +49,9 @@ it.each([
   const painted = settings || view === 'nodes-map'
   expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(view === 'project-settings-limits' ? 4 : painted ? 3 : view === 'editor' ? 2 : 1)
+  expect(executeJavaScript).toHaveBeenCalledTimes(painted ? 3 : view === 'editor' ? 2 : 1)
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
+  if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
   if (painted) {
