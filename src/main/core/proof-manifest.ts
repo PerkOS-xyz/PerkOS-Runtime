@@ -1,7 +1,7 @@
 export const SHOT_MANIFEST = '.perkos/proof/shots.json'
 export const MAX_SHOTS = 8
 
-/** Read each side independently, since conflict markers and partial hunks are not JSON. */
+/** Read each side independently and keep the first occurrence of each shot in input order. */
 export function unionShotManifests(sides: string[]): string | undefined {
   const entries = new Set<string>()
   for (const side of sides) {
@@ -16,5 +16,5 @@ export function unionShotManifests(sides: string[]): string | undefined {
           : value))
     }
   }
-  return entries.size === 0 ? '[]\n' : `[\n  ${[...entries].sort().join(',\n  ')}\n]\n`
+  return entries.size === 0 ? '[]\n' : `[\n  ${[...entries].join(',\n  ')}\n]\n`
 }

@@ -204,7 +204,7 @@ export function workContext(input: { project: Project; business: string; task: T
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.rules ?? '',
     input.knowledge ?? '',
-    input.shots ? 'For layout proof, write .perkos/proof/shots.json as a JSON array of at most 8 objects. Put each complete object on its own line, with the array brackets on separate lines:\n[\n  {"size":"1280x800","view":"board","chat":"open"}\n]\nThe app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
+    input.shots ? 'For layout proof, write .perkos/proof/shots.json as a JSON array. Put up to 8 shots for this task first, followed by any inherited entries you keep. The app captures only the first 8 entries, and a merged manifest may contain more. Put each complete object on its own line, with the array brackets on separate lines:\n[\n  {"size":"1280x800","view":"board","chat":"open"}\n]\nThe app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
     APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'

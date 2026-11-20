@@ -812,7 +812,9 @@ export function mergeBaseMessage(result: MergeBaseResult): string {
 async function resolveShotConflict(folder: string): Promise<boolean> {
   const stages = await git(folder, ['ls-files', '--unmerged', '--', SHOT_MANIFEST])
   if (stages.code !== 0) return false
-  const sides = stages.stdout.trimEnd().split('\n').filter(line => /^\d+ [a-f0-9]+ [23]\t/.test(line))
+  const entries = stages.stdout.trimEnd().split('\n')
+  // Stage 2 is the task branch. Its shots take priority in the capture queue.
+  const sides = [2, 3].flatMap(stage => entries.filter(line => line.split('\t')[0]?.endsWith(` ${stage}`)))
   if (sides.length === 0 || sides.some(line => !/^100(644|755) /.test(line))) return false
   const blobs = await Promise.all(sides.map(line => git(folder, ['cat-file', 'blob', line.split(' ')[1]!])))
   if (blobs.some(blob => blob.code !== 0)) return false

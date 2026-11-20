@@ -305,10 +305,12 @@ describe('bringing a task branch up to date with main', () => {
     expect(await gitMergeBase(repo)).toEqual({ kind: 'current' })
   })
 
+  const mainShots = Array.from({ length: 8 }, (_, i) => ({ size: `${1000 + i}x900`, view: 'nodes' }))
+
   function conflictingShots(otherConflict = false) {
     mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
     if (otherConflict) writeFileSync(join(repo, 'README.md'), 'task readme\n')
-    behind(SHOT_MANIFEST, '[{"size":"520x900","view":"nodes"},{"view":"home","size":"1280x800"}]\n')
+    behind(SHOT_MANIFEST, JSON.stringify([...mainShots, { view: 'home', size: '1280x800' }]) + '\n')
     mkdirSync(join(repo, '.perkos/proof'), { recursive: true })
     writeFileSync(join(repo, SHOT_MANIFEST), '[{"size":"1280x800","view":"home"},{"size":"1280x800","view":"home"}]\n')
     sh(repo, 'add', '--', SHOT_MANIFEST)
@@ -330,7 +332,7 @@ describe('bringing a task branch up to date with main', () => {
     expect(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`)).toBe([
       '[',
       '  {"size":"1280x800","view":"home"},',
-      '  {"size":"520x900","view":"nodes"}',
+      ...mainShots.map((shot, i) => `  ${JSON.stringify(shot)}${i === mainShots.length - 1 ? '' : ','}`),
       ']', '',
     ].join('\n'))
     mkdirSync(join(repo, 'out/renderer'), { recursive: true })
@@ -339,9 +341,11 @@ describe('bringing a task branch up to date with main', () => {
     // Exercise the app's manifest reader with a synthetic PNG and no desktop capture.
     writeFileSync(join(repo, 'shot.cjs'), "require('fs').writeFileSync(process.argv.at(-1), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))")
     const proof = await runShots(repo, join(dir, 'data'))
-    expect(proof.map(line => line.status)).toEqual(['passed', 'passed'])
-    expect(proof[0]?.command).toContain('--size 1280x800 --view home')
-    expect(proof[1]?.command).toContain('--size 520x900 --view nodes')
+    expect(proof.map(line => line.status)).toEqual(Array(8).fill('passed'))
+    const captured = [{ size: '1280x800', view: 'home' }, ...mainShots.slice(0, 7)]
+    for (const [i, shot] of captured.entries()) {
+      expect(proof[i]?.command).toContain(`--size ${shot.size} --view ${shot.view} --out`)
+    }
   })
 
   it('reports only the remaining conflicts and preserves both existing conflict modes', async () => {
@@ -353,7 +357,7 @@ describe('bringing a task branch up to date with main', () => {
     expect(readFileSync(join(repo, 'README.md'), 'utf8')).toContain('<<<<<<<')
     writeFileSync(join(repo, 'README.md'), 'task readme\nmain readme\n')
     expect(await gitFinishMerge(repo)).toEqual({ kind: 'merged' })
-    expect(JSON.parse(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`))).toHaveLength(2)
+    expect(JSON.parse(sh(repo, 'show', `HEAD:${SHOT_MANIFEST}`))).toHaveLength(9)
   })
 
   it('undoes a merge with conflicts and names the files', async () => {

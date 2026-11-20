@@ -53,6 +53,8 @@ it('ignores manifests without a shot script and gates agent instructions', async
   expect(workPrompt(input)).not.toContain('shots.json')
   expect(workPrompt({ ...input, shots: true })).toContain('shots.json')
   expect(workPrompt({ ...input, shots: true })).toContain('Put each complete object on its own line')
+  expect(workPrompt({ ...input, shots: true })).toContain('Put up to 8 shots for this task first, followed by any inherited entries you keep.')
+  expect(workPrompt({ ...input, shots: true })).toContain('The app captures only the first 8 entries')
 })
 
 it('reads the tracked manifest with one complete shot per line', async () => {
