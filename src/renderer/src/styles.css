@@ -1235,6 +1235,12 @@ button { cursor: pointer; }
 .setting-options button { display: block; width: 100%; padding: 6px 9px; text-align: left; background: none; border: 0; border-radius: 4px; color: var(--text); font: inherit; }
 .setting-options button:is(:focus, :hover, [aria-selected='true']) { background: var(--bg); }
 .setting-options button:focus-visible { outline-offset: -2px; }
+.settings-card { border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
+.settings-card > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; }
+.settings-card h3 { margin: 0; flex: 1 0 auto; }
+.settings-card .setting-row { padding: 8px 14px; border-width: 1px 0 0; border-radius: 0; background: none; }
+.settings-card > p { margin: 0; padding: 8px 14px; }
+.settings-card:has(.setting-options) { position: relative; z-index: 2; }
 .theme-system-settings { margin-bottom: 16px; }
 
 .settings-section { animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
