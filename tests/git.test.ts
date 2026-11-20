@@ -169,6 +169,7 @@ describe('reading git', () => {
 })
 
 describe('a branch, a commit and a push, each the person\'s click', () => {
+  // The retry cases start real Git transport processes, so give them 15 seconds under load.
   it.each([
     ['fetch', 'error: unable to update local ref', 2, 3, [100, 200]],
     ['push', 'remote: error: cannot lock ref', 3, 4, [100, 200, 400]],
@@ -202,7 +203,6 @@ if (args.includes(${JSON.stringify(command)})) {
     }
     expect(readFileSync(count, 'utf8')).toBe(String(attempts))
     expect(backoff.mock.calls.map(([ms]) => ms)).toEqual(pauses)
-    // Each attempt starts a real Git transport process against the local remote.
   }, 15_000)
 
   it.each([
