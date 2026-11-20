@@ -9,7 +9,7 @@ import { checkAnswers, readDesk } from '../src/shared/desks'
 import { DeskPicker, DeskWizard } from '../src/renderer/src/desks/DeskWizard'
 import { ShotDeskWizard } from '../src/renderer/src/ShotDeskWizard'
 
-const desk = readDesk(JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')))
+const desk = readDesk(JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.find(desk => desk.id === 'development'))
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
 const runtimes = [
   runtime('codex', { modelCatalog: [{ slug: 'm1', displayName: 'Codex Model One', contextWindow: 500_000 }] }),
@@ -140,7 +140,7 @@ describe('the wizard in the window', () => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     create = vi.fn(async input => ({ project: { id: 'p9', orgId: input.orgId, name: 'cafe-site', goal: '', createdAt: 1, updatedAt: 1 }, agents: [] }))
     window.perkos = {
-      desks: { list: async () => [{ id: 'development', version: 1, tier: 'public', name: 'Development', description: desk.description, seats: 3 }], get: async () => desk, pickFolder: async () => look, look: async () => look, create },
+      desks: { picker: async () => ({ desks: [{ id: 'development', version: 1, tier: 'public', name: 'Development', description: desk.description, seats: 3 }], offlineSince: new Date(2026, 10, 20).getTime() }), get: async () => desk, pickFolder: async () => look, look: async () => look, create },
       folders: { info: async () => ({ picker: true, home: '/Users/me', example: '/Users/me/Projects' }) },
     }
     container = document.createElement('div'); document.body.append(container); root = createRoot(container)
@@ -162,7 +162,8 @@ describe('the wizard in the window', () => {
     await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={blank} onClose={() => {}} />) })
     await act(async () => {})
     expect([...container.querySelectorAll('.desk-card b')].map(each => each.textContent)).toEqual(['Development', 'Blank project'])
-    expect(container.querySelector('.desk-card small').textContent).toBe('Included')
+    expect(container.querySelector('.desk-card small').textContent).toBe('Public')
+    expect(container.querySelector('[role="status"]').textContent).toBe(`Showing the desks from ${new Date(2026, 10, 20).toLocaleDateString()}. Could not reach PerkOS just now.`)
     await act(async () => { container.querySelectorAll('.desk-card')[0].click() })
     expect(picked).toHaveBeenCalledExactlyOnceWith('development')
     await act(async () => { container.querySelectorAll('.desk-card')[1].click() })
@@ -244,7 +245,7 @@ describe('the wizard in the window', () => {
     await click('Create project')
     await act(async () => {})
     expect(create).toHaveBeenCalledExactlyOnceWith({
-      deskId: 'development',
+      deskId: 'development', version: 1,
       orgId: 'o1',
       answers: {
         values: { folder: '/Users/me/cafe', name: 'cafe-site', goal: 'Guests can book a table.' },

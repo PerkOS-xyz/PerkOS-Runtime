@@ -1,4 +1,7 @@
 import { useState } from 'react'
+import { explainBuilderIdle } from '../../shared/builder-idle'
+import { waitingBuildLine } from '../../shared/build-version'
+import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
@@ -8,7 +11,6 @@ import { SparkyPanel } from './work/SparkyPanel'
 import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
 import type { WorkloadCharts } from '../../shared/sparky-workload'
-import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
 import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 import type { SpeechApi } from '../../shared/speech'
@@ -24,6 +26,7 @@ const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
+const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
@@ -68,6 +71,14 @@ const messages = [2, 4, 5].map(i => ({
 }))
 const attention = needsYou(project, tasks, messages)
 const work: WorkState[] = []
+if (idleShot) {
+  tasks[0]!.parents = [tasks[4]!.id]
+  Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
+  Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
+}
+const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [
+  { id: 'demo', online: true, used: 0, allowed: 3, queued: 0 },
+], 'demo') : undefined
 if (waitShot) {
   const running = tasks[1]!
   running.dispatchState = 'working'
@@ -110,13 +121,25 @@ const stopMessage: ChatMessage = {
   },
 }
 const shot = new URLSearchParams(location.search).get('shot')
+const statusShot = shot === 'desk-sparky'
+const localUpdate = waitingBuildLine({
+  version: '1.4.80', updatingTo: 'abcdef0', updatePendingSince: now - 12 * 60_000, updateWaitReason: 'settling',
+}, 82, now)
+const updateStatus = {
+  ...sparkyStatus({ project, tasks, messages, work: [], agentName: id => agents.find(agent => agent.id === id)?.name, here: 'Mac Studio', now }),
+  ...(localUpdate === undefined ? {} : { localUpdate }),
+}
+const statusMessage: ChatMessage = {
+  id: 'status-demo', role: 'assistant', at: now, content: statusText(updateStatus),
+  card: { kind: 'status', status: updateStatus },
+}
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
+const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
@@ -132,6 +155,7 @@ if (shot === 'board' || deskShot) {
   }
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
+    ...(idle === undefined ? {} : { home: { workload: async () => idle } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
@@ -169,9 +193,17 @@ if (shot === 'board' || deskShot) {
         { name: 'README.md', path: 'README.md', kind: 'file', size: 614 },
       ],
       git: { status: async () => ({ repo: false, files: [] }) },
-      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : waitStatus === undefined ? [] : [{
-        id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
-      }], workload: async () => workloadCharts },
+      sparky: {
+        history: async (): Promise<ChatMessage[]> => {
+          if (stopShot) return [stopMessage]
+          if (workloadShot) return [workloadMessage]
+          if (waitStatus) return [{
+            id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
+          }]
+          return statusShot ? [statusMessage] : []
+        },
+        workload: async () => workloadCharts,
+      },
     },
     onEvent: () => () => {},
   } as unknown as PerkosApi

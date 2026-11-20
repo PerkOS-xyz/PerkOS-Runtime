@@ -473,6 +473,8 @@ export interface Task {
   firstStartedAt?: number
   rebalanceNotice?: string
   reviewNotice?: string
+  /** When the current retryable merge notice was recorded. */
+  reviewNoticeAt?: number
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Captured diff size displayed while waiting for review. */
@@ -837,6 +839,8 @@ export interface HomeWorkload {
   openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
+  idleReason?: string
+  waitingGroups?: import('./builder-idle').WaitingGroup[]
 }
 
 export interface ProjectHome {
@@ -1584,13 +1588,14 @@ export interface PerkosApi {
   /** Desks: the templates a project starts from. Each is a file of data; the core reads it and applies the answers. */
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
-    get(id: string): Promise<import('./desks').Desk>
+    picker(): Promise<import('./desks').DeskPickerCatalogue>
+    get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>

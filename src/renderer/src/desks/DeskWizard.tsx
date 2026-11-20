@@ -3,7 +3,7 @@ import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, u
 import { Check, FolderOpen, TriangleAlert } from 'lucide-react'
 import type { Bot, Org, Project, RuntimeStatus } from '../../../shared/contract'
 import { POWER_WORDS, type SeatChoice, type WizardState, answersOf, firstProblem, newAgent, repositoryLines, reviewerSeated, seatCandidates, startState, stepProblem, summary, withLook } from '../../../shared/desk-wizard'
-import type { Desk, DeskCard, DeskLook, DeskQuestion, DeskSeat } from '../../../shared/desks'
+import type { Desk, DeskCard, DeskLook, DeskPickerCatalogue, DeskQuestion, DeskSeat } from '../../../shared/desks'
 import { supportsReview } from '../../../shared/review'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder } from '../chat/FolderPath'
@@ -58,20 +58,36 @@ function useModal(onClose: () => void): { ref: (element: HTMLDivElement | null) 
 /** Daily token limits to choose from; zero means none. The same ones the agent dialog offers. */
 const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [50_000, '50K tokens a day'], [200_000, '200K tokens a day'], [500_000, '500K tokens a day'], [1_000_000, '1M tokens a day'], [2_000_000, '2M tokens a day']]
 
-const TIER: Readonly<Record<DeskCard['tier'], string>> = { public: 'Included', account: 'With your PerkOS account', member: 'PerkOS Cloud members' }
+const TIER: Readonly<Record<DeskCard['tier'], string>> = { public: 'Public', account: 'With your PerkOS account', member: 'PerkOS Cloud members' }
 
 /**
  * Where a project starts: a desk, or a blank project as before. A desk is a template with a team and its own
  * questions; nothing is made until its last screen.
  */
-export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void }) {
-  const [desks, setDesks] = useState<DeskCard[] | undefined>()
-  const [error, setError] = useState<string | undefined>()
+const loadCatalogue = async (): Promise<DeskPickerCatalogue> => window.perkos.desks.picker()
+
+export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalogue }: {
+  onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void
+  getCatalogue?: () => Promise<DeskPickerCatalogue>
+}) {
+  const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
+  const [error, setError] = useState<string>()
   useEffect(() => {
     let live = true
-    window.perkos.desks.list().then(found => { if (live) setDesks(found) }, (failure: unknown) => { if (live) { setError(reason(failure)); setDesks([]) } })
-    return () => { live = false }
-  }, [])
+    let timer: ReturnType<typeof setTimeout>
+    const read = async (): Promise<void> => {
+      try {
+        const found = await getCatalogue()
+        if (live) { setCatalogue(found); setError(undefined) }
+      } catch (failure) {
+        if (live) setError(reason(failure))
+      } finally {
+        if (live) timer = setTimeout(() => void read(), 5_000)
+      }
+    }
+    void read()
+    return () => { live = false; clearTimeout(timer) }
+  }, [getCatalogue])
   const modal = useModal(onClose)
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
@@ -79,8 +95,9 @@ export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: stri
         <h2 id="desk-picker-title">Start a project</h2>
         <p className="dialog-lead">A desk brings a team and asks what it needs to know. You answer, look it over, and then it is made.</p>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        <ul className="desk-cards" aria-busy={desks === undefined}>
-          {desks?.map(desk => (
+        {catalogue?.offlineSince !== undefined && <p className="dialog-lead" role="status">Showing the desks from {new Date(catalogue.offlineSince).toLocaleDateString()}. Could not reach PerkOS just now.</p>}
+        <ul className="desk-cards" aria-busy={catalogue === undefined && error === undefined}>
+          {catalogue?.desks.map(desk => (
             <li key={desk.id}>
               <button type="button" className="desk-card" onClick={() => onPick(desk.id)}>
                 <span className="desk-card-head"><b>{desk.name}</b><small>{TIER[desk.tier]}</small></span>
@@ -176,7 +193,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
     setBusy(true)
     setError(undefined)
-    window.perkos.desks.create({ deskId: desk.id, orgId: org.id, answers: answersOf(desk, state, !onDevice) })
+    window.perkos.desks.create({ deskId: desk.id, version: desk.version, orgId: org.id, answers: answersOf(desk, state, !onDevice) })
       .then(made => onCreated(made.project), (failure: unknown) => setError(reason(failure)))
       .finally(() => setBusy(false))
   }
