@@ -35,6 +35,24 @@ export interface LogComputer { id: string; name: string; answered: boolean; trun
 export interface LogResults { entries: LogEntry[]; computers: LogComputer[]; cursor: string | null; files?: Array<JournalFile & { computer: string }> }
 export interface LogPage { entries: LogEntry[]; truncated: boolean; cursor: string | null; positions?: string[]; start?: string | null; files?: JournalFile[] }
 
+export const NODE_LOAD_CPU_UNIT = 'percentOfOneCore'
+
+/** Bring older node.load entries into the same units as current entries. */
+export function normalizeNodeLoadCpu(entry: LogEntry): LogEntry {
+  if (entry.event !== 'node.load' || !entry.data || typeof entry.data !== 'object') return entry
+  const data = entry.data as Record<string, unknown>
+  const { cores } = data
+  if (data.processCpuUnit !== undefined || typeof cores !== 'number' || !Number.isInteger(cores) || cores < 1) return entry
+
+  const normalized: Record<string, unknown> = { ...data }
+  for (const name of ['window', 'gpu'] as const) {
+    const metric = data[name] as { cpuPct?: unknown } | null | undefined
+    if (typeof metric?.cpuPct === 'number') normalized[name] = { ...metric, cpuPct: metric.cpuPct * cores }
+  }
+  if (normalized.window === data.window && normalized.gpu === data.gpu) return entry
+  return { ...entry, data: { ...normalized, processCpuUnit: NODE_LOAD_CPU_UNIT } }
+}
+
 const isoTime = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/
 
 export function logTimeBounds(filter: Pick<LogQuery, 'from' | 'to'>) {

@@ -20,7 +20,7 @@ import { needsYou } from '../../shared/needs-you'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
@@ -335,7 +335,7 @@ export class SparkyDesk extends Service {
           return { ...message, content: statusText(snapshot) }
         }
         return pullRequest === undefined || message.partial === true
-          ? this.propose(projectId, message, id, canPropose, peers)
+          ? this.propose(projectId, message, id, canPropose, peers, text)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
       },
       brief: async (_botId, _runtime, signal) => {
@@ -421,7 +421,7 @@ export class SparkyDesk extends Service {
     let peers = new Map<string, PeerStatus>()
     const turn = this.ctx.chats.send(sparky.id, text, undefined, {
       readOnly: true,
-      finish: (message, id) => this.propose(scope, message, id, true, peers, true),
+      finish: (message, id) => this.propose(scope, message, id, true, peers, text, true),
       brief: async (_botId, _runtime, signal) => {
         peers = await this.peerStatus(AT_THE_WINDOW, { routing: true })
         signal?.throwIfAborted()
@@ -621,12 +621,16 @@ export class SparkyDesk extends Service {
     return checked
   }
 
-  private propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, home = false): ChatMessage {
+  private propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, request: string, home = false): ChatMessage {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     try {
       const homeActions = home ? parseHomeProposal(json) : undefined
       const actions = homeActions?.map(each => each.action) ?? parseProposal(json)
+      const [action] = actions
+      if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
+        action.acceptance = restoreApprovalSentence(request, action.acceptance)
+      }
       const plan = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
         : { actions, targets: homeActions.map(({ projectId }) => ({ projectId, cycleId: this.projectOf(projectId).currentCycleId })) }
