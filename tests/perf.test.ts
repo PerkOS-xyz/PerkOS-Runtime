@@ -28,7 +28,7 @@ it('flushes per-minute percentiles for operations that ran, with immediate slow 
     expect(write).toHaveBeenCalledTimes(2)
     vi.advanceTimersByTime(1)
     expect(write).toHaveBeenLastCalledWith('info', 'perf.counters', { data: {
-      'board.read': { count: 20, p50Ms: 95, p95Ms: 180, maxMs: 190, failures: 0, timeouts: 0 },
+      'board.read': { count: 20, p50Ms: 95, p95Ms: 180, maxMs: 190, failures: 0, timeouts: 0, mainThreadMs: 1995 },
       'git.status': { count: 1, p50Ms: 0, p95Ms: 0, maxMs: 0, failures: 1, timeouts: 1 },
     } })
     vi.advanceTimersByTime(MINUTE_MS)
