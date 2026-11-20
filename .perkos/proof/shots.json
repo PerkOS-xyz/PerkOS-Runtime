@@ -1,7 +1,10 @@
 [
+  {"size":"1440x960","view":"settings-models"},
+  {"size":"1440x960","view":"settings-voice"},
+  {"size":"1440x960","view":"settings-profile"},
+  {"size":"1440x960","view":"knowledge","chat":"open"},
   {"size":"1440x960","view":"desk-sparky","chat":"open"},
   {"size":"1440x960","view":"editor","chat":"open"},
-  {"size":"1440x960","view":"knowledge","chat":"open"},
   {"size":"1440x900","view":"desk-sparky"},
   {"size":"1440x900","view":"desk-project-chat"},
   {"size":"520x900","team":"minimized","view":"desk-sparky"},
