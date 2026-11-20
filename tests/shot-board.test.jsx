@@ -104,6 +104,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect([...host.querySelectorAll('[data-status="Done"] .board-card-checks')].map(line => line.textContent)).toEqual([
         'All 10 merge checks passed',
         'Earlier attempt · 1 of 1 check failed',
+        '1 of 1 check failed',
       ])
       return
     }

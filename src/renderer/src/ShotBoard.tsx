@@ -46,8 +46,8 @@ if (density && !waitShot) {
     parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',
     dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
     ...(i >= 35 ? { ownerNode: 'away' } : {}),
-    ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
-    ...(i === 0 && tasks[3]!.mergeChecks ? { proof: [{ label: 'Tests', status: 'failed', at: now - 60_000 }] } : {}),
+    ...(i < 20 && !(i === 1 && tasks[3]!.mergeChecks) ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
+    ...(i <= 1 && tasks[3]!.mergeChecks ? { proof: [{ label: 'Tests', status: 'failed', at: now - 60_000 }] } : {}),
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
