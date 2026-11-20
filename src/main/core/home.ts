@@ -20,6 +20,7 @@ import { personAndComputer } from '../../shared/sparky-knows'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, Project, ProjectHome, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, Task, WorkState } from '../../shared/contract'
 import { scopeProject } from './board'
 import { git } from './git'
+import { READ_CACHE_MS } from '../../shared/read-cache'
 import type {} from './coordinator'
 import type {} from './nodes'
 import type {} from './profile'
@@ -82,13 +83,14 @@ export class Home extends Service {
 
   private overviewCache: ProjectOverview[] | undefined
   private overviewAssignments = ''
-  private summaryCache: Promise<HomeSummary> | undefined
+  private summaryCache: { pending: Promise<HomeSummary>; checkedAt?: number; day: number } | undefined
+  private summaryDirty = true
 
   constructor(ctx: Context) {
     super(ctx, 'home')
     const invalidateBoards = (): void => {
       this.overviewCache = undefined
-      this.summaryCache = undefined
+      this.summaryDirty = true
     }
     ctx.on('oplog/changed', scope => { if (scopeProject(scope) !== undefined) invalidateBoards() })
     ctx.on('projects/changed', invalidateBoards)
@@ -96,13 +98,13 @@ export class Home extends Service {
     ctx.on('nodes/changed', invalidateBoards)
     ctx.on('chats/changed', invalidateBoards)
     ctx.on('work/changed', work => {
-      this.summaryCache = undefined
+      this.summaryDirty = true
       if (this.overviewAssignments !== overviewAssignments(work)) this.overviewCache = undefined
     })
-    ctx.on('orgs/changed', () => { this.summaryCache = undefined })
-    ctx.on('runtimes/changed', () => { this.summaryCache = undefined })
+    ctx.on('orgs/changed', () => { this.summaryDirty = true })
+    ctx.on('runtimes/changed', () => { this.summaryDirty = true })
     ctx.on('turn/event', event => {
-      this.summaryCache = undefined
+      this.summaryDirty = true
       if (event.type === 'turn/start' || event.type === 'turn/done' || event.type === 'turn/error' || event.type === 'turn/approval') {
         this.overviewCache = undefined
       }
@@ -218,13 +220,19 @@ export class Home extends Service {
 
   /** @returns where to pick up, and the system graph. */
   summary(): Promise<HomeSummary> {
-    if (this.summaryCache !== undefined) return this.summaryCache
-    const pending = this.readSummary().catch((error: unknown) => {
-      if (this.summaryCache === pending) this.summaryCache = undefined
-      throw error
-    })
-    this.summaryCache = pending
-    return pending
+    const cached = this.summaryCache
+    const now = Date.now()
+    const day = new Date(now).setHours(0, 0, 0, 0)
+    if (cached !== undefined) {
+      if (cached.checkedAt === undefined || now - cached.checkedAt < READ_CACHE_MS) return cached.pending
+      if (!this.summaryDirty && cached.day === day) return cached.pending
+    }
+    this.summaryDirty = false
+    const pending = Promise.resolve().then(() => this.readSummary())
+    const entry: NonNullable<typeof this.summaryCache> = { pending, day }
+    this.summaryCache = entry
+    void pending.then(() => { entry.checkedAt = Date.now() }, () => { this.summaryCache = undefined })
+    return entry.pending
   }
 
   private async readSummary(): Promise<HomeSummary> {

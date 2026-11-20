@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { projectChatId } from '../src/shared/chats'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -90,7 +90,13 @@ describe('projects at a glance', () => {
     expect(await ctx.home.summary()).toBe(summary)
     ctx.projects.record(task.id, { status: 'Review', result: 'Five dishes.' })
     expect(ctx.home.projects()[0]?.waiting).toBe(1)
-    expect((await ctx.home.summary()).projects[0]?.review).toBe(1)
+    expect(await ctx.home.summary()).toBe(summary)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000)
+    try {
+      expect((await ctx.home.summary()).projects[0]?.review).toBe(1)
+    } finally {
+      clock.mockRestore()
+    }
     const chat = projectChatId(project.id)
     ctx.chats.post(chat, 'sparky', 'The menu is ready.')
     expect(ctx.home.projects()[0]?.threads).toHaveLength(1)

@@ -46,7 +46,7 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('home', () => {
-  it('rebuilds the summary from known runtime health after work and turn events', async () => {
+  it('shares summary reads and rebuilds after work and turn events', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)
     await ctx.plugin(Orgs, { dataDir })
@@ -57,18 +57,42 @@ describe('home', () => {
     await ctx.plugin(Home)
     const known = vi.spyOn(ctx.runtimes, 'known')
     const statuses = vi.spyOn(ctx.runtimes, 'statuses')
+    const now = new Date().setHours(12, 0, 0, 0)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
     try {
       const first = ctx.home.summary()
+      await Promise.resolve()
+      ctx.orgs.create('New business')
       expect(ctx.home.summary()).toBe(first)
       await first
-      ctx.emit('work/changed', [], true)
-      await ctx.home.summary()
+      expect(known).toHaveBeenCalledTimes(1)
+      clock.mockReturnValue(now + 4_999)
+      expect(ctx.home.summary()).toBe(first)
+      clock.mockReturnValue(now + 5_000)
+      const next = ctx.home.summary()
+      expect(next).not.toBe(first)
+      expect(ctx.home.summary()).toBe(next)
+      expect((await next).graph.nodes).toContainEqual(expect.objectContaining({ label: 'New business' }))
+      clock.mockReturnValue(now + 10_000)
+      expect(ctx.home.summary()).toBe(next)
       expect(known).toHaveBeenCalledTimes(2)
-      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
-      await ctx.home.summary()
+
+      ctx.emit('work/changed', [], true)
+      const afterWork = ctx.home.summary()
+      expect(afterWork).not.toBe(next)
+      await afterWork
       expect(known).toHaveBeenCalledTimes(3)
+
+      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
+      expect(ctx.home.summary()).toBe(afterWork)
+      clock.mockReturnValue(now + 15_000)
+      const afterTurn = ctx.home.summary()
+      expect(afterTurn).not.toBe(afterWork)
+      await afterTurn
+      expect(known).toHaveBeenCalledTimes(4)
       expect(statuses).not.toHaveBeenCalled()
     } finally {
+      clock.mockRestore()
       await ctx.fiber.dispose()
     }
   })
