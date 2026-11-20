@@ -1,5 +1,5 @@
 [
-  {"size":"1440x960","view":"desk-sparky","chat":"open"},
+  {"chat":"open","size":"1440x960","view":"desk-sparky"},
   {"chat":"closed","size":"1440x1050","view":"home"},
   {"chat":"closed","size":"420x1600","view":"home"},
   {"chat":"open","size":"1280x800","view":"home"},
@@ -27,5 +27,9 @@
   {"chat":"open","size":"1280x1400","view":"sparky-workload"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
   {"chat":"open","size":"1280x800","view":"board"},
-  {"chat":"open","size":"1280x800","view":"sparky-task-stop"}
+  {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
+  {"size":"1440x960","view":"settings-models"},
+  {"size":"1440x960","view":"settings-voice"},
+  {"size":"1440x960","view":"settings-profile"},
+  {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"}
 ]

@@ -251,6 +251,18 @@ it('draws where the project stands as cards with their buttons, and the presence
   expect(api.projects.sparky.status).toHaveBeenCalledWith('p')
 })
 
+it('shows the named builder wait in the running section of the status card', async () => {
+  const queued = task(13, { status: 'In progress', result: undefined, dispatchState: 'queued' })
+  const activity = 'Waiting for the agent to finish Task 11 (running for 4 min)'
+  const queuedStatus = sparkyStatus({
+    project, tasks: [...tasks, queued], messages, work: [{ taskId: queued.id, state: 'queued', activity }],
+    agentName: () => 'Builder', here: 'Studio', now: NOW,
+  })
+  api.projects.sparky.history.mockResolvedValue([{ ...card, card: { kind: 'status', status: queuedStatus } }])
+  await mount({ desktop: false })
+  expect(container.querySelector('.sparky-builder-wait-line')?.textContent).toBe(activity)
+})
+
 it('approves with the window\'s own call, one task after another, only after the person confirms', async () => {
   await mount()
   await click(button('Approve 3', group('look')))

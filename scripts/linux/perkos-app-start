@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -e
+
+note=${PERKOS_START_NOTE:-$HOME/.cache/perkos-app-start}
+mkdir -p -- "$(dirname -- "$note")"
+touch -- "$note"
