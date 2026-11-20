@@ -11,6 +11,7 @@ import { sparkyOf } from '../src/shared/setup'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
+import type { WorkloadCharts } from '../src/shared/sparky-workload'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -867,13 +868,15 @@ describe('Sparky proposals', () => {
       const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
+      const full = { ...peer, id: 'full', name: 'Full computer' }
+      const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
       const offline = { ...peer, state: 'offline' as const }
       const working = chat === 'Home' ? 2 : 1
       const builders = Array.from({ length: 8 }, (_, index) => ({
         id: 'codex-' + (index + 1), name: 'Codex ' + (index + 1), runtime: 'codex',
         role: 'builder', accessLevels: ['full' as const], free: index >= working,
       }))
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, offline])
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, offline])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([studio, mini, offline].map(node => ({
         nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask'] })),
@@ -884,9 +887,10 @@ describe('Sparky proposals', () => {
         if (method === 'nodes.load') return { memoryPressure: false }
         if (method === 'router.status') return {
           version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
-          stopped: false, updating: false, updatePending: false, takes: true,
-          limit: 8, working: nodeId === studio.id ? working : 8, queued: 0, builders,
-          projects: { [project.id]: { folder: true, held: false, builders: builders.map(bot => bot.id) } },
+          stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
+          limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
+          queued: nodeId === full.id ? 1 : 0, builders,
+          projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false, builders: builders.map(bot => bot.id) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
@@ -905,12 +909,42 @@ describe('Sparky proposals', () => {
       }
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
       expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
-      expect(brief).toContain('Mac mini [mini]: no free slot')
+      expect(brief).toContain('Mac mini [mini]: updating')
+      expect(brief).toContain('Full computer [full]: no free slot')
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
       expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
         name: 'Menu', ownerNode: studio.id, agentId: 'codex-4',
       }))
+      if (chat === 'project') {
+        const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+        const charts = await api['projects.sparky.workload']!(project.id) as WorkloadCharts
+        const readWorkload = vi.fn(async () => charts)
+        for (const [question, modelReply, dashboard] of [
+          ['Which builders are free right now on the Mac Studio and the Mac mini?', 'Here is the workload.\nWORKLOAD:', false],
+          ['Who can take a task?', 'BUILDERS:', false],
+          ['Who has room for the next build?', 'BUILDERS:', false],
+          ['Which builders are free? Show me the charts too.', 'WORKLOAD:', true],
+          ['Show me the workload dashboard.', 'Here is the workload.\nWORKLOAD:', true],
+        ] as const) {
+          answer = modelReply
+          const { turnId } = ctx.sparkyDesk.send(project.id, question, true, AT_THE_WINDOW, readWorkload)
+          const history = () => ctx.sparkyDesk.history(project.id)
+          await until(() => history().some(message => message.id === turnId))
+          const reply = history().find(message => message.id === turnId)!
+          expect(reply.card?.kind).toBe(dashboard ? 'workload' : undefined)
+          if (question.startsWith('Show')) {
+            expect(reply.content).toBe('Here is the workload.')
+          } else {
+            expect(reply.content).toContain('Mac Studio: 1 of 8 slots in use; free: ' + builders.slice(1).map(bot => bot.name).join(', ') + '.')
+            expect(reply.content).toContain('Mac mini: 0 of 8 slots in use (updating).')
+            expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
+            expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
+            expect(reply.content).toContain('Omarchy: offline (slots unknown).')
+          }
+        }
+        expect(readWorkload).toHaveBeenCalledTimes(2)
+      }
     } finally { await ctx.fiber.dispose() }
   })
 

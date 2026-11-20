@@ -1225,6 +1225,8 @@ export interface ComputerVersion {
   keepLatest?: boolean
   updateDraining?: boolean
   updatePending?: boolean
+  updatePendingSince?: number
+  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }

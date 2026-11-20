@@ -3,7 +3,7 @@ import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerVersion, NodeView, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -16,12 +16,37 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { nodeLine } from './nodeLine'
+import { computerUpdateLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
+  settling: 'Waiting for merges to settle',
+  'merge check': 'Waiting for a running merge check',
+  'current work': 'Waiting for current work to finish',
+  sparky: 'Waiting for Sparky’s chat',
+  retry: 'Waiting to retry',
+  installing: 'Installing update',
+}
+
+function UpdateWait({ computer }: { computer: ComputerVersion }) {
+  const since = computer.updatePendingSince
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (since === undefined) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    return () => clearInterval(timer)
+  }, [since])
+  if (!computer.updatingTo) return null
+  const minutes = since === undefined ? undefined : Math.max(0, Math.floor((now - since) / 60_000))
+  const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
+    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
+  return <p>{minutes === undefined ? '' : `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · `}{waiting}</p>
+}
 
 interface SavedAgent {
   bot: Bot
@@ -134,6 +159,15 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const overview = useRouterOverview()
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
+  const localUpdate = <>
+    <UpdateWait computer={computer} />
+    {computer.keepLatest && computer.updatingTo && computer.updateWaitReason !== 'installing' && <button type="button" className="ghost" onClick={() => {
+      setUpdateError('')
+      void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
+    }}>Update now</button>}
+    {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+    {updateError && <p role="alert">{updateError}</p>}
+  </>
   const [adding, setAdding] = useState(false)
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
@@ -242,6 +276,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 stats={statsFor(selectedComputer.node)}
                 numbers={numbers}
                 today={<>
+                  {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
@@ -261,16 +296,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
             <div>
-              <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', { version: computer.version })}</h2>
               <span>{buildStatus(computer.version, latestBuild)}</span>
               <span>This computer</span>
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
-              {onDevice && computer.keepLatest && computer.updatingTo && <button type="button" className="ghost" onClick={() => {
-                setUpdateError('')
-                void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
-              }}>Update now</button>}
-              {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
-              {updateError && <p role="alert">{updateError}</p>}
+              {localUpdate}
             </div>
             {loadPanel()}
             {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}

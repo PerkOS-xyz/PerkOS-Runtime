@@ -247,6 +247,7 @@ async function main(): Promise<void> {
             const task = ctx.projects.task(run.taskId)
             return task?.code ?? run.taskLabel ?? run.taskId
           }),
+          checkingMerges: () => ctx.work.checkingMerges(),
           busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
           confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {

@@ -63,7 +63,11 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
     router: { overview: async () => routerOverview() },
     stats: { get: async () => shotActivity(10) },
     nodes: {
-      self: async () => ({ name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236, updatingTo: 'abcdef0' }),
+      self: async () => ({
+        name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
+        keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'merge check',
+      }),
+      updateNow: async () => {},
       call: async () => shotActivity(13, true),
     },
     onEvent: () => noop,

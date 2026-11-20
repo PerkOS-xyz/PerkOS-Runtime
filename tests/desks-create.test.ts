@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readDesk } from '../src/shared/desks'
+import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -84,6 +85,38 @@ describe('the desks this computer has', () => {
     expect(ctx.desks.get('development').steps.map(step => step.id)).toEqual(['code', 'project', 'team', 'reach'])
     expect(() => ctx.desks.get('trading')).toThrow('This computer does not have that desk.')
     await ctx.fiber.dispose()
+  })
+
+  it('validates themes when the core serves a desk and when a client receives one', async () => {
+    const ctx = await core()
+    const { handlers, dispose } = createApi(ctx, {
+      local: false, scope: 'view', pickFolder: async () => undefined, openExternal: async () => undefined,
+    })
+    try {
+      const desk = ctx.desks.get('development')
+      const get = vi.spyOn(ctx.desks, 'get')
+      const call: Call = async <T>(name: string, ...args: unknown[]) => await handlers[name]!(...args) as T
+      const client = buildApi(call, () => () => {})
+      const theme = { name: 'Cafe', scheme: 'dark' as const, version: 1 as const, tokens: { '--radius': '6px' } }
+      const themed = { ...desk, theme }
+      const invalid = { ...desk, theme: { ...theme, tokens: { '--radius': 'expression(1)' } } }
+      const message = 'Desk theme: Invalid value for --radius.'
+
+      for (const descriptor of [desk, themed]) {
+        get.mockReturnValue(descriptor)
+        expect(await call('desks.get', desk.id)).toEqual(descriptor)
+        expect(await client.desks.get(desk.id)).toEqual(descriptor)
+      }
+
+      get.mockReturnValue(invalid)
+      await expect(call('desks.get', desk.id)).rejects.toThrow(message)
+      // Simulate an older host sending an unchecked descriptor.
+      const unchecked = buildApi(async <T>() => invalid as T, () => () => {})
+      await expect(unchecked.desks.get(desk.id)).rejects.toThrow(message)
+    } finally {
+      dispose()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('is read by anyone who may look, and made from only at a computer', () => {

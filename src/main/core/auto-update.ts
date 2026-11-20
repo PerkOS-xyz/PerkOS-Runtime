@@ -39,6 +39,7 @@ export const runUpdateCommand = async (cwd: string, command: string, args: strin
 }
 
 export const settleMs = 10 * 60_000
+const settleResetLimitMs = 15 * 60_000
 export const maxDelayMs = 45 * 60_000
 export const drainMs = 15 * 60_000
 export const retryMs = 30 * 60_000
@@ -68,6 +69,7 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     busy: () => boolean
+    checkingMerges?: () => boolean
     sparkyInUse?: () => boolean
     confirmSparkyRestart?: () => Promise<boolean>
     blockingRuns?: () => string[]
@@ -113,6 +115,34 @@ export class AutoUpdate {
     return !this.sparkyRestartAccepted && this.options.sparkyInUse?.() === true
   }
 
+  private settled(now: number): boolean {
+    return now - this.lastSeen >= (this.options.settleMs ?? settleMs)
+      || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
+  }
+
+  private syncWaitStatus(): boolean {
+    const previous = this.status.updateWaitReason
+    if (!this.status.updatingTo) {
+      delete this.status.updatePendingSince
+      delete this.status.updateWaitReason
+    } else {
+      const now = Date.now()
+      this.status.updatePendingSince = this.pendingSince
+      if (this.sparkyBlocksRestart) this.status.updateWaitReason = 'sparky'
+      else if (this.installing) this.status.updateWaitReason = 'installing'
+      else if (this.drainingAt === undefined && now < this.retryAt && this.options.busy()) this.status.updateWaitReason = 'retry'
+      else if (this.drainingAt === undefined && !this.manual && !this.settled(now)) this.status.updateWaitReason = 'settling'
+      else if (this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge check'
+      else this.status.updateWaitReason = 'current work'
+    }
+    return previous !== this.status.updateWaitReason
+  }
+
+  private publishStatus(): void {
+    this.syncWaitStatus()
+    this.options.changed()
+  }
+
   noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
     if (this.updating) this.held[kind].add(taskId)
   }
@@ -131,7 +161,7 @@ export class AutoUpdate {
       delete this.status.updatingTo
       delete this.status.updatePending
     }
-    this.options.changed()
+    this.publishStatus()
   }
 
   async updateNow(): Promise<void> {
@@ -156,7 +186,7 @@ export class AutoUpdate {
     this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
     this.status.updatePending = true
-    this.options.changed()
+    this.publishStatus()
   }
 
   private checking?: Promise<void>
@@ -184,7 +214,10 @@ export class AutoUpdate {
   async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
     if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
-    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => { this.checking = undefined })
+    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => {
+      this.checking = undefined
+      if (this.syncWaitStatus()) this.options.changed()
+    })
     return this.checking
   }
 
@@ -202,7 +235,7 @@ export class AutoUpdate {
       this.drainingAt ??= now
       delete this.status.updatePending
       this.options.drainForUpdate?.(false)
-      this.options.changed()
+      this.publishStatus()
     }
     if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
@@ -212,10 +245,8 @@ export class AutoUpdate {
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
     if (!fetchDue && !this.status.updatingTo) return
     if (!fetchDue && this.target) {
-      const settled = now - this.lastSeen >= (this.options.settleMs ?? settleMs)
-      const overdue = now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
       if (this.drainingAt !== undefined && this.options.busy()) return
-      if (this.drainingAt === undefined && !this.manual && !settled && !overdue && this.retryAt === 0) return
+      if (this.drainingAt === undefined && !this.manual && !this.settled(now) && this.retryAt === 0) return
       if (this.drainingAt === undefined && now < this.retryAt && this.options.busy() && !this.manual) return
     }
     this.running = true
@@ -281,7 +312,8 @@ export class AutoUpdate {
           this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
         }
         this.target = target
-        this.lastSeen = now
+        // Keep following main after the reset window closes without moving the settle deadline.
+        if (now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
         if (!this.pendingLogged.has(target)) {
           this.pendingLogged.add(target)
           this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
@@ -290,7 +322,7 @@ export class AutoUpdate {
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
       if (requested) this.manual = true
-      const due = this.manual || this.retryAt > 0 || now - this.lastSeen >= (this.options.settleMs ?? settleMs) || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
+      const due = this.manual || this.retryAt > 0 || this.settled(now)
       waiting = true
       if (this.sparkyBlocksRestart) {
         this.status.updatePending = true
@@ -299,7 +331,7 @@ export class AutoUpdate {
       if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
         this.drainingAt = now
         delete this.status.updatePending
-        this.options.changed()
+        this.publishStatus()
       }
       if (this.drainingAt !== undefined && !this.drainingLogged.has(target)) {
         this.drainingLogged.add(target)
@@ -320,7 +352,7 @@ export class AutoUpdate {
       }
       waiting = false
       this.installing = true
-      this.options.changed()
+      this.publishStatus()
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -400,7 +432,7 @@ export class AutoUpdate {
       }
       this.installing = this.running = ready
       // Publish checkout blocks and their clearance even if the check returns early.
-      this.options.changed()
+      this.publishStatus()
     }
     if (ready) {
       try {
@@ -426,7 +458,7 @@ export class AutoUpdate {
         delete this.status.updateDraining
         this.pausedCodes.clear()
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
-        this.options.changed()
+        this.publishStatus()
       }
     }
   }
