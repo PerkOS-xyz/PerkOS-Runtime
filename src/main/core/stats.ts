@@ -11,7 +11,8 @@ import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RepairStep, repairStepOf } from '../../shared/self-repair'
 import { firstDone, heldTime } from '../../shared/recap'
-import { projectScope, TASK } from './board'
+import { projectScope, scopeProject, TASK } from './board'
+import { READ_CACHE_MS } from '../../shared/read-cache'
 import type {} from './oplog'
 import type { StatDone, StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
 import { activityStats, type ActivityReview } from '../../shared/activity-stats'
@@ -38,6 +39,10 @@ const TIMED_OUT = /timed out|before the deadline/i
 
 /** What was read of one file, and where the next read starts. */
 interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[]; repairs: RepairStep[] }
+
+interface FactsRange { from: number; to: number; projectId?: string; todayFrom?: number }
+interface CachedFacts { facts: StatFacts; revision: number; sampledAt: number; checkedAt: number }
+const MAX_CACHED_RANGES = 32
 
 /** @returns the line as the self-repair score reads it, or undefined when it does not. */
 export function repairOf(line: string): RepairStep | undefined {
@@ -86,6 +91,9 @@ export class Stats extends Service {
 
   private readonly dir: string
   private readonly kept = new Map<string, Kept>()
+  private readonly answers = new Map<string, CachedFacts>()
+  private revision = 0
+  private unreadKey = ''
   /** The longest time a whole file took to read from its first byte, in milliseconds. */
   private coldMs = 0
   /** The first UTC day the journal holds. */
@@ -94,19 +102,43 @@ export class Stats extends Service {
   constructor(ctx: Context, config: { dataDir: string }) {
     super(ctx, 'stats')
     this.dir = join(config.dataDir, 'logs')
+    const changed = (): void => { this.revision++ }
+    ctx.on('oplog/changed', scope => { if (scopeProject(scope) !== undefined) changed() })
+    ctx.on('projects/changed', changed)
+    ctx.on('bots/changed', changed)
+    ctx.on('nodes/renamed', changed)
   }
 
   /**
    * @param range - the range in milliseconds, and one project when given.
    * @returns this computer's facts for the table.
    */
-  facts(range: { from: number; to: number; projectId?: string; todayFrom?: number }): StatFacts {
-    const { from, to, projectId, todayFrom } = range
+  facts(range: FactsRange): StatFacts {
+    const key = JSON.stringify([range.from, range.to, range.projectId, range.todayFrom])
+    const cached = this.answers.get(key)
+    if (cached !== undefined && Date.now() - cached.checkedAt < READ_CACHE_MS) return cached.facts
+
     const began = performance.now()
     this.ctx.get('log')?.flush()
     const { dayMs, unread } = this.refresh()
     const readMs = performance.now() - began
+    const sampledAt = Date.now()
+    // Held time can grow while the requested range still extends into the future.
+    if (cached !== undefined && cached.revision === this.revision && cached.sampledAt >= range.to) {
+      cached.checkedAt = sampledAt
+      return cached.facts
+    }
+    const facts = this.collect(range, unread, readMs, dayMs, sampledAt)
+    this.answers.delete(key)
+    this.answers.set(key, { facts, revision: this.revision, sampledAt, checkedAt: Date.now() })
+    if (this.answers.size > MAX_CACHED_RANGES) {
+      const oldest = this.answers.keys().next()
+      if (!oldest.done) this.answers.delete(oldest.value)
+    }
+    return facts
+  }
 
+  private collect({ from, to, projectId, todayFrom }: FactsRange, unread: Array<number | ''>, readMs: number, dayMs: number, now: number): StatFacts {
     const steps: StatStep[] = []
     const scheduler: StatStep[] = []
     const repairs: RepairStep[] = []
@@ -188,7 +220,7 @@ export class Stats extends Service {
     }
     for (const task of done) inRange.add(task.taskId)
     const own = resolved.filter(step => inRange.has(step.taskId))
-    const held = heldTime(scheduler.filter(step => projectId === undefined || step.projectId === projectId), { from, to }, Date.now())
+    const held = heldTime(scheduler.filter(step => projectId === undefined || step.projectId === projectId), { from, to }, now)
 
     const self = this.ctx.nodes.self()
     return {
@@ -215,9 +247,17 @@ export class Stats extends Service {
     const unread: Array<number | ''> = []
     let names: string[] = []
     try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unread.push('') }
-    for (const name of [...this.kept.keys()]) if (!names.includes(name)) this.kept.delete(name)
-    const first = [...names].sort()[0]
-    this.journalFrom = first === undefined ? undefined : Date.parse(first.slice(0, 10))
+    const present = new Set(names)
+    for (const [name, kept] of this.kept) {
+      if (present.has(name)) continue
+      this.kept.delete(name)
+      if (kept.steps.length > 0 || kept.repairs.length > 0) this.revision++
+    }
+    names.sort()
+    const first = names[0]
+    const journalFrom = first === undefined ? undefined : Date.parse(first.slice(0, 10))
+    if (this.journalFrom !== journalFrom) this.revision++
+    this.journalFrom = journalFrom
     let slowest = 0
     for (const name of names) {
       const began = performance.now()
@@ -230,6 +270,9 @@ export class Stats extends Service {
         if (fresh) this.coldMs = Math.max(this.coldMs, took)
       }
     }
+    const unreadKey = JSON.stringify(unread)
+    if (this.unreadKey !== unreadKey) this.revision++
+    this.unreadKey = unreadKey
     return { dayMs: slowest, unread }
   }
 
@@ -240,7 +283,10 @@ export class Stats extends Service {
       const stat = statSync(path)
       let kept = this.kept.get(name)
       // A file that shrank was replaced: start it again.
-      if (kept !== undefined && stat.size < kept.offset) kept = undefined
+      if (kept !== undefined && stat.size < kept.offset) {
+        if (kept.steps.length > 0 || kept.repairs.length > 0) this.revision++
+        kept = undefined
+      }
       if (kept !== undefined && stat.size === kept.size && stat.mtimeMs === kept.mtimeMs) return false
       const next: Kept = kept ?? { size: 0, mtimeMs: 0, offset: 0, steps: [], repairs: [] }
       const length = stat.size - next.offset
@@ -258,6 +304,7 @@ export class Stats extends Service {
             if (step !== undefined) next.steps.push(step)
             const repair = repairOf(line)
             if (repair !== undefined) next.repairs.push(repair)
+            if (step !== undefined || repair !== undefined) this.revision++
           }
           next.offset += end + 1
         }

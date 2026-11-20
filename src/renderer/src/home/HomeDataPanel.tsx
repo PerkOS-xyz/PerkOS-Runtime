@@ -1,6 +1,7 @@
 import { type CSSProperties, useEffect, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
+import { builderHoldLine } from '../nodes/builderHoldLine'
 
 type Waiting = HomeSummary['review'][number]
 type Computer = HomeWorkload['computers'][number]
@@ -51,6 +52,7 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
   const load = computer.loadPerCorePercent?.[0]
   const level = load == null ? 'unknown' : load < 70 ? 'healthy' : load < 100 ? 'high' : 'full'
   const { used, allowed } = computer.builderSlots
+  const hold = builderHoldLine(computer.builderHold, allowed)
   return <li className="home-computer" data-load={level}>
     {onOpen === undefined ? <strong>{computer.name}</strong> :
       <button type="button" onClick={() => onOpen(computer.id)}>{computer.name}</button>}
@@ -67,6 +69,7 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
       <span aria-hidden="true">{Array.from({ length: Math.max(used, allowed) }, (_, index) => <i key={index} data-used={index < used} />)}</span>
       <small><b>{used}/{allowed}</b> builder slots</small>
     </div>}
+    {hold !== undefined && <small>{hold}</small>}
   </li>
 }
 
