@@ -2,6 +2,7 @@ import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
 import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
+import { missingCaptureSummary } from './proof'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
  * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
@@ -192,6 +193,7 @@ export interface TaskSummaryView {
   line: string
   /** How its checks went, such as "All 3 checks passed"; none when it has no checks. */
   checks?: string
+  missingCaptures?: string
   failed: boolean
 }
 
@@ -201,7 +203,8 @@ export interface TaskSummaryView {
  */
 export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 'reviewNotice' | 'reviewedBy' | 'reviewedOn' | 'repair' | 'proof' | 'dispatchState'>, sparky = true, today?: number): TaskSummaryView | undefined {
   if (task.status !== 'Review' && task.status !== 'Done') return undefined
-  const checks = (task.proof ?? []).filter(line => line.command !== undefined)
+  const checks = (task.proof ?? []).filter(line => line.command !== undefined && !line.captureToolFailure)
+  const missingCaptures = missingCaptureSummary(task.proof)
   const stopped = checks.find(line => line.timedOut)
   const failed = checks.filter(line => line.status !== 'passed' && !line.timedOut).length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
@@ -212,6 +215,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
     : 'Waiting for its review.'
   return {
     line, failed: failed > 0,
+    ...(missingCaptures ? { missingCaptures } : {}),
     ...(stopped && failed === 0 ? { checks: stopped.note } : checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
   }
 }
