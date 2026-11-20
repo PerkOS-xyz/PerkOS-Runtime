@@ -13,8 +13,9 @@ const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
+const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
 const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
-if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
@@ -39,7 +40,8 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
         : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
@@ -51,6 +53,52 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (composer) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const panel = document.querySelector('.desk-right[data-open="true"]')
+          const box = panel.querySelector('.composer-box')
+          const field = box.querySelector('textarea')
+          const send = box.querySelector('.send-go')
+          const voice = panel.querySelector('.project-composer-voice')
+          const transcript = panel.querySelector('.room-conversation > .transcript')
+          const check = (ok, message) => { if (!ok) throw new Error(message) }
+          const near = (a, b) => Math.abs(a - b) <= 1
+          const rect = element => element.getBoundingClientRect()
+          const lineHeight = parseFloat(getComputedStyle(field).lineHeight)
+          const lines = count => near(rect(field).height, count * lineHeight)
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+          const write = async text => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text)
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            await frame()
+          }
+          const draft = count => Array.from({ length: count }, (_, i) => 'Draft line ' + (i + 1)).join('\\n')
+          check(near(rect(panel).width, ${composer[2]}), 'Chat panel has the wrong width')
+          check(!field.value && lines(3), 'An empty field must show three lines')
+          check(near(rect(field).width, rect(field.parentElement).width), 'The field must use the full row')
+          check(near(rect(send).right, rect(field).right) && rect(send).top >= rect(field).bottom, 'Send must sit below the field at the right')
+          const buttons = Array.from(voice.querySelectorAll('button'))
+          check(buttons.length === ${composer[1] === 'sparky' ? 2 : 1} && buttons.every(button => {
+            const bounds = rect(button)
+            return !box.contains(button) && bounds.top < rect(box).top && bounds.bottom > rect(box).top &&
+              bounds.bottom < rect(field).top && Boolean(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING)
+          }), 'Voice buttons must follow Send and float above the box')
+          check(near(rect(voice).right, rect(field).right), 'Voice buttons must sit at the right')
+          for (const chip of panel.querySelectorAll('.sparky-starters button')) {
+            check(rect(chip).right < rect(voice).left && rect(chip).bottom <= rect(box).top, 'Starter chips must wrap beside the voice buttons')
+          }
+          check(field.scrollHeight <= field.clientHeight + 1 && field.scrollWidth <= field.clientWidth + 1, 'The empty placeholder must be fully visible')
+          await write(field.placeholder)
+          check(lines(3) && field.scrollHeight <= field.clientHeight + 1 && field.scrollWidth <= field.clientWidth + 1, 'The full placeholder must fit')
+          await write(draft(5))
+          check(lines(5), 'The field must grow to five lines')
+          await write(draft(12))
+          check(lines(8) && field.scrollHeight > field.clientHeight && getComputedStyle(field).overflowY === 'auto', 'The field must scroll after eight lines')
+          check(rect(transcript).bottom <= rect(box).top && rect(box).bottom <= rect(panel).bottom, 'The growing composer must stay below the transcript and inside the panel')
+          await write(${composer[3] === 'draft' ? 'draft(5)' : "''"})
+          await frame()
+        })()`)
+      }
       if (homeKnowledge) {
         await window.webContents.executeJavaScript(`(async () => {
           const waitFor = async selector => {

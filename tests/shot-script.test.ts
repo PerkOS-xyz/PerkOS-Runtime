@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { runInNewContext } from 'node:vm'
+import { Script, runInNewContext } from 'node:vm'
 import { expect, it, vi } from 'vitest'
 
 it.each([
@@ -11,6 +11,7 @@ it.each([
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900, staleFiles: true },
   { view: 'desk-sparky', density: undefined, chat: 'open', width: 1440, height: 960 },
   { view: 'desk-project-chat', density: undefined, chat: 'open' },
+  { view: 'desk-composer-sparky-300-draft', density: undefined, chat: 'open', width: 1024, height: 700 },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
@@ -44,6 +45,7 @@ it.each([
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn(async (script: string) => {
+    new Script(script)
     if (!script.includes('Project desk did not render')) return
     const node = (left: number, right: number) => ({
       dataset: { open: 'true' },
@@ -88,11 +90,13 @@ it.each([
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
+  const composer = view.startsWith('desk-composer-')
   const painted = settings || view === 'nodes-map'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
+  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : composer ? 'desk-sparky' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer ? { composerWidth: '300' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(composer))
+  if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('await write(draft(5))')
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
