@@ -14,8 +14,7 @@ import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
-import { BuilderLimitSetting } from './BuilderLimitSetting'
-import { RouterTakesSetting } from './RouterTakesSetting'
+import { ComputerLoadSettings } from './ComputerLoadSettings'
 
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { SettingsShell, type SettingsTab } from './SettingsShell'
@@ -125,8 +124,8 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
       ],
       computer: [
-        { names: ['Builder runs at once on this computer'], content: <BuilderLimitSetting /> },
-        { names: ['Take tasks from other computers'], content: <RouterTakesSetting /> },
+        { names: ["This computer's name"], content: <ComputerNameForm /> },
+        { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
       models: [
         { names: ['On this computer', ...runtimes.filter(runtime => runtime.local).map(runtime => runtime.label)], content: <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} /> },
@@ -142,7 +141,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       ],
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
-      account: [{ names: ['Your name', "This computer's name", 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
+      account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
       usage: [{ names: ['Usage'], content: <UsageSection bots={bots} /> }],
       health: [{ names: ['Restart the app when it stops answering or ends by itself'], content: <HealthSection /> }],
       logs: [{ names: ['Computer', 'Time', 'Minimum level', 'Event prefix', 'Task code', 'Project'], content: <LogsSection /> }],
@@ -170,30 +169,21 @@ function ComputerNameForm() {
       (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)),
     )
   }
-  return (
-    <>
-      <div className="conn-section-head profile-setup">
-        <h3 id="computer-name-title">This computer</h3>
-        <p>Its name tells your computers apart. Linked computers and paired phones see it, and your PerkOS account takes it the next time you sign in.</p>
+  const label = "This computer's name"
+  if (onDevice) return <SettingRow label={label} help="Linked computers and paired devices see this name.">{called}</SettingRow>
+
+  return <form aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
+    <SettingRow label={<label id="computer-name-title" htmlFor="computer-name">{label}</label>}
+      help="Leave it empty to use the name the system gives this computer.">
+      <div className="computer-name-control">
+        <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off"
+          onChange={event => { setTyped(event.target.value); setSaved(false) }} />
+        <button type="submit" className="primary" disabled={called === undefined || typed === undefined || cleanComputerName(typed) === cleanComputerName(called)}>Save</button>
       </div>
-      {onDevice
-        ? <p className="hint">{called ?? ''}</p>
-        : (
-          <form className="profile-form" aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
-            <div className="field">
-              <label htmlFor="computer-name">This computer&apos;s name</label>
-              <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off" onChange={event => { setTyped(event.target.value); setSaved(false) }} />
-              <span className="field-hint">Leave it empty to use the name the system gives this computer.</span>
-            </div>
-            {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-            <div className="profile-actions">
-              <button type="submit" className="primary" disabled={called === undefined || typed === undefined || cleanComputerName(typed) === cleanComputerName(called)}>Save</button>
-              {saved && <span className="hint" role="status">Saved.</span>}
-            </div>
-          </form>
-        )}
-    </>
-  )
+    </SettingRow>
+    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {saved && <p className="hint" role="status">Saved.</p>}
+  </form>
 }
 
 const CHECK_SLOT_CHOICES: CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
@@ -257,7 +247,6 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
           {saved && <span className="hint" role="status">Saved.</span>}
         </div>
       </form>
-      <ComputerNameForm />
       <CheckSlotsSetting />
       <AccountSection />
       <div className="conn-section-head profile-setup">
