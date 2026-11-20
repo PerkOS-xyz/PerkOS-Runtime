@@ -728,6 +728,42 @@ it('passes the recap’s Review limit target to the selected project', async () 
   expect(container.querySelector('[data-board="p"]').dataset.setting).toBe('reviewLimit')
 })
 
+it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {
+  const theme = document.documentElement.dataset
+  let go
+  window.runtimeLifecycle = { onGo: listener => { go = listener; return () => {} } }
+  vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }))
+  try {
+    ownProjects = [{ ...ownProjects[0], theme: 'copper' }]
+    await start()
+    await import('../src/renderer/public/theme-start.js')
+    window.perkosTheme.choose('ember-day')
+    const press = key => act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true })))
+    const open = async () => {
+      await press('1')
+      await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+      expect(theme.theme).toBe('copper')
+    }
+    for (const tab of ['1', '4', '3']) {
+      await open()
+      await press(tab)
+      expect(theme.theme).toBe('ember-day')
+    }
+    await open()
+    await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [{ ...ownProjects[0], theme: 'rosewood' }] })))
+    expect(theme.theme).toBe('rosewood')
+    await act(async () => go('settings'))
+    expect(container.querySelector('[data-settings]')).not.toBeNull()
+    expect(theme.theme).toBe('ember-day')
+  } finally {
+    act(() => root.unmount())
+    root = undefined
+    delete window.perkosTheme
+    delete window.runtimeLifecycle
+    delete theme.theme
+  }
+})
+
 it('routes the project menu to the current project’s settings', async () => {
   await start()
   expect(container.querySelector('[data-project-menu-settings]')).toBeNull()

@@ -2158,7 +2158,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-load li { display: grid; grid-template-columns: 1fr auto; gap: 4px; overflow-wrap: anywhere; }
 .home-load i { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: linear-gradient(to right, var(--chart-1) var(--load, 0%), var(--line) var(--load, 0%)); }
 .home-card .home-chart-number { font-size: 20px; color: var(--text); }
-.home-sparky .home-voice { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 9px 14px; border-color: var(--ember-soft); background: var(--sparky-15); font-weight: 650; }
 /* Home recap and waiting work */
 .recap { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); min-width: 0; }
 .recap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -3554,7 +3553,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* It stopped because something failed: the reason reads as an error, not as a status. */
 .live-line[data-failed='true'] { color: var(--danger); font-family: inherit; font-size: 13px; }
 .live-toggle { display: grid; place-items: center; }
-.live-toggle[aria-pressed='true'] { color: var(--primary-ink); border-color: var(--transparent); background: linear-gradient(135deg, var(--sparky), var(--ember)); }
+.home-sparky .live-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.live-toggle[aria-pressed='true'], .live-toggle[aria-checked='true'] { color: var(--primary-ink); border-color: var(--transparent); background: linear-gradient(135deg, var(--sparky), var(--ember)); }
 /* As tall as the button beside it: the picture sets the height, the words sit on its line. */
 .live-mute { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600; line-height: 18px; white-space: nowrap; }
 .live-mute[data-voice='off'] { color: var(--warn); }
@@ -3928,4 +3928,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 }
 @media (max-width: 600px) {
   .project-head .project-control-needsYou { order: 2; }
+}
+
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 200ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 0s;
+  }
 }
