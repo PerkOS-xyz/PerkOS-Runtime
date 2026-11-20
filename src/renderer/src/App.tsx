@@ -5,7 +5,7 @@ import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
@@ -44,7 +44,6 @@ import { useSparkyUnread } from './work/useSparkyDesk'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
-import { useNodeLoad } from './nodes/useNodeLoad'
 import { RailProjects } from './work/RailProjects'
 import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
@@ -147,7 +146,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams, updateBot } = useNodes()
   const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && (view === 'agents' || view === 'nodes'))
-  const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
@@ -630,6 +628,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     setDeskAsk({ projectId: id, open: 'sparky' })
   })
   const inProject = view === 'project' && project !== undefined
+  const projectTheme = screen === 'app' && inProject ? project.theme : undefined
+  useLayoutEffect(() => {
+    window.perkosTheme?.setProjectTheme(projectTheme, projectTheme !== undefined)
+  }, [projectTheme])
+  useLayoutEffect(() => () => window.perkosTheme?.setProjectTheme(undefined, false), [])
   const maximizeProject = inProject && boardMaximized
   useEffect(() => {
     if (maximizeProject) return
@@ -888,13 +891,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             }}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
-            onOpenProjectSettings={(id, orgId) => { openProject(id, orgId); setSettingFocus({ projectId: id, field: 'reviewLimit' }) }}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-              window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
+              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text)
+              return send.then(() => true, (error: unknown) => {
+                setNotice({ chatId: sparky.id, text: reason(error) })
+                return false
+              })
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
@@ -1003,7 +1009,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           />
         )
         : view === 'nodes'
-        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity}
             local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
             projects={projects}
             onChat={(nodeId, botId) => {

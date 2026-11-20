@@ -22,7 +22,7 @@ const labels = {
   automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
-  limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
+  theme: 'Project theme', limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
 } as const
 
 function readSettings(project: Project, localId: string) {
@@ -47,6 +47,7 @@ function readSettings(project: Project, localId: string) {
     limit: String(project.reviewLimit ?? REVIEW_LIMIT),
     rounds: String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP),
     key: project.key ?? '',
+    theme: JSON.stringify(project.theme ?? null),
   }
 }
 
@@ -79,7 +80,7 @@ export type ProjectSettingsHandle = { dirty: boolean; busy: boolean; reset: () =
 const sections = ['Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal'] as const
 type Section = typeof sections[number]
 const sectionForField: Record<Field, Section> = {
-  folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
+  theme: 'Appearance', folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
   review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
   selfRepair: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
@@ -280,6 +281,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     queue(['rounds'], () => api.setReviewRoundLimit(id, rounds))
     if (changed('limit')) applied.limit = String(limit)
     queue(['key'], () => api.update(id, { key }))
+    queue(['theme'], () => api.update(id, { theme: JSON.parse(values.theme) }))
 
     setSaving(true)
     const succeeded: Field[] = []
@@ -323,6 +325,19 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     {top && saved && <span className="setting-saved" role="status">Saved</span>}
   </div>
 
+  const appearance = window.perkosTheme
+  const themeOptions = new Map([['null', 'None']])
+  for (const [id, { label }] of Object.entries(appearance?.themes ?? {})) {
+    themeOptions.set(JSON.stringify(appearance?.getCustomTheme(id) ?? id), label)
+  }
+  if (project.theme && !themeOptions.has(source.theme)) {
+    themeOptions.set(source.theme, typeof project.theme === 'string' ? project.theme : project.theme.name)
+  }
+  if (!themeOptions.has(values.theme)) {
+    const selected = JSON.parse(values.theme) as Project['theme']
+    themeOptions.set(values.theme, typeof selected === 'object' && selected ? selected.name : selected ?? 'None')
+  }
+
   const panels = <>
     {!onDevice && <section hidden={section !== 'Audit'} className="project-settings-section"><h2>Audit</h2>
       <button type="button" className="ghost" disabled={exporting} onClick={async () => {
@@ -333,6 +348,14 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       }}>Export audit trail</button>
       {auditMessage && <p role="status">{auditMessage}</p>}
     </section>}
+    <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
+      <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>
+        <select id={id} aria-describedby={id + '-hint'} value={values.theme}
+          disabled={disabled || readOnly} onChange={event => edit('theme', event.target.value)}>
+          {[...themeOptions].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      }</Setting>
+    </section>
     <section hidden={section !== 'Workspace'} className="project-settings-section"><h2>Workspace</h2>
       <Setting {...feedback('folder')} hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{id => typing !== undefined
         ? <div className="folder-chip">
@@ -457,7 +480,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
 
   return <div className="project-settings-layout">
     <nav className="project-settings-nav" aria-label="Project settings sections">
-      {sections.filter(item => item !== 'Appearance' && (item !== 'Audit' || !onDevice)).map(item =>
+      {sections.filter(item => item !== 'Audit' || !onDevice).map(item =>
         <button key={item} type="button" className="ghost" aria-current={section === item ? 'true' : undefined}
           onClick={() => selectSection(item)}>{item}</button>
       )}

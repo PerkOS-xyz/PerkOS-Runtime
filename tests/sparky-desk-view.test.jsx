@@ -271,6 +271,40 @@ it('shows only the groups of the project\'s desk, and its greeting', async () =>
 })
 
 
+it.each([
+  [true, 'perkos', undefined],
+  [false, 'perkos', 'Use project themes is off.'],
+  [true, 'high-contrast', 'Your High contrast choice overrides the project theme.'],
+])('shows theme swatches with project themes %s and preference %s', async (enabled, preference, warning) => {
+  vi.stubGlobal('perkosTheme', {
+    themes: { 'ember-night': { label: 'Ember' } },
+    getPreference: () => preference,
+    getUseProjectThemes: () => enabled,
+    getRevision: () => 0,
+    getCustomTheme: () => undefined,
+    cssTokens: theme => theme.tokens,
+  })
+  api.projects.sparky.history.mockResolvedValue([{
+    id: 'theme-proposal', role: 'assistant', at: NOW, content: 'Change the project theme.',
+    card: { kind: 'proposal', available: true, intro: '', rows: [{
+      label: 'Change the project theme', setting: true, details: ['Current: Ember', 'Proposed: Violet'],
+      theme: { current: 'ember-night', proposed: { name: 'Violet', scheme: 'dark', version: 1, tokens: { '--text': '#FAF4FF' } } },
+    }] },
+  }])
+  await mount()
+  const proposal = container.querySelector('[aria-label="Proposed actions"]')
+  const [before, after] = proposal.querySelectorAll('.sparky-theme-side')
+  expect(before.textContent).toBe('BeforeEmber')
+  expect(after.textContent).toBe('AfterViolet')
+  expect(before.querySelector('[data-theme="ember-night"]').children).toHaveLength(5)
+  const custom = after.querySelector('[data-theme-scheme="dark"]')
+  expect(custom.children).toHaveLength(5)
+  expect(custom.style.getPropertyValue('--text')).toBe('#FAF4FF')
+  if (warning !== undefined) expect(proposal.textContent).toContain(warning)
+  else expect(proposal.querySelector('p')).toBeNull()
+  expect(button('Do it', proposal).disabled).toBe(false)
+})
+
 it('ends Answering when the proposal arrives and only runs it after Do it', async () => {
   const proposal = {
     id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2. Change auto run.',

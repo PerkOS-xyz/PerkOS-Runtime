@@ -9,6 +9,26 @@ const changed = (change: (desk: any) => void): unknown => { const desk = file();
 const question = (desk: any, id: string): any => desk.steps.flatMap((step: any) => step.questions).find((each: any) => each.id === id)
 const refuses = (value: unknown): string => { try { readDesk(value) } catch (error) { if (error instanceof DeskError) return error.message; throw error } return 'read' }
 
+describe('reading a desk theme', () => {
+  const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e', '--radius': '6px' } }
+
+  it('reads palettes and preserves the absence of a theme', () => {
+    expect(readDesk({ ...file(), theme }).theme).toEqual(theme)
+    expect(readDesk(file())).not.toHaveProperty('theme')
+  })
+
+  it.each([
+    [null, 'Desk theme: The theme must be a palette object.'],
+    [{ ...theme, script: 'alert(1)' }, 'Desk theme: Use only a name, color scheme, format version and token values.'],
+    [{ ...theme, tokens: { '--unknown': '#fff' } }, 'Desk theme: Unknown theme token: --unknown.'],
+    [{ ...theme, tokens: { '--bg-rgb': 'url(image.png)' } }, 'Desk theme: Invalid value for --bg-rgb.'],
+    [{ ...theme, tokens: { '--radius': 'expression(1)' } }, 'Desk theme: Invalid value for --radius.'],
+  ])('refuses an invalid theme in a descriptor', (invalid, message) => {
+    const descriptor = { ...file(), theme: invalid }
+    expect(() => readDesk(descriptor)).toThrow(message)
+  })
+})
+
 describe('the Development desk shipped with the app', () => {
   it('reads as a desk this app understands', () => {
     const desk = readDesk(file())

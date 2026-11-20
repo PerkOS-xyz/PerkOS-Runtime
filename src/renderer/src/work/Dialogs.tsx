@@ -337,6 +337,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const top = useTopBarBottom()
   const onDevice = useOnDevice()
   const [terminal, setTerminal] = useState(false)
+  const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [agentNote, setAgentNote] = useState('')
@@ -574,6 +575,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {(task?.reviews?.length ?? 0) > 0 && (
                 <section aria-label="Review rounds">
                   <h3>Review rounds</h3>
+                  {reviewedParts && (
+                    <>
+                      <p>Reviewed in {reviewedParts.length} parts</p>
+                      <ol>
+                        {reviewedParts.map((part, index) => (
+                          <li key={index}>Part {index + 1} of {reviewedParts.length} · {part.files.join(', ')} · {part.state} · {Math.round(part.durationMs / 1000)}s · {part.reviewer} on {part.node}</li>
+                        ))}
+                      </ol>
+                    </>
+                  )}
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
                     const headline = reviewRoundLine(review)
@@ -582,6 +593,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
                       <>
+                        {review.part && <p>Part {review.part.index} of {review.part.total} · {review.part.files.join(', ')} · {review.state}{review.finishedAt !== undefined && review.startedAt !== undefined ? ` · ${Math.max(0, Math.round((review.finishedAt - review.startedAt) / 1000))}s` : ''}</p>}
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
                         <ReviewEvidence taskId={task.id} reviewId={review.id} />
                         {(review.state === 'queued' || review.state === 'reviewing') && (
