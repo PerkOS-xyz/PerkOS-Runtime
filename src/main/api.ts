@@ -31,6 +31,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import type {} from './core/sparky-desk'
+import { buildWaits } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
@@ -170,7 +171,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -654,6 +655,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
+    'tasks.buildWaits': id => {
+      const project = ctx.projects.project(text(id, 'project'))
+      return project === undefined ? {} : buildWaits(ctx, project)
+    },
+    'tasks.moveWaitingBuild': (id, ownerNode, agentId) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      const project = task === undefined ? undefined : ctx.projects.project(task.projectId)
+      const move = task === undefined || project === undefined ? undefined : buildWaits(ctx, project)[task.id]?.move
+      if (task === undefined || move === undefined || move.ownerNode !== ownerNode || move.agentId !== agentId) {
+        throw new Error('This move is no longer available. Check the task for an updated offer.')
+      }
+      ctx.projects.updateTask(task.id, { ownerNode: move.ownerNode, agentId: move.agentId }, by)
+    },
     'tasks.update': (id, patch, project) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')

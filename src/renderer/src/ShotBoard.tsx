@@ -14,14 +14,15 @@ const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `age
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }, { nodeId: 'away', name: 'The team’s linked development workstation', short: 'Development workstation', local: false, offline: true, agents: [{ ...agents[1]!, id: 'away-codex', name: 'Codex with a long agent name' }] }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
-const shotCrews = crews.map(crew => ({ ...crew, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
+const density = new URLSearchParams(location.search).get('density')
+const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
 tasks[3]!.statusAt = now
 // Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.
-if (new URLSearchParams(location.search).has('density')) {
+if (density) {
   tasks[0]!.parents = [tasks[1]!.id]
   tasks[1]!.dispatchState = 'working'
   tasks.push(...Array.from({ length: 39 }, (_, i): Task => ({
@@ -75,6 +76,12 @@ if (shot === 'board' || workloadShot) {
         { step: 'task.done', taskId: `history-${i}`, projectId: project.id, at: now - 6 * 60_000 },
       ]).flat(),
     }) },
+    tasks: { buildWaits: async () => density ? {
+      [tasks[0]!.id]: {
+        ownerNode: crews[0]!.nodeId, notice: 'Mac Studio has no build slots available because it is short of memory.',
+        move: { ownerNode: crews[1]!.nodeId, ownerName: crews[1]!.short, agentId: 'away-codex', agentName: 'Codex' },
+      },
+    } : {} },
     coordination: { get: async () => ({ messages }) },
     projects: { sparky: { history: async () => [workloadMessage], workload: async () => workloadCharts } },
     onEvent: () => () => {},

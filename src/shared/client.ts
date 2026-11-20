@@ -133,6 +133,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
+      buildWaits: projectId => call('tasks.buildWaits', projectId),
+      moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),

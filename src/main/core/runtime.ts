@@ -5,7 +5,7 @@
  */
 import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
-import { buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
+import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
 import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
@@ -121,8 +121,11 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
 export function projectBuilders(ctx: Context, project: Project) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
   const available = builders.filter(bot => !cannotRunCommands(bot))
-  const candidates = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
-  const waitNotice = candidates.length > 0 ? undefined : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
+  const fitting = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
+  const candidates = buildCandidates(fitting, ctx.get('nodeLoad')?.pressure)
+  const waitNotice = candidates.length > 0 ? undefined
+    : fitting.length > 0 ? 'This computer is short of memory. Try again when memory is available.'
+    : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
   return { sparky, candidates, waitNotice }
 }
 
