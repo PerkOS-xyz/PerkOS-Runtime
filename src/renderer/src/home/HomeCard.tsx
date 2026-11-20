@@ -15,30 +15,50 @@ export function HomeCard({ action, preview, children, ...content }: {
   preview?: ReactNode
   children: ReactNode
 } & ({ kind: keyof typeof headlines; count: number } | { kind: 'flow'; overview: ReactNode })) {
+  const headline = content.kind === 'flow' ? undefined : headlines[content.kind]
+  return (
+    <HomeCardFrame
+      title={headline?.title ?? 'Development flow'}
+      summary={content.kind === 'flow' ? undefined : headline?.summary(Number.isSafeInteger(content.count) && content.count >= 0 ? content.count : 0)}
+      overview={content.kind === 'flow' ? content.overview : preview}
+      action={<button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>}
+      details={children}
+    />
+  )
+}
+
+export function HomeCardFrame({ title, summary, overview, action, details, children }: {
+  title: string
+  summary?: string | undefined
+  overview?: ReactNode
+  action?: ReactNode
+  details: ReactNode
+  children?: ReactNode
+}) {
   const [expanded, setExpanded] = useState(false)
   const id = useId()
-  const title = content.kind === 'flow' ? 'Development flow' : headlines[content.kind].title
   return (
     <section className="home-card" aria-labelledby={id}>
       <div>
         <h2 id={id}>{title}</h2>
-        {content.kind !== 'flow' && <p>{headlines[content.kind].summary(Number.isSafeInteger(content.count) && content.count >= 0 ? content.count : 0)}</p>}
+        {summary !== undefined && <p>{summary}</p>}
       </div>
-      {content.kind === 'flow' ? content.overview : preview}
+      {overview}
       <div className="home-card-actions">
-        <button type="button" className="ghost" data-home-quick onClick={action.run} disabled={action.disabled}>{action.label}</button>
+        {action}
         <button type="button" className="ghost" aria-haspopup="dialog" aria-label={`Maximize ${title}`} onClick={() => setExpanded(true)}>
           <Maximize2 size={14} aria-hidden="true" />Maximize
         </button>
       </div>
+      {children}
       {expanded && (
-        <HomeCardDetail title={title} onClose={() => setExpanded(false)}>{children}</HomeCardDetail>
+        <HomeCardDetail title={title} onClose={() => setExpanded(false)}>{details}</HomeCardDetail>
       )}
     </section>
   )
 }
 
-export function HomeCardDetail({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+function HomeCardDetail({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const id = useId()
   return (
     <dialog className="dialog home-card-detail" aria-labelledby={id}

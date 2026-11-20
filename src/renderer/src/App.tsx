@@ -89,7 +89,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' }>()
-  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
@@ -864,6 +864,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
+            onOpenNeedsYou={({ projectId, orgId, taskId, questionId }) => {
+              if (taskId !== undefined || questionId !== undefined) {
+                setOpenRequest({
+                  projectId, taskIds: taskId === undefined ? [] : [taskId],
+                  ...(questionId === undefined ? {} : { questionId }),
+                  version: ++openRequestVersion.current,
+                })
+              }
+              openProject(projectId, orgId)
+            }}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
             onOpenProjectSettings={(id, orgId) => { openProject(id, orgId); setSettingFocus({ projectId: id, field: 'reviewLimit' }) }}

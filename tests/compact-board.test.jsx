@@ -427,6 +427,23 @@ it('hides the header control at zero and opens a standalone coordinator question
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
 
+it('opens the question requested from Home after coordination loads', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let load
+  window.perkos = { coordination: { get: () => new Promise(resolve => { load = resolve }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const onOpened = vi.fn()
+  const open = { taskIds: [], questionId: 'chosen', version: 1 }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} open={open} onOpened={onOpened} onEdit={() => {}} />))
+  const message = { from: 'local', to: 'person', kind: 'question', ts: Date.now() }
+  await act(async () => load({ messages: [
+    { ...message, id: 'other', text: 'Which draft?' },
+    { ...message, id: 'chosen', text: 'Which release?' },
+  ] }))
+  expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release?')
+  expect(onOpened).toHaveBeenCalledExactlyOnceWith(1)
+})
+
 it('shows column pace only with enough samples and refreshes when a task reaches Done', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const min = 60_000
