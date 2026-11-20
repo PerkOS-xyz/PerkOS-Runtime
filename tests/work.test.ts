@@ -376,16 +376,24 @@ it.each([false, true])('hands in Codex work when temp removal encounters ENOTEMP
   writeFileSync(cli, `#!/bin/sh
 case "$1" in
   --version) echo 'codex-cli 1.0.0'; exit 0 ;;
-  --help) exit 0 ;;
-esac
-case "$TMPDIR" in
-  "$PWD"/.perkos/.perkos-codex-tmp-*) ;;
+  exec) ;;
   *) exit 0 ;;
 esac
-cat >/dev/null
-printf 'task work' > change.txt
-printf 'temporary work' > "$TMPDIR/scratch"
-printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}'
+set -e
+worktree=$(pwd -P)
+case "$TMPDIR" in
+  */.perkos/.perkos-codex-tmp-*)
+    if [ "$(cd "$TMPDIR/../.." && pwd -P)" = "$worktree" ]; then
+      cat >/dev/null
+      printf 'task work' > change.txt
+      printf 'temporary work' > "$TMPDIR/scratch"
+      printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}'
+      exit 0
+    fi
+    ;;
+esac
+echo "Expected a Codex temporary folder inside $worktree, got $TMPDIR" >&2
+exit 1
 `)
   chmodSync(cli, 0o755)
   const previousPath = process.env.PATH
