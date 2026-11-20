@@ -2,7 +2,8 @@
 (() => {
   const themes = {
     perkos: { label: 'PerkOS', scheme: 'dark' },
-    'ember-night': { label: 'Ember night', scheme: 'dark' },
+    'ember-night': { label: 'Ember', scheme: 'dark' },
+    matrix: { label: 'Matrix', scheme: 'dark' },
     'ember-day': { label: 'Ember day', scheme: 'light' },
     'high-contrast': { label: 'High contrast', scheme: 'dark' },
     copper: { label: 'Copper', scheme: 'dark' },

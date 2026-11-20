@@ -123,7 +123,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
 export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
-  open?: { taskIds: string[]; version: number }
+  open?: { taskIds: string[]; questionId?: string; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
   focusSetting?: 'reviewLimit'
   onFocused?: () => void
@@ -398,6 +398,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const hasDesk = desk !== undefined
   useEffect(() => {
     if (open === undefined || opened.current === open.version) return
+    if (open.questionId !== undefined) {
+      opened.current = open.version
+      onOpened?.(open.version)
+      setDialog(undefined)
+      setOpenQuestion({ projectId: project.id, id: open.questionId })
+      return
+    }
     const own = tasks.filter(task => task.projectId === project.id)
     const found = open.taskIds.flatMap(id => own.find(task => task.id === id) ?? [])
     if (open.taskIds.length === 1 ? found.length === 0 : own.length === 0) return
