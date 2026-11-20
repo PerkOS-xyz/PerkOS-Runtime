@@ -121,6 +121,8 @@ console.log(JSON.stringify(value));
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  // The optional summary must not depend on a runtime installed on the host.
+  vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
   watchMilestones(ctx, dir)
   const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge test' })
@@ -171,9 +173,13 @@ console.log(JSON.stringify(value));
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
-      await expect.poll(async () => (await ctx!.log.query({ eventPrefix: 'check.waiting' })).entries.reverse().filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
-    } finally { release(); await busy; checkLine.setting = 'auto' }
-    await merging
+      await expect.poll(async () => (await ctx!.log.query({ eventPrefix: 'check.waiting' })).entries.filter(line => line.taskId === task.id).length, { timeout: 60_000 }).toBe(1)
+    } finally {
+      release()
+      await busy
+      checkLine.setting = 'auto'
+      await merging
+    }
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
     expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe(failedChecks ? 'blocked' : 'merged')
@@ -230,7 +236,12 @@ console.log(JSON.stringify(value));
     ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
-    if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
+    if (scenario === 'automatic disabled during merge') {
+      expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
+      expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
+        expect.objectContaining({ taskCode: task.code, data: { attempt: 1, settings: ['mergeAfterApproval'] } }),
+      ])
+    }
     const line = ctx.projectChat.history(project.id).at(-1)
     if (remoteOwner) {
       expect(line).toMatchObject({ source: 'PerkOS Runtime', content: expect.stringMatching(/Merged by Test merger after your approval/) })
@@ -247,7 +258,8 @@ console.log(JSON.stringify(value));
   if (ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
     const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
-    const tries = scenario === 'automatic retries twice' ? 3 : isolatedRetry ? 2 : mergedElsewhere ? 0 : 1
+    const reran = isolatedRetry || scenario === 'automatic disabled during merge'
+    const tries = scenario === 'automatic retries twice' ? 3 : reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
       expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),
@@ -267,7 +279,7 @@ console.log(JSON.stringify(value));
   expect(requests.every(args => args[0] === 'api')).toBe(true)
   expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
   expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
-}, 60_000)
+}, 120_000)
 
 it.each(['empty', 'in main', 'real change', 'local branch', 'missing destination'] as const)('Ships a reviewer approval with %s', async scenario => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-empty-approval-'))

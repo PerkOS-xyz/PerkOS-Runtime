@@ -18,8 +18,15 @@ export type BuilderLimit = 'auto' | number
 /** The model used or expected for a turn, with the evidence for that name. */
 export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
+/** A runtime report about a command. */
+export type CommandOutcome = 'ran' | 'denied'
+
 /** A bot the person created. Stored locally. */
 export interface Bot {
+  /** Its latest build or chat reported a command ran. */
+  commandOutcome?: 'ran'
+  /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
+  commandDeniedUntil?: Record<string, number>
   id: string
   name: string
   /**
@@ -101,6 +108,7 @@ export interface Project {
   mergeMaxLines?: number
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
+  checkMinutes?: number
   merger?: { nodeId: string; agentId: string; name: string }
   router?: {
     nodeId: string
@@ -113,6 +121,8 @@ export interface Project {
   selfRepair?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
+  /** Default reviewer rounds per task before the project asks for help. */
+  reviewRoundLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
   /** Who sits in each seat of its desk; shared by every computer on the project. */
@@ -222,6 +232,7 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  timedOut?: true
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -254,7 +265,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -311,6 +322,10 @@ export interface TaskNote {
 }
 
 export interface Task {
+  /** Identity of the notice left when no builder can take this task. */
+  commandBlockId?: string
+  /** The most recent build's command reports, keyed by its attempt run ID. */
+  commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
@@ -359,7 +374,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
-  sizeRepair?: 'retried' | 'split' | 'handed'
+  sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
@@ -706,6 +721,7 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  version?: string
   /** Forced update drain; relayed so indirect peers do not assign new reviews. */
   updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
@@ -713,9 +729,17 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
+  /** Projects configured for Full access on this computer. */
+  fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
   busy: number
+}
+
+export interface BuildWait {
+  ownerNode: string
+  notice: string
+  move?: { ownerNode: string; ownerName: string; agentId: string; agentName: string } | undefined
 }
 
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
@@ -761,6 +785,25 @@ export interface RecentChat {
   fromAgent: boolean
 }
 
+type WorkloadResult = Awaited<ReturnType<typeof import('../coordinator/workload').workload>>
+export interface HomeWorkload {
+  load: WorkloadResult['charts'][0]
+  openTasks: WorkloadResult['charts'][4]
+  openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
+  computers: WorkloadResult['computers']
+  tasks: WorkloadResult['tasks']
+}
+
+export interface ProjectHome {
+  components: import('./desks').HomeComponent[]
+  /** Board task names by column, supplied for the development flow. */
+  flow?: Record<TaskStatus, Pick<Task, 'id' | 'name'>[]>
+  repository: boolean
+  problems: { failed: number; sentBack: number; mergeBlocked: number }
+  pullRequests: number
+  merges: number
+}
+
 /** A project to pick up, from any business. */
 export interface ProjectProgress {
   projectId: string
@@ -771,6 +814,7 @@ export interface ProjectProgress {
   doneToday: number
   review: number
   working: number
+  home?: ProjectHome
   /** The agents with tasks on the board. */
   agentIds: string[]
   at: number
@@ -815,7 +859,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -983,6 +1027,7 @@ export interface HealthComputer {
   local: boolean
   online: boolean
   version?: string
+  versionCommit?: string
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
@@ -1064,6 +1109,14 @@ export interface HealthError {
 }
 
 /** What the window tells the core about an error it showed or survived. Only the app's own window may send it. */
+export interface WindowLongTaskReport {
+  code: 'window.long_tasks'
+  view: string
+  count: number
+  totalMs: number
+  maxMs: number
+}
+
 export interface WindowErrorReport {
   code: 'window.render' | 'window.uncaught' | 'window.rejection'
   /** The main view it happened in, such as `board`. */
@@ -1110,6 +1163,8 @@ export type DeviceScope = 'view' | 'act' | 'coordinate'
 export interface DeviceView {
   id: string
   name: string
+  /** Paired from Connect your agent, with coordination as its highest scope. */
+  mcp?: boolean
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
   /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
@@ -1156,6 +1211,8 @@ export interface ComputerVersion {
   versionCommit?: string
   versionDate?: string
   version?: string
+  /** First-parent build count last fetched from the upstream default branch. */
+  latestBuild?: number
   updatesSupported?: boolean
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
@@ -1343,9 +1400,11 @@ export interface NodeLoadSample {
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
+  limits?: { builders?: number; checks: number }
 }
 
 export interface NodeLoad {
+  memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
 }
@@ -1462,10 +1521,10 @@ export interface PerkosApi {
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
     adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
-    /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
-    pickFolder(id: string): Promise<string | undefined>
-    /** Set the project's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
-    setFolderPath(id: string, path: string): Promise<string>
+    /** Choose a project folder on this computer. With preview, return the path without saving it. */
+    pickFolder(id: string, preview?: boolean): Promise<string | undefined>
+    /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
+    setFolderPath(id: string, path: string, picked?: boolean): Promise<string>
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
@@ -1474,12 +1533,13 @@ export interface PerkosApi {
     setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
-    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Promise<Project>
+    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number, checkMinutes?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
+    setReviewRoundLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
@@ -1524,6 +1584,7 @@ export interface PerkosApi {
       send(id: string, text: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
       did(id: string, action: import('./sparky-status').DeskAction, taskIds: string[], failed?: Array<{ taskId: string; reason: string }>, note?: string): Promise<void>
       /** The person read the chat. */
@@ -1569,6 +1630,8 @@ export interface PerkosApi {
   }
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
+    buildWaits(projectId: string): Promise<Record<string, BuildWait>>
+    moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
@@ -1602,7 +1665,10 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
+    send(text: string): Promise<{ turnId: string }>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
+    workload(projectId: string): Promise<HomeWorkload>
   }
   /** The checks the app runs as it starts. */
   checks: {
@@ -1672,9 +1738,9 @@ export interface PerkosApi {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
     get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
-  /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
+  /** Renderer errors and long-task samples, journalled on the computer hosting the window. */
   diagnostics: {
-    report(report: WindowErrorReport): Promise<void>
+    report(report: WindowErrorReport | WindowLongTaskReport): Promise<void>
   }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
@@ -1754,6 +1820,13 @@ export interface PerkosApi {
     remove(scopeId: string, noteId: string): Promise<void>
     /** Show the scope's folder in the file manager. Only on the computer itself. */
     open(scopeId: string): Promise<void>
+  }
+  /** The recap on Home: when the person last pressed "Got it", shared by all their computers. */
+  recap: {
+    /** When the person last looked, in milliseconds, or undefined when they never pressed "Got it". */
+    seen(): Promise<number | undefined>
+    /** Write the mark now; every computer then shows the same range. @returns the time written. */
+    markSeen(): Promise<number>
   }
   /** How this device chooses folders on the computer. */
   folders: {

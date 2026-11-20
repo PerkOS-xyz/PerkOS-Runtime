@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage } from '../../../shared/contract'
-import { LIVE_OFF, type LiveEvent, type LiveState, liveStep } from '../../../shared/live-talk'
+import { LIVE_OFF, type LiveEvent, type LiveState, liveStep, spokenLanguage } from '../../../shared/live-talk'
 import type { VoiceStep } from '../../../shared/speech'
 import { canSpeak, speak } from './speak'
 import { type Dictation, useDictation } from './useDictation'
@@ -48,7 +48,7 @@ const TURN_STARTS_MS = 20_000
  * @param input.onSend - sends what the person said.
  * @param input.onDraft - what was dictated while no live conversation is on: it goes in the box, never sent.
  */
-export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; notice?: string | undefined; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
+export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onSpokenSend?: ((text: string, proposalId: string) => string | undefined) | undefined; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
   const [muted, setMutedState] = useState(voiceMuted)
   const now = useRef<LiveState>(LIVE_OFF)
@@ -58,11 +58,15 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   latest.current = input
   // The turn this conversation waits for: how long the history was when it was asked, and whether it began.
   const asked = useRef({ length: 0, began: false })
+  const proposalId = useRef<string | undefined>(undefined)
+  const directAnswerId = useRef<string | undefined>(undefined)
   const dictation = useRef<Dictation | undefined>(undefined)
   // The last notice this conversation saw, to tell a new one from one that was already there.
   const noticed = useRef<string | undefined>(input.notice)
+  const seenAnswer = useRef(input.completed)
 
   const dispatch = (event: LiveEvent): void => {
+    if (event.type === 'off' || event.type === 'asked' || event.type === 'failed') proposalId.current = undefined
     const from = now.current.phase
     const step = liveStep(now.current, event, quiet.current || !canSpeak())
     now.current = step.state
@@ -81,9 +85,28 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
       else if (effect.kind === 'send') {
         asked.current = { length: latest.current.history.length, began: false }
         note('sent', { chars: effect.text.length })
-        latest.current.onSend(effect.text)
-      } else if (effect.kind === 'speak') hush.current = speak(effect.text, () => { hush.current = undefined; dispatch({ type: 'spoken' }) }, note)
-      else { hush.current?.(); hush.current = undefined }
+        const id = proposalId.current
+        proposalId.current = undefined
+        if (id === undefined) latest.current.onSend(effect.text)
+        else {
+          directAnswerId.current = latest.current.onSpokenSend?.(effect.text, id)
+          if (directAnswerId.current === undefined) dispatch({ type: 'off' })
+        }
+      } else if (effect.kind === 'speak') {
+        const proposal = proposalId.current !== undefined
+        if (proposal) {
+          // Discard the old recording and audio port before playing the confirmation question.
+          dictation.current?.cancel()
+          dictation.current?.keep(false)
+        }
+        hush.current = speak(effect.text, () => {
+          hush.current = undefined
+          dispatch(proposal && proposalId.current === undefined ? { type: 'off' } : { type: 'spoken' })
+        }, (step, detail) => {
+          if (proposal && (step === 'speak-error' || step === 'speak-left-behind')) proposalId.current = undefined
+          note(step, detail)
+        })
+      } else { hush.current?.(); hush.current = undefined }
     }
   }
 
@@ -91,16 +114,35 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     text => {
       // Sent only while he listens and nothing is being answered: the box itself refuses to send into a running answer.
       if (now.current.phase === 'listening' && !answering(latest.current.live)) dispatch({ type: 'heard', text })
-      else if (text !== '') latest.current.onDraft(text)
+      else if (now.current.phase !== 'speaking' && text !== '') latest.current.onDraft(text)
     },
     why => dispatch({ type: 'failed', why }),
   )
   dictation.current = held
 
+  const answer = (message: ChatMessage): void => {
+    const card = message.card
+    if (message.partial !== true && message.id !== undefined && card?.kind === 'proposal' && card.available && latest.current.onSpokenSend !== undefined) {
+      if (quiet.current || !canSpeak()) return dispatch({ type: 'off' })
+      proposalId.current = message.id
+      const request = latest.current.history.findLast(item => item.role === 'user')?.content ?? ''
+      const language = spokenLanguage(card.intro, spokenLanguage(request))
+      const label = card.rows.map(row => row.label.charAt(0).toLowerCase() + row.label.slice(1)).join(' and ')
+        .replace(/[.!?]+/g, ' ').replace(/\s+/g, ' ').trim()
+      const question = language === 'es' ? '¿Confirmas los cambios de la tarjeta?'
+        : label !== '' && label.length <= 110 ? 'Should I ' + label + '?'
+        : 'Should I make the changes on the proposal card?'
+      return dispatch({ type: 'answered', text: question })
+    }
+    dispatch({ type: 'answered', text: message.partial === true ? '' : message.content })
+  }
+
   // The answer: whole once the turn is over and the page has it.
-  const { history, live, notice } = input
+  const { history, live, completed, notice } = input
   useEffect(() => {
     const phase = now.current.phase
+    const newAnswer = completed !== undefined && completed !== seenAnswer.current
+    if (!answering(live)) seenAnswer.current = completed
     // Something new went wrong in this conversation, whatever he was doing. A notice that was already showing when
     // the conversation was turned on is old news and ends nothing.
     const news = notice !== undefined && notice !== noticed.current
@@ -117,13 +159,22 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
       return dispatch({ type: 'asked' })
     }
     if (phase !== 'answering') return
+    if (directAnswerId.current !== undefined) {
+      const result = history.find(message => message.id === directAnswerId.current)
+      if (result !== undefined) {
+        directAnswerId.current = undefined
+        dispatch({ type: 'answered', text: result.content })
+      }
+      return
+    }
     if (answering(live)) { asked.current.began = true; return }
-    const last = history.at(-1)
-    if (asked.current.began && last?.role === 'assistant' && history.length > asked.current.length) return dispatch({ type: 'answered', text: last.partial === true ? '' : last.content })
+    if (newAnswer) return answer(completed)
+    const last = history.slice(asked.current.length).findLast(message => message.role === 'assistant' && (message.card === undefined || message.card.kind === 'proposal'))
+    if (asked.current.began && last !== undefined) return answer(last)
     const began = asked.current.began
     const timer = window.setTimeout(() => dispatch(began ? { type: 'answered', text: '' } : { type: 'failed', why: `${latest.current.name} did not answer, so the live conversation stopped.` }), began ? ANSWER_SHOWS_MS : TURN_STARTS_MS)
     return () => window.clearTimeout(timer)
-  }, [live, history, notice, state.phase])
+  }, [live, completed, history, notice, state.phase])
 
   // Listening means a recording is running: one that ended without a word to say starts again.
   useEffect(() => {
@@ -149,12 +200,14 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     toggle: () => {
       // Not turned on in the middle of an answer: he would hear words meant for a turn he did not start.
       if (now.current.phase === 'off' && answering(latest.current.live)) return
+      directAnswerId.current = undefined
       dispatch({ type: now.current.phase === 'off' ? 'on' : 'off' })
     },
     setMuted: next => {
       quiet.current = next
       setMutedState(next)
       setVoiceMuted(next)
+      if (next && proposalId.current !== undefined) return dispatch({ type: 'off' })
       if (next && now.current.phase === 'speaking') { hush.current?.(); hush.current = undefined; dispatch({ type: 'spoken' }) }
     },
     asked: () => {

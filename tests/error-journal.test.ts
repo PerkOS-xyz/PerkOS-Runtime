@@ -189,8 +189,17 @@ it('refuses diagnostics.report to a paired device and journals what the own wind
   expect(() => paired.handlers['diagnostics.report']!({ code: 'window.render', view: 'board', message: 'x', components: [] })).toThrow('Do this in PerkOS Runtime')
   const own = createApi(stub, { ...host, local: true })
   for (let n = 0; n < 30; n++) own.handlers['diagnostics.report']!({ code: 'window.uncaught', view: `home-${n}`, message: `failure ${n}`, components: ['Home'] })
+  const sample = { code: 'window.long_tasks', view: 'board', count: 2, totalMs: 180, maxMs: 105 }
+  expect(() => paired.handlers['diagnostics.report']!(sample)).toThrow('Do this in PerkOS Runtime')
+  own.handlers['diagnostics.report']!({ ...sample, totalMs: Infinity })
+  own.handlers['diagnostics.report']!(sample)
   ctx.log.flush()
-  const written = lines(file).filter(entry => entry.event === 'error.caught')
+  const entries = lines(file)
+  const { code: _code, ...data } = sample
+  expect(entries.filter(entry => entry.event === 'window.long_tasks')).toEqual([
+    expect.objectContaining({ level: 'info', data }),
+  ])
+  const written = entries.filter(entry => entry.event === 'error.caught')
   // Each view differs, so none folds: 20 of the 30 reports are kept.
   expect(written).toHaveLength(20)
   expect(written[0]!.data).toMatchObject({ code: 'window.uncaught', view: 'home-0', components: ['Home'] })
@@ -199,13 +208,13 @@ it('refuses diagnostics.report to a paired device and journals what the own wind
 it('says how the last run ended when it starts: crash when its marker was left, clean after a stop', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-errors-'))
   roots.push(dataDir)
-  const build = { version: '0.1.0', commit: 'abc1234' }
+  const build = { version: '0.1.1234', commit: 'abc1234' }
   // The last run left its marker: it did not stop cleanly.
   writeFileSync(join(dataDir, 'running.json'), JSON.stringify({ bootId: 'old', pid: 1, startedAt: 1_000, aliveAt: 61_000 }))
   const first = await journal(dataDir)
   noteStarted(first.ctx, { dataDir, build, now: () => T0 })
   const [crashed] = await ask(first.ctx, { eventPrefix: 'app.started' })
-  expect(crashed!.data).toMatchObject({ version: '0.1.0', commit: 'abc1234', pid: process.pid, previousExit: 'crash', previousUptimeMs: 60_000 })
+  expect(crashed!.data).toMatchObject({ version: '0.1.1234', commit: 'abc1234', pid: process.pid, previousExit: 'crash', previousUptimeMs: 60_000 })
   expect(typeof (crashed!.data as { bootId: string }).bootId).toBe('string')
   noteStopping(first.ctx, 'quit')
   await first.ctx.fiber.dispose()

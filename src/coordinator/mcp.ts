@@ -3,17 +3,22 @@ import { createInterface } from 'node:readline'
 import { Coordinator } from './client'
 import { callTool, tools } from './tools'
 
+const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
+
 export function startMcp(client: Coordinator, input: Readable, output: Writable): ReturnType<typeof createInterface> {
   const lines = createInterface({ input })
   lines.on('line', line => { void handle(line) })
   lines.on('close', () => { client.close() })
   async function handle(line: string): Promise<void> {
-    let msg: { id?: number | string; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }
+    let msg: { id?: number | string; method?: string; params?: { protocolVersion?: string; name?: string; arguments?: Record<string, unknown> } }
     try { msg = JSON.parse(line) } catch { reply(null, undefined, { code: -32700, message: 'Send one JSON-RPC message per line.' }); return }
     if (!msg || typeof msg !== 'object') { reply(null, undefined, { code: -32600, message: 'Send a JSON-RPC request.' }); return }
     if (msg.id === undefined) return
-    if (msg.method === 'initialize') reply(msg.id, { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'perkos-coordinator', version: '1' } })
-    else if (msg.method === 'ping') reply(msg.id, {})
+    if (msg.method === 'initialize') {
+      const requested = msg.params?.protocolVersion
+      const protocolVersion = requested !== undefined && versions.includes(requested) ? requested : versions[0]
+      reply(msg.id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'perkos-coordinator', version: '1' } })
+    } else if (msg.method === 'ping') reply(msg.id, {})
     else if (msg.method === 'tools/list') reply(msg.id, { tools })
     else if (msg.method === 'tools/call') {
       try {

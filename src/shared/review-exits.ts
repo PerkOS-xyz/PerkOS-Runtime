@@ -79,6 +79,7 @@ const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
 export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
 export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
+export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
@@ -90,6 +91,7 @@ const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) 
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
   if (tries >= MERGE_AGAIN_TRIES) return undefined
   if (notice === undefined || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
@@ -113,6 +115,19 @@ export function resolveConflictsNote(files: readonly string[], approved = false)
 }
 
 export const REVIEW_AGAIN = 'Edited. A new review follows.'
+export const REVIEW_UPDATE_DRAINING = 'Computer is draining for an app update.'
+export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
+export const BUILD_SIZE_RETRY_STOPPED = 'Waiting for you: the builder still declined after a size retry'
+const BUILD_SIZE_MATCH = /^Waiting for you: change size before review(?:\.|$)/
+
+export function isBuildSizeNotice(notice: string | undefined): boolean {
+  return notice !== undefined && BUILD_SIZE_MATCH.test(notice)
+}
+
+/** These retries run in Work, independently of the stuck-work repair budget. */
+export function isWorkRetryNotice(notice: string | undefined): boolean {
+  return notice === REVIEW_UPDATE_DRAINING || isBuildSizeNotice(notice)
+}
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 export const LARGE_REVIEW_STORAGE_NOTICE = /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/
 
@@ -129,6 +144,9 @@ export function commitSecretDetails(notice: string | undefined): string | undefi
 }
 
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Computer is draining for an app update\.$/, kind: 'retry', reason: 'the computer is updating' },
+  { match: BUILD_SIZE_MATCH, kind: 'retry', reason: 'the change needs sizing before review' },
+  { match: /^Waiting for you: the builder still declined after a size retry\./, kind: 'person', reason: 'the builder still declined after a size retry' },
   { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time. Unchanged lines are not checked.' },
   { match: /^Waiting for you: Commit secret check refused changes at\n/, kind: 'person', reason: 'it may add a secret', waitMs: 0 },
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
@@ -139,8 +157,11 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
   { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: MERGE_CHECK_TIMEOUT, kind: 'none', reason: 'merge checks timed out' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },
+  { match: /^(Waiting for you: )?task changed during checks$/, kind: 'person', reason: 'the task changed during merge checks', waitMs: 0 },
+  { match: /^(Waiting for you: )?task branch changed during checks$/, kind: 'person', reason: 'the task branch changed during merge checks', waitMs: 0 },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -218,6 +239,7 @@ const PERSON_FALLBACK = 'Needs you: review it yourself or send it back.'
 
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
   'the reviewer round limit was reached': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
@@ -227,6 +249,8 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
   'the person stopped it': 'Review it yourself, or start it again.',
+  'the task changed during merge checks': 'Review the updated task before merging.',
+  'the task branch changed during merge checks': 'Review the updated branch before merging.',
   'it changes a sensitive path': 'Look at that change and merge it yourself.',
   'it may add a secret': 'Take the secret out, then start it again.',
   'it is larger than the merge limit': 'Raise the limit in Project settings and it merges by itself, or merge it yourself.',
@@ -250,11 +274,15 @@ function sentenceCase(text: string): string {
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
-  if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) return 'The merge runs again by itself.'
+  if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
+    return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
+  }
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  if (notice === REVIEW_UPDATE_DRAINING) return 'The computer is updating. The review retries after the update.'
+  if (isBuildSizeNotice(notice)) return 'The change needs sizing before review. Sparky checks its size and retries it.'
   sparky = canRepairTask(sparky, repair, today)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice

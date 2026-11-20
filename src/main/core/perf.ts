@@ -10,8 +10,21 @@ type Samples = { durations: number[]; failures: number; timeouts: number }
 
 export class PerfJournal {
   private readonly samples = new Map<string, Samples>()
+  private readonly traffic = new Map<string, { count: number; bytes: number }>()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
+
+  windowEvent(event: { type: string }): void {
+    let bytes: number
+    try { bytes = Buffer.byteLength(JSON.stringify(event)) } catch {
+      // Silent: IPC can carry values JSON cannot measure.
+      return
+    }
+    const totals = this.traffic.get(event.type) ?? { count: 0, bytes: 0 }
+    totals.count += 1
+    totals.bytes += bytes
+    this.traffic.set(event.type, totals)
+  }
 
   start(op: string, fields: Fields = {}): (outcome?: Outcome) => void {
     const since = performance.now()
@@ -30,8 +43,8 @@ export class PerfJournal {
   }
 
   flush(): void {
-    if (this.samples.size === 0) return
-    const data = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts }]) => {
+    if (this.samples.size === 0 && this.traffic.size === 0) return
+    const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts }]) => {
       durations.sort((a, b) => a - b)
       const count = durations.length
       return [op, {
@@ -40,6 +53,8 @@ export class PerfJournal {
       }]
     }))
     this.samples.clear()
+    for (const [type, totals] of this.traffic) data[`window.event.${type}`] = totals
+    this.traffic.clear()
     this.log.write('info', 'perf.counters', { data })
   }
 }
@@ -56,6 +71,10 @@ export function journalPerformance(log: Pick<Log, 'write'>): () => void {
     const index = journals.indexOf(journal)
     if (index !== -1) journals.splice(index, 1)
   }
+}
+
+export function countWindowEvent(event: { type: string }): void {
+  journals.at(-1)?.windowEvent(event)
 }
 
 const ignore = (): void => {}

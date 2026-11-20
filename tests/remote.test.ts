@@ -12,6 +12,7 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
+import { Log } from '../src/main/core/log'
 import { writeJson } from '../src/main/core/store'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -150,7 +151,41 @@ describe('remote access', () => {
     socket.close()
   })
 
+  it('confirms the exact agent pairing and keeps its scope below approval', async () => {
+    expect(() => remote.pairAgent()).toThrow('Turn on access')
+    await remote.enable()
+    const pairing = remote.pairAgent()
+    expect(pairing.code).toMatch(/^\d{6}$/)
+    expect(remote.status().pairing).toBeUndefined()
+    expect(remote.testAgent(pairing.id)).toBe(false)
+    expect((await pairWith(pairing.code)).status).toBe(403)
+
+    const pair = () => fetch(`${base}/pair`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', connection: 'close' },
+      body: JSON.stringify({ code: pairing.code, name: 'Codex coordinator', scope: 'coordinate' }),
+    })
+    const listening = (remote as unknown as { server: Server }).server
+    listening.prependOnceListener('request', request => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    })
+    expect((await pair()).status).toBe(403)
+    const paired = await pair()
+    expect(paired.status).toBe(200)
+    const { deviceId } = await paired.json() as { deviceId: string }
+    expect((await pair()).status).toBe(410)
+    expect(remote.testAgent(pairing.id)).toBe(true)
+    expect(remote.testAgent('another pairing')).toBe(false)
+    expect(remote.status().devices).toMatchObject([{ id: deviceId, scope: 'coordinate', mcp: true }])
+    expect(() => remote.setScope(deviceId, 'act')).toThrow('look or coordinate')
+    remote.setScope(deviceId, 'view')
+    remote.setScope(deviceId, 'coordinate')
+    remote.revoke(deviceId)
+    expect(remote.testAgent(pairing.id)).toBe(false)
+  })
+
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
+    await ctx.plugin(Log, { dataDir })
     const status = await remote.enable()
     expect(status.enabled).toBe(true)
     expect((await pairWith('123456')).status).toBe(410)
@@ -182,7 +217,13 @@ describe('remote access', () => {
       if (message.id === 2) resolve(message)
     }))
     socket.send(JSON.stringify({ id: 2, method: 'remote.pair', args: [] }))
-    expect((await denied).error).toContain('on the computer itself')
+    const response = await denied
+    expect(response).toEqual({ id: 2, error: expect.stringContaining('on the computer itself') })
+    const { entries } = await ctx.log.query({ eventPrefix: 'error.caught' })
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error', event: 'error.caught',
+      data: expect.objectContaining({ code: 'remote.call', where: 'remote.ts remote.pair', message: response.error }),
+    }))
 
     const closed = new Promise(resolve => socket.once('close', resolve))
     remote.revoke(remote.status().devices[0]?.id ?? '')
@@ -448,7 +489,8 @@ describe('remote access', () => {
     back.socket.close()
   })
 
-  it('batches task fields per project and gives older clients and reconnects full boards', async () => {
+  // Seeding the large persisted board can exceed the default timeout under concurrent checks.
+  it('batches task fields per project and gives older clients and reconnects full boards', { timeout: 30_000 }, async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Active' })

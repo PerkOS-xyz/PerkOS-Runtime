@@ -26,6 +26,8 @@ import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { signedBy } from './node-key'
 import { NodeLink, type LinkOptions } from './node-link'
+import { PeerLinkJournal } from './peer-link-journal'
+import { timed } from './perf'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -221,7 +223,6 @@ export class Nodes extends Service {
     super(ctx, 'nodes')
     ctx.on('nodes/event', (nodeId, event) => {
       if (event.type !== 'activity/link') return
-      this.ctx.get('log')?.write('info', event.online ? 'node.online' : 'node.offline', { data: { peerNodeId: nodeId } })
       if (event.online) this.incomingOnline.add(nodeId)
       else this.incomingOnline.delete(nodeId)
     })
@@ -343,6 +344,11 @@ export class Nodes extends Service {
     const cache = this.cache(nodeId)
     change(cache)
     writeJson(join(this.folder(nodeId), 'cache.json'), cache)
+  }
+
+  /** The agent list last returned by a directly linked computer. */
+  knownBots(nodeId: string): Bot[] | undefined {
+    return (readJson(join(this.folder(nodeId), 'cache.json'), {}) as Partial<Cache>).bots
   }
 
   onlineIds(): string[] {
@@ -494,6 +500,10 @@ export class Nodes extends Service {
    * @returns what it returned.
    */
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
+    return timed('nodes.call', async () => this.callPeer(nodeId, method, args, asking))
+  }
+
+  private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // Load is live and never stored in the linked-computer cache.
     if (method === 'nodes.load' || method === 'nodes.builderStatus') {
@@ -696,8 +706,12 @@ export class Nodes extends Service {
   }
 
   private connect(nodeId: string, url: string, token: string): void {
+    let journal: PeerLinkJournal | undefined
     const link = new NodeLink(url, token, {
+      connected: handshake => journal?.connect(handshake),
+      disconnected: reason => journal?.disconnect(reason),
       state: open => {
+        if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
@@ -730,6 +744,7 @@ export class Nodes extends Service {
       },
     }, {
       ...this.config.link,
+      version: () => this.version.version,
       positionFile: join(this.folder(nodeId), 'position.json'),
       // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
       // in by the account asks for it.

@@ -9,6 +9,7 @@
     "greeting": "I watch the builds, reviews and merges for you. Ask me what needs you, or press Status.",
     "groups": ["look", "decide", "conflicts", "too-large", "rounds", "checks", "cancelled", "waiting", "running"]
   },
+  "home": ["flow", "problems", "load", "open-tasks-by-computer", "pull-requests", "merges"],
   "seats": [
     { "id": "builder", "role": "builder", "name": "Builder" },
     { "id": "reviewer", "role": "reviewer", "name": "Reviewer", "optional": true },

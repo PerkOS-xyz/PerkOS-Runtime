@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -13,6 +13,7 @@ export interface NeedsYouItem {
   reason: string
   ownerNode?: string
   since: number
+  pr?: string
   action: 'open' | 'open-pull-request'
 }
 
@@ -32,7 +33,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
     if (state === undefined || state === 'queued' || state === 'reviewing') return undefined
   }
   const notice = task.reviewNotice
-  if (waitingForReviewer(notice)) return undefined
+  if (waitingForReviewer(notice) || isWorkRetryNotice(notice)) return undefined
   const exit = reviewExit(notice)
   if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair, today)))) return undefined
   if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined
@@ -48,6 +49,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
   activeIds?: ReadonlySet<string>
   /** Use fixed reasons for reports that must omit free-form text. */
   publicReasons?: boolean
+  /** A surface with fixed reasons can still offer the pull request action. */
+  includePullRequests?: boolean
   repairsToday?: number | undefined
 } = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
@@ -77,6 +80,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
     if (reason === undefined) continue
     const latestReview = task.reviews?.reduce<TaskReview | undefined>((latest, review) => latest === undefined || review.round >= latest.round ? review : latest, undefined)
     const since = Math.max(task.statusAt ?? -Infinity, latestReview?.finishedAt ?? -Infinity, question?.ts ?? -Infinity)
+    const pr = task.pr ?? task.mergeRequest?.pr
+    const manual = Boolean(pr) && boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined
     items.push({
       taskId: task.id, name: task.name, projectId: project.id,
       ...(task.code === undefined ? {} : { code: task.code }),
@@ -84,7 +89,8 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
       ...(question === undefined ? {} : { questionId: question.id }),
       reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
       since: Number.isFinite(since) ? since : task.updatedAt,
-      action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? 'open-pull-request' : 'open',
+      action: manual ? 'open-pull-request' : 'open',
+      ...(manual && pr && (!publicReasons || options.includePullRequests) ? { pr } : {}),
     })
   }
   return items.sort((a, b) => a.since - b.since)

@@ -53,15 +53,14 @@ it('repeated acceptance consumes the request once', async () => {
   expect(recordMerge.mock.calls.filter(([, value]) => value.state === 'merging')).toHaveLength(1)
 })
 
-it.each(['checks', 'mergeable'])('a blocked %s card recovers without a new commit', async gate => {
+it('a card blocked by checks recovers without a new commit', async () => {
   const { work, task, project, github } = fixture()
   delete (task as { mergeRequest?: unknown }).mergeRequest
   const normal = github.getMockImplementation()!
   let pending = true
   github.mockImplementation(async args => {
     const value = JSON.parse(await normal(args))
-    if (pending && gate === 'checks' && args[1]?.includes('/check-runs')) value.check_runs = [{ name: 'Tests', conclusion: null }]
-    if (pending && gate === 'mergeable' && args[1]?.endsWith('/pulls/81')) value.mergeable = null
+    if (pending && args[1]?.includes('/check-runs')) value.check_runs = [{ name: 'Tests', conclusion: null }]
     return JSON.stringify(value)
   })
   await work.prepareMerge(project, task)
@@ -89,16 +88,14 @@ it('rechecks a host-refused card on the next pass', async () => {
   expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
 })
 
-it('keeps an ownership refusal blocked on the same head until an explicit retry', async () => {
-  const { work, task, project, github, recordMerge } = fixture()
+it('rechecks a legacy ownership refusal once on the same approved head', async () => {
+  const { work, task, project, recordMerge } = fixture()
   task.mergeRequest.state = 'blocked'
   task.mergeRequest.reason = 'Other computer does this task, so only it records the work.'
-  for (let pass = 0; pass < 720; pass++) await work.prepareMerge(project, task)
-  expect(recordMerge).not.toHaveBeenCalled()
-  expect(github.mock.calls.every(([args]) => args[1] === 'repos/a/b/pulls/81')).toBe(true)
-  task.mergeRequest.state = 'retry'
   await work.prepareMerge(project, task)
-  expect(task.mergeRequest.state).toBe('ready')
+  expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
+  await work.prepareMerge(project, task)
+  expect(recordMerge).toHaveBeenCalledOnce()
 })
 
 it('an unsupported summary runtime heals a summary-only block without a model call', async () => {

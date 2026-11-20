@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
-import type { Bot, BotDraft } from '../../shared/contract'
+import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
 import { readRuntimeIdentity } from '../../shared/model'
 import { readJson, writeJson } from './store'
 
@@ -64,7 +64,10 @@ function readBot(value: unknown): Bot | undefined {
   const daily = bot['dailyTokens']
   const dailyTokens = typeof daily === 'number' && Number.isFinite(daily) && daily > 0 ? Math.floor(daily) : undefined
   const observedRuntime = readRuntimeIdentity(bot.observedRuntime)
-  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  const denied = bot.commandDeniedUntil
+  const commandDeniedUntil = typeof denied === 'object' && denied !== null
+    ? Object.fromEntries(Object.entries(denied).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) : {}
+  return { id, name, role, avatar, ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -141,10 +144,27 @@ export class Bots extends Service {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const next: Bot = { ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
+    const next: Bot = { ...(current.runtime !== (patch.runtime ?? current.runtime) || current.commandOutcome === undefined ? {} : { commandOutcome: current.commandOutcome }), ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...(current.commandDeniedUntil === undefined ? {} : { commandDeniedUntil: current.commandDeniedUntil }), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     this.items[index] = next
     this.save()
     return next
+  }
+
+  observeCommand(id: string, outcome: CommandOutcome | undefined, projectId?: string, runtime?: string): void {
+    const bot = this.get(id)
+    if (!bot || (runtime !== undefined && bot.runtime !== runtime)) return
+    if (outcome === 'ran') {
+      if (bot.commandOutcome === 'ran' && bot.commandDeniedUntil === undefined) return
+      bot.commandOutcome = 'ran'
+      delete bot.commandDeniedUntil
+    } else {
+      if (outcome === undefined && bot.commandOutcome === undefined) return
+      if (outcome === 'denied' && projectId !== undefined) {
+        bot.commandDeniedUntil = { ...bot.commandDeniedUntil, [projectId]: Date.now() }
+      }
+      delete bot.commandOutcome
+    }
+    this.save()
   }
 
   observe(id: string, identity: NonNullable<Bot['observedRuntime']>): void {

@@ -11,6 +11,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
@@ -61,8 +62,26 @@ function operation(binary: string, args: readonly string[]): string {
   return gitCommands.has(command) ? `git.${command}` : 'git.other'
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+function refLockFailure(result: Run): boolean {
+  return result.code !== 0 && /cannot lock ref|unable to update local ref/i.test(result.stderr + '\n' + result.stdout)
+}
+
+async function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
   const op = operation(binary, args)
+  const attempt = () => runOnce(op, binary, args, cwd, timeoutMs, env, signal, maxBuffer, network)
+  let result = await attempt()
+  if (op === 'git.fetch' || op === 'git.push') {
+    for (const wait of [100, 200, 400]) {
+      if (signal?.aborted || !refLockFailure(result)) break
+      await delay(wait)
+      if (signal?.aborted) break
+      result = await attempt()
+    }
+  }
+  return result
+}
+
+function runOnce(op: string, binary: string, args: readonly string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal | undefined, maxBuffer: number, network: boolean | undefined): Promise<Run> {
   const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
   let timeout = false
   return timed(op, () => new Promise<Run>(resolve => {
@@ -105,7 +124,7 @@ interface GitRun {
 
 async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
-  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs)
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs, signal)
   // The repository this folder is tied to has to name the folder as its own: see `tieOf`.
   const top = topOf(folder)
   const tie = top === undefined ? 'own' : tieOf(top)
@@ -338,7 +357,7 @@ const signInToGitHub = (repo: string): string => `GitHub did not let this comput
  * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
  * `pull --ff-only`.
  */
-async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
+async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
   const [command, ...rest] = args
   const flags = rest.filter(arg => arg.startsWith('-'))
   const words = rest.filter(arg => !arg.startsWith('-'))
@@ -354,7 +373,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const name = merge?.startsWith('refs/heads/') === true ? merge.slice('refs/heads/'.length) : ''
     if (remote !== undefined && remote !== '' && remote !== 'origin') return refused(`This branch follows ${remote.slice(0, 60)}, not origin. This computer brings from origin only: bring it up to date in a terminal.`)
     if (remote !== 'origin' || name === '' || (await git(folder, ['check-ref-format', `refs/heads/${name}`])).code !== 0) return refused('This branch does not follow a branch of origin, so there is nothing to bring it up to date from.')
-    const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs)
+    const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs, signal)
     if (fetched.code !== 0) return fetched
     return git(folder, ['merge', '--ff-only', `refs/remotes/origin/${name}`], timeoutMs)
   }
@@ -412,7 +431,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
     const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
       `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
-    ], clean, timeoutMs, env, undefined, undefined, !isAbsolute(url) && !url.startsWith('file://'))
+    ], clean, timeoutMs, env, signal, undefined, !isAbsolute(url) && !url.startsWith('file://'))
     if (!address.github) return await bring(address.url, [])
 
     // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
@@ -426,13 +445,27 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     // GitHub's ssh address, with ssh told never to stop and ask.
     Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
     const second = await bring(`git@github.com:${address.repo}.git`, [])
-    return second.code === 0 ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
+    return second.code === 0 || refLockFailure(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
   } finally { await rm(clean, { recursive: true, force: true }) }
+}
+
+function pushRejection(output: string): RegExpMatchArray | null {
+  return output.match(/^\s*!\s+\[(?:remote )?rejected\][^\r\n]* \(([^\r\n]+)\)\s*$/m)
+}
+
+function missingRemoteHistory(reason: string | undefined): boolean {
+  return reason === 'non-fast-forward' || reason === 'fetch first'
 }
 
 /** The first useful line of what git or gh printed when it failed. */
 function failure(result: Run, fallback: string): Error {
-  const line = `${result.stderr}\n${result.stdout}`.split('\n').map(each => each.trim().replace(/^(fatal|error|hint):\s*/i, '')).find(each => each !== '')
+  const output = `${result.stderr}\n${result.stdout}`
+  const rejection = pushRejection(output)?.[1]
+  if (rejection !== undefined) {
+    const reason = missingRemoteHistory(rejection) ? 'the branch on GitHub has commits this one does not have' : rejection
+    return new Error(`GitHub refused the push: ${reason}`)
+  }
+  const line = output.split('\n').map(each => each.trim().replace(/^(fatal|error|hint):\s*/i, '')).find(each => each !== '' && !/^To\s+\S+$/.test(each))
   return new Error(line === undefined ? fallback : line.charAt(0).toUpperCase() + line.slice(1))
 }
 
@@ -667,13 +700,19 @@ export async function gitCommitTaskEdit(folder: string, branch: string, files: r
   return changed
 }
 
+export interface TaskPushRepair {
+  from: string
+  to: string
+}
+
 /**
- * Push the exact commit to the canonical GitHub URL with isolated configuration. The base branch (main) is never pushed from here:
- * work goes on a branch and reaches main through a pull request.
+ * Push to the canonical GitHub URL with isolated configuration. The base branch is never pushed from here.
+ * Task callers provide a repair callback to journal a history-only merge when the remote has diverged.
  * @param folder - a project's folder.
  */
-export async function gitPush(folder: string, destination?: { github: string; branch: string }): Promise<GitStatus> {
+export async function gitPush(folder: string, destination?: { github: string; branch: string }, onRepair?: (repair: TaskPushRepair) => void): Promise<GitStatus> {
   const status = await gitStatus(folder)
+  const localBranch = status.branch
   if (destination) {
     if (githubRepo(`https://github.com/${destination.github}.git`) !== destination.github || (await git(folder, ['check-ref-format', `refs/heads/${destination.branch}`])).code !== 0) throw new Error('Invalid task push destination.')
     status.github = destination.github
@@ -693,13 +732,43 @@ export async function gitPush(folder: string, destination?: { github: string; br
   const isolated = await hostTemp('perkos-push-')
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OBJECT_DIRECTORY: resolve(folder, objects.stdout.trim()) })
+  Object.assign(env, { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OBJECT_DIRECTORY: resolve(folder, objects.stdout.trim()) })
   try {
     const initialized = await run(gitBinary(), ['-c', 'init.templateDir=', 'init', '--bare', isolated], isolated, LOCAL_MS, env)
     if (initialized.code !== 0) throw failure(initialized, 'Git could not prepare the push.')
     const helper = `!"${ghBinary().replaceAll('"', '\\"')}" auth git-credential`
-    const result = await run(gitBinary(), ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', `credential.helper=${helper}`, 'push', '--no-verify', `https://github.com/${status.github}.git`, `${sha}:refs/heads/${status.branch}`], isolated, NETWORK_MS, env)
-    if (result.code !== 0) throw failure(result, 'Git could not push. Check that this computer can reach the repository.')
+    const url = `https://github.com/${status.github}.git`
+    const ref = `refs/heads/${status.branch}`
+    const network = (args: string[]) => run(gitBinary(), ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', `credential.helper=${helper}`, ...args], isolated, NETWORK_MS, env)
+    const push = (commit: string) => network(['push', '--no-verify', url, `${commit}:${ref}`])
+    const fallback = 'Git could not push. Check that this computer can reach the repository.'
+    const result = await push(sha)
+    if (result.code !== 0) {
+      const rejected = failure(result, fallback)
+      if (destination === undefined || onRepair === undefined || localBranch !== destination.branch
+        || !destination.branch.startsWith('perkos/') || status.base === undefined
+        || !missingRemoteHistory(pushRejection(`${result.stderr}\n${result.stdout}`)?.[1])) throw rejected
+      const fetched = await network(['fetch', '--no-tags', '--no-write-fetch-head', url, `${ref}:refs/perkos/push-repair`])
+      if (fetched.code !== 0) throw rejected
+      const remote = await run(gitBinary(), ['rev-parse', '--verify', 'refs/perkos/push-repair^{commit}'], isolated, LOCAL_MS, env)
+      const parent = remote.stdout.trim()
+      if (remote.code !== 0 || !/^[a-f0-9]{40,64}$/.test(parent)) throw rejected
+      let commit = sha
+      const ancestor = await git(folder, ['merge-base', '--is-ancestor', parent, sha])
+      if (ancestor.code === 1) {
+        // Record the same tree as an ours merge without changing the index or worktree.
+        const merged = await git(folder, ['commit-tree', `${sha}^{tree}`, '-p', sha, '-p', parent, '-m', 'Keep approved task files while preserving remote branch history'])
+        if (merged.code !== 0) throw rejected
+        commit = merged.stdout.trim()
+        const branch = await git(folder, ['symbolic-ref', '--quiet', 'HEAD'])
+        if (branch.code !== 0 || branch.stdout.trim() !== ref || await baseBranch(folder) !== status.base) throw rejected
+        const updated = await git(folder, ['update-ref', '--no-deref', ref, commit, sha])
+        if (updated.code !== 0) throw rejected
+        onRepair({ from: sha, to: commit })
+      } else if (ancestor.code !== 0) throw rejected
+      const retry = await push(commit)
+      if (retry.code !== 0) throw failure(retry, fallback)
+    }
   } finally { await rm(isolated, { recursive: true, force: true }) }
   return gitStatus(folder)
 }

@@ -91,10 +91,15 @@ export class CheckLine {
     return autoSlots(cores, this.machine.load() / cores)
   }
 
+  private workers(cores: number): number {
+    // When Auto closes a slot under load, leave that slot's CPU budget free.
+    return testWorkers(cores, this.setting === 'auto' ? autoSlots(cores, 0) : this.setting)
+  }
+
   /** What Settings shows: the chosen setting and what it means here now. */
   status(): CheckSlots {
     const slots = this.slots(), cores = Math.max(1, this.machine.cores())
-    return { setting: this.setting, slots, cores, workers: testWorkers(cores, slots) }
+    return { setting: this.setting, slots, cores, workers: this.workers(cores) }
   }
 
   /** Change how many checks run at once: waiting checks take a slot this opens at once. */
@@ -190,8 +195,11 @@ export class CheckLine {
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
       if (index === -1) {
-        if (this.active.length > 0 || this.holdBuilders) break
-        index = 0
+        if (this.active.length > 0) break
+        // A held builder cannot make progress. Let queued merge retries finish
+        // so their merge operations can release the update drain.
+        index = this.pending.findIndex(entry => !this.holdBuilders || entry.turn.kind === 'merge')
+        if (index === -1) break
       }
       const entry = this.pending.splice(index, 1)[0]!
       if (entry.settled) continue
@@ -200,7 +208,7 @@ export class CheckLine {
         continue
       }
       this.active.push(entry.turn)
-      entry.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
+      entry.start({ workers: this.workers(Math.max(1, this.machine.cores())) })
     }
   }
 }

@@ -2,13 +2,14 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
+import { LiveStore, LiveStoreContext, useLiveTurn } from '../src/renderer/src/chat/live-store'
+import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import * as cards from '../src/renderer/src/work/SparkyCards'
+import * as timestamps from '../src/renderer/src/chat/message-time'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
-// The conversation as a plain list: each message's card, or its words, then what sits above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({
-  Conversation: ({ history, card, above, empty }) => <div>{history.length === 0 && empty}{history.map((message, index) => <div key={index} className="msg">{card?.(message) ?? message.content}</div>)}{above}</div>,
-}))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
 const NOW = 1_800_000_000_000
@@ -40,6 +41,8 @@ const card = { id: 'status-1', role: 'assistant', content: 'Where it stands', at
 let root, container, api
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
   HTMLDialogElement.prototype.showModal = function showModal() { this.setAttribute('open', '') }
   api = {
     projects: { sparky: { history: vi.fn().mockResolvedValue([card]), send: vi.fn().mockResolvedValue({ turnId: 'x' }), status: vi.fn().mockResolvedValue(), did: vi.fn().mockResolvedValue(), read: vi.fn().mockResolvedValue(), clear: vi.fn().mockResolvedValue(), stop: vi.fn().mockResolvedValue() } },
@@ -55,15 +58,20 @@ afterEach(() => {
   act(() => root?.unmount())
   document.body.replaceChildren()
   delete window.runtimeLifecycle
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
-async function mount({ desktop = true, shown = project } = {}) {
+async function mount({ desktop = true, shown = project, store = new LiveStore() } = {}) {
   if (desktop) window.runtimeLifecycle = {}
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root.render(<SparkyPanel project={shown} sparky={sparky} runtime={{ id: 'echo', label: 'Echo', defaultModel: 'm1' }} tasks={tasks} computers={2} live={undefined} notice={undefined} onNotice={vi.fn()} onRead={vi.fn()} />))
+  function Panel() {
+    const live = useLiveTurn('sparky-p')
+    return <SparkyPanel project={shown} sparky={sparky} runtime={{ id: 'echo', label: 'Echo', defaultModel: 'm1' }} tasks={tasks} computers={2} live={live} notice={undefined} onNotice={vi.fn()} onRead={vi.fn()} />
+  }
+  await act(async () => root.render(<LiveStoreContext.Provider value={store}><Panel /></LiveStoreContext.Provider>))
 }
 const buttons = (within = container) => [...within.querySelectorAll('button')]
 const button = (label, within = container) => buttons(within).find(element => element.textContent === label)
@@ -77,6 +85,63 @@ async function type(element, value) {
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('shows Sparky’s own head with a glow inside the board panel rings', async () => {
+  await mount()
+  const orb = container.querySelector('.sparky-presence .sparky-orb[data-phase="listening"]')
+  expect(orb.querySelector('img').getAttribute('src')).toBe(sparkyHead)
+  expect(orb.querySelector('.sparky-orb-halo')).not.toBeNull()
+  expect(orb.querySelectorAll('.sparky-orb-rings circle')).toHaveLength(2)
+})
+
+it('keeps the transcript and status cards out of the typing path on a 230-task board', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  const boardTasks = [...tasks, ...Array.from({ length: 230 - tasks.length }, (_, i) => task(i + 13, { status: 'Backlog' }))]
+  const history = Array.from({ length: 60 }, (_, i) => ({ ...card, id: `reply-${i}`, at: NOW + i, card: i % 10 === 0 ? card.card : undefined }))
+  api.projects.sparky.history.mockResolvedValue(history)
+  const drawCard = vi.spyOn(cards, 'sparkyCard')
+  const formatTime = vi.spyOn(timestamps, 'messageTime')
+  const panel = { project, sparky, tasks: boardTasks, computers: 2, onNotice: vi.fn(), onRead: vi.fn() }
+  const render = live => root.render(
+    <ProjectBoard project={project} tasks={boardTasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: onCollapse => <SparkyPanel {...panel} live={live} onCollapse={onCollapse} /> }} />,
+  )
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => render(undefined))
+  const open = container.querySelector('.desk-rail-sparky')
+  if (open !== null) await click(open)
+  const input = container.querySelector('.sparky-conversation textarea')
+  expect(container.querySelector('.board-columns')).toBeTruthy()
+  expect(container.querySelectorAll('.sparky-conversation .msg')).toHaveLength(history.length)
+  expect(drawCard).toHaveBeenCalled()
+  drawCard.mockClear()
+  formatTime.mockClear()
+
+  const draft = 'Please summarize what needs my attention across this project.\n'.repeat(100)
+  const start = performance.now()
+  await type(input, draft)
+  for (const key of 'Check the latest reviews.') await type(input, input.value + key)
+  const elapsed = performance.now() - start
+  console.info(`Sparky typing on 230 tasks: ${input.value.length} characters, 26 edits in ${elapsed.toFixed(1)} ms, ${formatTime.mock.calls.length} timestamp formats, ${drawCard.mock.calls.length} card draws`)
+  expect(input.value).toBe(draft + 'Check the latest reviews.')
+  expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Listening')
+  expect(formatTime).not.toHaveBeenCalled()
+  expect(drawCard).not.toHaveBeenCalled()
+  expect(api.projects.sparky.send).not.toHaveBeenCalled()
+
+  await act(async () => render({ turnId: 'live', source: 'Echo', text: 'Reviewing the board.' }))
+  expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Speaking')
+  expect(container.querySelector('.sparky-orb[data-phase="speaking"] .sparky-orb-job')).not.toBeNull()
+  expect(drawCard).not.toHaveBeenCalled()
+  expect(input.value).toBe(draft + 'Check the latest reviews.')
+  await act(async () => render(undefined))
+  await click(container.querySelector('button[aria-label="Send"]'))
+  expect(api.projects.sparky.send).toHaveBeenCalledWith(project.id, draft + 'Check the latest reviews.')
+  expect(input.value).toBe('')
+})
 
 it('draws where the project stands as cards with their buttons, and the presence above them', async () => {
   await mount({ desktop: false })
@@ -167,4 +232,70 @@ it('shows only the groups of the project\'s desk, and its greeting', async () =>
   act(() => root.unmount())
   await mount({ shown: { ...project, desk: { id: 'research', version: 1, name: 'Research' } } })
   expect(container.querySelector('.sparky-empty').textContent).toBe('I keep track of the research for you.')
+})
+
+
+it('ends Answering when the proposal arrives and only runs it after Do it', async () => {
+  const proposal = {
+    id: 'proposal-1', role: 'assistant', at: NOW, content: 'Create 7 tasks on the Mac Studio. Close Cycle 2. Change auto run.',
+    card: { kind: 'proposal', available: true, intro: 'Here is the plan.', rows: [
+      { label: 'Create 7 tasks on the Mac Studio', details: ['Create Menu\nWhat to do: Show prices'] },
+      { label: 'Close Cycle 2', details: [] },
+      { label: 'Change auto run', details: ['Current: Off', 'Proposed: On'], setting: true },
+    ] },
+  }
+  const listeners = new Set()
+  api.onEvent = callback => { listeners.add(callback); return () => listeners.delete(callback) }
+  let store = new LiveStore()
+  const emit = event => act(async () => {
+    const full = { chatId: 'sparky-p', botId: 'sparky', turnId: proposal.id, ...event }
+    store.handle(full)
+    listeners.forEach(listener => listener(full))
+  })
+  let finishDecision
+  let loadHistory
+  api.projects.sparky.history.mockImplementationOnce(() => new Promise(resolve => { loadHistory = resolve }))
+  api.projects.sparky.decideProposal = vi.fn(() => new Promise(resolve => { finishDecision = resolve }))
+  await mount({ store })
+  await emit({ type: 'turn/start', source: 'Echo' })
+  await emit({ type: 'turn/text', delta: 'Here is the plan.' })
+  await emit({ type: 'turn/done', message: { ...card, id: 'status-during-turn' } })
+  expect(container.querySelector('.sparky-panel').dataset.phase).toBe('speaking')
+  expect(container.querySelector('.sparky-activity').textContent).toBe('Answering…')
+  await emit({ type: 'turn/done', message: proposal })
+  await act(async () => loadHistory([card]))
+  const proposed = container.querySelector('section[aria-label="Proposed actions"]')
+  expect(proposed.textContent).toContain('Create 7 tasks on the Mac Studio')
+  expect(proposed.textContent).toContain('Close Cycle 2')
+  expect(proposed.textContent).toContain('Show prices')
+  const setting = [...proposed.querySelectorAll('li')].find(row => row.textContent.includes('Change auto run'))
+  expect(setting.querySelector('details').open).toBe(true)
+  expect(setting.textContent).toContain('Current: Off')
+  expect(setting.textContent).toContain('Proposed: On')
+  expect(container.querySelector('.sparky-panel').dataset.phase).toBe('listening')
+  expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
+  expect(button('Cancel', proposed).disabled).toBe(false)
+  expect(button('Do it', proposed).disabled).toBe(false)
+
+  await emit({ type: 'turn/start', turnId: 'later', source: 'Echo' })
+  expect(button('Do it', proposed).disabled).toBe(true)
+  expect(proposed.textContent).toContain('Wait for Sparky to finish answering.')
+  await emit({ type: 'turn/error', turnId: 'later', error: 'Stopped.' })
+  expect(button('Do it', proposed).disabled).toBe(false)
+
+  act(() => root.unmount())
+  api.projects.sparky.history.mockResolvedValue([proposal])
+  store = new LiveStore()
+  await mount({ store })
+  expect(button('Do it').disabled).toBe(false)
+  await click(button('Do it'))
+  expect(button('Do it').disabled).toBe(true)
+  expect(container.querySelector('.sparky-proposal-blocked').textContent).toBe('Carrying out your request…')
+  expect(api.projects.sparky.decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal-1', true, 'button')
+  expect(api.tasks.update).not.toHaveBeenCalled()
+  await emit({ type: 'turn/done', turnId: 'result-proposal-1', message: { id: 'result-proposal-1', role: 'assistant', at: NOW + 1, content: 'Done: Close Cycle 2.' } })
+  await act(async () => finishDecision())
+  expect(container.querySelector('.sparky-panel').dataset.phase).toBe('listening')
+  expect(button('Do it')).toBeUndefined()
+  expect(container.textContent).toContain('Done: Close Cycle 2.')
 })

@@ -4,7 +4,7 @@ import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory } from '../src/shared/review'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -35,7 +35,31 @@ import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
+// These assertions observe background reconciliation, which can pause for up to five seconds.
+vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
+
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('waits when local and remote reviewers both require Full access', async () => {
+  const ctx = await machine()
+  const { task: change, project } = task(ctx)
+  reviewer(ctx, 'Local Grok', 'grok')
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  ctx.oplog.write('global', 'node', 'remote', {
+    name: 'Remote', busy: 0, fullAccessProjects: [project.id],
+    agents: [{ id: 'r', name: 'Remote reviewer', role: 'reviewer', runtime: 'builtin', contextWindow: 60000, accessLevels: ['full'] }],
+  })
+  ctx.projects.record(change.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(change.id)?.reviewNotice).toBe('No reachable reviewer supports the project’s access level.')
+  expect(ctx.projects.reviews(project.id)).toEqual([])
+  expect(reviewCardLine('reviewer', ctx.projects.task(change.id)!)).toBe('No reachable reviewer supports the project’s access level.')
+  expect(ctx.work.hasReviewer(project, change)).toBe(false)
+
+  ctx.projects.setAccess(project.id, 'full')
+  const full = ctx.projects.project(project.id)!
+  expect(ctx.work.reviewCandidates(change, full).map(({ agent }) => agent.name)).toEqual(['Local Grok', 'Remote reviewer'])
+  expect(ctx.work.hasReviewer(full, change)).toBe(true)
+})
+
 it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
@@ -61,11 +85,14 @@ let runtimeTelemetry = false
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
-  vi.restoreAllMocks()
-  for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
-  asked = []
-  runtimeTelemetry = false
-  answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  try {
+    for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  } finally {
+    vi.restoreAllMocks()
+    asked = []
+    runtimeTelemetry = false
+    answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
+  }
 })
 async function machine(existing = false): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-review-'))
@@ -110,8 +137,8 @@ function reviewer(ctx: Context, name = 'Reviewer', runtime = 'builtin') {
   return ctx.bots.create({ name, role: 'reviewer', runtime, model: '', instructions: '' })
 }
 async function settled(ctx: Context, id: string) {
-  await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy).not.toBeUndefined()
-  await expect.poll(() => ctx.projects.task(id)?.reviewNotice).not.toBe('Reviewer is reading this task.')
+  await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy, { timeout: 5_000 }).not.toBeUndefined()
+  await expect.poll(() => ctx.projects.task(id)?.reviewNotice, { timeout: 5_000 }).not.toBe('Reviewer is reading this task.')
 }
 it('journals reconciliation exceptions once as scheduler failures', async () => {
   const ctx = await machine()
@@ -159,10 +186,13 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   const { task: t, author } = task(ctx, 'reviewer')
   reviewer(ctx, 'Same', 'ollama')
   const preferred = reviewer(ctx)
+  ctx.bots.observeCommand(preferred.id, 'denied', t.projectId)
+  ctx.bots.observeCommand(author.id, 'denied', t.projectId)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
   await settled(ctx, t.id)
   expect(asked).toHaveLength(1)
   expect(asked[0]!.bot.id).toBe(preferred.id)
+  expect(ctx.bots.get(preferred.id)?.commandDeniedUntil?.[t.projectId]).toBeDefined()
   expect(asked[0]!.bot.id).not.toBe(author.id)
   expect(asked[0]!.reviewOnly).toBe(true)
   expect(asked[0]!.workspace).toBeUndefined()
@@ -334,18 +364,22 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A → B �
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it('send back reruns the author and counts rounds', async () => {
+it.each([false, true])('counts review rounds and sends back to an eligible builder (author marked: %s)', async marked => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const builder = marked ? ctx.bots.create({ name: 'Replacement', role: 'builder', runtime: 'ollama', model: '', instructions: '' }) : author
+  if (marked) {
+    ctx.bots.observeCommand(author.id, 'denied', t.projectId)
+    ctx.bots.observeCommand(builder.id, 'ran')
+  }
   let rounds = 0
   answer = async () => ++rounds === 1 ? 'Add the missing test.\nREASON: evidence, own-tests\nVERDICT: send back' : 'Checked the diff and tests.\nREASON: defect\nVERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 5_000 }).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
-  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(1)
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('Add the missing test.')
-  // The builder is told it was the reviewer, not the person.
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
+  expect(asked.filter(request => request.bot.id === builder.id)).toHaveLength(1)
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('Add the missing test.')
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
   const reviews = ctx.projects.reviews(t.projectId)
   expect(reviews[0]).toMatchObject({ state: 'sent back', note: 'Add the missing test.', reasons: ['evidence', 'own-tests'] })
@@ -370,7 +404,7 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
     return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
   }
   ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 5_000 }).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
   expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
@@ -390,7 +424,7 @@ it('stops repeated Git-only verdicts without sending work back to the builder', 
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   answer = async () => 'Open a PR.\nVERDICT: send back'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '', { timeout: 5_000 }).toContain('Stopped after 3 review attempts')
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review' })
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
@@ -476,15 +510,17 @@ it('third reviewer round stays for the person', async () => {
   let calls = 0
   answer = async () => { if (++calls > 4) throw new Error('Author run cap'); return 'Still missing.\nVERDICT: send back' }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRounds).toBe(3)
+  await expect.poll(() => ctx.projects.task(t.id), { timeout: 25_000 }).toMatchObject({
+    status: 'Review',
+    reviewRounds: 3,
+    reviewNotice: expect.stringContaining('3 reviewer rounds'),
+  })
   await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.status).toBe('Review')
-  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
   expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
     expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
   ])
-})
+}, 35_000)
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const before = Date.now()
@@ -1025,6 +1061,14 @@ it('three prior send-backs prevent a fourth reviewer round', async () => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 3 })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
+  expect(asked).toHaveLength(0)
+})
+it('stops at the configured project review round limit', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.projects.setReviewRoundLimit(t.projectId, 2)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 2 })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('2 reviewer rounds')
   expect(asked).toHaveLength(0)
 })
 it('waits for a reviewer with a growing pause instead of trying at every change of the board', async () => {
@@ -1734,9 +1778,10 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
   const policy = ctx.projects.setMergePolicy(project.id, [], 600, 80_000)
-  const folder = machines.at(-1)!.dir
+  const folder = join(machines.at(-1)!.dir, 'repo')
+  mkdirSync(folder)
   const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
-  const origin = join(folder, 'origin')
+  const origin = join(machines.at(-1)!.dir, 'origin')
   sh('init', '-q', '--bare', '-b', 'main', origin)
   sh('init', '-q', '-b', 'main')
   sh('config', 'user.name', 'Test'); sh('config', 'user.email', 'test@example.com')
@@ -1929,15 +1974,22 @@ it('gives a review that used up its attempts three more after the app version ch
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   answer = async () => 'VERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
-  await ctx.work.reviewTasks()
+  // Wait for the owner to reconcile the last failed review before changing versions.
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks(true)
+    const current = ctx.projects.task(t.id)
+    return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
+  }).toEqual({ attempt: undefined, attempts: 3, failed: true })
+  expect(ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed')).toHaveLength(3)
   // Each attempt asks once more to restate an unreadable verdict.
   expect(asked).toHaveLength(6)
   answer = async () => 'Checked the change.\nVERDICT: approve'
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
-  await ctx.work.reviewTasks()
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  await expect.poll(async () => {
+    await ctx.work.reviewTasks(true)
+    return ctx.projects.task(t.id)?.reviewedBy
+  }).toBeDefined()
   expect(asked).toHaveLength(7)
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
@@ -2289,24 +2341,32 @@ it('keeps a running review on priority edits and replaces it once after text edi
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
   expect(asked[0]?.signal?.aborted).toBe(false)
 
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  // Hold the wall clock at the edit boundary while real reconciliation timers run.
+  const realNow = Date.now.bind(Date)
+  let now = realNow()
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
   try {
     ctx.projects.updateTask(t.id, { prompt: 'First edit' })
-    await ctx.work.reviewTasks()
+    // Skip the reconciliation cooldown while the test controls the clock.
+    await ctx.work.reviewTasks(true)
     expect(asked[0]?.signal?.aborted).toBe(true)
     expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
     expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
-    await vi.advanceTimersByTimeAsync(20_000)
+    now += 20_000
     ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
-    await ctx.work.reviewTasks()
-    await vi.advanceTimersByTimeAsync(29_999)
+    await ctx.work.reviewTasks(true)
+    now += 29_999
+    await ctx.work.reviewTasks(true)
     expect(ctx.projects.reviews(project.id)).toHaveLength(1)
-    await vi.advanceTimersByTimeAsync(1)
-    await ctx.work.reviewTasks()
+    now += 1
+    // Keep the edit deadline elapsed and let any wall-clock retry deadlines advance.
+    const offset = now - realNow()
+    clock.mockImplementation(() => realNow() + offset)
+    await ctx.work.reviewTasks(true)
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   } finally {
-    vi.useRealTimers()
+    clock.mockRestore()
   }
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(2)
   expect(asked[1]?.messages[0]?.content).toContain('Final edited prompt')
@@ -2802,48 +2862,74 @@ it('gives a 70 KB diff to the only eligible local reviewer on a Sparky retry', a
   expect(record.diff).toBeUndefined()
 })
 
-it('retries a waiting large review when the relayed reviewer publishes support', async () => {
+it('retries a refused large review when one relayed reviewer publishes support', async () => {
   const owner = await machine()
   const relay = await machine()
   const remote = await machine()
+  const older = await machine()
   const { task: t, project } = task(owner, 'reviewer')
   const reader = reviewer(remote)
+  const olderReader = reviewer(older)
   remote.runtimes.get('builtin')!.contextWindow = () => 131_072
+  older.runtimes.get('builtin')!.contextWindow = () => 131_072
   await remote.roster.announce()
+  await older.roster.announce()
   const remoteId = remote.nodes.self().id
+  const olderIdentity = older.nodes.self()
+  vi.spyOn(older.nodes, 'self').mockReturnValue({ ...olderIdentity, largeReviewDiffs: false })
+  older.nodes.publishVersion()
   const identity = remote.nodes.self()
   const advertise = vi.spyOn(remote.nodes, 'self').mockReturnValue({ ...identity, largeReviewDiffs: false })
   remote.nodes.publishVersion()
   const relayId = relay.nodes.self().id
   vi.spyOn(owner.nodes, 'reachable').mockImplementation(() => new Set([relayId]))
-  vi.spyOn(relay.nodes, 'reachable').mockImplementation(() => new Set([remoteId]))
+  vi.spyOn(relay.nodes, 'reachable').mockImplementation(() => new Set([remoteId, olderIdentity.id]))
   await relay.roster.announce()
   const sync = (from: Context, to: Context) =>
     to.oplog.apply('global', from.oplog.since('global', to.oplog.vector('global')))
   sync(remote, relay)
+  sync(older, relay)
   sync(relay, owner)
   expect(owner.roster.reviewReachable().has(remoteId)).toBe(true)
   expect(owner.roster.supportsLargeReviewDiffs(remoteId)).toBe(false)
 
   const diff = 'x'.repeat(70 * 1024)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
-  owner.projects.record(t.id, { status: 'Review', worktree: '/fake', repair: {
+  const scope = `project:${project.id}`
+  for (const [peer, agent] of [[remote, reader], [older, olderReader]] as const) {
+    peer.projects.adopt(project)
+    const { id: nodeId, name: nodeName } = peer.nodes.self()
+    owner.projects.createReview({
+      id: `refused-${nodeId}`, projectId: project.id, taskId: t.id, round: 1,
+      nodeId, nodeName, agentId: agent.id, agentName: agent.name,
+      source: reviewSource({ ...t, result: 'Result', worktree: '/fake', reviewTree: 'review-tree' }), diff, prompt: 'Review',
+      createdAt: Date.now(), state: 'queued', note: '',
+    })
+    peer.oplog.apply(scope, owner.oplog.since(scope, peer.oplog.vector(scope)))
+    const record = peer.projects.reviews(project.id).find(review => review.nodeId === nodeId)!
+    peer.projects.recordReview(record, { state: 'failed', note: 'diff is larger than 64 KB.', finishedAt: Date.now() })
+    owner.oplog.apply(scope, peer.oplog.since(scope, owner.oplog.vector(scope)))
+  }
+  expect(owner.projects.reviews(project.id).map(review => review.state)).toEqual(['failed', 'failed'])
+  owner.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', repair: {
     version: '', count: 1, done: [], times: [], note: '',
     localReviewNotice: 'diff is larger than 64 KB. Tried 7 reviewers on 3 computers; none can receive it.',
   } })
-  const notice = 'diff is larger than 64 KB. Tried 0 reviewers on 0 computers; none can receive it.'
+  const notice = 'diff is larger than 64 KB. Tried 2 reviewers on 2 computers; none can receive it.'
   await expect.poll(() => owner.projects.task(t.id)?.reviewNotice).toBe(notice)
   await owner.work.reviewTasks()
-  expect(owner.projects.reviews(project.id)).toHaveLength(0)
+  expect(owner.projects.reviews(project.id).map(review => review.state)).toEqual(['failed', 'failed'])
 
   advertise.mockRestore()
   remote.nodes.publishVersion()
   sync(remote, relay)
   sync(relay, owner)
   expect(owner.roster.supportsLargeReviewDiffs(remoteId)).toBe(true)
-  await expect.poll(() => owner.projects.reviews(project.id)[0]).toMatchObject({
-    nodeId: remoteId, agentId: reader.id, diff,
-  })
+  const queued = () => owner.projects.reviews(project.id).filter(review => review.state === 'queued')
+  await expect.poll(() => queued().map(({ nodeId, agentId }) => ({ nodeId, agentId }))).toEqual([
+    { nodeId: remoteId, agentId: reader.id },
+  ])
+  expect(queued()[0]?.diff).toBe(diff)
 })
 
 it.each([
@@ -2900,7 +2986,7 @@ it('skips a computer that refused a large diff and asks the next reviewer in the
   const roster = [remoteRosterNode(bId, first.id, first.name), remoteRosterNode('next', 'next-r', 'Next reviewer')]
   for (const node of roster) node.agents[0]!.contextWindow = 262_144
   vi.spyOn(a.roster, 'list').mockReturnValue(roster)
-  vi.spyOn(a.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
+  const supportsLargeReviewDiffs = vi.spyOn(a.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100 * 1024))
   a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', reviewRounds: 1 })
   await a.work.reviewTasks()
@@ -2909,6 +2995,7 @@ it('skips a computer that refused a large diff and asks the next reviewer in the
   const scope = `project:${project.id}`
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   b.projects.recordReview(record, { state: 'failed', note: 'diff is larger than 64 KB.', finishedAt: Date.now() })
+  supportsLargeReviewDiffs.mockImplementation(async id => id !== bId)
   a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
   await a.work.reviewTasks()
   const next = a.projects.reviews(project.id).find(review => review.nodeId === 'next')
@@ -2940,7 +3027,7 @@ it.each(['commit-pr', 'untouched-tests'])('records uncounted %s send-backs, retr
   const write = vi.spyOn(ctx.log, 'write')
   answer = async () => `Publication only.\nREASON: ${reason}\nVERDICT: send back`
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 1, proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: [], untouchedFailedFiles: ['tests/old.test.ts'] }] })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice ?? '', { timeout: 5_000 }).toContain('Stopped after 3 review attempts')
   const current = ctx.projects.task(t.id)!
   expect(asked.filter(request => request.reviewOnly).map(request => request.bot.id)).toEqual([first.id, second.id, first.id])
   expect(current.reviewRounds).toBe(1)

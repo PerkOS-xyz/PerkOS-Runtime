@@ -6,7 +6,12 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { projectEnvironment } from './project-env'
 import type { DatabaseBackup } from './update-backup'
-import type { ComputerVersion } from '../../shared/contract'
+import { parseBuildNumber } from '../../shared/build-version'
+import type { ComputerVersion, Project } from '../../shared/contract'
+
+export function updateEnabled(saved: boolean | undefined, nodeId: string, projects: readonly Pick<Project, 'merger'>[]): boolean {
+  return saved ?? projects.some(project => project.merger?.nodeId === nodeId)
+}
 
 /**
  * What an update's commands start with. Not the build mode of the app that runs them: an install that takes it
@@ -127,10 +132,11 @@ export class AutoUpdate {
   }
 
   private deferUpdate(): void {
-    if (this.drainingAt === undefined || this.installing || this.manual) return
+    if (this.drainingAt === undefined || this.installing) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
     this.drainingAt = undefined
     this.forcedAt = undefined
+    this.manual = false
     delete this.status.updateDraining
     this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
@@ -168,13 +174,17 @@ export class AutoUpdate {
   }
 
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
-    if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
+    if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
+    if (this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+      this.deferUpdate()
+      return
+    }
     if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
-      this.drainingAt = now
+      this.drainingAt ??= now
       delete this.status.updatePending
       this.options.drainForUpdate?.(false)
       this.options.changed()
@@ -182,11 +192,6 @@ export class AutoUpdate {
     if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
-    }
-    // Forced turns hold through active reviews, merges and checks until the computer is free.
-    if (this.forcedAt === undefined && this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
-      this.deferUpdate()
-      return
     }
     const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
@@ -209,7 +214,7 @@ export class AutoUpdate {
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
-      const blocked = await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      const blocked = !this.status.keepLatest ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
       if (blocked) {
         this.status.updateBlocked = blocked
         if (!this.blockedLogged.has(blocked)) {
@@ -226,7 +231,12 @@ export class AutoUpdate {
         const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
         if (!branch) throw new Error('Could not read origin default branch')
         this.fetchedTarget = await git('rev-parse', `refs/remotes/origin/${branch}`)
+        if (await git('rev-parse', '--is-shallow-repository') === 'false') {
+          const build = parseBuildNumber(await git('rev-list', '--first-parent', '--count', this.fetchedTarget))
+          if (build !== undefined) this.status.latestBuild = build
+        }
       }
+      if (!this.status.keepLatest) return
       target = this.fetchedTarget
       const before = await git('rev-parse', 'HEAD')
       this.logCheck(target === before ? {} : { target })
@@ -349,6 +359,7 @@ export class AutoUpdate {
       await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
       if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
+      if (stage === 'fetch' && !this.status.keepLatest) return
       this.failed = { target, at: Date.now() }
       this.manual = false
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`

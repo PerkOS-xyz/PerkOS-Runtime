@@ -3,6 +3,15 @@ import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, noticeLine, PERSO
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
+it.each([
+  ['Computer is draining for an app update.', 'the computer is updating', 'The computer is updating. The review retries after the update.'],
+  ['Waiting for you: change size before review.', 'the change needs sizing before review', 'The change needs sizing before review. Sparky checks its size and retries it.'],
+  ['Waiting for you: change size before review.\n{"note":"timed out during checks"}', 'the change needs sizing before review', 'The change needs sizing before review. Sparky checks its size and retries it.'],
+])('routes %s to an automatic retry', (notice, reason, line) => {
+  expect(reviewExit(notice)).toMatchObject({ kind: 'retry', reason })
+  expect(noticeLine(notice)).toBe(line)
+})
+
 it('gives the wait before an approved task is merged again by itself', () => {
   const minute = 60_000
   for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',
@@ -13,6 +22,11 @@ it('gives the wait before an approved task is merged again by itself', () => {
   }
   const untouched = 'Merge checks failed in tests this task did not change: tests/a.test.ts'
   expect([0, 1, 2, 3, 4].map(tries => mergeAgainAfter(untouched, tries))).toEqual([15 * minute, 30 * minute, 60 * minute, undefined, undefined])
+  const timeout = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
+  expect([0, 1, 2, 3].map(tries => mergeAgainAfter(timeout, tries))).toEqual([15, 30, 60, 60].map(wait => wait * minute))
+  expect(reviewExit(timeout).kind).toBe('none')
+  expect(noticeLine(timeout, true, undefined, 0)).toBe(`${timeout}. The merge runs again by itself.`)
+  expect(taskSummary({ status: 'Review', proof: [{ command: 'npm test', label: 'Tests', status: 'skipped', timedOut: true, note: 'Stopped after 20 minutes', at: 1 }] })).toMatchObject({ checks: 'Stopped after 20 minutes', failed: false })
   expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
   expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
   expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()
@@ -30,6 +44,11 @@ it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').waitMs).toBe(0)
   expect(reviewExit('Waiting for you: checks: Tests').waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(15 * 60_000)
   expect(reviewExit('Needs a manual merge on GitHub: changes package.json').kind).toBe('person')
+})
+it.each(['task', 'task branch'])('leaves a merge to the person when the %s changed during checks', changed => {
+  const notice = `Waiting for you: ${changed} changed during checks`
+  expect(reviewExit(notice)).toMatchObject({ kind: 'person', waitMs: 0 })
+  expect(mergeAgainAfter(notice, 0)).toBeUndefined()
 })
 it.each([
   ['1315 changed lines, over the 1000-line limit', 'person', 'it is larger than the merge limit', 0],

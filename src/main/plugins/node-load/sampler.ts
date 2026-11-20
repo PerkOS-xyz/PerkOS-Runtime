@@ -156,15 +156,21 @@ export class NodeLoadSampler extends Service {
       const memoryFreePercent = process.platform === 'darwin' && this.memoryLevel !== undefined
         ? this.memoryLevel : total > 0 ? 100 * free / total : 0
       const [one = 0, five = 0, fifteen = 0] = loadavg()
-      this.series.push({
+      const work = ctx.get('work')
+      const sample: NodeLoadSample = {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
         ...(this.swap === undefined ? {} : { swapUsedPercent: this.swap }),
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad() }),
-        work: ctx.get('work')?.load() ?? { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 },
-      })
+        work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
+      }
+      this.series.push(sample)
       this.trim(at)
       this.updatePressure(at)
+      sample.limits = {
+        ...(work === undefined ? {} : { builders: work.builderSlots(current.length, one) }),
+        checks: checkLine.slots(),
+      }
     }, NODE_LOAD_INTERVAL_MS).unref()
     ctx.effect(() => () => clearInterval(timer))
     this.journalLoad(options.electronMetrics)
@@ -255,7 +261,7 @@ export class NodeLoadSampler extends Service {
   read(since?: number): NodeLoad {
     this.trim(Date.now())
     const latest = this.series.at(-1) ?? null
-    return { latest, series: since === undefined || (latest !== null && latest.at < since)
+    return { latest, ...(latest === null ? {} : { memoryPressure: this.pressure }), series: since === undefined || (latest !== null && latest.at < since)
       ? this.series.slice()
       : this.series.filter(sample => sample.at > since) }
   }

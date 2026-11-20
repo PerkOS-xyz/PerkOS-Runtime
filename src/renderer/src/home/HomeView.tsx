@@ -1,16 +1,22 @@
-import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban, UserPlus } from 'lucide-react'
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ProposalCard } from '../chat/ProposalCard'
 import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
+import { HomeCharts } from './HomeCharts'
+import { NeedsYouCard } from './NeedsYouCard'
+import { RecapCard } from './RecapCard'
 import { KnowledgeGraph } from './KnowledgeGraph'
 import { SelfRepair } from './SelfRepair'
+import { HomeCard } from './HomeCard'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -29,15 +35,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-/**
- * Home. On arriving, Sparky is alone in the middle with the box to write in:
- * the person says what they want, starts a project, or picks something up.
- * With the first word the window splits in two halves. On the left, the talk
- * with Sparky. On the right, the knowledge graph of everything on this
- * computer: businesses, agents, projects, tasks, the work the team finished
- * and the conversations the system keeps.
- */
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -59,11 +57,17 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
   history: ChatMessage[]
   live: LiveTurn | undefined
+  completed?: ChatMessage | undefined
   notice: string | undefined
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
+  onOpenNeedsYou: (item: HomeSummary['review'][number]) => void
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
+  /** Open the Nodes view, from a computer's part of the recap's bar. */
+  onOpenNodes?: (nodeId: string) => void
+  /** Open a project's settings at its Review limit. */
+  onOpenProjectSettings?: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
@@ -92,7 +96,27 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const proposal = read?.kind === 'start' && onDevice ? undefined : read
   // He said a button would follow: where a desk cannot start, the page says where it can.
   const elsewhere = read?.kind === 'start' && onDevice
-  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
+  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
+  const deciding = useRef(false)
+  const [decided, setDecided] = useState<string>()
+  const [decisionError, setDecisionError] = useState<string>()
+  const taskProposalId = !onDevice && lastMessage?.card?.kind === 'proposal'
+    && lastMessage.card.available && lastMessage.id !== decided ? lastMessage.id : undefined
+  const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
+  const decide = (id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
+    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
+    deciding.current = true
+    setDecided(id)
+    setDecisionError(undefined)
+    void window.perkos.home.decideProposal(id, accept, via)
+      .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
+      .finally(() => { deciding.current = false })
+    return true
+  }
+  const spokenSend = (text: string, id: string): string | undefined => {
+    const answer = spokenProposalDecision(text)
+    return answer !== undefined && decide(id, answer, 'voice') ? 'result-' + id : undefined
+  }
   const [side, setSide] = useState<'map' | 'notes'>('map')
   // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
   const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
@@ -100,53 +124,38 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
     setKnowledge(open)
     try { window.localStorage.setItem(KNOWLEDGE_OPEN, open ? '1' : '0') } catch { /* The choice then lasts for this visit. */ }
   }
-  // Alone until the person says or opens something. An answer on its way always shows.
+  // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
-  useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
+  useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
   const alone = sparky !== undefined && !talking && live === undefined
-  const say = (text: string): void => { setTalking(true); onSend(text) }
+  const say = (text: string): void => { setTalking(true); setDecisionError(undefined); onSend(text) }
   // Where a live conversation stands, so his face shows that he listens or speaks.
   const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
-  const review = summary?.review.slice(0, PICK) ?? []
-  const projects = summary?.projects.slice(0, PICK) ?? []
-  const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
-  const anything = review.length > 0 || projects.length > 0 || chats.length > 0
+  const review = summary?.review ?? []
+  const projects = known
+  const recentProjects = projects.slice(0, PICK)
+  const chats = (summary?.chats ?? []).flatMap(item => {
+    const agent = bots.find(bot => bot.id === item.botId && bot.id !== sparky?.id)
+    return agent === undefined ? [] : [{ item, agent }]
+  }).slice(0, PICK)
+  const latestProject = recentProjects[0]
+  const latestChat = chats[0]?.item
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
   const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
 
   const pickUp = (
-    <section className="home-pick" aria-label="Pick up where you left off">
-      <div className="home-pick-intro">
-        {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={26} />}
-        <p>{summary === undefined ? 'Looking at your work…' : anything ? 'Here is where we left off. Pick something up, start a new project, or just ask me anything.' : 'Nothing to pick up yet. Start a project, or just ask me anything.'}</p>
-      </div>
-      {review.length > 0 && (
-        <div className="home-pick-group">
-          <h3><CircleCheck aria-hidden="true" />Waiting for your review</h3>
-          {review.map(item => {
-            const agent = bots.find(bot => bot.id === item.agentId)
-            return (
-              <button key={item.taskId ?? item.questionId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-                {agent !== undefined ? <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} /> : <span className="resume-dot" />}
-                <span className="resume-text">
-                  <span className="resume-name">{item.name}</span>
-                  <span className="resume-meta">{[item.reason, agent?.name, businessOf(item.orgId), ago(item.since)].filter(Boolean).join(' · ')}</span>
-                </span>
-                <ArrowRight className="resume-go" aria-hidden="true" />
-              </button>
-            )
-          })}
-        </div>
-      )}
-      {projects.length > 0 && (
-        <div className="home-pick-group">
-          <h3><SquareKanban aria-hidden="true" />Projects</h3>
-          {projects.map(item => (
+    <section className="home-pick" aria-label="At a glance">
+      <NeedsYouCard waiting={review} projects={projects} onOpenItem={onOpenNeedsYou} />
+      <HomeCharts projects={projects} onOpenProject={onOpenProject} />
+      {summary !== undefined && <RecapCard waiting={review} projects={projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
+      {latestProject !== undefined && (
+        <HomeCard kind="projects" count={recentProjects.length} action={{ label: 'Open latest project', run: () => onOpenProject(latestProject.projectId, latestProject.orgId) }}>
+          {recentProjects.map(item => (
             <button key={item.projectId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
               <span className="resume-project" aria-hidden="true" />
               <span className="resume-text">
@@ -157,26 +166,21 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               <ArrowRight className="resume-go" aria-hidden="true" />
             </button>
           ))}
-        </div>
+        </HomeCard>
       )}
-      {chats.length > 0 && (
-        <div className="home-pick-group">
-          <h3><MessageSquare aria-hidden="true" />Conversations</h3>
-          {chats.map(item => {
-            const agent = bots.find(bot => bot.id === item.botId)
-            if (agent === undefined) return null
-            return (
-              <button key={item.botId} type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
-                <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} />
-                <span className="resume-text">
-                  <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
-                  <span className="resume-meta">{item.fromAgent ? '' : 'You: '}{item.snippet}</span>
-                </span>
-                <ArrowRight className="resume-go" aria-hidden="true" />
-              </button>
-            )
-          })}
-        </div>
+      {latestChat !== undefined && (
+        <HomeCard kind="conversations" count={chats.length} action={{ label: 'Resume latest conversation', run: () => onOpenChat(latestChat.botId, latestChat.orgId) }}>
+          {chats.map(({ item, agent }) => (
+            <button key={item.botId} type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
+              <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} />
+              <span className="resume-text">
+                <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
+                <span className="resume-meta">{[businessOf(item.orgId), item.snippet ? (item.fromAgent ? item.snippet : 'You: ' + item.snippet) : undefined].filter(Boolean).join(' · ')}</span>
+              </span>
+              <ArrowRight className="resume-go" aria-hidden="true" />
+            </button>
+          ))}
+        </HomeCard>
       )}
       {summary !== undefined && <SelfRepair />}
     </section>
@@ -196,18 +200,70 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
         : <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>}
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
       {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
-      {/* The knowledge side opens beside him; he stays alone until the person says something. */}
       {alone && !knowledge && <button type="button" className="home-start" data-opens="map" onClick={() => showKnowledge(true)}><Network aria-hidden="true" />Map and notes</button>}
     </div>
   )
 
   return (
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
+      <div className="home-dashboard">
+        {!knowledge && (
+          <aside className="home-map-rail" aria-label="What this computer knows">
+            <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
+              <PanelRightOpen size={18} aria-hidden="true" />
+              <span>Knowledge</span>
+            </button>
+          </aside>
+        )}
+        {knowledge && (
+          <section className="home-map" data-side={side} aria-label="What this computer knows">
+            <button type="button" className="ghost home-map-fold" aria-expanded="true" aria-label="Minimize the knowledge graph and notes" title="Minimize" onClick={() => showKnowledge(false)}><PanelRightClose size={18} aria-hidden="true" /></button>
+            <div className="home-map-tabs" role="group" aria-label="Show">
+              <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
+              <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
+            </div>
+            {side === 'notes'
+              ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} onOpenProject={onOpenProjectKnowledge} />
+              : (
+                <>
+                  <header className="home-map-head">
+                    <h2>Knowledge graph</h2>
+                    <p>Everything on this computer: businesses, agents, projects, the work they finished and the conversations kept.</p>
+                  </header>
+                  <div className="home-graph">
+                    {summary !== undefined && <KnowledgeGraph nodes={summary.graph.nodes} links={summary.graph.links} bots={bots} onPick={onPickNode} />}
+                  </div>
+                  <div className="home-legend" aria-hidden="true">
+                    <span data-kind="business">Businesses</span>
+                    <span data-kind="agent">Agents</span>
+                    <span data-kind="project">Projects</span>
+                    <span data-kind="task">Tasks</span>
+                    <span data-kind="learned">Finished work</span>
+                    <span data-kind="chat">Conversations</span>
+                    <span data-kind="model">Models</span>
+                  </div>
+                  {summary !== undefined && (
+                    <p className="home-map-stats">
+                      {[
+                        plural(count(node => node.type === 'business'), 'business', 'businesses'),
+                        plural(count(node => node.type === 'agent' || node.type === 'sparky'), 'agent'),
+                        plural(count(node => node.type === 'project'), 'project'),
+                        `${count(node => node.learned === true)} finished`,
+                        plural(count(node => node.type === 'chat'), 'conversation'),
+                      ].join(' · ')}
+                    </p>
+                  )}
+                </>
+              )}
+          </section>
+        )}
+        {pickUp}
+      </div>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
             <span className="home-sparky-face" data-live={live !== undefined} data-talk={talkPhase}>
-              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 124 : 72} thinking={live !== undefined} />
+              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 84 : 64} thinking={live !== undefined} />
             </span>
           )}
           <div>
@@ -228,18 +284,27 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
           : (
             <Conversation
+              key={sparky.id}
               speaker={sparky}
               history={alone ? [] : shown}
               live={arriving}
-              notice={alone ? undefined : notice}
+              completed={completed}
+              notice={alone ? undefined : decisionError ?? notice}
               placeholder="Ask Sparky anything, about any project or none"
-              lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
-              liveTalk
+              liveTalk={!onDevice}
+              voiceFirst
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
+              card={message => {
+                const id = message.id
+                if (message.card?.kind !== 'proposal') return undefined
+                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
+              }}
               onSend={say}
+              {...(onDevice ? {} : { onSpokenSend: spokenSend })}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}
             />
@@ -247,60 +312,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
         {/* The talk is out of sight while he is alone, so what went wrong in it is said here. */}
         {alone && notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
         {alone && starts}
-        {alone && pickUp}
       </section>
 
-      {/* Always there, on the first view too: folded it is a strip at the right edge with the button that opens it. */}
-      {!knowledge && (
-        <aside className="home-map-rail" aria-label="What this computer knows">
-          <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
-            <PanelRightOpen size={18} aria-hidden="true" />
-            <span>Knowledge</span>
-          </button>
-        </aside>
-      )}
-      {knowledge && (
-      <section className="home-map" data-side={side} aria-label="What this computer knows">
-        <button type="button" className="ghost home-map-fold" aria-expanded="true" aria-label="Minimize the knowledge graph and notes" title="Minimize" onClick={() => showKnowledge(false)}><PanelRightClose size={18} aria-hidden="true" /></button>
-        <div className="home-map-tabs" role="group" aria-label="Show">
-          <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
-          <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
-        </div>
-        {side === 'notes'
-          ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} onOpenProject={onOpenProjectKnowledge} />
-          : (
-            <>
-        <header className="home-map-head">
-          <h2>Knowledge graph</h2>
-          <p>Everything on this computer: businesses, agents, projects, the work they finished and the conversations kept.</p>
-        </header>
-        <div className="home-graph">
-          {summary !== undefined && <KnowledgeGraph nodes={summary.graph.nodes} links={summary.graph.links} bots={bots} onPick={onPickNode} />}
-        </div>
-        <div className="home-legend" aria-hidden="true">
-          <span data-kind="business">Businesses</span>
-          <span data-kind="agent">Agents</span>
-          <span data-kind="project">Projects</span>
-          <span data-kind="task">Tasks</span>
-          <span data-kind="learned">Finished work</span>
-          <span data-kind="chat">Conversations</span>
-          <span data-kind="model">Models</span>
-        </div>
-        {summary !== undefined && (
-          <p className="home-map-stats">
-            {[
-              plural(count(node => node.type === 'business'), 'business', 'businesses'),
-              plural(count(node => node.type === 'agent' || node.type === 'sparky'), 'agent'),
-              plural(count(node => node.type === 'project'), 'project'),
-              `${count(node => node.learned === true)} finished`,
-              plural(count(node => node.type === 'chat'), 'conversation'),
-            ].join(' · ')}
-          </p>
-        )}
-            </>
-          )}
-      </section>
-      )}
     </main>
   )
 }

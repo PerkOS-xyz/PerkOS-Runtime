@@ -21,6 +21,9 @@ import { pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { sharedData } from './shared-data'
 
+// Each case opens its own on-disk services while other checks can compete for I/O.
+vi.setConfig({ testTimeout: 30_000 })
+
 let dataDir: string
 /** How the fake agents answer; a test changes it. */
 let answer: (request: RuntimeChatRequest, task: string) => Promise<string>
@@ -41,6 +44,18 @@ async function working(request: RuntimeChatRequest, task: string): Promise<strin
   return new Promise((resolve, reject) => {
     releases.set(task, () => resolve(`${task}: done.`))
     request.signal?.addEventListener('abort', () => reject(new Error('Stopped.')), { once: true })
+  })
+}
+
+/** Wait for this run to leave Work, even if its agent immediately takes another task. */
+function finishRun(ctx: Context, task: Task): Promise<void> {
+  return new Promise(resolve => {
+    const off = ctx.on('work/changed', work => {
+      if (work.some(run => run.taskId === task.id)) return
+      off()
+      resolve()
+    })
+    releases.get(task.name)!()
   })
 }
 
@@ -75,6 +90,21 @@ async function core(): Promise<Context> {
 }
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
+
+it('starts a received command-denial retry on a board with automatic starts off', async () => {
+  const ctx = await core()
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Replacement' })
+    ctx.bots.observeCommand(bot.id, 'ran')
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Manual board' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Retry', agentId: bot.id })
+    ctx.projects.record(task.id, { dispatchState: 'command_retry', commandAttempt: { id: 'on-another-computer', denied: true, ran: false } })
+    answer = async () => 'Checked the work.'
+    await ctx.scheduler.look()
+    await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+    expect(took).toEqual(['Retry'])
+  } finally { await ctx.fiber.dispose() }
+})
 
 describe('a board that runs on its own', () => {
   it.each(['pending', 'draining', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
@@ -353,6 +383,60 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each([false, true])('keeps the no-builder notice with router enabled = %s', async enabled => {
+    const ctx = await core()
+    try {
+      if (enabled) {
+        await ctx.plugin(Brakes)
+        await ctx.plugin(router, { dataDir })
+      }
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'No builders' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', ownerNode: ctx.nodes.self().id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      const waiting = ctx.projects.task(task.id)!
+      expect(waiting).toMatchObject({
+        status: 'Backlog',
+        waitNotice: 'No agent on this computer can build it: add a builder here or choose another computer.',
+      })
+      expect(waiting.agentId).toBeUndefined()
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)?.waitNotice).toBe(waiting.waitNotice)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([false, true])('waits for a compatible runtime with router enabled = %s', async enabled => {
+    const ctx = await core()
+    try {
+      if (enabled) {
+        await ctx.plugin(Brakes)
+        await ctx.plugin(router, { dataDir })
+      }
+      const runtime = ctx.runtimes.get('fake')!
+      ctx.effect(() => ctx.runtimes.add({ ...runtime, id: 'full-only', accessLevels: ['full'] }))
+      const bot = ctx.bots.create({ ...agent, name: 'Full only', runtime: 'full-only' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Ask first' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', agentId: bot.id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      const waiting = ctx.projects.task(task.id)!
+      expect(waiting).toMatchObject({ status: 'Backlog', waitNotice: 'No builder on this computer supports the project’s access level.' })
+      expect(waiting.agentId).toBeUndefined()
+      expect(waiting.dispatchState).toBeUndefined()
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)?.waitNotice).toBe(waiting.waitNotice)
+
+      ctx.projects.setAccess(project.id, 'full')
+      expect(await ctx.scheduler.look()).toEqual([task.id])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(bot.id)
+      expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('routes to the free builder idle longest without asking Sparky', async () => {
     const ctx = await core()
     try {
@@ -372,8 +456,7 @@ describe('a board that runs on its own', () => {
       const previous = ctx.projects.createTask({ projectId: project.id, name: 'Previous', agentId: recent.id })
       ctx.work.start(previous.id)
       await expect.poll(() => releases.has(previous.name)).toBe(true)
-      releases.get(previous.name)!()
-      await expect.poll(() => ctx.work.busy(recent.id)).toBe(false)
+      await finishRun(ctx, previous)
 
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', ownerNode: ctx.nodes.self().id })
       ctx.projects.setAutoRun(project.id, true)
@@ -398,7 +481,7 @@ describe('a board that runs on its own', () => {
         const bot = ctx.bots.create({ ...agent, name })
         const task = ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
         ctx.work.start(task.id)
-        return bot
+        return { bot, task }
       }
       const first = run('First')
       const second = run('Second')
@@ -409,16 +492,15 @@ describe('a board that runs on its own', () => {
       expect(ctx.projects.task(waiting.id)).toMatchObject({ status: 'Backlog' })
       expect(ctx.projects.task(waiting.id)?.agentId).toBeUndefined()
 
-      releases.get('First')!()
-      await expect.poll(() => ctx.work.busy(first.id)).toBe(false)
+      await finishRun(ctx, first.task)
       await ctx.scheduler.look()
       await expect.poll(() => took).toContain('Waiting')
-      expect(ctx.projects.task(waiting.id)?.agentId).toBe(first.id)
+      expect(ctx.projects.task(waiting.id)?.agentId).toBe(first.bot.id)
       expect(took).not.toContain('pick')
 
       const manual = ctx.projects.createTask({ projectId: project.id, name: 'Manual', ownerNode: ctx.nodes.self().id })
       await ctx.work.assignAndStart(manual.id)
-      expect(ctx.projects.task(manual.id)).toMatchObject({ status: 'In progress', agentId: second.id })
+      expect(ctx.projects.task(manual.id)).toMatchObject({ status: 'In progress', agentId: second.bot.id })
       expect(ctx.work.states().find(run => run.taskId === manual.id)?.state).toBe('queued')
     } finally {
       await ctx.fiber.dispose()
@@ -476,6 +558,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'access', expected: 'linux' },
     { mode: 'pinned', expected: undefined },
     { mode: 'fallback', expected: 'studio' },
     { mode: 'runtime', expected: 'linux' },
@@ -505,7 +588,7 @@ describe('waiting task rebalancing', () => {
       vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
-        if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
+        if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: mode === 'access' && id === 'studio' ? 'grok' : (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
         if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
         if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
@@ -590,9 +673,9 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     const journal = vi.spyOn(ctx.log, 'write')
     const record = vi.spyOn(ctx.projects, 'record')
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Slots' })
-    const tasks = ['First', 'Second', 'Third'].map(name => {
+    const tasks = ([['First', 'High'], ['Second', 'Medium'], ['Third', 'Low']] as const).map(([name, priority]) => {
       const bot = ctx.bots.create({ ...agent, name })
-      return ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
+      return ctx.projects.createTask({ projectId: project.id, name, priority, agentId: bot.id })
     })
     ctx.projects.setAutoRun(project.id, true)
     expect(await look()).toEqual([tasks[0]!.id])
@@ -604,19 +687,20 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     await look()
     expect(record.mock.calls.filter(([, fields]) => typeof fields.waitNotice === 'string')).toHaveLength(2)
     expect(journal.mock.calls.filter(([, event]) => event === 'scheduler.slot_wait')).toHaveLength(2)
-    releases.get('First')!()
-    await expect.poll(() => ctx.work.builderStatus().running).toBe(0)
+    await finishRun(ctx, tasks[0]!)
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 0 })
     expect(await look()).toEqual([tasks[1]!.id])
+    await expect.poll(() => took, { timeout: 5_000 }).toContain('Second')
+    expect(ctx.projects.task(tasks[0]!.id)?.status).toBe('Review')
     expect(ctx.projects.task(tasks[1]!.id)?.waitNotice).toBeUndefined()
-    await expect.poll(() => took).toContain('Second')
     // A person may still put another task in the queue above the limit.
     ctx.work.start(tasks[2]!.id, { kind: 'person' })
     expect(ctx.projects.task(tasks[2]!.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })
     expect(ctx.projects.task(tasks[2]!.id)?.waitNotice).toBeUndefined()
     expect(ctx.work.builderStatus()).toMatchObject({ running: 1, queued: 1 })
   } finally {
-    vi.restoreAllMocks()
     await ctx.fiber.dispose()
+    vi.restoreAllMocks()
   }
 })
 

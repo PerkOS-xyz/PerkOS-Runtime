@@ -4,13 +4,16 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { projectScope, TASK } from '../src/main/core/board'
 import { Log, type LogEntry } from '../src/main/core/log'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
+import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 
 it('renders merge states, plain-language refusal and styled actions', () => {
@@ -27,16 +30,17 @@ it('places merge approval below the PR inside the card and suppresses the review
   expect(card).toContain("!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined)")
 })
 
-it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head'] as const)('prepares a person-approved merge card: %s', async scenario => {
+it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head', 'mergeable after retry', 'conflict after retry', 'still unknown', 'unknown without a card', 'old ownership refusal', 'owner merging'] as const)('prepares a merge card: %s', async scenario => {
   const sensitive = scenario === 'sensitive path'
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-merge-card-'))
   const ctx = new Context()
   let head = 'head'
+  const mergeabilityReads: (boolean | null)[] = []
   const repo = { full_name: 'test/repo' }
   const github = vi.fn(async (args: string[]) => {
     switch (args[1]) {
       case 'repos/test/repo/pulls/1':
-        return JSON.stringify({ number: 1, state: 'open', mergeable: true, title: 'Change', additions: 1000, deletions: 315, head: { ref: 'task', sha: head, repo }, base: { ref: 'main', repo } })
+        return JSON.stringify({ number: 1, state: 'open', mergeable: mergeabilityReads.length ? mergeabilityReads.shift() : true, title: 'Change', additions: 1000, deletions: 315, head: { ref: 'task', sha: head, repo }, base: { ref: 'main', repo } })
       case 'repos/test/repo': return JSON.stringify({ default_branch: 'main' })
       case 'repos/test/repo/commits/head/check-runs?per_page=100': return JSON.stringify({ check_runs: [] })
       case 'repos/test/repo/commits/head/status': return JSON.stringify({ total_count: 0 })
@@ -59,6 +63,76 @@ it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head'
     ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', branch: 'task' })
     const work = ctx.work as unknown as { prepareMerge(project: Project, task: Task): Promise<void> }
     const prepare = () => work.prepareMerge(ctx.projects.project(project.id)!, ctx.projects.task(task.id)!)
+    if (scenario === 'old ownership refusal' || scenario === 'owner merging') {
+      await ctx.plugin(ProjectChat)
+      ctx.projects.setMergePolicy(project.id, [], 2000)
+      const approved = ctx.projects.task(task.id)!
+      if (scenario === 'old ownership refusal') {
+        ctx.projects.recordMerge(approved, { id: 'card', pr: approved.pr!, head, state: 'blocked', reason: 'Other does this task, so only it records the work.', summary: '' })
+      }
+      ctx.oplog.write(projectScope(project.id), TASK, task.id, {
+        ownerNode: 'other-computer', ownerName: 'Other',
+        ...(scenario === 'owner merging' ? { approvalBy: 'reviewer' } : {}),
+      })
+      const reachable = vi.spyOn(ctx.nodes, 'reachable').mockReturnValue(new Set(['other-computer']))
+      const notice = vi.spyOn(ctx.projectChat, 'manualMerge')
+      try {
+        github.mockClear()
+        await prepare()
+        if (scenario === 'owner merging') {
+          expect(github).not.toHaveBeenCalled()
+          expect(notice).not.toHaveBeenCalled()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toBeUndefined()
+          reachable.mockReturnValue(new Set())
+          await prepare()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'ready', head })
+        } else {
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ id: 'card', state: 'ready', head, reason: '' })
+        }
+      } finally {
+        notice.mockRestore()
+        reachable.mockRestore()
+      }
+      return
+    }
+    if (scenario === 'mergeable after retry' || scenario === 'conflict after retry' || scenario === 'still unknown' || scenario === 'unknown without a card') {
+      ctx.projects.setMergePolicy(project.id, [], 2000)
+      if (scenario === 'still unknown') {
+        const current = ctx.projects.task(task.id)!
+        ctx.projects.recordMerge(current, { id: 'card', pr: current.pr!, head, state: 'blocked', reason: MERGE_CARD_CONFLICT, summary: '', blockedAt: Date.now() - 5 * 60_000 })
+      }
+      const previous = ctx.projects.task(task.id)?.mergeRequest
+      const outcome = scenario === 'mergeable after retry' ? true : scenario === 'conflict after retry' ? false : null
+      mergeabilityReads.push(null, null, null, outcome)
+      const recordMerge = vi.spyOn(ctx.projects, 'recordMerge')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        github.mockClear()
+        const preparing = prepare()
+        for (let reads = 1; reads <= 3; reads++) {
+          await vi.advanceTimersByTimeAsync(2_999)
+          expect(github).toHaveBeenCalledTimes(reads)
+          expect(recordMerge).not.toHaveBeenCalled()
+          await vi.advanceTimersByTimeAsync(1)
+        }
+        await preparing
+        expect(github.mock.calls.filter(([args]) => args[1] === 'repos/test/repo/pulls/1')).toHaveLength(4)
+        if (outcome === null) {
+          expect(github).toHaveBeenCalledTimes(4)
+          expect(recordMerge).not.toHaveBeenCalled()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toEqual(previous)
+        } else {
+          expect(recordMerge).toHaveBeenCalledTimes(1)
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject(outcome
+            ? { state: 'ready', head }
+            : { state: 'blocked', head, reason: MERGE_CARD_CONFLICT })
+        }
+      } finally {
+        vi.useRealTimers()
+        recordMerge.mockRestore()
+      }
+      return
+    }
     if (scenario === 'untouched failures' || scenario === 'unapproved head') {
       await ctx.plugin(Log, { dataDir })
       const events: LogEntry[] = []

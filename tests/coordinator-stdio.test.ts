@@ -49,8 +49,8 @@ beforeEach(async () => {
       const results: Record<string, unknown> = {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
         'tasks.list': [task, movedTask],
-        'nodes.self': { id: 'local-id', name: 'This computer' },
-        'nodes.list': [{ id: 'other-id', name: 'Other computer' }],
+        'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
+        'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240' }],
         'bots.list': [{ id: 'agent', name: 'Builder' }],
         'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }],
       }
@@ -186,7 +186,7 @@ it('asks to reconcile the board when the server resets event history', async () 
 })
 it('discovers computer IDs and lists agents locally or on a linked computer', async () => {
   await client.pair('123456')
-  expect(await callTool(client, 'list_agents', {})).toMatchObject({ computer: 'local-id', agents: [{ id: 'agent' }], computers: [{ id: 'local-id' }, { id: 'other-id' }] })
+  expect(await callTool(client, 'list_agents', {})).toMatchObject({ computer: 'local-id', agents: [{ id: 'agent' }], computers: [{ id: 'local-id', version: 'v0.1.1234', buildStatus: '6 builds behind' }, { id: 'other-id', version: 'v0.2.1240', buildStatus: 'Up to date' }] })
   expect(await callTool(client, 'list_agents', { computer: 'local-id' })).toMatchObject({ agents: [{ id: 'agent' }] })
   expect(await callTool(client, 'list_agents', { computer: 'other-id' })).toMatchObject({ agents: [{ id: 'remote-agent' }] })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'nodes.call', args: ['other-id', 'bots.list', []] }))

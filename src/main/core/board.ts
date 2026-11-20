@@ -23,7 +23,7 @@ export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
+const DISPATCH: readonly DispatchState[] = ['command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */
@@ -65,7 +65,7 @@ function readProof(value: unknown): TaskProof[] | undefined {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
-    return [{ ...failedFiles, ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -128,6 +128,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
+  if (typeof fields.commandBlockId === 'string') optional.commandBlockId = fields.commandBlockId
+  const commandAttempt = fields['commandAttempt']
+  if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
+    && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {
+    optional.commandAttempt = { id: commandAttempt.id, denied: commandAttempt.denied, ran: commandAttempt.ran }
+  }
   const identity = readRuntimeIdentity(fields['observedRuntime'])
   if (identity !== undefined) optional.observedRuntime = identity
   if (Array.isArray(fields['uncountedReviews'])) optional.uncountedReviews = fields['uncountedReviews'].filter((id): id is string => typeof id === 'string').slice(-20)
@@ -161,7 +167,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
   }
   const sizeRepair = fields['sizeRepair']
-  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
+  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed' || sizeRepair === 'sized') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') {
     const original = splitFrom as Record<string, unknown>

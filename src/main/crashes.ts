@@ -21,6 +21,7 @@ import type { LogFields, LogLevel } from './core/log'
 export const CRASH_DUMPS = 'crashes'
 /** How many times a window is reloaded in a minute before it shows the Reload page. */
 export const RELOADS_PER_MINUTE = 3
+const WINDOW_RECOVERY_MS = 5_000
 /** The hash the window opens with after it was reloaded, and the one of the Reload page. */
 export const RELOADED_HASH = 'reloaded'
 export const CRASHED_HASH = 'crashed'
@@ -126,12 +127,37 @@ function errorText(error: unknown): { message: string; stack?: string } {
   return { message: String(error) }
 }
 
-interface ProcessLike { on(event: 'uncaughtException' | 'unhandledRejection', listener: (error: unknown) => void): unknown }
+type TerminalStream = 'stdout' | 'stderr'
+type ErrorStream = { on(event: 'error', listener: (error: unknown) => void): unknown }
+interface ProcessLike extends Record<TerminalStream, ErrorStream> {
+  on(event: 'uncaughtException' | 'unhandledRejection', listener: (error: unknown) => void): unknown
+}
 interface ChildGone { type: string; reason: string; exitCode: number; name?: string; serviceName?: string }
 interface AppLike { on(event: 'child-process-gone', listener: (event: unknown, details: ChildGone) => void): unknown }
 
+let recordTerminalLoss: ((stream: TerminalStream, code: string) => void) | undefined
+
+function handleTerminalError(stream: TerminalStream, error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code !== 'EIO' && code !== 'EPIPE') throw error
+  recordTerminalLoss?.(stream, code)
+}
+
+/** A console implementation can also throw synchronously while writing to a closed terminal. */
+export function guardConsoleWrite(stream: TerminalStream, write: () => void): void {
+  try { write() } catch (error) { handleTerminalError(stream, error) }
+}
+
 /** The main process's uncaught errors and helper processes that went. A helper that ended by itself is no crash. */
 export function guardProcess(keeper: CrashKeeper, proc: ProcessLike, app: AppLike): void {
+  let terminalLossRecorded = false
+  recordTerminalLoss = (stream, code) => {
+    if (terminalLossRecorded) return
+    terminalLossRecorded = true
+    keeper.record('warn', 'app.terminal_lost', 'The app could not write to its terminal', { stream, code })
+  }
+  proc.stdout.on('error', error => handleTerminalError('stdout', error))
+  proc.stderr.on('error', error => handleTerminalError('stderr', error))
   proc.on('uncaughtException', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
   proc.on('unhandledRejection', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
   app.on('child-process-gone', (_event, details) => {
@@ -146,8 +172,9 @@ export function guardProcess(keeper: CrashKeeper, proc: ProcessLike, app: AppLik
 interface GoneDetails { reason: string; exitCode: number }
 export interface WindowLike {
   isDestroyed(): boolean
-  on(event: 'unresponsive' | 'responsive', listener: () => void): unknown
+  on(event: 'unresponsive' | 'responsive' | 'closed', listener: () => void): unknown
   webContents: {
+    forcefullyCrashRenderer(): void
     on(event: 'render-process-gone', listener: (event: unknown, details: GoneDetails) => void): unknown
     loadURL(url: string): Promise<void>
   }
@@ -160,13 +187,37 @@ export interface WindowLike {
  */
 export function guardWindow(keeper: CrashKeeper, window: WindowLike, appUrl: string, allow = reloadLimit()): void {
   const page = appUrl.split('#')[0]!
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let recovering = false
+  const cancel = (): void => {
+    clearTimeout(timer)
+    timer = undefined
+  }
   window.webContents.on('render-process-gone', (_event, details) => {
+    cancel()
+    const hung = recovering
+    recovering = false
     // The window closing on purpose is no crash.
     if (details.reason === 'clean-exit' || window.isDestroyed()) return
     const reload = allow()
-    keeper.record('error', 'crash.window_gone', `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
+    keeper.record('error', 'crash.window_gone', hung ? 'The window stopped answering' : `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: hung ? 'unresponsive' : details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
     void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* Silent: a window that cannot load stays as it is; the crash is already recorded above. */ })
   })
-  window.on('unresponsive', () => keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {}))
-  window.on('responsive', () => keeper.record('info', 'window.responsive', 'The window answers again', {}))
+  window.on('unresponsive', () => {
+    if (timer !== undefined || recovering || window.isDestroyed()) return
+    keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {})
+    timer = setTimeout(() => {
+      timer = undefined
+      if (window.isDestroyed()) return
+      recovering = true
+      // A navigation can stall in the hung process. End it so the existing recovery loads in a fresh one.
+      window.webContents.forcefullyCrashRenderer()
+    }, WINDOW_RECOVERY_MS)
+  })
+  window.on('responsive', () => {
+    if (recovering) return
+    cancel()
+    keeper.record('info', 'window.responsive', 'The window answers again', {})
+  })
+  window.on('closed', cancel)
 }

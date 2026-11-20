@@ -9,7 +9,7 @@ const task = (id: string, patch: Partial<Task> = {}): Task => ({
 const question = (id: string, patch: Partial<CoordinationMessage> = {}): CoordinationMessage => ({
   id, kind: 'question', from: 'local', fromName: 'Sparky', to: 'person', text: 'Which option?', ts: 50, ...patch,
 })
-const merge = (state: string, reason?: string) => ({ state, reason }) as NonNullable<Task['mergeRequest']>
+const merge = (state: string, reason?: string) => ({ state, reason, pr: 'https://github.com/o/r/pull/7' }) as NonNullable<Task['mergeRequest']>
 const review = (patch: Partial<TaskReview>): TaskReview => ({ id: 'r', round: 1, ...patch }) as TaskReview
 
 it('lists a retryable task once the project spends its daily repairs', () => {
@@ -35,11 +35,15 @@ it('lists person review, failed dispatch, conflicts, and manual merge decisions'
     task('failed', { status: 'Backlog', dispatchState: 'failed', error: 'Agent unavailable' }),
     task('ready', { dispatchState: 'awaiting_merge', mergeRequest: merge('ready') }),
     task('blocked', { mergeRequest: merge('blocked', 'Needs a manual merge on GitHub: destination changed') }),
-    task('manual', { dispatchState: 'awaiting_merge', reviewNotice: 'Needs a manual merge on GitHub: destination changed' }),
+    task('manual', { dispatchState: 'awaiting_merge', pr: 'https://github.com/o/r/pull/8', reviewNotice: 'Needs a manual merge on GitHub: destination changed' }),
+    task('no-pr', { dispatchState: 'awaiting_merge', reviewNotice: 'Needs a manual merge on GitHub: destination changed' }),
     task('dismissed', { mergeRequest: merge('dismissed') }),
     task('review'),
   ]
-  expect(needsYou(project, board).map(item => [item.taskId, item.reason, item.action])).toEqual([
+  const items = needsYou(project, board)
+  expect(items.find(item => item.taskId === 'blocked')?.pr).toBe('https://github.com/o/r/pull/7')
+  expect(items.find(item => item.taskId === 'manual')?.pr).toBe('https://github.com/o/r/pull/8')
+  expect(items.map(item => [item.taskId, item.reason, item.action])).toEqual([
     ['rounds', 'Stopped after 3 reviewer rounds', 'open'],
     ['large', 'Diff too large for every reviewer', 'open'],
     ['conflict', 'Changed on two computers', 'open'],
@@ -47,6 +51,7 @@ it('lists person review, failed dispatch, conflicts, and manual merge decisions'
     ['ready', 'Ready to merge', 'open'],
     ['blocked', 'Needs a manual merge on GitHub: destination changed', 'open-pull-request'],
     ['manual', 'Needs a manual merge on GitHub: destination changed', 'open-pull-request'],
+    ['no-pr', 'Needs a manual merge on GitHub: destination changed', 'open'],
     ['dismissed', 'Merge dismissed', 'open'],
     ['review', 'Ready for your review', 'open'],
   ])
@@ -57,6 +62,8 @@ it('leaves out checks, reviewer and agent work, dependencies, automatic merges a
     task('checks', { reviewNotice: 'Waiting for checks on TASK-88' }),
     task('reviewer', { reviewAttempt: 'r', reviews: [review({ state: 'reviewing' })] }),
     task('available-reviewer', { reviewNotice: 'No reachable reviewer other than the author. Try again later.' }),
+    task('updating', { reviewNotice: 'Computer is draining for an app update.' }),
+    task('sizing', { reviewNotice: 'Waiting for you: change size before review. {"action":"split"}' }),
     task('review-in-transit', { reviewAttempt: 'new' }),
     task('merge-approved', { dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.' }),
     task('merge-retry', { mergeRequest: merge('retry') }),

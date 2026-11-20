@@ -1,3 +1,4 @@
+import { cannotRunCommands } from '../../shared/command-status'
 import { taskJournal } from './attempt-journal'
 import type { JournalEvent } from '../../shared/journal-events'
 /**
@@ -19,9 +20,9 @@ import type { JournalEvent } from '../../shared/journal-events'
  */
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
+import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
@@ -37,6 +38,16 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './work'
+
+/** Count one outcome for this build attempt, including when the task has moved away. */
+export function journalCommandRepair(ctx: Context, task: Task, runId: string, agent: Bot, moved: boolean): void {
+  ctx.get('log')?.write('info', moved ? 'repair.build_commands_moved' : 'repair.build_commands_asked', {
+    projectId: task.projectId, taskId: task.id, taskCode: task.code, runId, agentId: agent.id,
+    attemptId: task.attempt?.runId === runId ? task.attempt.attemptId : null,
+    msg: `${agent.name} cannot run commands.`,
+    data: { reason: 'the builder could not run commands' },
+  })
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -61,8 +72,6 @@ export const PER_TASK = REPAIR_PER_TASK
 export { REPAIR_PER_DAY as PER_DAY }
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
-
-export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
 
 /** Journal the size question when a builder cannot split again. */
 export function recordSizeRepair(ctx: Context, task: Task, detail?: string): void {
@@ -220,7 +229,7 @@ export class Repair extends Service {
   private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
     if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
-    if (notice === undefined || notice.startsWith(BUILD_SIZE_NOTICE) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
+    if (notice === undefined || isWorkRetryNotice(notice) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const lines = /(\d+) changed lines, over the \d+-line limit/.exec(notice)?.[1]
     const chars = /(\d+) characters, over the \d+-character limit for automatic merge/.exec(notice)?.[1]
     if ((lines !== undefined && Number(lines) <= (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
@@ -330,11 +339,13 @@ export class Repair extends Service {
       }
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
+      const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''))
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
         return false
       }
       if (secretLocations !== undefined) this.ctx.projects.record(task.id, { repair: next })
+      if (blocked) return true // The command retry journals the move or the handoff to the person.
     } else if (!this.ctx.work.repairReview(task.id, next)) return false
     this.tell(project, task, note)
     this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count, durationMs: duration() } })

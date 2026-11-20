@@ -427,6 +427,23 @@ it('hides the header control at zero and opens a standalone coordinator question
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
 
+it('opens the question requested from Home after coordination loads', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let load
+  window.perkos = { coordination: { get: () => new Promise(resolve => { load = resolve }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const onOpened = vi.fn()
+  const open = { taskIds: [], questionId: 'chosen', version: 1 }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} open={open} onOpened={onOpened} onEdit={() => {}} />))
+  const message = { from: 'local', to: 'person', kind: 'question', ts: Date.now() }
+  await act(async () => load({ messages: [
+    { ...message, id: 'other', text: 'Which draft?' },
+    { ...message, id: 'chosen', text: 'Which release?' },
+  ] }))
+  expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release?')
+  expect(onOpened).toHaveBeenCalledExactlyOnceWith(1)
+})
+
 it('shows column pace only with enough samples and refreshes when a task reaches Done', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const min = 60_000
@@ -550,4 +567,31 @@ it('updates the details when a linked agent starts or finishes work', async () =
   await update([run])
   expect(line()).toBe('0 free agents')
   expect(call).toHaveBeenCalledTimes(1)
+})
+
+it('shows the zero-slot notice and offers a move in both board layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const waiting = { ...task, ownerNode: 'local' }
+  const move = { ownerNode: 'mini', ownerName: 'Mac mini', agentId: 'b', agentName: 'Builder' }
+  const moveWaitingBuild = vi.fn().mockResolvedValue(undefined)
+  window.perkos = {
+    tasks: {
+      buildWaits: async () => ({ [waiting.id]: { ownerNode: waiting.ownerNode, notice: 'Mac Studio has no build slots available because it is short of memory.', move } }),
+      moveWaitingBuild,
+    },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: () => () => {},
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const card of ['.board-card', '.board-compact-task']) {
+    if (card === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    const tile = host.querySelector(card)
+    expect(tile.textContent).toContain('Mac Studio has no build slots available because it is short of memory.')
+    const offer = [...tile.querySelectorAll('button')].find(button => button.textContent.trim() === 'Move to Builder on Mac mini')
+    expect(offer).toBeDefined()
+    await act(async () => offer.click())
+    expect(moveWaitingBuild).toHaveBeenLastCalledWith(waiting.id, 'mini', 'b')
+    expect(host.querySelector('[role="dialog"]')).toBeNull()
+  }
 })

@@ -1,3 +1,4 @@
+import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
 import { APPROVE_AFTER_MAIN, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
@@ -12,12 +13,24 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 }
 
 export const REVIEW_ROUND_CAP = 3
+export const MAX_REVIEW_ROUND_LIMIT = 50
+export function isReviewRoundLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_REVIEW_ROUND_LIMIT
+}
 export const REVIEW_DIFF_LIMIT = diffBudget()
 export const DEFAULT_MERGE_MAX_LINES = 600
 export const MAX_MERGE_MAX_LINES = 5_000
 
 /** Character length of the raw Git patch used for the automatic merge limit. */
 export const diffCharacters = (diff: string): number => diff.length
+
+export const DEFAULT_CHECK_MINUTES = 10
+export const MIN_CHECK_MINUTES = 5
+export const MAX_CHECK_MINUTES = 60
+
+export function isCheckMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_CHECK_MINUTES && value <= MAX_CHECK_MINUTES
+}
 
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
@@ -45,7 +58,8 @@ export function localReviewerBusiness(business: string | undefined, orgs: readon
 
 /** Availability failures are temporary, including notices saved by older versions. */
 export function waitingForReviewer(notice: string | undefined): boolean {
-  return notice !== undefined && (notice.startsWith('No reachable reviewer other than the author.')
+  return notice !== undefined && (notice === NO_ACCESS_REVIEWER
+    || notice.startsWith('No reachable reviewer other than the author.')
     || notice.startsWith('Available reviewers cannot guarantee a review without commands or writes.'))
 }
 
@@ -54,17 +68,18 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  * @param sparky - whether Sparky moves stuck work in this project; when it does not, or has used its two tries on
  *   this task, the line asks the person instead of promising a retry.
  */
-export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number): string {
+export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number, roundLimit = REVIEW_ROUND_CAP): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
   if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
+  if (task.reviewNotice === NO_ACCESS_REVIEWER) return task.reviewNotice
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
+  const limit = task.reviewRoundLimit ?? roundLimit
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }
@@ -186,7 +201,8 @@ export interface TaskSummaryView {
 export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 'reviewNotice' | 'reviewedBy' | 'reviewedOn' | 'repair' | 'proof' | 'dispatchState'>, sparky = true, today?: number): TaskSummaryView | undefined {
   if (task.status !== 'Review' && task.status !== 'Done') return undefined
   const checks = (task.proof ?? []).filter(line => line.command !== undefined)
-  const failed = checks.filter(line => line.status !== 'passed').length
+  const stopped = checks.find(line => line.timedOut)
+  const failed = checks.filter(line => line.status !== 'passed' && !line.timedOut).length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
     : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
@@ -194,7 +210,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
     : 'Waiting for its review.'
   return {
     line, failed: failed > 0,
-    ...(checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
+    ...(stopped && failed === 0 ? { checks: stopped.note } : checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
   }
 }
 

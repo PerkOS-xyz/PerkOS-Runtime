@@ -1,12 +1,12 @@
 import { boardStats, statLines } from '../../../shared/board-stats'
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
-import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
+import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { buildersFor } from '../../../shared/setup'
 import type { Crew } from './crews'
-import { chooseFolder, FolderPathField } from '../chat/FolderPath'
+import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
 export function reviewMergeSummary(review: Project['review'], automatic: boolean, merger?: string): string {
@@ -15,48 +15,169 @@ export function reviewMergeSummary(review: Project['review'], automatic: boolean
   return `Agents work, ${reviewer}, ${merge}.`
 }
 
-type Save = (operation: () => Promise<unknown>) => Promise<void>
+const labels = {
+  folder: 'Folder', access: 'Access', allow: 'Commands agents may run', review: 'Review', merger: 'Who merges',
+  router: 'Who routes', moves: 'Move tasks', excluded: 'Computers that take moved tasks',
+  builders: 'Builders the router may use', mergerBuilds: 'The merging computer builds',
+  automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
+  lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
+  rebalance: 'Move waiting tasks to free agents',
+  limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
+} as const
 
-/** Feedback belongs to the control whose API call completed. */
-function Setting({ label, hint, children }: { label: string; hint: string; children: (save: Save, id: string) => ReactNode }) {
-  const id = useId()
-  const [feedback, setFeedback] = useState<{ saved?: boolean; error?: string }>({})
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const revision = useRef(0)
-  useEffect(() => () => { clearTimeout(timer.current); revision.current++ }, [])
-  const save: Save = operation => {
-    const attempt = ++revision.current
-    clearTimeout(timer.current)
-    setFeedback({})
-    return Promise.resolve().then(operation).then(() => {
-      if (attempt !== revision.current) return
-      setFeedback({ saved: true })
-      timer.current = setTimeout(() => setFeedback({}), 2200)
-    }, failure => {
-      if (attempt === revision.current) setFeedback({ error: failure instanceof Error ? failure.message : String(failure) })
-    })
+function readSettings(project: Project, localId: string) {
+  return {
+    folder: project.folder ?? null,
+    access: project.access ?? 'ask',
+    allow: project.allow ?? [],
+    review: project.review ?? 'person',
+    merger: project.merger ? project.merger.nodeId + ':' + project.merger.agentId : '',
+    router: project.router === undefined ? 'nobody' : project.router.nodeId === localId ? 'here' : 'elsewhere',
+    moves: project.router?.moves === true,
+    excluded: project.router?.settings?.excluded ?? [],
+    builders: project.router?.settings?.builders,
+    mergerBuilds: project.router?.settings?.mergerBuilds ?? 'last',
+    automatic: project.mergeAfterApproval === true,
+    selfRepair: project.selfRepair !== false,
+    paths: (project.mergeSensitivePaths ?? ['.github/**']).join('\n'),
+    lines: String(project.mergeMaxLines ?? 600),
+    diff: String(project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
+    checkMinutes: String(project.checkMinutes ?? DEFAULT_CHECK_MINUTES),
+    rebalance: project.rebalanceWaiting !== false,
+    limit: String(project.reviewLimit ?? REVIEW_LIMIT),
+    rounds: String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP),
+    key: project.key ?? '',
   }
+}
+
+type Values = ReturnType<typeof readSettings>
+type Field = keyof Values
+type Errors = Partial<Record<Field, string>>
+const fields = Object.keys(labels) as Field[]
+const mergeFields = ['paths', 'lines', 'diff', 'checkMinutes'] as const
+const routerOptions = ['moves', 'excluded', 'builders', 'mergerBuilds'] as const
+
+function equal(a: Values[Field], b: Values[Field]): boolean {
+  return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every(value => b.includes(value)) : a === b
+}
+
+function Setting({ label, hint, changed, error, children }: {
+  label: string; hint: string; changed?: boolean; error?: string | undefined; children: (id: string) => ReactNode
+}) {
+  const id = useId()
   return <div className="project-setting">
-    <label htmlFor={id}>{label}</label>
-    <div className="project-setting-control">{children(save, id)}
-      {feedback.saved && <span className="setting-saved" role="status">Saved</span>}
-      <small id={`${id}-hint`}>{hint}</small>
-      {feedback.error && <p className="error-line" role="alert">{feedback.error}</p>}
+    <div className="project-setting-label"><label htmlFor={id}>{label}</label>{changed && <small>Changed</small>}</div>
+    <div className="project-setting-control">{children(id)}
+      <small id={id + '-hint'}>{hint}</small>
+      {error && <p className="error-line" role="alert">{error}</p>}
     </div>
   </div>
 }
 
-export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void }) {
+export type ProjectSettingsHandle = { dirty: boolean; busy: boolean; reset: () => void; focusReviewLimit: () => void }
+
+const sections = ['Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal'] as const
+type Section = typeof sections[number]
+const sectionForField: Record<Field, Section> = {
+  folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
+  review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
+  selfRepair: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
+  diff: 'Review and merge', checkMinutes: 'Review and merge',
+  router: 'Routing', moves: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
+  rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
+}
+
+export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle, workspace, about, ref }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void; workspace?: ReactNode; about?: ReactNode; ref?: Ref<ProjectSettingsHandle> }) {
+  const [section, setSection] = useState<Section>('Workspace')
+  const [focusLimit, setFocusLimit] = useState(false)
+  const content = useRef<HTMLDivElement>(null)
+  const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
-  // A paired phone or browser sees the folder; it is chosen at a computer.
+  const [picking, setPicking] = useState(false)
+  const [command, setCommand] = useState<string>()
+  const [draft, setDraft] = useState<Partial<Values>>({})
+  const [confirmed, setConfirmed] = useState<Partial<Record<Field, { previous: Values[Field]; value: Values[Field] }>>>({})
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [errors, setErrors] = useState<Errors>({})
+  const [report, setReport] = useState('')
+  const mergeDetails = useRef<HTMLDetailsElement>(null)
   const onDevice = useOnDevice()
-  const access = project.access ?? 'ask'
+  const disabled = onDevice || saving || picking
+  const source = readSettings(project, localId)
+  const baseline = { ...source }
+  for (const field of fields) {
+    const entry = confirmed[field]
+    if (entry && equal(source[field], entry.previous)) Object.assign(baseline, { [field]: entry.value })
+  }
+  // Keep confirmed writes visible while the board's project update is in flight.
+  useEffect(() => {
+    const current = readSettings(project, localId)
+    setConfirmed(previous => {
+      const next = { ...previous }
+      for (const field of fields) {
+        const entry = previous[field]
+        if (entry && !equal(current[field], entry.previous)) delete next[field]
+      }
+      return Object.keys(next).length === Object.keys(previous).length ? previous : next
+    })
+  }, [project, localId, confirmed])
+  // Taking over routing starts with task moves off, as setRouter does.
+  const switchingRouter = draft.router === 'here' && baseline.router === 'elsewhere'
+  const editBaseline = switchingRouter ? { ...baseline, moves: false } : baseline
+  const values = { ...editBaseline, ...draft }
+  const changed = (field: Field): boolean =>
+    !equal(values[field], editBaseline[field]) || (field === 'allow' && Boolean(command?.trim()))
+  const dirty = fields.some(changed)
+  const feedback = (field: Field) => ({ label: labels[field], changed: changed(field), error: errors[field] })
+  const clearFeedback = (field: Field): void => {
+    setErrors(previous => ({ ...previous, [field]: undefined }))
+    setSaved(false)
+    setReport('')
+  }
+  const edit = <K extends Field>(field: K, value: Values[K]): void => {
+    setDraft(previous => {
+      const next = { ...previous }
+      if (equal(value, editBaseline[field])) delete next[field]
+      else next[field] = value
+      if (field === 'router') {
+        if (value === 'nobody') for (const option of routerOptions) delete next[option]
+        else delete next.moves
+      }
+      return next
+    })
+    clearFeedback(field)
+  }
+  const cancel = (): void => {
+    setDraft({})
+    setTyping(undefined)
+    setCommand(undefined)
+    setErrors({})
+    setSaved(false)
+    setReport('')
+  }
+  const selectSection = (next: Section): void => {
+    setSection(next)
+    if (content.current) content.current.scrollTop = 0
+  }
+  useImperativeHandle(ref, () => ({
+    dirty, busy: saving || picking,
+    reset: () => { cancel(); selectSection('Workspace') },
+    focusReviewLimit: () => { selectSection('Board'); setFocusLimit(true) },
+  }))
+  useEffect(() => {
+    if (!focusLimit) return
+    reviewLimit.current?.focus()
+    setFocusLimit(false)
+  }, [focusLimit])
+
+
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
-  const merger = candidates.find(item => item.nodeId === project.merger?.nodeId && item.agentId === project.merger?.agentId)
-  const mergerName = merger?.name ?? project.merger?.name?.split(' · ')[0]
-  const routingHere = project.router?.nodeId === localId
+  const merger = candidates.find(item => item.nodeId + ':' + item.agentId === values.merger)
+  const mergerName = merger?.name ?? (values.merger ? project.merger?.name?.split(' · ')[0] : undefined)
+  const routingHere = values.router === 'here'
   const unlinkedOwners = new Map<string, string>()
   if (routingHere) {
     const linkedIds = new Set(linkedNodes.map(node => node.id))
@@ -67,17 +188,143 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       }
     }
   }
-  const routing = project.router?.settings
-  const builders = project.router === undefined ? [] : crews.map(crew => ({
+  const builders = values.router === 'nobody' ? [] : crews.map(crew => ({
     crew,
     choices: buildersFor(crew.agents, crew.orgId ?? project.orgId).candidates,
   }))
-  const saveRouting = (save: Save, settings: RouterSettings) => save(() => window.perkos.projects.setRouter(project.id, { settings }))
-  const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
-  const maxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
-  return <>
-    {!onDevice && <section className="project-settings-section"><h2>Audit</h2>
+
+  const showErrors = (problems: Errors): void => {
+    setErrors({ ...problems })
+    const first = fields.find(field => problems[field] !== undefined)
+    if (first !== undefined) selectSection(sectionForField[first])
+    if (mergeFields.some(field => problems[field]) && mergeDetails.current) mergeDetails.current.open = true
+  }
+
+  const save = async (): Promise<void> => {
+    if (!dirty || disabled) return
+    const problems: Errors = {}
+    const number = (field: 'lines' | 'diff' | 'checkMinutes' | 'limit' | 'rounds', min: number, max: number, message: string): number => {
+      const value = Number(values[field])
+      if (values[field] === '' || !Number.isInteger(value) || value < min || value > max) problems[field] = message
+      return value
+    }
+    const mergeChanged = mergeFields.some(changed)
+    const lines = mergeChanged ? number('lines', 0, MAX_MERGE_MAX_LINES, 'Changed lines must be a whole number from 0 to 5,000.') : 0
+    const diff = mergeChanged ? number('diff', MIN_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF,
+      `Diff size must be a whole number from ${MIN_MERGE_MAX_DIFF.toLocaleString('en-US')} to ${MAX_MERGE_MAX_DIFF.toLocaleString('en-US')} characters.`) : 0
+    const checkMinutes = mergeChanged ? number('checkMinutes', MIN_CHECK_MINUTES, MAX_CHECK_MINUTES,
+      'Check time must be a whole number from 5 to 60 minutes.') : 0
+    const limit = changed('limit') ? number('limit', 0, REVIEW_LIMIT_MAX,
+      `The Review limit is a whole number from 0 to ${REVIEW_LIMIT_MAX}. Use 0 for no limit.`) : 0
+    const rounds = changed('rounds') ? number('rounds', 1, MAX_REVIEW_ROUND_LIMIT,
+      `The review round limit is a whole number from 1 to ${MAX_REVIEW_ROUND_LIMIT}.`) : 0
+    const key = values.key.trim().toUpperCase()
+    if (changed('key')) {
+      if (!/^[A-Z]{1,4}$/.test(key)) problems.key = 'Use one to four letters for the task code prefix.'
+      else if (key === 'PR') problems.key = 'PR looks like a pull request. Pick another key.'
+    }
+    const allow = [...new Set([...values.allow, command ?? ''].map(each => each.trim().replace(/\s+/g, ' ')).filter(Boolean))]
+    if (changed('allow')) {
+      const invalid = allow.find(each => each.length > 120 || !/^[\w@./:=+-]+( [\w@./:=+-]+)*$/.test(each))
+      if (invalid) problems.allow = `"${invalid.slice(0, 60)}" is not one plain command. Allow a command like npm run e2e, without pipes, chains or redirections.`
+      else if (allow.length > 20) problems.allow = 'Allow up to 20 commands.'
+    }
+    if (changed('folder') && values.folder !== null && !/^(?:[\\/]|[A-Za-z]:[\\/]|~(?:[\\/]|$))/.test(values.folder.trim())) {
+      problems.folder = "Type the folder's full path."
+    }
+    if (changed('merger') && values.merger && !merger) problems.merger = 'Choose an available merging agent.'
+    if (changed('excluded') && values.excluded.some(id => !/^[^:\s]+$/.test(id))) problems.excluded = 'Choose computers by their IDs.'
+    if (changed('builders') && values.builders?.some(id => !/^[^:\s]+:[^:\s]+$/.test(id))) problems.builders = 'Choose builders by their computer and agent IDs.'
+    setReport('')
+    showErrors(problems)
+    if (Object.keys(problems).length) return
+
+    const api = window.perkos.projects
+    const id = project.id
+    const operations: { fields: Field[]; run: () => Promise<unknown> }[] = []
+    const queue = (group: readonly Field[], run: () => Promise<unknown>): void => {
+      const edited = group.filter(changed)
+      if (edited.length) operations.push({ fields: edited, run })
+    }
+    const applied = { ...values, allow, key }
+    queue(['folder'], async () => {
+      if (values.folder === null) await api.clearFolder(id)
+      else applied.folder = await api.setFolderPath(id, values.folder, typing === undefined)
+    })
+    queue(['access'], () => api.setAccess(id, values.access))
+    queue(['allow'], () => api.setAllowed(id, allow))
+    queue(['review'], () => api.setReview(id, values.review))
+    queue(['merger'], () => api.setMerger(id, merger))
+    queue(['router'], () => api.setRouter(id, values.router === 'here' ? true : null))
+    const routing: RouterSettings = {
+      ...(changed('excluded') ? { excluded: values.excluded } : {}),
+      ...(changed('builders') && values.builders !== undefined ? { builders: values.builders } : {}),
+      ...(changed('mergerBuilds') ? { mergerBuilds: values.mergerBuilds } : {}),
+    }
+    const failed: Field[] = []
+    queue(routerOptions, async () => {
+      if (failed.includes('router')) throw new Error('Save the routing computer first.')
+      return api.setRouter(id, {
+        ...(changed('moves') ? { moves: values.moves } : {}),
+        ...(Object.keys(routing).length ? { settings: routing } : {}),
+      })
+    })
+    queue(['automatic'], () => api.setMergeAfterApproval(id, values.automatic))
+    queue(['selfRepair'], () => api.setSelfRepair(id, values.selfRepair))
+    const paths = values.paths.split('\n').map(path => path.trim()).filter(Boolean)
+    queue(mergeFields, () => api.setMergePolicy(id, paths, lines, diff, checkMinutes))
+    if (mergeChanged) Object.assign(applied, { paths: paths.join('\n'), lines: String(lines), diff: String(diff), checkMinutes: String(checkMinutes) })
+    queue(['rebalance'], () => api.setRebalanceWaiting(id, values.rebalance))
+    queue(['limit'], () => api.setReviewLimit(id, limit))
+    queue(['rounds'], () => api.setReviewRoundLimit(id, rounds))
+    if (changed('limit')) applied.limit = String(limit)
+    queue(['key'], () => api.update(id, { key }))
+
+    setSaving(true)
+    const succeeded: Field[] = []
+    for (const operation of operations) {
+      try {
+        await operation.run()
+        succeeded.push(...operation.fields)
+      } catch (error) {
+        failed.push(...operation.fields)
+        problems[operation.fields[0]!] = error instanceof Error ? error.message : String(error)
+      }
+    }
+    setConfirmed(previous => {
+      const next = { ...previous }
+      if (succeeded.includes('router')) {
+        if (values.router === 'nobody') {
+          const defaults: Pick<Values, typeof routerOptions[number]> = { moves: false, excluded: [], builders: undefined, mergerBuilds: 'last' }
+          for (const field of routerOptions) next[field] = { previous: source[field], value: defaults[field] }
+        } else if (switchingRouter) next.moves = { previous: source.moves, value: false }
+      }
+      for (const field of succeeded) next[field] = { previous: source[field], value: applied[field] }
+      return next
+    })
+    setDraft(previous => {
+      const remaining = { ...previous }
+      for (const field of fields) if (!failed.includes(field)) delete remaining[field]
+      return remaining
+    })
+    if (succeeded.includes('folder')) setTyping(undefined)
+    if (succeeded.includes('allow')) setCommand(undefined)
+    showErrors(problems)
+    if (failed.length) {
+      setReport(`Saved: ${succeeded.map(field => labels[field]).join(', ') || 'None'}. Not saved: ${failed.map(field => labels[field]).join(', ')}.`)
+    } else setSaved(true)
+    setSaving(false)
+  }
+
+  const actions = (top = false) => !onDevice && <div className="project-settings-actions">
+    <button type="button" className="primary" disabled={!dirty || disabled} onClick={() => { void save() }}>Save</button>
+    <button type="button" className="ghost" disabled={disabled} onClick={cancel}>Cancel</button>
+    {top && saved && <span className="setting-saved" role="status">Saved</span>}
+  </div>
+
+  const panels = <>
+    {!onDevice && <section hidden={section !== 'Audit'} className="project-settings-section"><h2>Audit</h2>
       <button type="button" className="ghost" disabled={exporting} onClick={async () => {
         setExporting(true); setAuditMessage('')
         try { if (await window.perkos.projects.exportAudit(project.id)) setAuditMessage('Audit trail saved.') }
@@ -86,70 +333,102 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       }}>Export audit trail</button>
       {auditMessage && <p role="status">{auditMessage}</p>}
     </section>}
-    <section className="project-settings-section"><h2>Workspace</h2>
-      <Setting label="Folder" hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{(save, id) => typing !== undefined
-        ? <FolderPathField example={typing} current={project.folder} onChoose={path => save(async () => { await window.perkos.projects.setFolderPath(project.id, path); setTyping(undefined) })} onCancel={() => setTyping(undefined)} />
+    <section hidden={section !== 'Workspace'} className="project-settings-section"><h2>Workspace</h2>
+      <Setting {...feedback('folder')} hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{id => typing !== undefined
+        ? <div className="folder-chip">
+          <input id={id} value={values.folder ?? ''} placeholder={typing} autoFocus disabled={disabled} aria-label="The folder's full path on the computer" onChange={event => edit('folder', event.target.value)} />
+        </div>
         : <div className="folder-chip" id={id}>
-          <code title={project.folder}>{project.folder ?? 'No folder selected'}</code>
-          {!onDevice && <button type="button" className="folder-link" onClick={() => { void chooseFolder(async () => { await save(() => window.perkos.projects.pickFolder(project.id)) }, setTyping).catch(failure => save(() => Promise.reject(failure))) }}>{project.folder ? 'Change' : 'Choose'}</button>}
-          {!onDevice && project.folder && <button type="button" className="folder-clear" aria-label="Stop working in this folder" onClick={() => save(() => window.perkos.projects.clearFolder(project.id))}><X size={13} /></button>}
-        </div>}
-      </Setting>
-      {project.folder !== undefined && <Setting label="Access" hint={onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}>{(save, id) => <select id={id} aria-describedby={`${id}-hint`} value={access} disabled={onDevice} onChange={event => { const value = event.target.value as 'ask' | 'full'; save(() => window.perkos.projects.setAccess(project.id, value)) }}><option value="ask">Ask first</option><option value="full">Full access</option></select>}</Setting>}
-      {project.folder !== undefined && access === 'ask' && <Setting label="Commands agents may run" hint="Each allowed command may run with any arguments on every project computer.">{save => <AllowedCommands project={project} onSave={save} readOnly={onDevice} />}</Setting>}
+          <code title={values.folder ?? undefined}>{values.folder ?? 'No folder selected'}</code>
+          {!onDevice && <button type="button" className="folder-link" disabled={disabled} onClick={async () => {
+            setPicking(true)
+            try {
+              await chooseFolder(async () => {
+                const folder = await window.perkos.projects.pickFolder(project.id, true)
+                if (folder !== undefined) edit('folder', folder)
+              }, setTyping)
+            } catch (error) {
+              setErrors(previous => ({ ...previous, folder: error instanceof Error ? error.message : String(error) }))
+            } finally {
+              setPicking(false)
+            }
+          }}>{values.folder ? 'Change' : 'Choose'}</button>}
+          {!onDevice && values.folder && <button type="button" className="folder-clear" disabled={disabled} aria-label="Stop working in this folder" onClick={() => edit('folder', null)}><X size={13} /></button>}
+        </div>
+      }</Setting>
+      {(values.folder !== null || changed('access')) && <Setting {...feedback('access')} hint={onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}>{id =>
+        <select id={id} aria-describedby={id + '-hint'} value={values.access} disabled={disabled} onChange={event => edit('access', event.target.value as Values['access'])}><option value="ask">Ask first</option><option value="full">Full access</option></select>
+      }</Setting>}
+      {((values.folder !== null && values.access === 'ask') || changed('allow')) && <Setting {...feedback('allow')} hint="Each allowed command may run with any arguments on every project computer.">{() =>
+        <AllowedCommands allow={values.allow} adding={command} setAdding={value => { setCommand(value); clearFeedback('allow') }}
+          onChange={allow => edit('allow', allow)} readOnly={onDevice} disabled={disabled} />
+      }</Setting>}
+      {workspace}
     </section>
-    <section className="project-settings-section"><h2>Review and merge</h2>
-      <Setting label="Review" hint="Choose who reviews completed tasks.">{(save, id) => <select id={id} aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => { const value = event.target.value as 'person' | 'reviewer'; save(() => window.perkos.projects.setReview(project.id, value)) }}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
-      <Setting label="Who merges" hint="Choose an agent and computer, or merge yourself on GitHub.">{(save, id) => <select id={id} value={project.merger ? `${project.merger.nodeId}:${project.merger.agentId}` : ''} onChange={event => { const picked = candidates.find(item => `${item.nodeId}:${item.agentId}` === event.target.value); save(() => window.perkos.projects.setMerger(project.id, picked)) }}><option value="">You, on GitHub</option>{project.merger && !merger && <option value={`${project.merger.nodeId}:${project.merger.agentId}`}>{mergerName}</option>}{candidates.map(item => <option key={`${item.nodeId}:${item.agentId}`} value={`${item.nodeId}:${item.agentId}`}>{item.name}</option>)}</select>}</Setting>
-      <Setting label="Who routes" hint="The routing computer looks at every computer's free builders. Choose the computer you control the others from.">{(save, id) => <>
-        <select id={id} aria-describedby={`${id}-hint`} value={project.router === undefined ? 'nobody' : routingHere ? 'here' : 'elsewhere'} disabled={onDevice} onChange={event => {
-          const value = event.target.value === 'here' ? true : null
-          save(() => window.perkos.projects.setRouter(project.id, value))
-        }}>
+    <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>
+      <Setting {...feedback('review')} hint="Choose who reviews completed tasks.">{id => <select id={id} aria-label="Who reviews tasks" value={values.review} disabled={disabled} onChange={event => edit('review', event.target.value as Values['review'])}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
+      <Setting {...feedback('merger')} hint="Choose an agent and computer, or merge yourself on GitHub.">{id => <select id={id} value={values.merger} disabled={disabled} onChange={event => edit('merger', event.target.value)}><option value="">You, on GitHub</option>{values.merger && !merger && <option value={values.merger}>{mergerName ?? values.merger}</option>}{candidates.map(item => <option key={item.nodeId + ':' + item.agentId} value={item.nodeId + ':' + item.agentId}>{item.name}</option>)}</select>}</Setting>
+      <Setting {...feedback('automatic')} hint="Automatic merging still follows your merge limits.">{id => <select id={id} value={values.automatic ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('automatic', event.target.value === 'auto')}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
+      <p className="project-merge-summary">{reviewMergeSummary(values.review, values.automatic, mergerName)}</p>
+      <Setting {...feedback('selfRepair')} hint="Choose whether Sparky moves stuck work or asks you first.">{id => <select id={id} value={values.selfRepair ? 'sparky' : 'ask'} disabled={disabled} onChange={event => edit('selfRepair', event.target.value === 'sparky')}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
+      <details className="project-merge-limits" ref={mergeDetails}><summary>Merge limits{mergeFields.some(changed) && <small className="merge-limits-changed">Changed</small>}</summary>
+        <Setting {...feedback('paths')} hint="One glob per line. Matching changes require your attention.">{id => <textarea id={id} disabled={disabled} value={values.paths} rows={values.paths.split('\n').length} onChange={event => edit('paths', event.target.value)} />}</Setting>
+        <Setting {...feedback('lines')} hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id => <input id={id} type="number" min={0} max={MAX_MERGE_MAX_LINES} disabled={disabled} value={values.lines} onChange={event => edit('lines', event.target.value)} />}</Setting>
+        <Setting {...feedback('diff')} hint="In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id =>
+          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} disabled={disabled} value={values.diff} onChange={event => edit('diff', event.target.value)} />
+        }</Setting>
+        <Setting {...feedback('checkMinutes')} hint="In minutes. Merge checks that hit this limit retry when the computer is less busy.">{id =>
+          <input id={id} aria-describedby={id + '-hint'} type="number" min={MIN_CHECK_MINUTES} max={MAX_CHECK_MINUTES} step={1} disabled={disabled} value={values.checkMinutes} onChange={event => edit('checkMinutes', event.target.value)} />
+        }</Setting>
+      </details>
+    </section>
+    <section hidden={section !== 'Routing'} className="project-settings-section"><h2>Routing</h2>
+      <Setting {...feedback('router')} hint="The routing computer looks at every computer's free builders. Choose the computer you control the others from.">{id => <>
+        <select id={id} aria-describedby={id + '-hint'} value={values.router} disabled={disabled} onChange={event => edit('router', event.target.value as Values['router'])}>
           <option value="nobody">Nobody</option>
           <option value="here">This computer</option>
-          {project.router && !routingHere && <option value="elsewhere" disabled>{project.router.name}</option>}
+          {baseline.router === 'elsewhere' && <option value="elsewhere">{project.router?.name}</option>}
         </select>
         {Array.from(unlinkedOwners, ([owner, name]) => <p key={owner}>{name} is not linked to this computer, so its tasks are not routed.</p>)}
       </>}</Setting>
-      {project.router && <Setting label="Move tasks" hint="Off: the router only writes in the journal what it would move.">{(save, id) =>
-        <input id={id} type="checkbox" role="switch" aria-describedby={`${id}-hint`} checked={project.router?.moves === true} disabled={onDevice} onChange={event => {
+      {values.router !== 'nobody' && <Setting {...feedback('moves')} hint="Off: the router only writes in the journal what it would move.">{id =>
+        <input id={id} type="checkbox" role="switch" aria-describedby={`${id}-hint`} checked={values.moves} disabled={disabled} onChange={event => {
           const moves = event.target.checked
-          save(() => window.perkos.projects.setRouter(project.id, { moves }))
+          edit('moves', moves)
         }} />
       }</Setting>}
-      {project.router && <>
-        <Setting label="Computers that take moved tasks" hint="Each computer can also turn off incoming tasks in its own Settings.">{(save, id) =>
-          <div id={id} className="routing-choices" role="group" aria-label="Computers that take moved tasks" aria-describedby={id + '-hint'}>
+      {values.router !== 'nobody' && <>
+        <Setting {...feedback('excluded')} hint="Each computer can also turn off incoming tasks in its own Settings.">{id =>
+          <div id={id} className="routing-choices" role="group" aria-label={labels.excluded} aria-describedby={id + '-hint'}>
             {crews.map(crew => <label key={crew.nodeId}>
-              <input type="checkbox" checked={!routing?.excluded?.includes(crew.nodeId)} disabled={onDevice || readOnly} onChange={event => {
-                const excluded = routing?.excluded ?? []
+              <input type="checkbox" checked={!values.excluded.includes(crew.nodeId)} disabled={disabled || readOnly} onChange={event => {
+                const excluded = values.excluded
                 const next = event.target.checked ? excluded.filter(node => node !== crew.nodeId) : [...excluded, crew.nodeId]
-                void saveRouting(save, { excluded: next })
+                edit('excluded', next)
               }} /> {crew.short}
             </label>)}
           </div>
         }</Setting>
-        <Setting label="Builders the router may use" hint="Choose which builders can receive work from the router.">{(save, id) =>
-          <div id={id} className="routing-choices" role="group" aria-label="Builders the router may use" aria-describedby={id + '-hint'}>
+        <Setting {...feedback('builders')} hint="Choose which builders can receive work from the router.">{id =>
+          <div id={id} className="routing-choices" role="group" aria-label={labels.builders} aria-describedby={id + '-hint'}>
             {builders.filter(({ choices }) => choices.length > 0).map(({ crew, choices }) => <div className="routing-choices" role="group" aria-label={crew.short} key={crew.nodeId}>
               <strong>{crew.short}</strong>
               {choices.map(builder => {
                 const key = crew.nodeId + ':' + builder.id
                 return <label key={key}>
-                  <input type="checkbox" checked={routing?.builders?.includes(key) ?? true} disabled={onDevice || readOnly} onChange={event => {
-                    const allowed = routing?.builders ?? builders.flatMap(({ crew, choices }) => choices.map(agent => crew.nodeId + ':' + agent.id))
+                  <input type="checkbox" checked={values.builders?.includes(key) ?? true} disabled={disabled || readOnly} onChange={event => {
+                    const allowed = values.builders ?? builders.flatMap(({ crew, choices }) => choices.map(agent => crew.nodeId + ':' + agent.id))
                     const next = event.target.checked ? [...allowed, key] : allowed.filter(each => each !== key)
-                    void saveRouting(save, { builders: next })
+                    edit('builders', baseline.builders === undefined && next.length === builders.flatMap(({ choices }) => choices).length ? undefined : next)
                   }} /> {builder.name}
                 </label>
               })}
             </div>)}
           </div>
         }</Setting>
-        <Setting label="The merging computer builds" hint="Choose when the router sends tasks to the merging computer.">{(save, id) =>
-          <select id={id} aria-describedby={id + '-hint'} value={routing?.mergerBuilds ?? 'last'} disabled={onDevice || readOnly} onChange={event => {
-            void saveRouting(save, { mergerBuilds: event.target.value as NonNullable<RouterSettings['mergerBuilds']> })
+        <Setting {...feedback('mergerBuilds')} hint="Choose when the router sends tasks to the merging computer.">{id =>
+          <select id={id} aria-describedby={id + '-hint'} value={values.mergerBuilds} disabled={disabled || readOnly} onChange={event => {
+            edit('mergerBuilds', event.target.value as Values['mergerBuilds'])
           }}>
             <option value="last">Only when no other computer can</option>
             <option value="never">Never</option>
@@ -157,55 +436,62 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           </select>
         }</Setting>
       </>}
-      <Setting label="After you approve" hint="Automatic merging still follows your merge limits.">{(save, id) => <select id={id} value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => { const automatic = event.target.value === 'auto'; save(() => window.perkos.projects.setMergeAfterApproval(project.id, automatic)) }}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
-      <p className="project-merge-summary">{reviewMergeSummary(project.review, project.mergeAfterApproval === true, mergerName)}</p>
-      <Setting label="Stuck work" hint="Choose whether Sparky moves stuck work or asks you first.">{(save, id) => <select id={id} value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => { const enabled = event.target.value === 'sparky'; save(() => window.perkos.projects.setSelfRepair(project.id, enabled)) }}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
-      <details className="project-merge-limits"><summary>Merge limits</summary>
-        <Setting label="Sensitive paths" hint="One glob per line. Matching changes require your attention.">{(save, id) => <textarea id={id} disabled={onDevice} key={paths} defaultValue={paths} rows={Math.max(1, paths.split('\n').length)} ref={element => { if (element && element.scrollHeight > 0) element.style.height = `${element.scrollHeight}px` }} onInput={event => { const element = event.currentTarget; element.rows = element.value.split('\n').length; element.style.height = 'auto'; element.style.height = `${element.scrollHeight}px` }} onBlur={event => { const value = event.target.value; if (value !== paths) save(() => window.perkos.projects.setMergePolicy(project.id, value.split('\n'), project.mergeMaxLines ?? 600)) }} />}</Setting>
-        <Setting label="Maximum changed lines" hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{(save, id) => <input id={id} type="number" min="0" max={MAX_MERGE_MAX_LINES} disabled={onDevice} key={project.mergeMaxLines} defaultValue={project.mergeMaxLines ?? 600} onBlur={event => { const value = Number(event.target.value); if (value !== (project.mergeMaxLines ?? 600)) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], value)) }} />}</Setting>
-        <Setting label="Maximum diff size" hint="In characters. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{(save, id) =>
-          <input id={id} aria-describedby={`${id}-hint`} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} step={1} key={maxDiff} defaultValue={maxDiff} disabled={onDevice} onBlur={event => {
-            const value = Number(event.target.value)
-            if (value !== maxDiff) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], project.mergeMaxLines ?? 600, value))
-          }} />}
-        </Setting>
-      </details>
     </section>
-    <section className="project-settings-section"><h2>Board</h2>
-      <Setting label="Move waiting tasks to free agents" hint="Move ready tasks when their assigned agent is busy.">{(save, id) => <input id={id} type="checkbox" checked={project.rebalanceWaiting !== false} onChange={event => { const enabled = event.target.checked; save(() => window.perkos.projects.setRebalanceWaiting(project.id, enabled)) }} />}</Setting>
-      <Setting label="Review limit" hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{(save, id) => <input id={id} data-review-limit type="number" min="0" max={REVIEW_LIMIT_MAX} key={project.reviewLimit} defaultValue={project.reviewLimit ?? REVIEW_LIMIT} onBlur={event => { const value = Number(event.target.value); if (value !== (project.reviewLimit ?? REVIEW_LIMIT)) save(() => window.perkos.projects.setReviewLimit(project.id, value)) }} />}</Setting>
-      <Setting label="Task code prefix" hint={`Cards show ${project.key ?? 'TASK'}-12`}>{(save, id) => <input id={id} key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { const value = event.target.value; if (value !== project.key) save(() => window.perkos.projects.update(project.id, { key: value })) }} />}</Setting>
-      <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
+    <section hidden={section !== 'Board'} className="project-settings-section"><h2>Board</h2>
+      <Setting {...feedback('rebalance')} hint="Move ready tasks when their assigned agent is busy.">{id => <input id={id} type="checkbox" checked={values.rebalance} disabled={disabled} onChange={event => edit('rebalance', event.target.checked)} />}</Setting>
+      <Setting {...feedback('limit')} hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{id => <input id={id} ref={reviewLimit} data-review-limit type="number" min={0} max={REVIEW_LIMIT_MAX} disabled={disabled} value={values.limit} onChange={event => edit('limit', event.target.value)} />}</Setting>
+      <Setting {...feedback('rounds')} hint="How many reviewer rounds a task gets before it needs help.">{id => <input id={id} type="number" min={1} max={MAX_REVIEW_ROUND_LIMIT} disabled={disabled} value={values.rounds} onChange={event => edit('rounds', event.target.value)} />}</Setting>
+      <Setting {...feedback('key')} hint={`Cards show ${baseline.key || 'TASK'}-12`}>{id => <input id={id} value={values.key} maxLength={4} disabled={disabled} onChange={event => edit('key', event.target.value)} />}</Setting>
+      <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={disabled || readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
     </section>
-    <section className="project-settings-section project-stats" aria-labelledby="project-stats-title"><h2 id="project-stats-title">How this cycle is going</h2>
+    <section hidden={section !== 'Board'} className="project-settings-section project-stats" aria-labelledby="project-stats-title"><h2 id="project-stats-title">How this cycle is going</h2>
       <ul>{statLines(boardStats(tasks)).map(line => <li key={line}>{line}</li>)}</ul>
     </section>
+    <section hidden={section !== 'Name and goal'} className="project-settings-section project-settings-about">
+      <h2>Name and goal</h2>
+      <p>{project.name}</p>
+      <p>{project.goal || 'No goal yet'}</p>
+      {!onDevice && about}
+    </section>
   </>
+
+  return <div className="project-settings-layout">
+    <nav className="project-settings-nav" aria-label="Project settings sections">
+      {sections.filter(item => item !== 'Appearance' && (item !== 'Audit' || !onDevice)).map(item =>
+        <button key={item} type="button" className="ghost" aria-current={section === item ? 'true' : undefined}
+          onClick={() => selectSection(item)}>{item}</button>
+      )}
+    </nav>
+    <div className="project-settings-content" ref={content}>
+      {actions(true)}
+      {report && <p role="status">{report}</p>}
+      {panels}
+      {actions()}
+    </div>
+  </div>
 }
 /**
  * The commands the person also lets the project's agents run in Ask first,
  * on every computer of the project: each one with any arguments.
  */
-function AllowedCommands({ project, onSave, readOnly = false }: { project: Project; onSave: (operation: () => Promise<unknown>) => void; /** On a paired phone or browser: the commands show, and are changed at the computer. */ readOnly?: boolean }) {
-  const allow = project.allow ?? []
-  const [adding, setAdding] = useState<string | undefined>()
-  const save = (commands: string[]): void => {
-    onSave(async () => { await window.perkos.projects.setAllowed(project.id, commands); setAdding(undefined) })
-  }
+function AllowedCommands({ allow, adding, setAdding, onChange, readOnly, disabled }: {
+  allow: string[]; adding: string | undefined; setAdding: (value?: string) => void
+  onChange: (commands: string[]) => void; readOnly: boolean; disabled: boolean
+}) {
   return (
     <div className="allowed" role="group" aria-label="Also allowed in Ask first">
       {allow.map(command => (
         <span key={command} className="allowed-chip" title={`Agents may run ${command} with any arguments, without asking`}>
           <code>{command}</code>
-          {!readOnly && <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>}
+          {!readOnly && <button type="button" aria-label={`Stop allowing ${command}`} disabled={disabled} onClick={() => onChange(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>}
         </span>
       ))}
       {readOnly ? (allow.length === 0 ? <span className="source">None</span> : null) : adding === undefined
-        ? <button type="button" className="folder-link allowed-add" onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
+        ? <button type="button" className="folder-link allowed-add" disabled={disabled} onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
         : (
-          <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (adding.trim() !== '') save([...allow, adding]) }}>
-            <input autoFocus value={adding} placeholder="npm run e2e" aria-label="Command to allow" onChange={event => setAdding(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setAdding(undefined) }} />
-            <button type="submit" className="folder-link">Allow</button>
+          <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (!disabled && adding.trim() !== '') { onChange([...allow, adding]); setAdding(undefined) } }}>
+            <input autoFocus disabled={disabled} value={adding} placeholder="npm run e2e" aria-label="Command to allow" onChange={event => setAdding(event.target.value)} />
+            <button type="submit" className="folder-link" disabled={disabled}>Allow</button>
           </form>
         )}
     </div>

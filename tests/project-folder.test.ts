@@ -2,7 +2,7 @@ import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -13,6 +13,7 @@ import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import * as gitOperations from '../src/main/core/git'
 import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dataDir: string
@@ -57,6 +58,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await ctx.fiber.dispose()
   rmSync(dataDir, { recursive: true, force: true })
 })
@@ -165,6 +167,8 @@ describe('a project in a folder', () => {
   })
 
   it('has a board task worked in the folder, showing what the agent runs', async () => {
+    // A temporary folder inside the checkout can inherit its Git repository.
+    vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     const coderBot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     ctx.projects.setFolder(project.id, repo)
@@ -230,7 +234,7 @@ describe('Claude Code and Codex as coding agents', () => {
     const codex: ReadState = { streamed: false, folder: '/work/cafe-site' }
     expect(CODEX.read({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm run build' } }, codex)).toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'running' } }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm run build', exit_code: 0, aggregated_output: 'built in 2s' } }, codex))
-      .toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'done', output: 'built in 2s' } }])
+      .toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'done', output: 'built in 2s' } }, { type: 'command', outcome: 'ran' }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i2', type: 'file_change', changes: [{ path: '/work/cafe-site/src/menu.tsx', kind: 'add' }] } }, codex)[0]).toMatchObject({ tool: { name: 'edit', title: 'src/menu.tsx', state: 'done' } })
   })
 })

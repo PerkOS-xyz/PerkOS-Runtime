@@ -1,3 +1,5 @@
+import { CommandStatus } from './CommandStatus'
+import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
@@ -7,7 +9,7 @@ import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
 import type { NodeTeam } from './useNodes'
 import { NodeLoadPanel } from './NodeLoadPanel'
-import type { NodeLoads } from './useNodeLoad'
+import { useNodeLoad, type NodeLoads } from './useNodeLoad'
 import { type AgentActivity } from '../agents/agentActivity'
 import { AgentTaskCounts, AgentWeekLine } from '../agents/AgentTaskCounts'
 import { useActivityStats } from '../agents/useActivityStats'
@@ -108,7 +110,8 @@ function useUpdatedAt(local: AgentActivity | undefined, linked: Record<string, A
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, loads, activity, local, projects, onChat, onEditLocal, onSignIn, onTask }: {
+export function NodesView({ nodes, teams, loads, activity, local, projects, focus, onChat, onEditLocal, onSignIn, onTask }: {
+  focus?: { nodeId: string }
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
@@ -123,7 +126,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   onSignIn?: () => void
   onTask?: (projectId: string, taskId: string) => void
 }) {
+  const loadStore = useNodeLoad(loads === undefined)
+  const loadPanel = (id?: string, offline?: boolean) => <NodeLoadPanel
+    store={loadStore} id={id} offline={offline} fixture={loads} />
   const computer = useComputer()
+  const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
@@ -154,7 +161,13 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   }
   const model = networkModel({ local: here, nodes, teams: shownTeams, activity, projects: projects ?? [], slots: { ...slots.linked, ...(slots.here === undefined ? {} : { [here.id]: slots.here }) } })
   const [localComputer, ...linkedComputers] = model.computers
-  const [selected, setSelected] = useState<{ id: string; botId?: string }>()
+  const [selected, setSelected] = useState<{ id: string; botId?: string } | undefined>(() => focus && { id: focus.nodeId })
+  useEffect(() => {
+    if (focus === undefined || mode !== 'list') return
+    const computer = document.getElementById('node-' + focus.nodeId)
+    computer?.scrollIntoView?.({ block: 'start' })
+    computer?.focus({ preventScroll: true })
+  }, [focus, mode, nodes, here.id])
   const selectedComputer = model.computers.find(item => item.id === selected?.id) ?? model.computers[0]!
   const updatedAt = useUpdatedAt(local?.activity, activity)
   // Keep the returned agent visible until its computer's event stream catches up.
@@ -221,6 +234,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               renderPanel={numbers => <NetworkPanel
                 key={selectedComputer.id}
                 computer={selectedComputer}
+                latestBuild={latestBuild}
                 merger={model.mergerNamed && model.mergerId === selectedComputer.id}
                 picked={selected?.id === selectedComputer.id ? selected.botId : undefined}
                 canEdit={!onDevice && (selectedComputer.here ? onEditLocal !== undefined : selectedComputer.online)}
@@ -228,6 +242,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
                 stats={statsFor(selectedComputer.node)}
                 numbers={numbers}
                 today={<>
+                  {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
@@ -243,10 +258,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
       ) : (
       <div className="overview-scroll">
         {overview !== undefined && <RouterSummary overview={overview} />}
-        <section className="computer" aria-label="This computer">
+        <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
             <div>
-              <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <span>{buildStatus(computer.version, latestBuild)}</span>
               <span>This computer</span>
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
               {onDevice && computer.keepLatest && computer.updatingTo && <button type="button" className="ghost" onClick={() => {
@@ -256,7 +272,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
               {updateError && <p role="alert">{updateError}</p>}
             </div>
-            {loads !== undefined && <NodeLoadPanel load={loads.local} />}
+            {loadPanel()}
             {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
@@ -267,18 +283,19 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
-          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name}>
+          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
               <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
               <div>
-                <h2>{computerLabel(node.name, node)}</h2>
+                <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
+                <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
-              {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
+              {loadPanel(node.id, node.state !== 'online')}
               {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
@@ -339,6 +356,7 @@ function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }
               </button>
               <p className="agent-card-doing" data-busy={busy}>{doing}</p>
               {online && showTaskCounts && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
+              <CommandStatus bot={bot} />
               <AgentWeekLine week={week} role={bot.role} />
               {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">

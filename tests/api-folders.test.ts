@@ -1,6 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
@@ -8,6 +10,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import * as projectEnv from '../src/main/core/project-env'
 import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
@@ -15,6 +18,7 @@ import { Terminals } from '../src/main/core/terminals'
 let dataDir: string
 let site: string
 let ctx: Context
+const fixtureGit = promisify(execFile)
 
 /** Another device: no folder picker, as `remote.ts` builds it. */
 const device: ApiHost = {
@@ -39,8 +43,9 @@ async function call(handlers: Record<string, Handler>, name: string, ...args: un
 }
 
 beforeEach(async () => {
-  // Folder routing must not depend on the host's personal shell startup files.
+  // Avoid restoring the host's macOS terminal session in the login shell.
   vi.stubEnv('SHELL', '/bin/sh')
+  vi.stubEnv('TERM_SESSION_ID', undefined)
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-api-folders-'))
   site = join(dataDir, 'cafe-site')
   mkdirSync(site)
@@ -89,14 +94,16 @@ it('sets the router only at the computer’s own window and uses its identity', 
   expect(ctx.projects.router(project.id)).toBeUndefined()
 })
 
-it('saves the automatic merge diff limit only from the computer’s own window', async () => {
+it('saves the diff and check time limits only from the computer’s own window', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
   for (const host of [device, linkedComputer]) {
-    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args, 25)).rejects.toThrow(NOT_FROM_A_DEVICE)
   }
   expect(ctx.projects.project(project.id)?.mergeMaxDiff).toBe(60_000)
   await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...args)).resolves.toMatchObject({ mergeMaxDiff: 80_000 })
+  const timeArgs = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, null, 25]
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...timeArgs)).resolves.toMatchObject({ mergeMaxDiff: 80_000, checkMinutes: 25 })
 })
 
 describe('folders by their path', () => {
@@ -142,8 +149,21 @@ describe('folders by their path', () => {
   it('keeps the native picker in the computer\'s own window', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.pickFolder', project.id, true)).toBe(site)
+    expect(ctx.projects.project(project.id)?.folder).toBeUndefined()
     expect(await call(handlers, 'projects.pickFolder', project.id)).toBe(site)
     expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+
+  it('saves an exact picker path even when the folder name ends in a space', async () => {
+    const folder = site + ' '
+    mkdirSync(folder)
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, windowHost(folder))
+    const picked = await call(handlers, 'projects.pickFolder', project.id, true)
+    expect(picked).toBe(folder)
+    expect(await call(handlers, 'projects.setFolderPath', project.id, picked, true)).toBe(folder)
+    expect(ctx.projects.project(project.id)?.folder).toBe(folder)
   })
 })
 
@@ -293,6 +313,9 @@ describe('what only a computer does', () => {
       expect(WINDOW_ONLY.has(name), name).toBe(true)
       expect(VIEW_CALLS.has(name), name).toBe(false)
     }
+    // Use a tracked file in a fixture repository, even when TMPDIR is in a checkout.
+    await fixtureGit('git', ['init', '--quiet'], { cwd: dataDir, timeout: 2_000, killSignal: 'SIGKILL' })
+    await fixtureGit('git', ['add', '--force', '--', 'README.md'], { cwd: site, timeout: 2_000, killSignal: 'SIGKILL' })
     // The person at the computer reads their own folder.
     const { handlers } = createApi(ctx, windowHost(site))
     expect(await call(handlers, 'projects.folder', project.id, '')).toEqual([expect.objectContaining({ name: 'README.md', path: 'README.md', kind: 'file' })])
@@ -340,9 +363,20 @@ describe('what only a computer does', () => {
     await expect(call(handlers, 'nodes.call', 'studio', 'projects.git.push', [project.id])).rejects.toThrow(refused)
     expect(ctx.projects.project(project.id)?.folder).toBe(site)
     expect(ctx.chats.folder(bot.id)).toBe(site)
-    // It still sees what changed there.
-    expect(await call(handlers, 'projects.git.status', project.id)).toMatchObject({ repo: false })
-    expect(await call(handlers, 'projects.git.diff', project.id)).toBe('')
+    // Keep Git discovery inside the fixture, even when TMPDIR is in a checkout.
+    const { projectEnvironment } = projectEnv
+    const ceiling = realpathSync(dataDir)
+    const environment = vi.spyOn(projectEnv, 'projectEnvironment').mockImplementation(source => ({
+      ...projectEnvironment(source),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }))
+    try {
+      // It still sees what changed there.
+      expect(await call(handlers, 'projects.git.status', project.id)).toMatchObject({ repo: false })
+      expect(await call(handlers, 'projects.git.diff', project.id)).toBe('')
+    } finally {
+      environment.mockRestore()
+    }
   })
 
   it('lets the computer itself and a linked computer do both', async () => {

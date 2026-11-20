@@ -15,10 +15,13 @@ import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
-import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { AutoUpdate } from '../src/main/core/auto-update'
+import { cannotRunCommands } from '../src/shared/command-status'
+import { needsYou } from '../src/shared/needs-you'
+import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
@@ -29,10 +32,12 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const workTimeout = 30_000
 
 let dataDir: string
+let commandReports: (request: RuntimeChatRequest) => RuntimeChunk[]
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-agent-work-'))
+  commandReports = () => []
   reply = async function* (request) {
     yield `Done: ${request.messages.at(-1)?.content.split('\n').find(line => line.startsWith('Your task:')) ?? ''}`
   }
@@ -46,8 +51,10 @@ afterEach(() => {
 const fake: BotRuntime = {
   id: 'fake',
   worksInFolders: true,
+  reportsCommandDenials: true,
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
+    for (const report of commandReports(request)) yield report
     for await (const delta of reply(request)) yield { type: 'text', delta }
   },
 }
@@ -76,6 +83,228 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it('moves a build with denied commands to a proven local builder before review', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    const { scout, task } = setup(ctx)
+    const ready = ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const blocked = task('Repair this')
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
+    ctx.projects.setFolder(blocked.projectId, folder)
+    ctx.projects.setAccess(blocked.projectId, 'full')
+    const attempts: Array<{ agent: string; folder?: string; prompt: string }> = []
+    commandReports = request => {
+      const prompt = request.messages.at(-1)?.content ?? ''
+      if (prompt.includes('Your task: Repair this')) attempts.push({ agent: request.bot.id, folder: request.workspace?.folder, prompt })
+      if (request.bot.id === scout && prompt.includes('Your task: Repair this')) {
+        writeFileSync(join(request.workspace!.folder, 'draft.txt'), 'first builder’s edit')
+        return [{ type: 'command', outcome: 'denied' }, { type: 'command', outcome: 'denied' }]
+      }
+      if (request.bot.id === ready.id) return [{ type: 'command', outcome: 'ran' }]
+      return []
+    }
+    let unblock!: () => void
+    const paused = new Promise<void>(resolve => { unblock = resolve })
+    reply = async function* (request) {
+      if (request.bot.id === ready.id && request.messages.at(-1)?.content.includes('Your task: Repair this')) await paused
+      yield 'Done.'
+    }
+    ctx.chats.send(ready.id, 'Can you run a command?')
+    await until(() => ctx.bots.get(ready.id)?.commandOutcome === 'ran')
+    ctx.work.start(blocked.id)
+    try {
+      await until(() => attempts.length === 2)
+      expect(attempts.map(attempt => attempt.agent)).toEqual([scout, ready.id])
+      expect(attempts[1]?.folder).toBe(attempts[0]?.folder)
+      expect(readFileSync(join(attempts[1]!.folder!, 'draft.txt'), 'utf8')).toBe('first builder’s edit')
+      expect(attempts[1]?.prompt).toContain('The last attempt could not run commands, so nothing in the folder was ever run. Run the checks before trusting it.')
+      expect(ctx.projects.task(blocked.id)).toMatchObject({ agentId: ready.id, status: 'In progress', commandAttempt: { denied: true, ran: false } })
+      expect(ctx.projects.task(blocked.id)?.reviewRounds).toBeUndefined()
+      expect(ctx.projects.reviews(blocked.projectId)).toHaveLength(0)
+      const logged = (await ctx.log.query({ eventPrefix: 'build.no_commands' })).entries
+      expect(logged).toHaveLength(1)
+      expect(logged[0]).toMatchObject({ agentId: scout, nodeId: ctx.nodes.self().id, taskId: blocked.id, runId: ctx.projects.task(blocked.id)?.commandAttempt?.id })
+      expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
+      const unassigned = ctx.projects.createTask({ projectId: blocked.projectId, name: 'Pick a builder', ownerNode: ctx.nodes.self().id })
+      expect((await ctx.work.pickAgent(unassigned.id)).agentId).toBe(ready.id)
+      const next = task('Another build')
+      commandReports = () => [{ type: 'command', outcome: 'ran' }]
+      ctx.chats.send(scout, 'Can you run a command?')
+      await until(() => ctx.bots.get(scout)?.commandOutcome === 'ran')
+      ctx.work.start(next.id)
+      await until(() => ctx.projects.task(next.id)?.status === 'Review')
+    } finally { unblock() }
+    await until(() => ctx.projects.task(blocked.id)?.status === 'Review')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('moves to another computer when an able builder is there (%s)', async remoteCanRun => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Scheduler)
+    const { scout, task } = setup(ctx)
+    const item = task('Build it')
+    const remote = { id: 'studio', name: 'Studio', state: 'online' as const, url: '', queued: [], linkedAt: 0 }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([remote])
+    vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+      if (method === 'bots.list') return [{ ...ctx.bots.get(scout), id: 'remote-builder', name: 'Studio builder', commandDeniedUntil: undefined, commandOutcome: remoteCanRun ? 'ran' : undefined }]
+      if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
+      if (method === 'tasks.work') return []
+      if (method === 'nodes.builderStatus') return { cores: 8, limit: 2, running: 0 }
+      if (method === 'nodes.load') return undefined
+      throw new Error(method)
+    })
+    commandReports = () => [{ type: 'command', outcome: 'denied' }]
+    reply = async function* () { throw new Error('Runtime ended after tool refusals') }
+    ctx.work.start(item.id)
+    await until(() => ctx.work.states().length === 0)
+    const current = ctx.projects.task(item.id)!
+    expect(current.status).toBe('Backlog')
+    expect(current.reviewRounds).toBeUndefined()
+    expect(ctx.projects.reviews(item.projectId)).toHaveLength(0)
+    if (remoteCanRun) {
+      expect(current).toMatchObject({ ownerNode: remote.id, agentId: 'remote-builder', dispatchState: 'command_retry' })
+      expect(needsYou({ id: item.projectId }, [current])).toHaveLength(0)
+    } else {
+      expect(current).toMatchObject({ ownerNode: ctx.nodes.self().id, agentId: scout, error: 'Scout cannot run commands.', dispatchState: 'failed' })
+      expect(needsYou({ id: item.projectId }, [current])).toMatchObject([{ taskId: item.id, reason: expect.stringContaining('Scout cannot run commands') }])
+      ctx.work.start(item.id, { kind: 'person' })
+      await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
+      expect(ctx.projects.task(item.id)?.commandBlockId).toBe(current.commandBlockId)
+    }
+    const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
+    expect(entries).toHaveLength(1)
+    expect(selfRepairTotals(entries.flatMap(entry => repairStepOf({ ...entry }) ?? []), new Set())).toEqual({ repaired: Number(remoteCanRun), handed: Number(!remoteCanRun), byHand: 0 })
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('does not route from an answer that mentions denial or from a mixed command result', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    const { scout, task } = setup(ctx)
+    reply = async function* () { yield 'Bash was denied again in this session' }
+    const textOnly = task('Text only')
+    ctx.work.start(textOnly.id)
+    await until(() => ctx.projects.task(textOnly.id)?.status === 'Review')
+    commandReports = () => [{ type: 'command', outcome: 'denied' }, { type: 'command', outcome: 'ran' }]
+    const mixed = task('Mixed')
+    ctx.work.start(mixed.id)
+    await until(() => ctx.projects.task(mixed.id)?.status === 'Review')
+    expect(ctx.projects.task(textOnly.id)?.commandAttempt).toBeUndefined()
+    expect(ctx.projects.task(mixed.id)?.commandAttempt).toMatchObject({ denied: true, ran: true })
+    expect(ctx.bots.get(scout)?.commandOutcome).toBe('ran')
+    expect((await ctx.log.query({ eventPrefix: 'build.no_commands' })).entries).toHaveLength(0)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('ignores an Ask first refusal while recording a denial of an allowed Bash command', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const refused = task('Outside the allow list')
+    const folder = join(dataDir, 'plain-project')
+    mkdirSync(folder)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
+    ctx.projects.setFolder(refused.projectId, folder)
+    ctx.projects.setAccess(refused.projectId, 'ask')
+    commandReports = () => [{ type: 'command', outcome: 'denied', input: { command: 'custom-check' } }]
+    ctx.work.start(refused.id)
+    await until(() => ctx.work.states().length === 0)
+    expect(ctx.projects.task(refused.id)?.error).toBeUndefined()
+    expect(ctx.projects.task(refused.id)?.status).toBe('Review')
+    expect(ctx.projects.task(refused.id)?.commandAttempt?.denied).toBeUndefined()
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
+
+    commandReports = () => [{ type: 'command', outcome: 'denied', input: { command: 'git status' } }]
+    const allowed = task('Inside the allow list')
+    ctx.work.start(allowed.id)
+    await until(() => ctx.projects.task(allowed.id)?.dispatchState === 'failed')
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Start it myself')
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
+    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
+    ctx.bots.observeCommand(scout, 'denied', item.projectId)
+    ctx.bots.update(scout, { name: 'Scout edited' })
+    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    ctx.work.start(item.id, { kind: 'person' })
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
+    expect(ctx.work.states()).toHaveLength(0)
+    commandReports = () => [{ type: 'command', outcome: 'ran' }]
+    ctx.chats.send(scout, 'Can you run a command?')
+    await until(() => !cannotRunCommands(ctx.bots.get(scout)))
+    ctx.work.start(item.id, { kind: 'person' })
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps the normal build path for runtimes without both command outcomes', async () => {
+  const ctx = await core()
+  try {
+    // This test is about command outcomes, so the runtime may work at the project's access level.
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'grok', reportsCommandDenials: false, accessLevels: ['ask', 'full'] }))
+    const { scout, task } = setup(ctx)
+    ctx.bots.update(scout, { runtime: 'grok' })
+    const item = task('Grok build')
+    commandReports = () => [{ type: 'command', outcome: 'denied' }]
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([[true, true], [true, false], [false, true]])('handles a marked backlog assignment (replacement: %s, auto-run: %s)', async (hasReplacement, autoRun) => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Scheduler)
+    const { scout, task } = setup(ctx)
+    const queued = task('Already waiting')
+    const replacement = hasReplacement ? ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' }) : undefined
+    if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    ctx.bots.observeCommand(scout, 'denied', queued.projectId)
+    ctx.projects.setAutoRun(queued.projectId, autoRun)
+    await ctx.scheduler.look()
+    await until(() => {
+      const current = ctx.projects.task(queued.id)
+      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.dispatchState === 'failed'
+    })
+    await ctx.scheduler.look()
+    const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
+    expect(entries.map(entry => entry.event)).toEqual([replacement ? 'repair.build_commands_moved' : 'repair.build_commands_asked'])
+    expect(ctx.projects.task(queued.id)?.agentId).toBe(replacement?.id ?? scout)
+    if (!replacement) expect(ctx.projects.task(queued.id)?.commandBlockId).toBeDefined()
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps tasks with a branch, pull request, review history, or a pin out of remote command retries', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Can move')
+    const active: Task = { ...item, status: 'In progress', dispatchState: 'working' }
+    expect(ctx.work.canRebalance(active, true)).toBe(true)
+    for (const fields of [
+      { branch: 'existing' }, { pr: 'https://example.com/pr' }, { reviewRounds: 1 },
+      { pin: { nodeId: ctx.nodes.self().id, agentId: scout } },
+    ]) expect(ctx.work.canRebalance({ ...active, ...fields }, true)).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('finishes an interrupted run without accessing disposed services or starting queued work', async () => {
   const ctx = await core()
   const work = ctx.work
@@ -102,7 +331,7 @@ it('finishes an interrupted run without accessing disposed services or starting 
   }
 })
 
-it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
+it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)
   const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -124,16 +353,18 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
     const item = task('Whole change')
     let answerSparky!: (answer: string) => void
     const answer = new Promise<string>(resolve => { answerSparky = resolve })
-    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValue(answer)
+    const consult = vi.spyOn(ctx.work, 'consult').mockReturnValueOnce(answer)
+      .mockResolvedValue(outcome === 'second empty' ? proposal : 'Build it as one change.')
     ctx.projects.setFolder(item.projectId, repo)
     ctx.projects.setReview(item.projectId, 'person')
     ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
     const prompts: string[] = []
+    const retriesSize = outcome === 'second empty' || outcome === 'third empty'
     const check = vi.spyOn(ctx.work as any, 'check').mockResolvedValue([])
     if (outcome === 'measurement fails') vi.spyOn(ctx.work as any, 'measureChange').mockRejectedValue(new Error('git failed'))
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      if (((outcome === 'empty' || outcome === 'second empty') && prompts.length === 1) || outcome === 'second empty') {
+      if ((outcome === 'empty' && prompts.length === 1) || (retriesSize && prompts.length <= 2) || outcome === 'third empty') {
         yield proposal
         return
       }
@@ -141,7 +372,7 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
       yield outcome === 'changed proposal' ? proposal : 'Finished'
     }
     ctx.work.start(item.id)
-    if (outcome === 'empty' || outcome === 'second empty' || outcome === 'changed proposal') {
+    if (outcome === 'empty' || retriesSize || outcome === 'changed proposal') {
       await until(() => consult.mock.calls.length > 0)
       expect(ctx.projects.board(item.projectId)).toHaveLength(1)
       expect(ctx.projects.task(item.id)?.splitFrom).toBeUndefined()
@@ -150,18 +381,18 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
       expect(JSON.parse(proposalText!.split('\n\n')[0]!)).toEqual(JSON.parse(proposal))
       answerSparky('Build it as one change.')
     }
+    if (retriesSize) await until(() => prompts.length === 3)
     await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().every(run => run.taskId !== item.id))
     const ready = ctx.projects.task(item.id)!
     expect(ready.failures).toBeUndefined()
     const events = (await ctx.log.query({ eventPrefix: 'size.' })).entries.filter(entry => entry.taskId === item.id)
-    if (outcome === 'second empty') {
-      expect(ready.reviewNotice).toContain('Waiting for you: change size before review')
-      expect(ready.sizeRepair).toBe('handed')
-      expect(check).toHaveBeenCalledTimes(1)
+    if (outcome === 'third empty') {
+      expect(ready.reviewNotice).toContain('Waiting for you: the builder still declined after a size retry')
+      expect(check).toHaveBeenCalledTimes(2)
       expect((await ctx.log.query({ eventPrefix: 'repair.asked' })).entries.filter(entry => entry.taskId === item.id)).toHaveLength(1)
     } else {
       expect(ready.reviewNotice).toBeUndefined()
-      expect(check).toHaveBeenCalledOnce()
+      expect(check).toHaveBeenCalledTimes(retriesSize ? 2 : 1)
       if (outcome === 'measurement fails') expect(ready.changeSize).toBeUndefined()
       else {
         expect(ready.changeSize).toMatchObject({ lines: 1_200, files: 1 })
@@ -169,13 +400,25 @@ it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement f
         expect(events.find(entry => entry.event === 'size.measured')?.data).toMatchObject({ over: true, maxLines: 1_000 })
       }
     }
-    if (outcome === 'empty' || outcome === 'second empty') {
+    if (outcome === 'empty' || retriesSize) {
       expect(events.filter(entry => entry.event === 'size.declined')).toHaveLength(1)
-      expect(prompts).toHaveLength(2)
+      expect(prompts).toHaveLength(retriesSize ? 3 : 2)
       expect(prompts[1]).toContain('Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.')
       if (outcome === 'empty') expect(ready.sizeRepair).toBe('retried')
     }
-    expect(split).toHaveBeenCalledTimes(outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
+    if (retriesSize) {
+      expect(ready.sizeRepair).toBe('sized')
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(consult.mock.calls[1]?.[0]).toContain('Split this task into 2 or 3')
+      expect(prompts[2]).toContain('Build the assigned task as one change.')
+      if (outcome === 'second empty') {
+        expect(ready.name).toBe('First change')
+        expect(ctx.projects.board(item.projectId)).toContainEqual(expect.objectContaining({ name: 'Second change', parents: [item.id] }))
+      }
+      const questions = ctx.coordinator.messages(item.projectId).filter(message => message.taskId === item.id && message.kind === 'question' && message.to === 'person')
+      expect(questions).toHaveLength(outcome === 'third empty' ? 1 : 0)
+    }
+    expect(split).toHaveBeenCalledTimes(retriesSize ? 2 : outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
   } finally {
     await ctx.fiber.dispose()
   }
@@ -534,12 +777,12 @@ it('starts immediately after the person drops an unfinished wait', async () => {
 })
 
 describe('automatic agent selection', () => {
-  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
+  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'incompatible builder', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
     const ctx = await core()
     try {
       ctx.bots.update(ctx.bots.list().find(bot => bot.name === 'Sparky')!.id, { runtime: 'fake', model: '' })
       const reviewer = ctx.bots.create({ name: 'Grok Reviewer', role: '  ReViEwEr  ', runtime: 'fake', model: '', instructions: '' })
-      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: scenario === 'incompatible builder' ? 'grok' : 'fake', model: '', instructions: '' })
       if (scenario.endsWith('reply')) ctx.bots.create({ name: 'Other Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build', goal: '' })
       const item = ctx.projects.createTask({ projectId: project.id, name: 'Build it', prompt: '', ownerNode: ctx.nodes.self().id, ...(scenario === 'manual reviewer' ? { agentId: reviewer.id } : {}) })
@@ -548,9 +791,12 @@ describe('automatic agent selection', () => {
         prompts.push(request.messages.map(message => message.content).join('\n'))
         yield scenario === 'unknown reply' ? 'Unknown agent' : reviewer.name
       }
-      if (scenario === 'no builders') {
-        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No agent on this computer can build it: add a builder here or choose another computer.')
-        expect(ctx.projects.task(item.id)?.status).toBe('Backlog')
+      if (scenario === 'no builders' || scenario === 'incompatible builder') {
+        const notice = scenario === 'no builders'
+          ? 'No agent on this computer can build it: add a builder here or choose another computer.'
+          : 'No builder on this computer supports the project’s access level.'
+        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow(notice)
+        expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: notice })
         expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()
         expect(ctx.projects.task(item.id)?.agentName).toBeUndefined()
         expect(ctx.work.states()).toEqual([])
@@ -770,7 +1016,7 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
+  it('defers a remote reviewer merge to its reachable owner until it reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
     try {
@@ -778,6 +1024,7 @@ describe('agents working their tasks', () => {
       const remote = task('Owned elsewhere')
       ctx.projects.setMerger(remote.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
       ctx.projects.reassign(remote.id, { ownerNode: 'another-computer', ownerName: 'Laptop', agentId: 'other-agent', agentName: 'Other agent' })
+      vi.spyOn(ctx.nodes, 'reachable').mockReturnValue(new Set(['another-computer']))
       const recordFromOwner = (record: Parameters<Projects['record']>[1]): void => {
         const owns = vi.spyOn(ctx.projects, 'owns').mockReturnValue(true)
         try { ctx.projects.record(remote.id, record) } finally { owns.mockRestore() }
@@ -1311,13 +1558,17 @@ describe('agents working their tasks', () => {
     await until(() => ctx.projects.task(failing.id)?.error === 'The model is busy.')
     expect(ctx.projects.task(failing.id)?.status).toBe('Backlog')
 
+    let listening = false
     reply = async function* (request) {
-      await new Promise(resolve => request.signal.addEventListener('abort', resolve))
+      await new Promise(resolve => {
+        request.signal.addEventListener('abort', resolve, { once: true })
+        listening = true
+      })
       yield 'too late'
     }
     const slow = task('Price the drinks')
     ctx.work.start(slow.id)
-    await until(() => ctx.work.states()[0]?.state === 'working')
+    await until(() => listening)
     ctx.work.stop(slow.id)
     await until(() => ctx.projects.task(slow.id)?.error === 'Stopped before it was done.')
     expect(ctx.projects.task(slow.id)?.status).toBe('Backlog')

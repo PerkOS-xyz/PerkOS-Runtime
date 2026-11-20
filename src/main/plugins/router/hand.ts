@@ -1,12 +1,13 @@
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Task } from '../../../shared/contract'
+import type { Bot, Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
-import { buildersFor } from '../../../shared/setup'
+import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
+import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
 declare module '@deepseek-ai/cordis' {
@@ -73,16 +74,16 @@ export class RouterHand extends Service {
     })
   }
 
-  private builder({ id, name, runtime }: Pick<RouterStatus['builders'][number], 'id' | 'name' | 'runtime'>): RouterStatus['builders'][number] {
+  private builder({ id, name, runtime, role }: Pick<Bot, 'id' | 'name' | 'runtime' | 'role'>): RouterStatus['builders'][number] {
     const idleSince = this.lastEnded.get(id)
-    return { id, name, runtime, free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
+    return { id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime), free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
   }
 
-  pick(task: Task) {
+  pick(task: Task, eligible?: (bot: Bot) => boolean) {
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id) return undefined
-    const { candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
-    return pickBuilder(candidates.map(bot => this.builder(bot)))
+    const { candidates } = projectBuilders(this.ctx, project)
+    return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
 
   handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult {
@@ -121,6 +122,17 @@ export class RouterHand extends Service {
     if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
     if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
     if (to.ownerNode === self.id) return refuse('same computer')
+    if (to.agentId !== undefined) {
+      const node = this.ctx.get('roster')?.list().find(node => node.nodeId === to.ownerNode)
+      const agent = node?.agents.find(each => each.id === to.agentId)
+      if (agent === undefined || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)) {
+        return refuse('The destination agent cannot work at this project’s access level.')
+      }
+      const destination = nodes.list().find(node => node.id === to.ownerNode)
+      if (buildCandidates([agent], destination?.pressure).length === 0) {
+        return refuse('The destination agent cannot build right now.')
+      }
+    }
 
     const runtime = route === undefined
       ? (task.agentId === undefined ? undefined : bots.get(task.agentId)?.runtime)
@@ -179,7 +191,7 @@ export class RouterHand extends Service {
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
         folder: hasFolder(project.folder),
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,
-        builders: byBusiness.get(project.orgId) ?? [],
+        builders: projectBuilders(this.ctx, project).candidates.map(bot => bot.id),
       }])),
     }
   }

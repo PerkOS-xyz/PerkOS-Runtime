@@ -7,8 +7,11 @@ const option = name => { const i = args.indexOf(name); return i < 0 ? undefined 
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const maximized = view === 'board-maximized'
-if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'nodes-map', 'agents', 'themes', 'logs'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|nodes|nodes-map|agents|themes|logs [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
+const settingsBottom = view === 'project-settings-bottom'
+const settingsLimits = view === 'project-settings-limits'
+const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
+if (!size || !option('--out') || !['board', 'board-maximized', 'project-settings', 'project-settings-bottom', 'project-settings-limits', 'nodes', 'nodes-map', 'agents', 'themes', 'logs', 'devices', 'editor', 'home', 'welcome'].includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error('Usage: npm run shot -- --size 1024x700 --view board|board-maximized|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|logs|devices|editor|home|welcome [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -25,9 +28,111 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'nodes-m
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller' : '[data-shot-ready]'
+      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (view === 'editor') {
+        await window.webContents.executeJavaScript(`(() => {
+          const pane = document.querySelector('.board-area')
+          const tabs = pane.querySelector('.desk-center-tabs')
+          const editor = pane.querySelector('.desk-editor')
+          const header = editor.querySelector('.desk-editor-head')
+          const scroller = editor.querySelector('.cm-scroller')
+          const code = editor.querySelector('.code-view')
+          if (!scroller) throw new Error('Project code editor did not load')
+          const matches = (actual, expected) => Math.abs(actual - expected) <= 1
+          const checkLayout = () => {
+            const area = pane.getBoundingClientRect()
+            const outer = editor.getBoundingClientRect()
+            const inner = code.getBoundingClientRect()
+            const scroll = scroller.getBoundingClientRect()
+            const padding = getComputedStyle(editor)
+            if (!matches(outer.top, tabs.getBoundingClientRect().bottom) ||
+                !matches(area.bottom, innerHeight) ||
+                !matches(inner.left, area.left + parseFloat(padding.paddingLeft)) ||
+                !matches(inner.right, area.right - parseFloat(padding.paddingRight)) ||
+                !matches(inner.top, header.getBoundingClientRect().bottom) ||
+                !matches(inner.bottom, area.bottom - parseFloat(padding.paddingBottom)) ||
+                !matches(scroll.height, inner.height - code.clientTop * 2)) {
+              throw new Error('Code editor must fill the center pane below the tabs and file header')
+            }
+            return inner.width
+          }
+          const closedWidth = checkLayout()
+          if (scroller.scrollHeight <= scroller.clientHeight ||
+              !['auto', 'scroll'].includes(getComputedStyle(scroller).overflowY)) {
+            throw new Error('Long files must overflow inside the code editor')
+          }
+          scroller.scrollTop = scroller.scrollHeight
+          if (scroller.scrollTop <= 0 || document.scrollingElement.scrollHeight > innerHeight) {
+            throw new Error('Scrolling must move the code without growing the page')
+          }
+          scroller.scrollTop = 0
+          if (innerWidth >= 1280) {
+            for (const panel of document.querySelectorAll('.desk-side')) {
+              panel.dataset.open = 'true'
+              if (checkLayout() >= closedWidth) throw new Error('Editor must shrink when a side panel opens')
+              panel.dataset.open = 'false'
+              if (!matches(checkLayout(), closedWidth)) throw new Error('Editor must expand when a side panel closes')
+            }
+          }
+        })()`)
+      }
+      if (view === 'devices') {
+        await window.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+          const panel = document.querySelector('.devices-mcp')
+          const open = panel?.querySelector('button')
+          if (!open) return reject(new Error('Agent pairing button missing'))
+          const observer = new MutationObserver(() => {
+            if (panel.querySelector('pre')) { observer.disconnect(); resolve() }
+          })
+          observer.observe(panel, { childList: true, subtree: true })
+          open.click()
+        })`)
+      }
+      if (projectSettings) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+          const settingsButton = () => Array.from(document.querySelectorAll('.project-head button'))
+            .find(button => button.textContent === 'Project settings' && button.getClientRects().length)
+          if (!settingsButton()) document.querySelector('.project-control-more button')?.click()
+          settingsButton()?.click()
+          await frame()
+          const page = document.querySelector('main[aria-label="Project settings"]')
+          if (!page) throw new Error('Project settings did not open')
+          const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : 'Workspace'
+          Array.from(page.querySelectorAll('nav button')).find(button => button.textContent === section)?.click()
+          await frame()
+          if (${settingsBottom}) {
+            const limit = page.querySelector('[data-review-limit]')
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
+            limit.dispatchEvent(new Event('input', { bubbles: true }))
+            const content = page.querySelector('.project-settings-content')
+            content.scrollTop = content.scrollHeight
+          }
+          if (${settingsLimits}) {
+            const limits = page.querySelector('.project-merge-limits')
+            limits.open = true
+            limits.scrollIntoView({ block: 'center' })
+          }
+        })()`)
+      }
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+      if (view === 'nodes-map') {
+        await window.webContents.executeJavaScript(`(() => {
+          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
+          const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
+            .find(label => label.textContent === 'Cannot run commands')
+          if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
+            throw new Error('Builder command status did not render in the Nodes map')
+          }
+          row.scrollIntoView({ block: 'center', behavior: 'instant' })
+          const bounds = status.getBoundingClientRect()
+          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
+            throw new Error('Builder command status is outside the screenshot')
+          }
+        })()`)
+      }
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')
@@ -60,7 +165,16 @@ if (!size || !option('--out') || !['board', 'board-maximized', 'nodes', 'nodes-m
         await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
-      const image = await window.webContents.capturePage()
+      const contents = window.webContents
+      const changedLayout = projectSettings || view === 'nodes-map'
+      if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      const image = changedLayout
+        ? await new Promise(resolve => {
+          // Capture the offscreen frame after Chromium composites the new page or scroll.
+          contents.once('paint', (_event, _dirty, frame) => resolve(frame))
+          contents.invalidate()
+        })
+        : await contents.capturePage()
       if (image.isEmpty()) throw new Error('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)

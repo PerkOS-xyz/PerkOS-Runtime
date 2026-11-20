@@ -9,6 +9,7 @@
  * pick up a project or start one.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { repositoryComponent } from '../../shared/desks'
 import { doneToday } from '../../shared/board-stats'
 import { needsYou } from '../../shared/needs-you'
 import { SPARKY_AVATAR } from '../../shared/avatars'
@@ -16,8 +17,9 @@ import { projectChatId } from '../../shared/chats'
 import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import { personAndComputer } from '../../shared/sparky-knows'
-import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, Project, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, Task, WorkState } from '../../shared/contract'
+import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, Project, ProjectHome, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, Task, WorkState } from '../../shared/contract'
 import { scopeProject } from './board'
+import { git } from './git'
 import type {} from './coordinator'
 import type {} from './nodes'
 import type {} from './profile'
@@ -40,6 +42,31 @@ const shorten = (text: string, length = 120): string => {
 
 function workingProjects(work: WorkState[]): string {
   return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
+}
+
+function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean, development: boolean): ProjectHome {
+  const flow: ProjectHome['flow'] = development && components.includes('flow')
+    ? { Backlog: [], 'In progress': [], Review: [], Done: [] }
+    : undefined
+  if (flow !== undefined) {
+    for (const { id, name, status } of tasks) flow[status].push({ id, name })
+  }
+  const open = tasks.filter(task => task.status !== 'Done')
+  const problems = { failed: 0, sentBack: 0, mergeBlocked: 0 }
+  for (const task of open) {
+    const latest = task.reviews?.at(-1)
+    if (repository && task.mergeRequest?.state === 'blocked') problems.mergeBlocked++
+    else if (task.dispatchState === 'failed' || latest?.state === 'failed') problems.failed++
+    else if (latest?.state === 'sent back') problems.sentBack++
+  }
+  return {
+    components: components.filter(component => (component !== 'flow' || development) && (repository || !repositoryComponent(component))),
+    ...(flow === undefined ? {} : { flow }),
+    repository,
+    problems,
+    pullRequests: repository ? new Set(open.map(task => task.pr ?? task.mergeRequest?.pr).filter(Boolean)).size : 0,
+    merges: repository ? tasks.filter(task => task.mergeRequest?.state === 'merged').length : 0,
+  }
 }
 
 export class Home extends Service {
@@ -199,8 +226,19 @@ export class Home extends Service {
     }).sort((a, b) => b.at - a.at).slice(0, RECENT)
 
     const boards = new Map(projects.map(project => [project.id, this.ctx.projects.board(project.id)]))
+    const folders = [...new Set(projects.flatMap(project => project.folder === undefined ? [] : [project.folder]))]
+    const repositories = new Set((await Promise.all(folders.map(async folder => {
+      // Silent: a folder that Git cannot inspect provides no repository data for Home's cards.
+      const inside = await git(folder, ['rev-parse', '--is-inside-work-tree']).catch(() => undefined)
+      return inside?.code === 0 && inside.stdout.trim() === 'true' ? folder : undefined
+    }))).filter(folder => folder !== undefined))
+    const desks = this.ctx.get('desks')
+    const availableDesks = new Set(desks?.list().map(desk => desk.id))
     const progress: ProjectProgress[] = projects.map(project => {
       const tasks = boards.get(project.id) ?? []
+      const deskId = project.desk?.id
+      const repository = project.folder !== undefined && repositories.has(project.folder)
+      const components = deskId !== undefined && availableDesks.has(deskId) ? desks?.get(deskId).home ?? [] : []
       return {
         projectId: project.id,
         orgId: project.orgId,
@@ -210,6 +248,7 @@ export class Home extends Service {
         doneToday: doneToday(tasks),
         review: tasks.filter(task => task.status === 'Review').length,
         working: tasks.filter(task => task.status === 'In progress').length,
+        home: projectHome(tasks, components, repository, deskId === 'development'),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }
@@ -232,9 +271,15 @@ export class Home extends Service {
     const review = projects.flatMap(project => {
       const tasks = boards.get(project.id) ?? []
       const byId = new Map(tasks.map(task => [task.id, task]))
-      return this.waiting(project, tasks).map(item => {
+      const repository = project.folder !== undefined && repositories.has(project.folder)
+      return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { publicReasons: true, includePullRequests: repository }).map(item => {
         const agentId = item.taskId === undefined ? undefined : byId.get(item.taskId)?.agentId
-        return { ...item, orgId: project.orgId, ...(agentId === undefined ? {} : { agentId }) }
+        const safeItem = repository ? item : {
+          ...item,
+          action: 'open' as const,
+          reason: item.action === 'open-pull-request' || /merge|pull request/i.test(item.reason) ? 'Needs a decision' : item.reason,
+        }
+        return { ...safeItem, orgId: project.orgId, ...(agentId === undefined ? {} : { agentId }) }
       })
     }).sort((a, b) => a.since - b.since)
 

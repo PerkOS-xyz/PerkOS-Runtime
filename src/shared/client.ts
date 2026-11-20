@@ -61,19 +61,22 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       plan: id => call('projects.plan', id),
       overview: () => call('projects.overview'),
       adopt: shared => call('projects.adopt', shared),
-      pickFolder: id => call('projects.pickFolder', id),
-      setFolderPath: (id, path) => call('projects.setFolderPath', id, path),
+      pickFolder: (id, preview) => preview === true ? call('projects.pickFolder', id, true) : call('projects.pickFolder', id),
+      setFolderPath: (id, path, picked) => picked === true ? call('projects.setFolderPath', id, path, true) : call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
       setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
-      setMergePolicy: (id, paths, maxLines, maxDiff) => maxDiff === undefined
-        ? call('projects.setMergePolicy', id, paths, maxLines)
-        : call('projects.setMergePolicy', id, paths, maxLines, maxDiff),
+      setMergePolicy: (id, paths, maxLines, maxDiff, checkMinutes) => checkMinutes !== undefined
+        ? call('projects.setMergePolicy', id, paths, maxLines, maxDiff, checkMinutes)
+        : maxDiff === undefined
+          ? call('projects.setMergePolicy', id, paths, maxLines)
+          : call('projects.setMergePolicy', id, paths, maxLines, maxDiff),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
+      setReviewRoundLimit: (id, limit) => call('projects.setReviewRoundLimit', id, limit),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
       setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
@@ -100,6 +103,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         history: id => call('projects.sparky.history', id),
         send: (id, text) => call('projects.sparky.send', id, text),
         status: id => call('projects.sparky.status', id),
+        decideProposal: (id, proposalId, accept, via) => call('projects.sparky.decideProposal', id, proposalId, accept, via),
         did: (id, action, taskIds, failed, note) => call('projects.sparky.did', id, action, taskIds, failed, note),
         read: id => call('projects.sparky.read', id),
         unread: () => call('projects.sparky.unread'),
@@ -128,6 +132,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
+      buildWaits: projectId => call('tasks.buildWaits', projectId),
+      moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
@@ -155,7 +161,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
+      send: text => call('home.send', text),
+      decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
+      workload: projectId => call('home.workload', projectId),
     },
     profile: {
       get: () => call('profile.get'),
@@ -227,6 +236,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       export: scopeId => call('knowledge.export', scopeId),
       remove: (scopeId, noteId) => call('knowledge.remove', scopeId, noteId),
       open: scopeId => call('knowledge.open', scopeId),
+    },
+    recap: {
+      seen: () => call('recap.seen'),
+      markSeen: () => call('recap.markSeen'),
     },
     folders: {
       info: () => call('folders.info'),

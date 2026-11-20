@@ -23,9 +23,15 @@ describe('the Development desk shipped with the app', () => {
     expect(deskCard(desk)).toEqual({ id: 'development', version: 1, tier: 'public', name: 'Development', description: desk.description, seats: 3 })
   })
 
+  it('validates Home cards against the app’s list', () => {
+    expect(readDesk(changed(each => { each.home = ['open-tasks'] })).home).toEqual(['open-tasks'])
+    expect(() => readDesk(changed(each => { each.home = ['unknown'] }))).toThrow(/home/)
+    expect(() => readDesk(changed(each => { each.home = ['flow', 'flow'] }))).toThrow(/twice/)
+  })
+
   it('keeps only what this app understands, so a newer desk of the same format still reads', () => {
     const desk = readDesk(changed(each => { each.publisher = { name: 'Someone' }; each.steps[0].note = 'for a later app'; each.seats[0].colour = 'red' }))
-    expect(Object.keys(desk).sort()).toEqual(['description', 'format', 'id', 'name', 'seats', 'sparky', 'steps', 'tier', 'version'])
+    expect(Object.keys(desk).sort()).toEqual(['description', 'format', 'home', 'id', 'name', 'seats', 'sparky', 'steps', 'tier', 'version'])
     expect(Object.keys(desk.steps[0]!)).toEqual(['id', 'title', 'questions'])
     expect(Object.keys(desk.seats[0]!)).toEqual(['id', 'role', 'name'])
   })

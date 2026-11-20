@@ -20,8 +20,8 @@ vi.mock('../src/renderer/src/work/Dialogs', async importOriginal => ({
 
 let host, root, event, showPopover, hidePopover
 const openNodes = vi.fn()
-const render = (settings = {}, rows = tasks, computers = crews) => act(async () =>
-  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onOpenNodes={openNodes} onEdit={() => {}} />))
+const render = (settings = {}, rows = tasks, computers = crews, props = {}) => act(async () =>
+  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onOpenNodes={openNodes} onEdit={() => {}} {...props} />))
 const col = status => host.querySelector(`[data-status="${status}"]`)
 const line = status => col(status).querySelector('.column-progress')
 const review = () => line('Review')
@@ -265,8 +265,10 @@ it('opens Nodes, the oldest card and the Review limit from the details', async (
   const panel = panelFor(review())
   await click(button(panel, 'Change the limit'))
   expect(panel.hidden).toBe(true)
-  expect(showPopover.mock.contexts).toContain(host.querySelector('[aria-label="Project settings"].project-settings'))
+  const settings = host.querySelector('main[aria-label="Project settings"]')
+  expect(button(settings, 'Board').getAttribute('aria-current')).toBe('true')
   expect(document.activeElement).toBe(host.querySelector('[data-review-limit]'))
+  await click(button(settings, 'Back to board'))
   await click(review())
   await click(button(panel, 'Open the oldest'))
   expect(host.querySelector('[role="dialog"][data-task]').dataset.task).toBe('TASK-73')
@@ -280,4 +282,13 @@ it('dates a hold only after the window sees it start', async () => {
   await render({ reviewLimit: 10 })
   await render({ reviewLimit: 5 })
   expect(summary()).toMatch(/new tasks wait, since \d{2}:\d{2}/)
+})
+
+it('opens Project settings and focuses Review limit on request', async () => {
+  const onFocused = vi.fn()
+  await render({}, tasks, crews, { focusSetting: 'reviewLimit', onFocused })
+  const panel = host.querySelector('[aria-label="Project settings"]')
+  expect(button(panel, 'Board').getAttribute('aria-current')).toBe('true')
+  expect(document.activeElement).toBe(panel.querySelector('[data-review-limit]'))
+  expect(onFocused).toHaveBeenCalledOnce()
 })

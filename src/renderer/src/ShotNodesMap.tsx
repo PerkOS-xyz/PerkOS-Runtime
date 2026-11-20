@@ -1,18 +1,17 @@
-import { useEffect, useState } from 'react'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, CheckSlots, NodeView, PerkosApi, Project, RuntimeStatus } from '../../shared/contract'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { useNetworkStats } from './nodes/useNetworkStats'
+import { seedNetworkStats } from './nodes/useNetworkStats'
 import type { StatFacts, StatReview, StatStep } from '../../shared/stats'
 
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', version: '0.0.1', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0 },
-  { id: 'mini', name: 'Mac mini', version: '0.0.1', state: 'offline', url: 'http://100.64.0.3:3170', queued: [], linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime() },
-  { id: 'box', name: 'Build box', version: '0.0.1', state: 'online', url: 'http://100.64.0.4:3170', queued: [], linkedAt: 0 },
+  { id: 'studio', name: 'Mac Studio', version: '0.1.1236', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0 },
+  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://100.64.0.3:3170', queued: [], linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime() },
+  { id: 'box', name: 'Build box', version: '0.1.1235', state: 'online', url: 'http://100.64.0.4:3170', queued: [], linkedAt: 0 },
 ]
 const runtime = (id: string, label: string, system: string, chip: string | undefined, memoryGb: number): RuntimeStatus => ({
   id, label, where: 'On this computer', local: true, state: 'ready', detail: '', models: [], defaultModel: '', actions: [],
@@ -81,7 +80,7 @@ export function installNodesMapShotApi() {
   } catch { /* Map and 7 days are the defaults. */ }
   window.perkos = {
     nodes: {
-      self: async () => ({ name: 'MacBook Pro', version: '0.0.1', versionCommit: '1007917abc' }),
+      self: async () => ({ name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd' }),
       call: async (id: string, method: string, [range]: [{ from: number; to: number }] = [{ from: 0, to: 0 }]) =>
         method === 'stats.get' ? stats(id, range) : id === 'studio' ? slots(24, 4) : slots(16, 3),
     },
@@ -89,19 +88,14 @@ export function installNodesMapShotApi() {
     stats: { get: async (range: { from: number; to: number }) => stats('laptop', range) },
     onEvent: () => noop,
   } as unknown as PerkosApi
+  // The Mini was reachable earlier. Seed its last answer before mounting the offline map.
+  const to = Date.now()
+  seedNetworkStats(window.perkos, '7d', stats('mini', { from: to - 7 * 86_400_000, to }), to)
 }
 
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
 
-const beforeMiniWentOffline = nodes.filter(node => node.id === 'mini').map(node => ({ ...node, state: 'online' as const }))
-
 export function ShotNodesMap() {
-  // Read the mini while reachable so the real map can show its last saved answer offline.
-  const [ready, setReady] = useState(false)
-  const { facts } = useNetworkStats('7d', beforeMiniWentOffline, !ready)
-  const hasMini = facts.some(fact => fact.nodeId === 'mini')
-  useEffect(() => { if (hasMini) setReady(true) }, [hasMini])
-  if (!ready) return null
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
     <NodesView
       nodes={nodes}
@@ -114,7 +108,7 @@ export function ShotNodesMap() {
       local={{
         id: 'laptop',
         name: 'MacBook Pro',
-        bots: [bot('sparky', 'Sparky', 'assistant', { avatar: SPARKY_AVATAR }), bot('l1', 'Builder', 'builder'), bot('l2', 'Reviewer', 'reviewer')],
+        bots: [bot('sparky', 'Sparky', 'assistant', { avatar: SPARKY_AVATAR }), bot('l1', 'Builder', 'builder', { commandDeniedUntil: { runtime: Date.now() + 3600_000 } }), bot('l2', 'Reviewer', 'reviewer')],
         runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M3 Pro', 36)],
         activity: activity(['l1'], ['l2']),
       }}

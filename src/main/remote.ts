@@ -16,11 +16,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION } from '../shared/board-events'
 import type { CoreEvent, DeviceScope, DeviceView, RemoteReach, RemoteStatus } from '../shared/contract'
+import type { AgentPairing } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
+import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
+import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
@@ -96,6 +99,7 @@ interface Device {
   name: string
   tokenHash: string
   pairedAt: number
+  mcp?: boolean
   lastSeenAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
@@ -153,6 +157,11 @@ export function nearby(address: string | undefined): boolean {
   return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
 }
 
+function loopback(address: string | undefined): boolean {
+  const ip = address?.replace(/^::ffff:/, '')
+  return ip === '::1' || /^127\./.test(ip ?? '')
+}
+
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -200,9 +209,11 @@ interface Session {
 export class RemoteAccess {
   private server: Server | undefined
   private readonly servers = new Set<Server>()
+  private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
-  private pairing: { code: string; expiresAt: number; tries: number } | undefined
+  private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
+  private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
   private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number }>()
   /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
@@ -314,7 +325,7 @@ export class RemoteAccess {
   /** End a device's open connections at once, without waiting for it to agree: it may be a computer that will not. */
   private cutOff(deviceId: string): void {
     for (const client of this.sockets.clients) {
-      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) this.terminate(client, 'revoked')
     }
   }
 
@@ -467,9 +478,7 @@ export class RemoteAccess {
   }
 
   private allows(address: string | undefined): boolean {
-    if (this.reach() === 'network') return nearby(address)
-    const ip = address?.replace(/^::ffff:/, '')
-    return ip === '::1' || /^127\./.test(ip ?? '')
+    return this.reach() === 'network' ? nearby(address) : loopback(address)
   }
 
   /** Restart the listener so every connection follows the new reachability. */
@@ -493,11 +502,12 @@ export class RemoteAccess {
       reach: this.reach(),
       port: this.port,
       urls,
-      ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
+      ...(this.pairing !== undefined && this.pairing.agentId === undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
       devices: this.devices().map((device): DeviceView => ({
         id: device.id,
         name: device.name,
         pairedAt: device.pairedAt,
+        ...(device.mcp === true ? { mcp: true } : {}),
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
@@ -552,9 +562,30 @@ export class RemoteAccess {
 
   /** Open a new one-time pairing code. */
   pair(): RemoteStatus {
-    this.pairing = { code: String(randomInt(0, 1_000_000)).padStart(6, '0'), expiresAt: Date.now() + PAIR_TTL_MS, tries: 0 }
+    this.openPairing()
     this.changed()
     return this.status()
+  }
+
+  private openPairing(agentId?: string): { code: string; expiresAt: number } {
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+    const expiresAt = Date.now() + PAIR_TTL_MS
+    this.pairing = { code, expiresAt, tries: 0, ...(agentId === undefined ? {} : { agentId }) }
+    return { code, expiresAt }
+  }
+
+  pairAgent(): AgentPairing {
+    if (this.server === undefined) throw new Error('Turn on access in Settings, Devices first.')
+    const id = randomUUID()
+    const pairing = this.openPairing(id)
+    this.agentReceipt = undefined
+    this.changed()
+    return { id, ...pairing }
+  }
+
+  testAgent(id: unknown): boolean {
+    const receipt = this.agentReceipt
+    return receipt !== undefined && receipt.id === id && this.devices().some(device => device.id === receipt.deviceId)
   }
 
   /** Unpair a device and close its connection. */
@@ -585,6 +616,7 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (device.mcp === true && scope === 'act') throw new Error('An MCP agent can look or coordinate.')
     // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
     // the person turns it on again.
     writeJson(this.devicesFile, this.devices().map(each => {
@@ -624,7 +656,7 @@ export class RemoteAccess {
     }
     for (const client of this.sockets.clients) {
       // Ended at once, not asked to close: until it closes, a connection still answers with its old limits.
-      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) this.terminate(client, 'session-restarted')
     }
     this.changed()
     return this.status()
@@ -656,7 +688,11 @@ export class RemoteAccess {
           const deviceId = admitted.deviceId
           const since = params.has('since') ? Number(params.get('since')) : NaN
           const boot = params.get('boot') ?? undefined
-          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, params.get('boardVersion') === String(BOARD_VERSION)))
+          const deltas = params.get('boardVersion') === String(BOARD_VERSION)
+          const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
+          this.sockets.handleUpgrade(request, socket, head, client => {
+            this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake)
+          })
         })
         await new Promise<void>((done, fail) => {
           server.once('error', fail)
@@ -694,7 +730,7 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       const watched = client as WebSocket & { alive?: boolean }
       if (watched.alive === false) {
-        watched.terminate()
+        this.terminate(watched, 'silence')
         continue
       }
       watched.alive = false
@@ -703,12 +739,18 @@ export class RemoteAccess {
     }
   }
 
+  private terminate(client: WebSocket, reason: LinkEnd): void {
+    const journal = this.peerLinks.get(client)
+    if (journal !== undefined) journal.reason ??= reason
+    client.terminate()
+  }
+
   /** Close the server and every connection. */
   async stop(): Promise<void> {
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()
-    for (const client of this.sockets.clients) client.terminate()
+    for (const client of this.sockets.clients) this.terminate(client, 'stopped')
     for (const [deviceId, session] of this.sessions) {
       if (session.idle !== undefined) clearTimeout(session.idle)
       session.api.dispose()
@@ -819,7 +861,7 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean): void {
+  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -838,6 +880,21 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
+    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
+    const startedAt = Date.now()
+    const started = performance.now()
+    let handshakeTimer: NodeJS.Timeout | undefined
+    if (journal !== undefined) {
+      this.peerLinks.set(client, journal)
+      if (peerHandshake) {
+        send({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version } })
+        handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
+      } else journal.connect()
+    }
+    client.on('error', error => {
+      if (journal !== undefined) journal.reason ??= 'socket-error'
+      this.ctx.get('log')?.error('link.socket', 'remote.ts socket', error, { expected: true })
+    })
     const load = peer === undefined ? this.ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, event => send({ event })) : undefined
     // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
     // or when its cursor cannot be replayed.
@@ -878,7 +935,7 @@ export class RemoteAccess {
     }
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -888,6 +945,12 @@ export class RemoteAccess {
       // Text that is JSON and no message (null, a number, a list) is no call either. Reading a field of it would
       // throw here, where nothing catches it.
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
+      const ack = message.peerLinkAck
+      if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
+        clearTimeout(handshakeTimer)
+        journal.connect(linkHandshake(ack.version, ack.at, startedAt, performance.now() - started))
+        return
+      }
       if (peer !== undefined && message.activity !== undefined) {
         this.ctx.nodes.receiveActivity(peer, message.activity)
         return
@@ -913,10 +976,15 @@ export class RemoteAccess {
         return
       }
       Promise.resolve()
-        .then(async () => handler(...fromJson(args)))
-        .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
+        .then(() => timed(`remote.call.${method}`, () => handler(...fromJson(args))))
+        .then(result => send({ id, result: result ?? null }), (error: unknown) => {
+          this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
+          send({ id, error: error instanceof Error ? error.message : String(error) })
+        })
     })
-    client.on('close', () => {
+    client.on('close', code => {
+      clearTimeout(handshakeTimer)
+      journal?.disconnect(code === 4401 ? 'revoked' : 'closed')
       load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)
@@ -999,6 +1067,10 @@ export class RemoteAccess {
       json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
       return
     }
+    if (pairing.agentId !== undefined && (!coordinate || node !== undefined || !loopback(request.socket.remoteAddress))) {
+      json(403, { error: 'Use this code from an MCP client on the computer itself.' })
+      return
+    }
     if (code !== pairing.code) {
       pairing.tries += 1
       if (pairing.tries >= PAIR_TRIES) this.pairing = undefined
@@ -1007,7 +1079,9 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
-    json(200, this.letIn(node, name, undefined, undefined, coordinate))
+    const admitted = this.letIn(node, name, undefined, undefined, coordinate, pairing.agentId !== undefined)
+    if (pairing.agentId !== undefined) this.agentReceipt = { id: pairing.agentId, deviceId: admitted.deviceId }
+    json(200, admitted)
   }
 
   /**
@@ -1017,9 +1091,10 @@ export class RemoteAccess {
    * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false): Record<string, unknown> {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false, mcp = false): Record<string, unknown> & { deviceId: string } {
     const token = randomBytes(32).toString('base64url')
     const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(coordinate && node === undefined ? { scope: 'coordinate' as const } : {}), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
+    if (mcp) device.mcp = true
     // A computer that links again replaces its old link.
     // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
     const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)

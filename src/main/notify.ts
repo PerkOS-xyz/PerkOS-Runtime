@@ -11,10 +11,11 @@ import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
+import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import type {} from './milestones'
-import { waitingNotice } from './notices'
+import { Told, waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
 /** Notices shown and not yet clicked or closed. */
@@ -51,9 +52,13 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
     if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
   notice.on('close', release)
-  notice.on('failed', (_event, error) => { release(); noticeFailed(typeof error === 'string' ? new Error(error) : error); console.error('[notice] Failed', { title, error }) })
+  notice.on('failed', (_event, error) => {
+    release()
+    noticeFailed(typeof error === 'string' ? new Error(error) : error)
+    guardConsoleWrite('stderr', () => console.error('[notice] Failed', { title, error }))
+  })
   notice.show()
-  console.info('[notice] Shown', { title, body })
+  guardConsoleWrite('stdout', () => console.info('[notice] Shown', { title, body }))
 }
 
 /**
@@ -80,6 +85,7 @@ export function notifyClosedLinks(ctx: Context, window: BrowserWindow): () => vo
  */
 export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const clocks = new Map<string, ReminderState>()
+  const commandNotices = new Told()
   const holds = new Set<string>()
   const known = new Set<string>()
   const waiting = new Map<string, ReturnType<typeof waitingNotice>>()
@@ -97,10 +103,12 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     const { notice, count, held } = value
     // A task that just stopped or conflicted is told at once, not at the next turn of the clock.
     const before = seen.get(id)
-    const fresh = !startup && before !== undefined && value.items.some(item => (item.kind === 'stopped' || item.kind === 'conflicts') && !before.has(item.id))
+    const fresh = !startup && before !== undefined && value.items.some(item => item.commandAttempt === undefined && (item.kind === 'stopped' || item.kind === 'conflicts') && !before.has(item.id))
     seen.set(id, new Set(value.taskIds))
-    const reminder = workReminder(Date.now(), count, clocks.get(id))
-    const newHold = (held && !holds.has(id)) || fresh
+    const commandAttempts = value.items.flatMap(item => item.commandAttempt === undefined ? [] : [item.commandAttempt])
+    const firstCommandNotice = commandAttempts.filter(attempt => commandNotices.first(attempt, false)).length > 0
+    const reminder = workReminder(Date.now(), count - commandAttempts.length, clocks.get(id))
+    const newHold = (held && !holds.has(id)) || fresh || firstCommandNotice
     if (held) holds.add(id)
     else holds.delete(id)
     if (reminder.state === undefined) clocks.delete(id)

@@ -8,7 +8,7 @@ export const ERROR_CODES = [
   'merge.prepare',
   'scheduler.look', 'router.look', 'coordinator.decide',
   'sync.oplog', 'sync.knowledge',
-  'link.socket', 'remote.start',
+  'link.socket', 'remote.start', 'remote.call', 'stats.read',
   'app.notify', 'app.lifecycle', 'knowledge.step', 'io.step',
   'window.render', 'window.uncaught', 'window.rejection',
 ] as const

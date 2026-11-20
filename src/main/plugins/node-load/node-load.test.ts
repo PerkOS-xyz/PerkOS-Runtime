@@ -5,6 +5,7 @@ import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
 import { nodeLoadEvents } from './events'
+import { checkLine } from '../../core/check-line'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 
@@ -35,16 +36,26 @@ it('samples every two seconds, retains ten minutes, and clears its timer on disp
   vi.setSystemTime(0)
   const ctx = new Context()
   const appLoad = vi.fn(() => ({ cpuPercent: 1, memoryBytes: 2000 }))
+  const builderSlots = vi.fn(() => 3)
+  const checkSlots = vi.spyOn(checkLine, 'slots').mockReturnValue(2)
+  ctx.provide('work', {
+    builderSlots, load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
+  })
   await ctx.plugin(NodeLoadSampler, { appLoad })
   try {
     expect(ctx.nodeLoad.read()).toEqual({ latest: null, series: [] })
     vi.advanceTimersByTime(604_000)
     const { latest, series } = ctx.nodeLoad.read()
-    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad() })
+    expect(latest).toMatchObject({ at: 604_000, cpuBusy: 40, app: appLoad(), limits: { builders: 3, checks: 2 } })
+    expect(builderSlots).toHaveBeenLastCalledWith(1, latest?.loadAverage[0])
     expect(series[0]?.at).toBe(4000)
     expect(series.map(sample => sample.at)).not.toContain(2000)
     expect(series.at(-1)).toEqual(latest)
-    expect(ctx.nodeLoad.read(602_000)).toEqual({ latest, series: [latest] })
+    expect(ctx.nodeLoad.read(602_000)).toEqual({ latest, memoryPressure: false, series: [latest] })
+    builderSlots.mockReturnValue(0)
+    checkSlots.mockReturnValue(1)
+    vi.advanceTimersByTime(2000)
+    expect(ctx.nodeLoad.read().latest?.limits).toEqual({ builders: 0, checks: 1 })
   } finally {
     await ctx.fiber.dispose()
   }
@@ -86,6 +97,30 @@ it('sends load batches only while Nodes is open and keeps slow links independent
   await ctx.fiber.dispose()
   await vi.advanceTimersByTimeAsync(6000)
   expect(send).toHaveBeenCalledTimes(2)
+})
+
+it('clears an unanswered link and requests full history when it recovers', async () => {
+  vi.useFakeTimers()
+  const local = { latest: null, series: [] }
+  const ctx = new Context()
+  ctx.provide('nodes', { onlineIds: () => ['studio'] })
+  const remote = { latest: { at: 100 }, series: [{ at: 100 }] }
+  const call = vi.fn().mockResolvedValue(remote).mockResolvedValueOnce(remote).mockRejectedValueOnce(new Error('Timed out'))
+  const send = vi.fn()
+  const stream = nodeLoadEvents(ctx, { read: () => local }, call, send)
+  try {
+    stream.watch(true)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(send).toHaveBeenLastCalledWith({ type: 'nodes/load', local, linked: { studio: remote } })
+    expect(call).toHaveBeenLastCalledWith('studio', 'nodes.load', [100])
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(send).toHaveBeenLastCalledWith({ type: 'nodes/load', local, linked: { studio: local } })
+    expect(call).toHaveBeenLastCalledWith('studio', 'nodes.load', [])
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(send).toHaveBeenLastCalledWith({ type: 'nodes/load', local, linked: { studio: remote } })
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
 
 async function macSampler(output: string, fails = false) {
@@ -194,6 +229,7 @@ it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])
     expect(ctx.nodeLoad.pressure).toBe(false)
     await vi.advanceTimersByTimeAsync(2000)
     expect(ctx.nodeLoad.pressure).toBe(true)
+    expect(ctx.nodeLoad.read().memoryPressure).toBe(true)
     expect(entries).toEqual(['pressure.high', 'pressure.sweep', 'pressure.held', 'tell', 'pressure.told'])
     expect(tellOnce).toHaveBeenCalledWith('pressure', 'memory pressure', `Studio is short of memory: 7% free, ${swapText}. The app stopped 4 leftover model servers and starts no new task there until it passes. Largest processes: first, second, third, fourth, fifth.`)
     await vi.advanceTimersByTimeAsync(600000)
@@ -204,6 +240,7 @@ it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])
     expect(ctx.nodeLoad.pressure).toBe(true)
     await vi.advanceTimersByTimeAsync(10000)
     expect(ctx.nodeLoad.pressure).toBe(false)
+    expect(ctx.nodeLoad.read().memoryPressure).toBe(false)
     expect(over).toHaveBeenCalledWith('pressure', 'memory pressure')
     expect(entries.at(-1)).toBe('pressure.passed')
     expect(publishVersion).toHaveBeenCalledTimes(2)

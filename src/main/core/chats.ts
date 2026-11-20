@@ -49,7 +49,10 @@ export interface ChatThread {
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
-  brief?: (botId: string, runs?: string) => string
+  brief?: (botId: string, runs?: string, signal?: AbortSignal) => ChatBrief | Promise<ChatBrief>
+  /** A chat without a workspace can turn its completed answer into an app card. */
+  readOnly?: boolean
+  finish?: (message: ChatMessage, turnId: string) => ChatMessage
   /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
@@ -61,6 +64,8 @@ export interface ChatThread {
   /** Commands the person also allows there in Ask first. */
   allow?: () => string[] | undefined
 }
+
+type ChatBrief = string | { text: string; required: string }
 
 /** The most teammates who answer after the first speaker, per message. */
 const FOLLOWERS = 3
@@ -327,8 +332,18 @@ export class Chats extends Service {
    * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
-    return this.converse({ id: botId, botId, brief: (_speaker, runs) => this.ownBrief(botId, text, runs) }, text, messageId)
+  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief'>): { turnId: string; duplicate?: boolean } {
+    const extraBrief = options?.brief
+    return this.converse({
+      id: botId, botId, ...options,
+      brief: extraBrief === undefined ? (_speaker, runs) => this.ownBrief(botId, text, runs) : async (speaker, runs, signal) => {
+        const extra = await extraBrief(speaker, runs, signal)
+        const own = this.ownBrief(botId, text, runs)
+        return typeof extra === 'string'
+          ? [extra, own].filter(Boolean).join('\n\n')
+          : { ...extra, text: [extra.text, own].filter(Boolean).join('\n\n') }
+      },
+    }, text, messageId)
   }
 
   /**
@@ -376,7 +391,14 @@ export class Chats extends Service {
     void this.runAll(thread, content, turnId, controller).finally(() => {
       this.running.delete(thread.id)
       if (!this.disposed) this.note(thread.id, undefined)
-    }).catch((error: unknown) => { if (!this.disposed) this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error) })
+    }).catch((error: unknown) => {
+      if (this.disposed) return
+      this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error)
+      if (thread.finish !== undefined) this.ctx.emit('turn/event', {
+        type: 'turn/error', botId: thread.botId, chatId: thread.id, turnId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
     return { turnId }
   }
 
@@ -429,7 +451,7 @@ export class Chats extends Service {
     emit({ type: 'turn/start', botId, chatId, turnId, source })
     if (limit.warn !== undefined) emit({ type: 'turn/status', botId, chatId, turnId, text: limit.warn })
 
-    const folder = shared ? undefined : (this.folder(chatId) ?? thread.folder?.())
+    const folder = shared || thread.readOnly === true ? undefined : (this.folder(chatId) ?? thread.folder?.())
     const access = this.folder(chatId) === undefined && thread.access !== undefined ? thread.access() : this.access(chatId)
     const engine = this.ctx.get('engine')
     if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
@@ -438,7 +460,7 @@ export class Chats extends Service {
       return ''
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
-      const brief = thread.brief?.(botId, runtime.id) ?? ''
+      const brief = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields, journalRun })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
@@ -461,9 +483,16 @@ export class Chats extends Service {
     let tools: ToolView[] = []
     let failure: string | undefined
     try {
+      const window = await modelWindow(runtime, model)
+      if (this.disposed) return ''
+      controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
-      const brief = thread.brief?.(botId, runtime.id) ?? ''
-      let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
+      const context = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
+      const brief = typeof context === 'string' ? context : context.text
+      const required = typeof context === 'string' ? '' : context.required
+      if (this.disposed) return ''
+      controller.signal.throwIfAborted()
+      let speaker = brief === '' && required === '' ? bot : { ...bot, instructions: [bot.instructions, brief, required].filter(Boolean).join('\n\n') }
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
       const history = this.history(chatId).filter(message => message.card === undefined)
       const recent = history.slice(-HISTORY_WINDOW)
@@ -473,15 +502,14 @@ export class Chats extends Service {
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
       const briefs = contextBriefs(brief)
-      const offset = 1 + briefs.length
+      const offset = 2 + briefs.length
       const parts = [
         { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
         ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
+        { name: 'Open tasks', priority: 0, required: true, text: required },
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
-      const window = await modelWindow(runtime, model)
-      if (this.disposed) return ''
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
@@ -509,6 +537,8 @@ export class Chats extends Service {
             afterTool = false
             answer += delta
             emit({ type: 'turn/text', botId, chatId, turnId, delta })
+          } else if (chunk.type === 'command') {
+            if (chunk.outcome === 'ran') this.ctx.bots.observeCommand(botId, 'ran', undefined, bot.runtime)
           } else if (chunk.type === 'tool') {
             afterTool = true
             const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
@@ -540,7 +570,8 @@ export class Chats extends Service {
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
-      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
+      const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
+      const message = thread.finish?.(raw, turnId) ?? raw
       this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
@@ -559,7 +590,7 @@ export class Chats extends Service {
     model: string
     source: string
     runtime: BotRuntime
-    brief: string
+    brief: ChatBrief
     controller: AbortController
     emit: (event: CoreEvent) => void
     journalFields: { agentId: string; runId: string; projectId?: string }
@@ -592,19 +623,22 @@ export class Chats extends Service {
     let failure: string | undefined
     let stopped = false
     try {
-      const briefs = contextBriefs(turn.brief)
-      const offset = 1 + briefs.length
+      const brief = typeof turn.brief === 'string' ? turn.brief : turn.brief.text
+      const required = typeof turn.brief === 'string' ? '' : turn.brief.required
+      const briefs = contextBriefs(brief)
+      const offset = 2 + briefs.length
       const window = await modelWindow(turn.runtime, turn.model)
       if (this.disposed) return ''
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
         ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
+        { name: 'Open tasks', priority: 0, required: true, text: required },
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
       const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
-      persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, turn.brief].filter(part => part.trim() !== '').join('\n\n')
+      persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, brief, required].filter(part => part.trim() !== '').join('\n\n')
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
@@ -629,6 +663,7 @@ export class Chats extends Service {
           answer += text
           emit({ type: 'turn/text', botId, chatId, turnId, delta: text })
         },
+        onCommand: outcome => { if (!this.disposed && outcome === 'ran') this.ctx.bots.observeCommand(botId, outcome, undefined, bot.runtime) },
         onTool: tool => {
           journalRun.tool(tool)
           afterTool = true

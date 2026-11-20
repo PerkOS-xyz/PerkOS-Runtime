@@ -10,7 +10,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
+import { MERGE_CHECK_TIMEOUT, noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -72,6 +72,18 @@ export interface SparkyStatus {
   merged: MergedItem[]
   running: RunningItem[]
   groups: StatusGroup[]
+  computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
+  failures?: string
+}
+
+export function computerStatusText(status: SparkyStatus): string {
+  return (status.computers ?? []).map(computer => {
+    const seen = computer.state === 'here' ? 'this computer, seen now'
+      : computer.state + ', last seen ' + (computer.lastSeenAt === undefined ? 'unknown' : new Date(computer.lastSeenAt).toISOString())
+    const tasks = computer.waiting.slice(0, 5).join(', ')
+    const more = computer.waiting.length > 5 ? ' and ' + (computer.waiting.length - 5) + ' more' : ''
+    return [computer.name, ' (' + seen + '). Waiting on it: ', tasks || 'nothing', more, '.'].join('')
+  }).join('\n')
 }
 
 /** One line of a proactive message: what happened to which task. */
@@ -89,6 +101,7 @@ export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
+  | { kind: 'proposal'; intro: string; rows: Array<{ label: string; details: string[]; setting?: true }>; available: boolean }
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10
@@ -152,6 +165,9 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
   if (task.conflicts !== undefined) return { decision: 'decide', reason: 'Changed on two computers. Open it and pick the value to keep.' }
   if (task.dispatchState === 'failed') return { decision: 'decide', reason: `Stopped trying: ${task.error ?? 'its runs failed twice in a row'}.` }
   const merge = mergeCardState(project, task)
+  if (task.mergeRequest !== undefined && (merge === 'blocked' || merge === 'retry') && MERGE_CHECK_TIMEOUT.test(task.mergeRequest.reason)) {
+    return { decision: 'running', reason: noticeLine(task.mergeRequest.reason, sparky, task.repair, task.mergeRequest.tries ?? 0, today) }
+  }
   if (task.mergeRequest !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging') {
     const pr = pullLabel(task.mergeRequest.pr)
     return { decision: 'decide', reason: merge === 'ready' ? `Ready to merge${pr === '' ? '' : ` ${pr}`}. Accept it on its card on the board.` : `Its merge waits${task.mergeRequest.reason === '' ? '' : `: ${task.mergeRequest.reason}`}. Look at it on its card on the board.` }
@@ -162,7 +178,7 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
     const decision = decisionOf(task.reviewNotice)
     return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, undefined, today) }
   }
-  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today) }
+  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today, project.reviewRoundLimit) }
   if (task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging') return { decision: 'running', reason: 'Approved. Waiting for its merge.' }
   if (task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined) {
     return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.' }

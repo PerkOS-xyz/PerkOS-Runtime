@@ -162,8 +162,10 @@ export class Log extends Service {
   /** Count a line that repeats one written lately. @returns whether it was only counted. */
   private fold(now: number, level: LogLevel, event: JournalEvent, fields: LogFields): boolean {
     const group = `${event}\0${fields.taskId ?? ''}\0${fields.attemptId ?? ''}\0${fields.reviewId ?? ''}`
-    // The key is event, level, task, attempt, review and message only: data is not part of it.
-    const msg = fields.msg ?? ''
+    // Some merge failures put their reason only in data. Keep distinct reasons in distinct folded runs.
+    const detail = fields.data as { reason?: unknown; message?: unknown } | undefined
+    const reason = detail?.reason ?? detail?.message ?? fields.data
+    const msg = fields.msg || (event === 'merge.blocked' && typeof reason === 'string' ? reason : '')
     const run = this.runs.get(group)
     if (run !== undefined) {
       if (run.level === level && run.msg === msg && now - run.since < FOLD_MS) { run.count += 1; run.last = now; return true }
@@ -174,7 +176,7 @@ export class Log extends Service {
     const data = typeof fields.data === 'object' && fields.data !== null ? fields.data as Record<string, unknown> : {}
     const extra: Record<string, unknown> = {}
     for (const key of ['code', 'where']) if (typeof data[key] === 'string') extra[key] = data[key]
-    this.runs.set(group, { level, msg, text: fields.msg ?? '', ids: fields, event, first: now, last: now, since: now, count: 0, extra })
+    this.runs.set(group, { level, msg, text: msg, ids: fields, event, first: now, last: now, since: now, count: 0, extra })
     return false
   }
   private endRun(group: string, run: Run, now: number): void {

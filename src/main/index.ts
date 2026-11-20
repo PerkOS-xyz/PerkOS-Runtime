@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, runUpdateCommand } from './core/auto-update'
+import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -12,6 +12,7 @@ import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMon
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { timed } from './core/perf'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
 import { pathToFileURL } from 'node:url'
@@ -95,7 +96,7 @@ async function main(): Promise<void> {
     },
     electronMetrics: () => electronMetrics,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
-    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
   crashes.attach(ctx.log)
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
@@ -167,11 +168,11 @@ async function main(): Promise<void> {
   // A window whose process went comes back by itself, three times a minute at most.
   guardWindow(crashes, window, appUrl)
   // In system mode Electron follows macOS and updates the renderer's media query.
-  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => {
+  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => timed('window.call.appearance', () => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
       || !ownUrl(event.senderFrame.url)) return
     if (source === 'system' || source === 'dark' || source === 'light') nativeTheme.themeSource = source
-  }
+  })
   ipcMain.on('perkos:appearance', setAppearance)
   window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
@@ -194,7 +195,6 @@ async function main(): Promise<void> {
     stopClosed()
     stopWatching()
   }
-  ctx.nodes.version = { version: __PERKOS_VERSION__, versionCommit: __PERKOS_COMMIT__, versionDate: __PERKOS_DATE__ }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
@@ -205,7 +205,9 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
+        const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
+        const saved = readUpdateSettings()
+        const nodeId = ctx.nodes.self().id
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
@@ -213,7 +215,7 @@ async function main(): Promise<void> {
           root,
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched' || event === 'update.waiting') ctx.log.flush() },
-          enabled: saved.enabled === true,
+          enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,
           waitingSince: saved.waitingSince,
@@ -235,6 +237,10 @@ async function main(): Promise<void> {
         ctx.nodes.updater = updater
         Object.assign(updater.status, ctx.nodes.version)
         ctx.nodes.version = updater.status
+        const stopWatchingMerger = ctx.on('projects/changed', projects => {
+          const enabled = updateEnabled(readUpdateSettings().enabled, nodeId, projects)
+          if (enabled !== updater.status.keepLatest) updater.setEnabled(enabled)
+        })
         // The emergency stop holds updates too.
         const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
         const timer = setInterval(check, 5 * 60_000)
@@ -242,7 +248,7 @@ async function main(): Promise<void> {
         const waiting = setInterval(() => {
           if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
-        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
+        ctx.effect(() => () => { stopWatchingMerger(); clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }

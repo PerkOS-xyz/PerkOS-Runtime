@@ -47,6 +47,18 @@ const group = (status: SparkyStatus, decision: string) => status.groups.find(eac
 const codes = (status: SparkyStatus, decision: string) => group(status, decision)?.items.map(item => item.code ?? item.name)
 
 describe("a project's status for its Sparky chat", () => {
+  it('shows a timed-out merge as awaiting a retry', () => {
+    const reason = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
+    const pr = 'https://github.com/shop/site/pull/12'
+    const status = snapshot({
+      project: { ...project, merger: { nodeId: 'self', agentId: 'reviewer', name: 'Studio' } },
+      tasks: [task(1, { pr, approvalBy: 'person', dispatchState: 'awaiting_merge', mergeRequest: { id: 'm1', head: 'abc', pr, summary: '', state: 'blocked', reason } })],
+      messages: [], work: [],
+    })
+    expect(codes(status, 'decide')).toBeUndefined()
+    expect(group(status, 'running')?.items[0]?.reason).toContain(reason)
+  })
+
   it('groups real-looking tasks by the decision they wait for, each with its plain reason', () => {
     const status = snapshot()
     expect(status.groups.map(each => each.decision)).toEqual(['look', 'decide', 'conflicts', 'too-large', 'rounds', 'checks', 'cancelled', 'waiting', 'running'])
@@ -66,6 +78,11 @@ describe("a project's status for its Sparky chat", () => {
     expect(conflicts.pr).toBe('https://github.com/shop/site/pull/14')
     expect(group(status, 'decide')!.items[1]!.reason).toBe('Stopped trying: the runtime crashed.')
     expect(group(status, 'running')!.items[0]!.reason).toBe('Reviewer is reviewing, round 1 of 3')
+  })
+
+  it('shows the project round limit on reviews in progress', () => {
+    const status = snapshot({ project: { ...project, reviewRoundLimit: 4 } })
+    expect(group(status, 'running')?.items[0]?.reason).toBe('Reviewer is reviewing, round 1 of 4')
   })
 
   it('joins Sparky\'s questions to their task, so a task shows once', () => {

@@ -1,3 +1,4 @@
+import { formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useState } from 'react'
 import type { HealthComputer, HealthDay, HealthReport } from '../../../shared/contract'
 
@@ -7,8 +8,8 @@ const when = (at: number): string => new Date(at).toLocaleString('en-US', { mont
 function computerLine(computer: HealthComputer): string {
   const parts = [
     computer.online ? undefined : 'Offline',
-    computer.version === undefined ? undefined : `Version ${computer.version}`,
-    computer.updatingTo === undefined ? undefined : `Updating to ${computer.updatingTo}`,
+    formatBuildVersion(computer.version),
+    computer.updatingTo === undefined ? undefined : 'Updating',
     computer.agents === 0 ? 'No agents announced' : `${computer.agents} ${computer.agents === 1 ? 'agent' : 'agents'}`,
     computer.reviewers.length === 0 ? 'No reviewer agent' : `Reviews: ${computer.reviewers.join(', ')}`,
   ]
@@ -64,7 +65,7 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
                 <span className="health-dot" aria-hidden="true" />
                 <div className="health-who">
                   <b>{computer.name}{computer.local && <small>This computer</small>}</b>
-                  <span>{computerLine(computer)}</span>
+                  <span title={computer.versionCommit}>{computerLine(computer)}</span>
                   {computer.problem !== undefined && <span className="health-trouble">{computer.problem}</span>}
                   {computer.updateError !== undefined && <span className="health-trouble">Its last update failed: {computer.updateError}</span>}
                 </div>
