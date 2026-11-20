@@ -251,7 +251,6 @@ export class Home extends Service {
       return inside?.code === 0 && inside.stdout.trim() === 'true' ? folder : undefined
     }))).filter(folder => folder !== undefined))
     const desks = this.ctx.get('desks')
-    const availableDesks = new Set(desks?.list().map(desk => desk.id))
     const progress: ProjectProgress[] = projects.map(project => {
       const tasks = boards.get(project.id) ?? []
       const building = tasks.filter(task => task.status === 'In progress').map(task => {
@@ -265,9 +264,8 @@ export class Home extends Service {
           ...(agentName === undefined ? {} : { agentName }),
         }
       })
-      const deskId = project.desk?.id
       const repository = project.folder !== undefined && repositories.has(project.folder)
-      const components = deskId !== undefined && availableDesks.has(deskId) ? desks?.get(deskId).home ?? [] : []
+      const components = (project.desk?.descriptor ?? desks?.forProject(project.desk))?.home ?? []
       return {
         projectId: project.id,
         orgId: project.orgId,
@@ -278,7 +276,7 @@ export class Home extends Service {
         review: tasks.filter(task => task.status === 'Review').length,
         working: building.length,
         building,
-        home: projectHome(tasks, components, repository, deskId === 'development'),
+        home: projectHome(tasks, components, repository, project.desk?.id === 'development'),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }
