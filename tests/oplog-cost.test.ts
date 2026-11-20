@@ -14,7 +14,7 @@ function seed(database: ReturnType<typeof openDatabase>) {
 }
 
 function medianMs(samples: number[]) {
-  return samples.sort((a, b) => a - b)[5]!.toFixed(3)
+  return samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)]!.toFixed(3)
 }
 
 it('seeks past each recent cursor in a 200,000-operation log, including writers without versions', () => {
@@ -60,7 +60,8 @@ it('seeks past each recent cursor in a 200,000-operation log, including writers 
   console.info(`oplog.since, 200,000 operations and 3 unseen, median of 11 calls: ${measure(before)} ms before, ${measure(after)} ms after`)
 })
 
-it('measures applying a 1,000-operation batch to a 200,000-operation log', () => {
+// Bulk seeding and repeated full batches can exceed the default timeout under suite load.
+it('measures applying a 1,000-operation batch to a 200,000-operation log', { timeout: 15_000 }, () => {
   using database = openDatabase(':memory:')
   seed(database)
   // Each sample runs inside a transaction that the benchmark rolls back.
@@ -91,9 +92,10 @@ it('measures applying a 1,000-operation batch to a 200,000-operation log', () =>
   measure(after)
   const beforeSamples: number[] = []
   const afterSamples: number[] = []
-  for (let index = 0; index < 11; index++) {
+  const sampleCount = 3
+  for (let index = 0; index < sampleCount; index++) {
     beforeSamples.push(measure(before))
     afterSamples.push(measure(after))
   }
-  console.info(`oplog.apply, 200,000 existing operations and 1,000 incoming, median of 11 calls: ${medianMs(beforeSamples)} ms before, ${medianMs(afterSamples)} ms after`)
+  console.info(`oplog.apply, 200,000 existing operations and 1,000 incoming, median of ${sampleCount} calls: ${medianMs(beforeSamples)} ms before, ${medianMs(afterSamples)} ms after`)
 })
