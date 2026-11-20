@@ -62,7 +62,7 @@ function cellReader({ states, needsYou }: ColumnProgressInput) {
     const reason = reasons.get(task.id)
     return {
       task,
-      state: card?.kind === 'attention' || reason !== undefined ? 'you' : moving ? 'moving' : 'waiting',
+      state: card?.kind === 'attention' || card?.kind === 'stopped' || reason !== undefined ? 'you' : moving ? 'moving' : 'waiting',
       reason: reason ?? card?.label ?? fallback,
     }
   }

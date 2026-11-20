@@ -40,7 +40,7 @@ it('updates the local activity snapshot when a task enters or leaves checks', ()
 
 it('uses short labels for waiting, working, queued, reviewing, merging, attention and merged work', () => {
   const state = (patch, run, blockers, asked) => compactTaskState(project, { ...task, ...patch }, crews, run, blockers, asked)
-  expect(state({}, undefined, [{ code: 'TASK-41' }]).label).toBe('waiting TASK-41')
+  expect(state({}, undefined, [{ code: 'TASK-41' }]).label).toBe('Waiting for TASK-41')
   expect(state({ agentId: 'a', dispatchState: 'working' }).label).toBe('Codex · Mac Studio')
   expect(state({ dispatchState: 'queued' }).kind).toBe('queued')
   expect(state({ status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }] }).label).toBe('reviewing')
@@ -59,6 +59,42 @@ afterEach(async () => {
   root = undefined
   localStorage.clear()
   vi.unstubAllGlobals()
+})
+
+it('shows one state pill on each full card and highlights tasks waiting for the person', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const cases = [
+    ['ready', 'Ready', { code: 'TASK-41' }],
+    ['waiting', 'Waiting for TASK-41', { parents: ['ready'] }],
+    ['working', 'Working', { status: 'In progress' }],
+    ['queued', 'Queued', { status: 'In progress', dispatchState: 'queued' }],
+    ['reviewing', 'Reviewing', { status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }] }],
+    ['merging', 'Merging', { status: 'Review', dispatchState: 'awaiting_merge' }],
+    ['attention', 'Needs you', { status: 'Review' }],
+    ['stopped', 'Stopped', { status: 'In progress', dispatchState: 'failed', error: 'Try again manually' }],
+    ['done', 'Done', { status: 'Done' }],
+  ]
+  const tasks = cases.map(([id, , patch]) => ({ ...task, id, name: id, ...patch }))
+  const work = [{ taskId: 'working', projectId: project.id, agentId: 'a', state: 'working', text: '' }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={work} onEdit={() => {}} />))
+  expect(host.querySelectorAll('.board-state-pill')).toHaveLength(cases.length)
+  for (const [kind, label] of cases) {
+    const pill = host.querySelector(`.board-card-heading > .board-state-pill[data-state="${kind}"]`)
+    expect(pill.textContent).toBe(label)
+    expect(pill.querySelector('i').getAttribute('aria-hidden')).toBe('true')
+    expect(pill.closest('.board-card').dataset.needsYou).toBe(String(kind === 'attention' || kind === 'stopped'))
+  }
+})
+
+it('pulses only moving pills and only when reduced motion is off', () => {
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const animations = css.split('\n').filter(line => line.includes('.board-state-pill') && line.includes('animation:'))
+  expect(animations).toHaveLength(1)
+  expect([...animations[0].matchAll(/data-state='(\w+)'/g)].map(match => match[1])).toEqual(['working', 'reviewing', 'merging'])
+  expect(css).toContain(`@media (prefers-reduced-motion: no-preference) {\n${animations[0]}\n}`)
+  expect(css).toContain(".board-card[data-needs-you='true']:not(.board-compact-task) { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--ember-soft); }")
 })
 
 it('shows that a fresh review follows an edit even when checks passed and self-repair is off', async () => {
@@ -95,7 +131,7 @@ it('counts Review cards without a reviewer as waiting and queued reviews as revi
   await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting, queued]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('[data-status="Review"] .compact-breakdown').textContent).toBe('· 1 waiting · 1 reviewing')
-  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'waits for a reviewer' })
+  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'Waiting for a reviewer' })
 })
 
 it('switches and remembers each project, counts queues, opens tasks and moves focus', async () => {
@@ -406,7 +442,7 @@ it('matches the board header and notices on work that still needs a person', asy
   const button = host.querySelector('.project-head .needs-you')
   expect(button.textContent).toBe('2 need you · oldest 3 h · holding 1')
   expect(host.querySelector('.board-progress .done-today').textContent).toBe('+1 today')
-  expect(tasks.filter(task => compactTaskState(project, task, []).kind === 'attention')).toHaveLength(2)
+  expect(tasks.filter(task => ['attention', 'stopped'].includes(compactTaskState(project, task, []).kind))).toHaveLength(2)
   expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: 'local', hub: true }).count).toBe(2)
   await act(async () => button.click())
   expect(host.querySelector('[role="dialog"]').textContent).toBe('Oldest task')
@@ -449,7 +485,7 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   const min = 60_000
   const now = Date.now()
   const working = { ...task, id: 'work', name: 'Queued task to reassign', status: 'In progress', dispatchState: 'queued', statusAt: now - 31 * min }
-  const reviewing = { ...task, id: 'review', status: 'Review', statusAt: now - 130 * min }
+  const reviewing = { ...task, id: 'review', status: 'Review', statusAt: now - 170 * min }
   let samples = 4
   const get = vi.fn(async range => ({
     ...range, nodeId: 'local', projects: [project], agents: [], reviews: [], tasks: [],
@@ -481,9 +517,10 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   expect(head('In progress')).toBe('In progress 1 · typical 8 min')
   expect(head('Review')).toBe('Review 1 · typical 54 min')
   const slowReview = () => host.querySelector('[data-status="Review"] .board-slow').textContent
-  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  expect(slowReview()).toBe('Still for 2 h 50 min')
+  expect(host.querySelector('[data-status="In progress"] .board-slow').textContent).toBe('Still for 31 min')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
-  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  expect(slowReview()).toBe('In Review 2 h 50 min, typical 54 min')
   expect(get).toHaveBeenCalledTimes(2)
   await act(async () => host.querySelector('button.column-progress').click())
   const panel = host.querySelector('.column-progress-details[role="dialog"]')
