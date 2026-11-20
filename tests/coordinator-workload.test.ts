@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { createApi } from '../src/main/api'
+import type { HomeWorkload } from '../src/shared/contract'
 
 const local = { id: 'local', name: 'Laptop', version: '1.2.3' }
 const remote = { id: 'remote', name: 'Studio', state: 'online', version: '1.2.2', lastSeenAt: 123 }
@@ -63,7 +64,7 @@ it('passes the coordinator tool’s charts and work data through the Home API', 
   const ctx = new Context()
   const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
   try {
-    for (const method of ['nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'router.status', 'bots.list', 'tasks.work', 'tasks.list']) {
+    for (const method of ['nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'router.status', 'bots.list', 'tasks.work', 'tasks.list', 'projects.list']) {
       api.handlers[method] = (...args) => client.call(method, args)
     }
     const tool = await callTool(client, 'workload', { project: 'project' }) as {
@@ -84,6 +85,9 @@ it('passes the coordinator tool’s charts and work data through the Home API', 
       computers: tool.computers.map(computer => computer.online ? { ...computer, lastSeenAt: expect.any(Number) } : computer),
       tasks: tool.tasks,
     })
+    const dashboard = await api.handlers['home.workload']!() as HomeWorkload
+    expect(dashboard.computers.map(computer => computer.id)).toEqual(['local', 'remote'])
+    expect(dashboard.openTaskGroups[0]?.tasks.map(task => task.id)).toContain('check')
   } finally {
     api.dispose()
     await ctx.fiber.dispose()

@@ -12,6 +12,23 @@ it.each([
   expect(noticeLine(notice)).toBe(line)
 })
 
+it.each([
+  'Waiting for you: fetch: Network retries exhausted: Could not resolve host: github.com',
+  'Waiting for you: GitHub could not read pull request: Network retries exhausted: The command timed out.',
+  'Waiting for you: fetch: The requested URL returned error: 401',
+  'Waiting for you: GitHub could not read pull request: Run gh auth login.',
+  'Waiting for you: gh: gh is not signed in.',
+])('stops scheduling automatic merges after %s', notice => {
+  expect(reviewExit(notice).kind).toBe('person')
+  expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+})
+
+it('keeps the checks exit when a check reports an authentication error', () => {
+  expect(reviewExit('Waiting for you: checks: Package registry returned HTTP 401')).toMatchObject({
+    kind: 'send back', reason: 'checks failed',
+  })
+})
+
 it('hands exhausted multipart review to the person even when the part timed out', () => {
   const notice = 'Multipart review failed. The person needs to review this task.\nReviewer timed out.'
   expect(reviewExit(notice)).toEqual({ kind: 'person', reason: 'a review part could not be completed' })

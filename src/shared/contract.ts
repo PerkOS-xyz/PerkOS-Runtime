@@ -1,3 +1,4 @@
+import type { ProjectTheme } from './themes'
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
@@ -78,6 +79,8 @@ export interface RouterSettings {
 }
 
 export interface Project {
+  /** The palette shared with other computers that work on this project. */
+  theme?: ProjectTheme
   /** Business name retained in the shared project log. */
   sharedBusiness?: string
   cycles?: Cycle[]
@@ -802,6 +805,7 @@ export interface ProjectHome {
   problems: { failed: number; sentBack: number; mergeBlocked: number }
   pullRequests: number
   merges: number
+  mergedToday?: number
 }
 
 /** A project to pick up, from any business. */
@@ -814,6 +818,7 @@ export interface ProjectProgress {
   doneToday: number
   review: number
   working: number
+  building?: Array<Pick<Task, 'id' | 'code' | 'name' | 'ownerNode' | 'ownerName' | 'agentName'>>
   home?: ProjectHome
   /** The agents with tasks on the board. */
   agentIds: string[]
@@ -1509,7 +1514,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1668,7 +1673,7 @@ export interface PerkosApi {
     send(text: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
-    workload(projectId: string): Promise<HomeWorkload>
+    workload(projectId?: string): Promise<HomeWorkload>
   }
   /** The checks the app runs as it starts. */
   checks: {

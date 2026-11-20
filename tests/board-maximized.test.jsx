@@ -207,7 +207,7 @@ it('opens Project settings from the project menu and keeps the draft across sect
   await click(action)
   expect(settings().hasAttribute('popover')).toBe(false)
   expect([...settings().querySelectorAll('nav button')].map(item => item.textContent)).toEqual([
-    'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal',
+    'Appearance', 'Workspace', 'Review and merge', 'Routing', 'Board', 'Audit', 'Name and goal',
   ])
   expect(settingButton('Workspace').getAttribute('aria-current')).toBe('true')
   await click(settingButton('Board'))

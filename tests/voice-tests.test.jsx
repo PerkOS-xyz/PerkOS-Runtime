@@ -149,7 +149,7 @@ it('plays a sentence in each language the app speaks, names the voice that said 
 it('says when the voice failed, stops it on leaving, and tells that live conversations have it off', async () => {
   window.localStorage.setItem('perkos.live-talk.muted', '1')
   await show(<VoiceSample />)
-  expect(text()).toContain('In live conversations the voice is off now, so answers come in text. The Voice off button there turns it on.')
+  expect(text()).toContain('In live conversations the voice is off now, so answers come in text. Press Mute on Home or Voice off in the project panel to hear Sparky again.')
   await act(async () => { button('Play in English').click() })
   await act(async () => { voice.calls[0].onStep('speak-error', { code: 'synthesis-failed', piece: 1, pieces: 1 }); voice.calls[0].onEnd() })
   expect(alert().textContent).toBe('The voice could not play (synthesis-failed).')

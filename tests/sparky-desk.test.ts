@@ -1190,6 +1190,51 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('parses built-in and custom project themes with the theme validator', () => {
+    const parse = (value: unknown) => parseProposal(JSON.stringify([{ kind: 'setting', field: 'theme', value }]))
+    const custom = { name: ' Deep violet ', version: 1, scheme: 'dark', tokens: { '--bg-rgb': '#141022' } }
+    expect(parse('matrix')).toEqual([{ kind: 'setting', field: 'theme', value: 'matrix' }])
+    expect(parse(custom)).toEqual([{ kind: 'setting', field: 'theme', value: { ...custom, name: 'Deep violet' } }])
+    expect(() => parse('custom-unknown')).toThrow('Choose a built-in theme or a custom palette.')
+    expect(() => parse({ ...custom, tokens: { '--bg-rgb': 'red' } })).toThrow('Invalid value for --bg-rgb.')
+  })
+
+  it('shows a project theme change, refuses an invalid palette and saves only on confirmation', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.projects.update(project.id, { theme: 'ember-night' })
+      const before = ctx.projects.project(project.id)!
+      const action = { kind: 'setting', field: 'theme', value: 'matrix' }
+      const canceled = await offer(ctx, project.id, [action])
+      expect(cards(ctx.sparkyDesk.history(project.id), 'proposal').at(-1)?.card).toMatchObject({
+        rows: [{
+          label: 'Change the project theme', details: ['Current: Ember', 'Proposed: Matrix'],
+          theme: { current: 'ember-night', proposed: 'matrix' },
+        }],
+      })
+      expect(ctx.projects.project(project.id)).toEqual(before)
+      await canceled.decide(false)
+      expect(ctx.projects.project(project.id)).toEqual(before)
+
+      answer = 'PROPOSE: ' + JSON.stringify([{ ...action, value: 'unknown' }])
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Change the theme.', true)
+      await until(() => replies.has(turnId))
+      const refused = replies.get(turnId)
+      expect(refused?.card).toBeUndefined()
+      expect(refused?.content).toContain('No proposal was made. Choose a built-in theme or a custom palette.')
+      expect(ctx.projects.project(project.id)).toEqual(before)
+
+      const confirmed = await offer(ctx, project.id, [action])
+      await confirmed.decide(true)
+      expect(ctx.projects.project(project.id)).toEqual({ ...before, updatedAt: expect.any(Number), theme: 'matrix' })
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows both values for each setting and writes only after confirmation', async () => {
     const ctx = await core()
     try {

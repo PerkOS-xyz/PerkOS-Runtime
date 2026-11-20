@@ -248,6 +248,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
   expect(calls.map(call => call.method)).not.toContain('logs.query')
+  expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
   const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }
