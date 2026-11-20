@@ -6,7 +6,9 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'compact', chat: 'closed' },
-  { view: 'desk-sparky', density: undefined, chat: 'open' },
+  { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900 },
+  { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900, staleFiles: true },
+  { view: 'desk-sparky', density: undefined, chat: 'open', width: 1440, height: 960 },
   { view: 'desk-project-chat', density: undefined, chat: 'open' },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
@@ -25,15 +27,30 @@ it.each([
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },
-  { view: 'editor', density: undefined, chat: 'open' },
-  { view: 'knowledge', density: undefined, chat: 'open' },
+  { view: 'editor', density: undefined, chat: 'open', width: 1440, height: 960 },
+  { view: 'knowledge', density: undefined, chat: 'open', width: 1440, height: 960 },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
+])('checks the $view fixture with density $density', async ({ view, density, chat, width = 1280, height = 800, staleFiles }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
-  const executeJavaScript = vi.fn()
-  const image = { isEmpty: () => false, getSize: () => ({ width: 1280, height: 800 }), toPNG: () => Buffer.from('png') }
+  const executeJavaScript = vi.fn(async (script: string) => {
+    if (!script.includes('Project desk did not render')) return
+    const node = (left: number, right: number) => ({
+      dataset: { open: 'true' },
+      getBoundingClientRect: () => ({ left, right }),
+    })
+    const chatLeft = width - 360
+    const panels: Record<string, ReturnType<typeof node>> = {
+      '.desk-right[data-open="true"]': node(chatLeft, width),
+      '.board-area': node(view === 'editor' ? 288 : 0, chatLeft),
+      ...(view === 'editor' || staleFiles ? { '.desk-left': node(0, 288) } : {}),
+    }
+    const workspace = { ...node(0, width), querySelector: (selector: string) => panels[selector] ?? null }
+    return runInNewContext(script, { document: { querySelector: () => workspace } })
+  })
+  const error = vi.fn()
+  const image = { isEmpty: () => false, getSize: () => ({ width, height }), toPNG: () => Buffer.from('png') }
   const capturePage = vi.fn(async () => image)
   let paint: (() => void) | undefined
   const once = vi.fn((_event, listener) => { paint = () => listener({}, {}, image) })
@@ -49,15 +66,15 @@ it.each([
   }
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
-    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, '--out', 'fixture.png', ...(density ? ['--density', density] : [])], env: {} },
-    console: { log: vi.fn(), error: vi.fn() }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
+    process: { argv: ['electron', 'shot.cjs', '--size', `${width}x${height}`, '--view', view, ...(chat ? ['--chat', chat] : []), '--out', 'fixture.png', ...(density ? ['--density', density] : [])], env: {} },
+    console: { log: vi.fn(), error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
   })
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const painted = settings || view === 'nodes-map'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
+  expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout))
@@ -72,6 +89,8 @@ it.each([
     expect(once).toHaveBeenCalledWith('paint', expect.any(Function))
     expect(invalidate).toHaveBeenCalledOnce()
   }
-  expect(capturePage).toHaveBeenCalledTimes(painted ? 0 : 1)
-  expect(exit).toHaveBeenCalledWith(0)
+  expect(capturePage).toHaveBeenCalledTimes(painted || staleFiles ? 0 : 1)
+  if (staleFiles) expect(error.mock.calls[0]?.[0].message).toBe('desk-sparky at 1440x900: Files must appear only on Editor')
+  else expect(error).not.toHaveBeenCalled()
+  expect(exit).toHaveBeenCalledWith(staleFiles ? 1 : 0)
 })
