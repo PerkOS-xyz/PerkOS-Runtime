@@ -641,7 +641,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
   const remoteChatNode = nodes.find(item => item.id === remoteChat?.nodeId)
   const remoteChatBot = remoteChat?.botId === undefined || remoteChat === undefined ? undefined : teams[remoteChat.nodeId]?.bots.find(item => item.id === remoteChat.botId)
-  const remoteChatProjectName = remoteChat === undefined ? '' : allProjects.find(project => project.projectId === remoteChat.projectId)?.name ?? 'Project'
+  const remoteChatProject = remoteChat === undefined ? undefined : allProjects.find(project =>
+    project.projectId === remoteChat.projectId && project.nodes.some(node => node.nodeId === remoteChat.nodeId))
+  const remoteChatProjectName = remoteChatProject?.name ?? 'Project'
   const answering = (botId: string): boolean => answeringAgents.has(botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
@@ -1070,7 +1072,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not here</h2><p>The computer was unlinked, or the agent was removed there.</p></div></div></main>)
         : view === 'remote-project-chat'
-        ? (remoteChat !== undefined && remoteChatNode !== undefined
+        ? (remoteChat !== undefined && remoteChatNode !== undefined && remoteChatProject !== undefined
+          && (remoteChat.botId === undefined || remoteChatBot !== undefined)
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'activity'

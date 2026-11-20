@@ -6,13 +6,16 @@ import { expect, it, vi } from 'vitest'
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
+  ['minimized', undefined, 'desk-sparky', true, 'open', 300],
+  ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', 'full', 'board', false, 'closed'],
-  ['closed', undefined, 'board', false, 'open', true],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', notifications = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${notifications ? '&notifications=true' : ''}`)
+  ['closed', undefined, 'board', false, 'open', undefined, true],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}`)
   const previousApi = window.perkos
+  const previousSpeech = window.runtimeSpeech
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   // Keep the screenshot fixture at its initial card batches.
@@ -58,6 +61,19 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky')
       expect(panel.querySelector('.room') !== null).toBe(projectChat)
       expect(panel.querySelector('.sparky-panel') !== null).toBe(!projectChat)
+      if (composerWidth) {
+        expect(panel.closest('.desk-workspace').style.getPropertyValue('--sparky-width')).toBe(`${composerWidth}px`)
+        const composer = panel.querySelector('.project-composer')
+        expect(composer.querySelector('textarea').rows).toBe(3)
+        const controls = [...composer.querySelectorAll('textarea, .send-go, .project-composer-voice button')]
+        expect(controls.map(control => control.getAttribute('aria-label'))).toEqual([
+          expect.stringContaining(projectChat ? 'Message the team' : 'Ask Sparky about'), 'Send', 'Dictate',
+          ...(projectChat ? [] : ['Live conversation']),
+        ])
+        const box = composer.querySelector('.composer-box')
+        expect(controls.slice(0, 2).every(control => box.contains(control))).toBe(true)
+        expect(controls.slice(2).every(control => !box.contains(control) && control.title)).toBe(true)
+      }
       expect(host.querySelector('.desk-left')).toBeNull()
       expect(host.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('Board')
       return
@@ -135,6 +151,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     delete document.documentElement.dataset.theme
     vi.unstubAllGlobals()
     window.perkos = previousApi
+    window.runtimeSpeech = previousSpeech
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     history.replaceState({}, '', '/')
     expect(consoleErrors).toEqual([])

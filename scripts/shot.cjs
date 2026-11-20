@@ -14,8 +14,9 @@ const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
+const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
 const views = 'board|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
-if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
@@ -40,7 +41,8 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings || notifications ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || notifications ? 'board' : homeKnowledge ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
       const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
@@ -77,6 +79,97 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
             }
             await Promise.all([...panel.querySelectorAll('.sparky-note')].flatMap(row => row.getAnimations().map(animation => animation.finished)))
           } else if (panel) throw new Error('Notifications panel must start closed')
+        })()`)
+      }
+      if (composer) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const panel = document.querySelector('.desk-right[data-open="true"]')
+          const box = panel.querySelector('.composer-box')
+          const field = box.querySelector('textarea')
+          const send = box.querySelector('.send-go')
+          const voice = panel.querySelector('.project-composer-voice')
+          const transcript = panel.querySelector('.room-conversation > .transcript')
+          const check = (ok, message) => { if (!ok) throw new Error(message) }
+          const near = (a, b) => Math.abs(a - b) <= 1
+          const rect = element => element.getBoundingClientRect()
+          const lineHeight = parseFloat(getComputedStyle(field).lineHeight)
+          const lines = count => near(rect(field).height, count * lineHeight)
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+          const write = async text => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text)
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            await frame()
+            await frame()
+          }
+          const draft = count => Array.from({ length: count }, (_, i) => 'Draft line ' + (i + 1)).join('\\n')
+          const messages = document.createElement('div')
+          for (let i = 0; i < 30; i++) {
+            const message = document.createElement('p')
+            message.textContent = 'Transcript message ' + (i + 1)
+            messages.append(message)
+          }
+          transcript.append(messages)
+          await frame()
+          await frame()
+          const lastMessage = messages.lastElementChild
+          check(transcript.scrollHeight > transcript.clientHeight, 'The regression fixture must scroll')
+          check(near(rect(panel).width, ${composer[2]}), 'Chat panel has the wrong width')
+          check(!field.value && lines(3), 'An empty field must show three lines')
+          const emptyTranscript = rect(transcript).height
+          const checkClearance = () => {
+            const viewport = rect(transcript)
+            const bounds = rect(box)
+            const panelBottom = rect(panel).bottom
+            const voiceTop = rect(voice).top
+            const panelBounds = rect(panel)
+            for (const element of [transcript, box, voice]) {
+              const bounds = rect(element)
+              check(bounds.left >= panelBounds.left && bounds.right <= panelBounds.right + 1 &&
+                element.scrollWidth <= element.clientWidth + 1, 'The transcript, composer and voice controls must fit the panel width')
+            }
+            check(viewport.height >= 3 * lineHeight && viewport.bottom <= voiceTop + 1 && bounds.bottom <= panelBottom + 1,
+              'The composer must leave a scrollable transcript above its controls and stay inside the panel' +
+              ' (transcript height ' + viewport.height + ', transcript bottom ' + viewport.bottom + ', voice top ' + voiceTop +
+              ', composer bottom ' + bounds.bottom + ', panel bottom ' + panelBottom + ')')
+            check(transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 1, 'The last message must stay in view when following the transcript')
+            if (lastMessage.isConnected) {
+              check(rect(lastMessage).top >= viewport.top && rect(lastMessage).bottom <= viewport.bottom + 1,
+                'The last message must fit entirely above the composer')
+            }
+          }
+          checkClearance()
+          check(near(rect(field).width, rect(field.parentElement).width), 'The field must use the full row')
+          check(near(rect(send).right, rect(field).right) && rect(send).top >= rect(field).bottom, 'Send must sit below the field at the right')
+          const buttons = Array.from(voice.querySelectorAll('button'))
+          check(buttons.length === ${composer[1] === 'sparky' ? 2 : 1} && buttons.every(button => {
+            const bounds = rect(button)
+            return !box.contains(button) && bounds.top < rect(box).top && bounds.bottom > rect(box).top &&
+              bounds.bottom < rect(field).top && Boolean(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING)
+          }), 'Voice buttons must follow Send and float above the box')
+          check(near(rect(voice).right, rect(field).right), 'Voice buttons must sit at the right')
+          const chips = Array.from(panel.querySelectorAll('.sparky-starters button'))
+          for (const chip of chips) {
+            check(rect(chip).right < rect(voice).left && rect(chip).bottom <= rect(box).top, 'Starter chips must wrap beside the voice buttons')
+          }
+          if (chips.length) {
+            const lastChip = rect(chips.at(-1))
+            check(lastChip.bottom > rect(voice).top && lastChip.top < rect(voice).bottom, 'The bottom chip row must line up with the voice buttons')
+          }
+          check(field.scrollHeight <= field.clientHeight + 1 && field.scrollWidth <= field.clientWidth + 1, 'The empty placeholder must be fully visible')
+          await write(field.placeholder)
+          check(lines(3) && field.scrollHeight <= field.clientHeight + 1 && field.scrollWidth <= field.clientWidth + 1, 'The full placeholder must fit')
+          await write(draft(5))
+          check(lines(5), 'The field must grow to five lines')
+          checkClearance()
+          await write(draft(12))
+          check(lines(8) && field.scrollHeight > field.clientHeight && getComputedStyle(field).overflowY === 'auto', 'The field must scroll after eight lines')
+          checkClearance()
+          check(near(emptyTranscript - rect(transcript).height, 5 * lineHeight), 'The transcript viewport must make room for every added composer line')
+          await write('')
+          check(lines(3) && near(rect(transcript).height, emptyTranscript), 'The transcript must reclaim the space when the field is cleared')
+          messages.remove()
+          await write(${composer[3] === 'draft' ? 'draft(5)' : "''"})
+          checkClearance()
         })()`)
       }
       if (homeKnowledge) {
