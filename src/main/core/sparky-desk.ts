@@ -32,6 +32,7 @@ import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, peerAgents, proposalRows, runProposal } from './sparky-proposals'
+import { proposalReferenceNote } from './sparky-references'
 import { readJson, writeJson } from './store'
 import { namedTaskRunEvidence } from './task-run-evidence'
 import { explainTaskStop, taskStop } from './task-stop'
@@ -335,7 +336,7 @@ export class SparkyDesk extends Service {
           return { ...message, content: statusText(snapshot) }
         }
         return pullRequest === undefined || message.partial === true
-          ? this.propose(projectId, message, id, canPropose, peers)
+          ? this.propose(projectId, message, id, canPropose, peers, signal)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
       },
       brief: async (_botId, _runtime, signal) => {
@@ -421,7 +422,7 @@ export class SparkyDesk extends Service {
     let peers = new Map<string, PeerStatus>()
     const turn = this.ctx.chats.send(sparky.id, text, undefined, {
       readOnly: true,
-      finish: (message, id) => this.propose(scope, message, id, true, peers, true),
+      finish: (message, id, signal) => this.propose(scope, message, id, true, peers, signal, true),
       brief: async (_botId, _runtime, signal) => {
         peers = await this.peerStatus(AT_THE_WINDOW, { routing: true })
         signal?.throwIfAborted()
@@ -621,7 +622,7 @@ export class SparkyDesk extends Service {
     return checked
   }
 
-  private propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, home = false): ChatMessage {
+  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal, home = false): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     try {
@@ -630,6 +631,21 @@ export class SparkyDesk extends Service {
       const plan = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
         : { actions, targets: homeActions.map(({ projectId }) => ({ projectId, cycleId: this.projectOf(projectId).currentCycleId })) }
+      const byProject = new Map<string, ProposedAction[]>()
+      for (const [index, action] of actions.entries()) {
+        const projectId = homeActions?.[index]?.projectId ?? scope
+        const group = byProject.get(projectId) ?? []
+        group.push(action)
+        byProject.set(projectId, group)
+      }
+      const notes: string[] = []
+      const checkSignal = AbortSignal.any([signal, AbortSignal.timeout(2_000)])
+      for (const [projectId, group] of byProject) {
+        const project = this.projectOf(projectId)
+        const note = await proposalReferenceNote(project.folder, group, checkSignal)
+        if (note !== undefined) notes.push(home ? project.name + ' (' + this.business(project) + ') — ' + note : note)
+        if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
+      }
       const checked = this.checkProposal(scope, plan, peers)
       const rows = home ? checked.flatMap(action => proposalRows([action])) : proposalRows(checked)
       const { cycleId, ...rest } = plan
@@ -641,7 +657,7 @@ export class SparkyDesk extends Service {
       const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'
       const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. ' + confirmation
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
-      const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
+      const intro = [...(reasons.length === 0 ? [text] : new Set(reasons)), ...notes].filter(Boolean).join('\n\n')
       return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) } }
     } catch (error) {
       return { ...message, content: 'No proposal was made. ' + (error instanceof Error ? error.message : String(error)) }
