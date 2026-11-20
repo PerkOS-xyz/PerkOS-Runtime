@@ -69,7 +69,7 @@ it('times window calls and counts only forwarded events, per type and minute', a
     expect(send).toHaveBeenCalledTimes(3)
     vi.advanceTimersByTime(MINUTE_MS)
     expect(write).toHaveBeenCalledExactlyOnceWith('info', 'perf.counters', { data: {
-      'window.call.nodes.watchLoad': { count: 1, failures: 0, timeouts: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 },
+      'window.call.nodes.watchLoad': { count: 1, failures: 0, timeouts: 0, p50Ms: 0, p95Ms: 0, maxMs: 0, mainThreadMs: 0 },
       'window.event.computer-name': { count: 2, bytes: 73 },
       'window.event.account/waiting': { count: 1, bytes: 44 },
     } })
