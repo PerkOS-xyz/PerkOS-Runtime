@@ -6,11 +6,12 @@ function percent(value: number | null | undefined): string {
   return value == null ? 'Unavailable' : `${value}%`
 }
 
-export function ComputerLoadCard({ projectId }: { projectId: string }) {
+export function useHomeWorkload(projectId: string | undefined) {
   const [workload, setWorkload] = useState<HomeWorkload>()
   const [request, setRequest] = useState(0)
   const [status, setStatus] = useState<'reading' | 'ready' | 'failed'>('reading')
   useEffect(() => {
+    if (projectId === undefined) return
     let active = true
     window.perkos.home.workload(projectId).then(result => {
       if (!active) return
@@ -22,6 +23,13 @@ export function ComputerLoadCard({ projectId }: { projectId: string }) {
     return () => { active = false }
   }, [projectId, request])
 
+  return {
+    workload, status,
+    refresh: () => { setStatus('reading'); setRequest(next => next + 1) },
+  }
+}
+
+export function ComputerLoadCard({ workload, status, refresh }: ReturnType<typeof useHomeWorkload>) {
   const series = workload?.load.series[0]
   const scale = (series?.values ?? []).reduce<number>((max, value) => Math.max(max, value ?? 0), 100)
   const preview = (
@@ -43,7 +51,7 @@ export function ComputerLoadCard({ projectId }: { projectId: string }) {
   )
 
   return <HomeCard kind="load" count={workload?.computers.length ?? 0} preview={preview} action={{
-    label: 'Refresh load', disabled: status === 'reading', run: () => { setStatus('reading'); setRequest(next => next + 1) },
+    label: 'Refresh load', disabled: status === 'reading', run: refresh,
   }}>
     {workload === undefined && <p>{status === 'failed' ? 'Computer load is unavailable.' : 'Reading computer load…'}</p>}
     {workload?.computers.map((computer, index) => {
