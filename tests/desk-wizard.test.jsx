@@ -168,6 +168,17 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('previews a desk theme without applying it to the window', async () => {
+    const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e' } }
+    window.perkos.desks.get = async () => readDesk({ ...desk, theme })
+    const rootStyle = document.documentElement.getAttribute('style')
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]} runtimes={runtimes} onCreated={() => {}} onClose={() => {}} />) })
+    const preview = container.querySelector('[aria-label="Project theme preview"]')
+    expect(preview.textContent).toContain('Cafe')
+    expect(preview.querySelector('.theme-preview').style.getPropertyValue('--bg-rgb')).toBe('35, 22, 14')
+    expect(document.documentElement.getAttribute('style')).toBe(rootStyle)
+  })
+
   it('walks from the folder to the last screen and makes nothing until Create', async () => {
     const created = vi.fn()
     await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Two-Table Cafe' }} bots={[sparky]} runtimes={runtimes} onCreated={created} onClose={() => {}} />) })
@@ -175,6 +186,7 @@ describe('the wizard in the window', () => {
     expect([...container.querySelectorAll('.desk-steps li')].map(each => each.textContent)).toEqual(['1The code', '2The project', '3The team', '4What the team may do', '5Look it over'])
     // No folder yet: the step says so and Next waits.
     expect(button('Next').disabled).toBe(true)
+    expect(container.querySelector('.theme-preview')).toBeNull()
     expect(container.querySelector('.desk-problem').textContent).toBe('Choose the folder first.')
     await click('Choose folder')
     await act(async () => {})

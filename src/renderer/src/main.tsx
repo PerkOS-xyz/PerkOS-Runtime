@@ -13,6 +13,7 @@ import { ShotAgents } from './ShotAgents'
 import { ShotLogs } from './ShotLogs'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
+import { ShotDeskWizard } from './ShotDeskWizard'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
@@ -51,7 +52,7 @@ if (root !== null) {
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>
               </main>
-            ) : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+            ) : shot === 'desk-wizard' ? <ShotDeskWizard /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
           </CrashBoundary>
         )}
     </StrictMode>,

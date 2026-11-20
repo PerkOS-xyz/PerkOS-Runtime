@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
+import { ThemePreview } from '../ThemePreview'
 
 import type { ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
 type Appearance = NonNullable<Window['perkosTheme']>
@@ -56,24 +57,6 @@ function downloadTheme(theme: ThemeFile) {
   link.download = `${slug || 'theme'}.perkos-theme.json`
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 0)
-}
-
-function ThemePreview({ id, theme, appearance }: { id?: string; theme?: ThemeFile; appearance: Appearance }) {
-  return (
-    <span className="theme-preview" data-theme={id} data-theme-scheme={theme?.scheme}
-      style={theme && appearance.cssTokens(theme)} aria-hidden="true">
-      <span className="theme-preview-title" />
-      <span className="theme-preview-action" />
-      <span className="theme-preview-columns">
-        {[2, 1, 2, 1].map((cards, index) => (
-          <span className="theme-preview-column" key={index}>
-            <span className="theme-preview-heading" />
-            {Array.from({ length: cards }, (_, card) => <span className="theme-preview-task" key={card} />)}
-          </span>
-        ))}
-      </span>
-    </span>
-  )
 }
 
 export function ThemesSection() {
@@ -163,7 +146,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           {form.kind === 'import' ? (
             <>
               <strong>{form.theme.name}</strong>
-              <ThemePreview theme={form.theme} appearance={appearance} />
+              <ThemePreview theme={form.theme} />
             </>
           ) : (
             <label className="field">
@@ -241,7 +224,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
               return (
                 <div className="theme-entry" key={id} role="group" aria-label={label}>
                   <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}>
-                    <ThemePreview id={id} theme={theme} appearance={appearance} />
+                    <ThemePreview id={id} theme={theme} />
                     <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
                   </button>
                   <div className="theme-actions">

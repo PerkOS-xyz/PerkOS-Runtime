@@ -3418,6 +3418,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .desk-steps li[data-state='now'] span { border-color: var(--ember); background: var(--ember-glow); color: var(--ember-soft); }
 .desk-steps li[data-state='done'] span { border-color: var(--ok-50); color: var(--ok); }
 .desk-step { flex: 1 1 auto; min-height: min(220px, 30vh); overflow-y: auto; margin-right: -10px; padding-right: 10px; }
+.desk-theme { width: min(240px, 100%); margin: 8px 0; }
+.desk-theme p { margin: 0 0 6px; font-size: 12.5px; color: var(--text-muted); }
 .desk-wizard .dialog-actions { padding-top: 12px; margin-top: 4px; border-top: 1px solid var(--line); }
 .desk-folder { display: flex; align-items: center; gap: 8px; }
 .desk-folder code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 9px 11px; border-radius: 10px; border: 1px dashed var(--line-strong); font-family: var(--font-mono); font-size: 12.5px; color: var(--text-muted); }
