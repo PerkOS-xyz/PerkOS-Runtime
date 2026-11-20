@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import type { Task, TaskDiff, TaskFileRead } from '../src/shared/contract'
 import { gitTaskComparisonPoints, gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
+import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
 import { projectAudit } from '../src/main/core/project-audit'
@@ -483,15 +484,25 @@ beforeEach(() => {
 afterEach(() => rmSync(repo, { recursive: true, force: true }))
 
 it('shows reviewed and merged trees as the same after folder removal', async () => {
-  const result = await versions(task, repo)
-  expect(result.reviewedAndMerged).toBe('same')
-  for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
-    const version = result.versions.find(version => version.name === name)!
-    expect(version.reason).toBeUndefined()
-    expect(version.files[0]).toMatchObject({ path: 'file.txt' })
-    expect(version.files[0]?.diff).toContain('+reviewed')
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  try {
+    const result = await versions(task, repo)
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data['git.rev-parse']?.count).toBe(7)
+    expect(result.reviewedAndMerged).toBe('same')
+    for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
+      const version = result.versions.find(version => version.name === name)!
+      expect(version.reason).toBeUndefined()
+      expect(version.files[0]).toMatchObject({ path: 'file.txt' })
+      expect(version.files[0]?.diff).toContain('+reviewed')
+    }
+    expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+  } finally {
+    stop()
+    vi.useRealTimers()
   }
-  expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
 })
 
 it('compares the reviewed tree directly with changed merged work', async () => {

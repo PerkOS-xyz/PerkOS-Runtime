@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
+import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
 import { runShots } from '../src/main/core/proof'
 
@@ -38,6 +39,47 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('reuses config lookups until the shared config changes or 60 seconds pass', async () => {
+    const other = join(dir, 'linked')
+    sh(repo, 'worktree', 'add', '-qb', 'other', other)
+    sh(repo, 'config', 'test.value', 'before')
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const write = vi.fn()
+    const stop = journalPerformance({ write })
+    const read = () => git(other, ['config', '--get', 'test.value'])
+    const countLookups = () => {
+      vi.advanceTimersByTime(MINUTE_MS)
+      const counters = write.mock.calls.findLast(([, event]) => event === 'perf.counters')?.[2]?.data
+      write.mockClear()
+      return [counters?.['git.config.lookup']?.count, counters?.['git.config']?.count]
+    }
+    try {
+      const [first, status] = await Promise.all([read(), git(other, ['status', '--porcelain'])])
+      expect(first).toMatchObject({ code: 0, stdout: 'before\n' })
+      expect(status.code).toBe(0)
+      expect(await read()).toMatchObject({ code: 0, stdout: 'before\n' })
+      expect(countLookups()).toEqual([1, 1])
+      expect(await read()).toMatchObject({ code: 0, stdout: 'before\n' })
+      sh(repo, 'config', 'test.value', 'after')
+      expect(await read()).toMatchObject({ code: 0, stdout: 'after\n' })
+      expect(await read()).toMatchObject({ code: 0, stdout: 'after\n' })
+      expect(countLookups()).toEqual([2, 2])
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reads changes to an included config while the local config is unchanged', async () => {
+    const included = join(dir, 'included')
+    writeFileSync(included, '[test]\n\tvalue = before\n')
+    sh(repo, 'config', 'include.path', included)
+    const read = () => git(repo, ['config', '--get', 'test.value'])
+    expect(await read()).toMatchObject({ code: 0, stdout: 'before\n' })
+    writeFileSync(included, '[test]\n\tvalue = after\n')
+    expect(await read()).toMatchObject({ code: 0, stdout: 'after\n' })
+  })
+
   it('lets review read past the display cap without losing the tail', async () => {
     writeFileSync(join(repo, 'large.css'), 'color: red;\n'.repeat(20000) + 'last-rule\n')
     expect(await gitDiff(repo)).toContain('the rest is too long to show here')

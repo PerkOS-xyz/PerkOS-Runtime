@@ -175,14 +175,47 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     // the work when git works: content filters, hooks written in the config, merge drivers, and a work folder
     // set somewhere else. An agent can write that config. A line it adds between this read and the command below
     // is not seen: that stays so for as long as git reads the repository's config at all.
-    const config = await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', 'config', '-z', '--get-regexp', PROGRAMS_IN_CONFIG], folder, timeoutMs, isolated.env, signal)
-    const names = [...new Set(config.stdout.split('\0').map(entry => entry.split('\n')[0] ?? '').filter(name => name !== ''))]
-    const moved = names.includes('core.worktree')
+    const binary = gitBinary()
+    const lookup = () => run(binary, ['-c', 'safe.bareRepository=explicit', 'config', '-z', '--get-regexp', PROGRAMS_IN_CONFIG], folder, timeoutMs, isolated.env, signal)
+    const stamp = top && tie === 'own' && !Object.keys(own).length && !signal?.aborted
+      ? await configStamp(binary, top, isolated.env) : undefined
+    let cached = configCache.get(folder)
+    if (stamp === undefined || cached?.stamp !== stamp || cached.expires <= performance.now()) cached = undefined
+    const pendingKey = stamp !== undefined && !signal && timeoutMs === undefined ? JSON.stringify([folder, stamp]) : undefined
+    const pending = pendingKey === undefined ? undefined : configPending.get(pendingKey)
+    if (!cached && pending) {
+      await pending
+      // The shared read may have started before the files changed or this caller arrived.
+      const refreshed = configCache.get(folder)
+      if (refreshed && refreshed.stamp === stamp && refreshed.expires > performance.now() && top && await configStamp(binary, top, isolated.env) === stamp) {
+        cached = refreshed
+      }
+    }
+    const load = async () => {
+      const names = configNames(await lookup())
+      if (stamp !== undefined && !signal?.aborted && names.cacheable) {
+        cached = { stamp, expires: performance.now() + CONFIG_CACHE_MS, names, reads: new Map() }
+        configCache.delete(folder)
+        configCache.set(folder, cached)
+        if (configCache.size > 256) configCache.delete(configCache.keys().next().value!)
+      }
+      return names
+    }
+    let names = cached?.names
+    if (!names) {
+      const loading = load()
+      if (pendingKey !== undefined && !pending) configPending.set(pendingKey, loading)
+      try { names = await loading }
+      finally {
+        if (pendingKey !== undefined && configPending.get(pendingKey) === loading) configPending.delete(pendingKey)
+      }
+    }
+    const moved = names.keys.includes('core.worktree')
     // A git folder kept apart from the work says where its work is, or it is not known to be this folder's.
     if (tie === 'apart' && !moved) return refused(NOT_ITS_OWN)
     if (moved && top !== undefined && await worksElsewhere(folder, top, isolated.env)) return refused(WORKS_ELSEWHERE)
     const overrides = new Map<string, string>()
-    for (const name of names) {
+    for (const name of names.keys) {
       if (name.startsWith('filter.')) overrides.set(name, name.endsWith('.required') ? 'false' : '')
       // A merge driver is replaced by git's own merge of a file, run as a driver: with no command at all git
       // would not merge the file, and every merge of it would stop as a conflict.
@@ -199,12 +232,19 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
       at += 1
     }
     if (at > 0) isolated.env['GIT_CONFIG_COUNT'] = String(at)
-    return await run(gitBinary(), [
+    const key = args.length === 3 && args[0] === 'config' && args[1] === '--get' ? args[2] : undefined
+    const answer = key === undefined ? undefined : cached?.reads.get(key)
+    if (answer && !signal?.aborted && cached && cached.expires > performance.now()) return { ...answer }
+    const result = await run(binary, [
       '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
       ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
     ], folder, timeoutMs, isolated.env, signal, maxBuffer)
+    if (key !== undefined && cached && cached.reads.size < 128 && !signal?.aborted && cacheableConfigResult(result)) {
+      cached.reads.set(key, { ...result })
+    }
+    return result
   } finally { isolated.dispose() }
 }
 
@@ -268,8 +308,70 @@ function tieOf(top: string): 'own' | 'elsewhere' | 'apart' {
 /** What a person is told when a repository's settings put its files in another folder than the one they are in. */
 const WORKS_ELSEWHERE = 'This repository\'s settings send its files to another folder (core.worktree). Remove that setting to work on it here.'
 
-/** What in a repository's config runs a program when git works, or moves where its files go. */
-const PROGRAMS_IN_CONFIG = '^(filter\\..*\\.(clean|smudge|process|required)|hook\\..*\\.(event|command)|merge\\..*\\.driver|core\\.worktree)$'
+/** Settings that run programs, move the work folder, or bring in other config files. */
+const PROGRAMS_IN_CONFIG = '^(filter\\..*\\.(clean|smudge|process|required)|hook\\..*\\.(event|command)|merge\\..*\\.driver|core\\.worktree|include\\.path|includeif\\..*\\.path)$'
+
+const CONFIG_CACHE_MS = 60_000
+const configCache = new Map<string, { stamp: string; expires: number; names: ReturnType<typeof configNames>; reads: Map<string, Run> }>()
+const configPending = new Map<string, Promise<ReturnType<typeof configNames>>>()
+let configFiles: { key: string; paths: Promise<string[] | undefined> } | undefined
+
+function cacheableConfigResult(result: Run): boolean {
+  return (result.code === 0 || result.code === 1) && result.stderr === ''
+}
+
+function configNames(result: Run) {
+  const keys = [...new Set(result.stdout.split('\0').map(entry => entry.split('\n')[0] ?? '').filter(Boolean))]
+  return {
+    keys,
+    cacheable: cacheableConfigResult(result) && !keys.some(key => key === 'include.path' || key.startsWith('includeif.')),
+  }
+}
+
+function fileStamp(path: string): string {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+  if (!stat) return ''
+  if (!stat.isFile()) throw new Error('Expected a regular file.')
+  return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+}
+
+async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  try {
+    // Ask Git for the paths even when the files don't exist yet. Older versions that can't
+    // report them keep using live lookups, as do configs with includes that may depend on HEAD.
+    if (!isAbsolute(binary) || Object.keys(env).some(name => /^GIT_/i.test(name))) return undefined
+    if ([env.HOME, env.XDG_CONFIG_HOME, env.USERPROFILE].some(path => path && (!isAbsolute(path) || /[\r\n]/.test(path)))) return undefined
+    const key = JSON.stringify([binary, fileStamp(binary), env.PATH, env.HOME, env.XDG_CONFIG_HOME, env.USERPROFILE])
+    if (configFiles?.key !== key) {
+      const paths = Promise.all(['GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'].map(variable =>
+        run(binary, ['var', variable], tmpdir(), LOCAL_MS, env)
+      )).then(results => {
+        if (results.some(result => result.code !== 0 || result.stderr !== '')) return undefined
+        const paths = results.flatMap(result => result.stdout.split(/\r?\n/)).filter(Boolean)
+        return paths.length && paths.every(isAbsolute) ? paths : undefined
+      })
+      configFiles = { key, paths }
+    }
+    const paths = await configFiles.paths
+    if (!paths) return undefined
+    const entry = join(top, '.git')
+    const kind = lstatSync(entry)
+    let gitDir = entry
+    if (!kind.isDirectory()) {
+      if (!kind.isFile()) return undefined
+      const target = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(entry, 'utf8'))?.[1]
+      if (!target || target.trim() !== target) return undefined
+      gitDir = realpathSync(resolve(top, target))
+    }
+    const commonFile = join(gitDir, 'commondir')
+    const commonStamp = fileStamp(commonFile)
+    const commonPath = commonStamp ? readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '') : '.'
+    if (!commonPath || commonPath.trim() !== commonPath || /[\r\n]/.test(commonPath)) return undefined
+    const common = resolve(gitDir, commonPath)
+    const local = [join(common, 'config'), join(gitDir, 'config.worktree')]
+    return JSON.stringify([key, top, gitDir, commonStamp, ...[...paths, ...local].map(path => [path, fileStamp(path)])])
+  } catch { /* Silent: use the live lookup if the config files can't be identified or checked. */ }
+}
 
 /**
  * Whether git would put this folder's files somewhere other than the folder they are in. A repository's config can
@@ -1142,7 +1244,11 @@ export async function gitWorkDiff(folder: string, limit = MOST_DIFF): Promise<st
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
-export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string, version?: { base: string; head: string }): Promise<{
+export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string, version?: { base: string; head: string }) {
+  return readTaskDiff(folder, limit, metadataOnly, onlyPath, version)
+}
+
+async function readTaskDiff(folder: string, limit: number, metadataOnly: boolean, onlyPath?: string, version?: { base: string; head: string }, readHead = () => git(folder, ['rev-parse', 'HEAD'])): Promise<{
   branch: string; base: string; head: string; uncommitted: boolean; files: TaskDiffFile[]; omitted: string[]
 }> {
   const checked = async (args: string[]): Promise<string> => {
@@ -1152,7 +1258,9 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnl
   }
   const root = (await checked(['rev-parse', '--show-toplevel'])).trim()
   if (realpathSync(root) !== realpathSync(folder)) throw new Error('The task folder is no longer a repository root.')
-  const head = (await checked(['rev-parse', 'HEAD'])).trim()
+  const headResult = await readHead()
+  if (headResult.code !== 0) throw failure(headResult, 'Git could not read the changes.')
+  const head = headResult.stdout.trim()
   const base = version?.base ?? (await workBase(folder)) ?? head
   const branch = (await checked(['branch', '--show-current'])).trim()
   const status = version ? '' : await checked(['status', '--porcelain=v1', '-z'])
@@ -1713,20 +1821,33 @@ export async function gitTaskComparisonPoints(task: Task, folder: string): Promi
 export async function gitTaskVersions(task: Task, projectFolder?: string, github: typeof hostGithub = hostGithub): Promise<{ current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' }> {
   const answer: { current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' } = { versions: [] }
   const folder = projectFolder && existsSync(projectFolder) ? projectFolder : task.worktree
+  const trees = new Map<string, Run>()
+  let savedHead: Run | undefined
+  const readHead = async (folder: string): Promise<Run> => {
+    const result = savedHead ?? await git(folder, ['rev-parse', 'HEAD'])
+    if (result.code === 0) savedHead = result
+    return result
+  }
+  const resolveTree = async (folder: string, ref: string): Promise<Run> => {
+    const result = trees.get(ref) ?? await git(folder, ['rev-parse', '--verify', ref + '^{tree}'])
+    if (result.code === 0) trees.set(ref, result)
+    return result
+  }
+  let points: Awaited<ReturnType<typeof gitTaskComparisonPoints>> | undefined
   const read = async (name: string, ref?: string, comparison?: string): Promise<TaskDiffVersion> => {
     const version: TaskDiffVersion = { name, comparedWith: 'The task’s starting commit', files: [], omitted: [] }
     answer.versions.push(version)
     try {
       if (!folder || !existsSync(folder)) throw new Error('The repository folder is unavailable on this computer.')
       if (!ref) throw new Error('This version was not recorded.')
-      const tree = await git(folder, ['rev-parse', '--verify', `${ref}^{tree}`])
+      const tree = await resolveTree(folder, ref)
       if (tree.code !== 0) throw new Error('The recorded commit or tree is no longer available in this repository.')
       version.tree = tree.stdout.trim()
-      const points = await gitTaskComparisonPoints(task, folder)
+      points ??= await gitTaskComparisonPoints(task, folder)
       const base = comparison ?? points.diffBase ?? points.diffStart
-      if (!base || (await git(folder, ['rev-parse', '--verify', base + '^{tree}'])).code !== 0) throw new Error('The comparison commit is no longer available in this repository.')
+      if (!base || (await resolveTree(folder, base)).code !== 0) throw new Error('The comparison commit is no longer available in this repository.')
       version.comparedWith = comparison ? 'What the reviewer saw' : `Task base ${base.slice(0, 12)}`
-      const result = await gitTaskDiff(folder, MOST_DIFF, false, undefined, { base, head: ref })
+      const result = await readTaskDiff(folder, MOST_DIFF, false, undefined, { base, head: ref }, () => readHead(folder))
       version.files = result.files
       version.omitted = result.omitted
       if (result.omitted.length) version.reason = 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ')
