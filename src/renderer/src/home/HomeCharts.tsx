@@ -74,9 +74,7 @@ function DevelopmentFlow({ flow, onOpen }: { flow: NonNullable<ProjectHome['flow
 
 function OpenTasksByComputer({ workload, status, refresh }: ReturnType<typeof useHomeWorkload>) {
   const parts = workload?.openTasks.slices.map(({ label, value, percent }, index) => ({
-    label, count: value, percent, color: index < 3
-      ? `var(--chart-${index + 1})`
-      : `hsl(${Math.round(index * 137.5) % 360} 60% 50%)`,
+    label, count: value, percent, color: `var(--chart-${index % 3 + 1})`,
   })) ?? []
   const message = status === 'failed' ? 'Could not refresh open tasks.' : 'Reading open tasks…'
 

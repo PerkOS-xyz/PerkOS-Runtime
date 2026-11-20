@@ -265,19 +265,21 @@ it('always shows Needs you and project rings, and switches cards with the select
     { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
     { id: 'peer', name: 'Studio', builderSlots: { used: 0, allowed: 2 }, agents: [] },
     { id: 'off', name: 'Mini', reason: 'Link closed', builderSlots: { used: null, allowed: null }, agents: [] },
+    { id: 'desk', name: 'Desktop', builderSlots: { used: 0, allowed: 2 }, agents: [] },
   ]
   const workload = vi.fn(async () => ({
     computers,
     load: { labels: computers.map(computer => computer.name), series: [
-      { label: '1 minute', values: [120, 30, null] },
-      { label: '5 minutes', values: [80, 0, null] },
-      { label: '15 minutes', values: [60, 40, null] },
+      { label: '1 minute', values: [120, 30, null, 0] },
+      { label: '5 minutes', values: [80, 0, null, 0] },
+      { label: '15 minutes', values: [60, 40, null, 0] },
     ] },
     tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
     openTasks: { title: 'Open tasks by computer', kind: 'pie', slices: [
-      { label: 'Laptop', value: 1, percent: 33 },
+      { label: 'Laptop', value: 1, percent: 25 },
       { label: 'Studio', value: 0, percent: 0 },
-      { label: 'Mini', value: 2, percent: 67 },
+      { label: 'Mini', value: 2, percent: 50 },
+      { label: 'Desktop', value: 1, percent: 25 },
     ] },
     openTaskGroups: [
       { computerId: 'here', name: 'Laptop', tasks: [{ id: 't2', code: 'TASK-2', name: 'Build the menu', status: 'In progress' }] },
@@ -286,6 +288,7 @@ it('always shows Needs you and project rings, and switches cards with the select
         { id: 't1', name: 'Plan the landing page', status: 'Backlog' },
         { id: 't5', name: 'Plan offline work', status: 'Backlog' },
       ] },
+      { computerId: 'desk', name: 'Desktop', tasks: [{ id: 't6', name: 'Check the docs', status: 'Review' }] },
     ],
   }))
   window.perkos.home = { workload }
@@ -333,9 +336,11 @@ it('always shows Needs you and project rings, and switches cards with the select
     expect(workload).toHaveBeenCalledExactlyOnceWith('p1')
     const pie = container.querySelector('.home-card:has([aria-label="Maximize Open tasks by computer"])')
     expect([...pie.querySelectorAll('.home-chart-legend li')].map(row => row.textContent)).toEqual([
-      'Laptop1 (33%)', 'Studio0 (0%)', 'Mini2 (67%)',
+      'Laptop1 (25%)', 'Studio0 (0%)', 'Mini2 (50%)', 'Desktop1 (25%)',
     ])
-    expect(pie.querySelector('.home-circle').getAttribute('style')).toContain('conic-gradient')
+    expect(pie.querySelector('.home-circle').getAttribute('style')).toContain(
+      'conic-gradient(var(--chart-1) 0% 25%, var(--chart-3) 25% 75%, var(--chart-1) 75% 100%)',
+    )
     expect(pie.textContent).not.toContain('Plan offline work')
     await act(async () => { pie.querySelector('[aria-label="Maximize Open tasks by computer"]').click() })
     expect([...pie.querySelectorAll('dialog section')].map(group => [
@@ -344,17 +349,18 @@ it('always shows Needs you and project rings, and switches cards with the select
     ])).toEqual([
       ['Laptop', ['TASK-2 Build the menu · In progress']], ['Studio', ['No open tasks']],
       ['Mini', ['Plan the landing page · Backlog', 'Plan offline work · Backlog']],
+      ['Desktop', ['Check the docs · Review']],
     ])
     await act(async () => { pie.querySelector('dialog').dispatchEvent(new Event('close')) })
     const rows = [...container.querySelectorAll('.home-load li')]
-    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable'])
-    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined])
+    expect(rows.map(row => row.textContent)).toEqual(['Laptop120%', 'Studio30%', 'MiniUnavailable', 'Desktop0%'])
+    expect(rows.map(row => row.querySelector('i')?.style.getPropertyValue('--load'))).toEqual(['100%', '25%', undefined, '0%'])
     expect(container.textContent).not.toContain('Ship bars')
     await act(async () => { container.querySelector('.home-load-preview ~ .home-card-actions [data-home-quick]').click() })
     expect(workload).toHaveBeenCalledTimes(2)
     await act(async () => { container.querySelector('[aria-label="Maximize Load per core"]').click() })
     const details = [...container.querySelectorAll('.home-load-detail')]
-    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini'])
+    expect(details.map(detail => detail.querySelector('h3').textContent)).toEqual(['Laptop', 'Studio', 'Mini', 'Desktop'])
     expect(details[0].textContent).toContain('Builder · building · TASK-1 Ship bars')
     expect(details[1].textContent).toContain('5 minutes: 0%')
     expect(details[2].textContent).toContain('Link closed')
