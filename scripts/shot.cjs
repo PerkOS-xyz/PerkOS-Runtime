@@ -33,11 +33,16 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} capture at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
-    window.webContents.on('console-message', details => {
-      if (details.level === 'error') rendererErrors.push(details.message)
-    })
-    window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
+    let window
+    try {
+      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+      window.webContents.on('console-message', details => {
+        if (details.level === 'error') rendererErrors.push(details.message)
+      })
+      window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
+    } catch (error) {
+      return toolFailure("Capture window could not start: " + error)
+    }
     try {
       const contents = window.webContents
       const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query }
@@ -69,5 +74,5 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
       else if (/render frame (?:was )?disposed\b|object has been destroyed/i.test(String(error))) toolFailure(String(error))
       else checkFailure(String(error))
     }
-  }).catch(error => toolFailure('Capture window could not start: ' + error))
+  }, error => toolFailure('Capture window could not start: ' + error))
 }
