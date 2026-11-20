@@ -48,7 +48,8 @@ import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitD
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
-import { projectScope, TASK } from './board'
+import { BUILD_MOVE, projectScope, readBuildMove, scopeProject, TASK, type BuildMove } from './board'
+import { PAUSED } from './brakes'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -56,7 +57,6 @@ import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import { journalCommandRepair } from './repair'
 import type {} from './scheduler'
 import type {} from './knowledge'
-import type {} from './brakes'
 import { looksSecret } from './knowledge/note'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -129,6 +129,7 @@ interface Run {
   started?: { name: string; at: number }
   pausedForUpdate?: boolean
   manual?: boolean
+  moved?: boolean
   retrySize?: true
   wait?: ReadyWait
 }
@@ -437,7 +438,23 @@ export class Work extends Service {
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
     this.runtimeGraceMs = config.runtimeGraceMs ?? 0
-    ctx.on('oplog/changed', scope => { if (scope === 'global') reviewersChanged() })
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (scope === 'global') reviewersChanged()
+      const projectId = scopeProject(scope)
+      if (projectId === undefined || touched === undefined) return
+      const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
+      for (const id of ids) {
+        const move = this.buildMove(projectId, id)
+        if (move !== undefined) queueMicrotask(() => this.receiveBuildMove(projectId, id, move))
+      }
+      // A sync batch can end between the assignment and the handoff fields.
+      for (const change of touched) {
+        if (change.entity !== TASK || ids.has(change.entityId)
+          || (change.field !== 'ownerNode' && change.field !== 'agentId')) continue
+        const move = this.buildMove(projectId, change.entityId)
+        if (move?.state === 'waiting') queueMicrotask(() => this.receiveBuildMove(projectId, change.entityId, move, false))
+      }
+    })
     ctx.effect(() => () => {
       this.disposed = true
       checkLine.holdForUpdate(false)
@@ -566,6 +583,7 @@ export class Work extends Service {
       const taskId = this.unfinished.shift()!
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
+      if ((task.dispatchState === 'queued' || task.dispatchState === 'after_update') && this.movingBuild(task)) continue
       if (task.dispatchState === 'after_update') {
         this.deferred.add(taskId)
         continue
@@ -603,6 +621,7 @@ export class Work extends Service {
         else this.ctx.projects.recordReview(record, { state: 'cancelled', note: 'Review was interrupted. The person needs to review this task.', finishedAt: Date.now() })
       }
     }
+    this.resumeMovedBuilds()
     this.resumeDeferred()
     for (const id of this.slotWaits) if (!this.runs.has(id) && !this.deferred.has(id)) this.slotWaits.delete(id)
     this.note()
@@ -1082,6 +1101,92 @@ export class Work extends Service {
     this.ctx.get('log')?.write('warn', 'task.start_refused', { taskId, taskCode: task?.code, projectId: task?.projectId, by, msg: error instanceof Error ? error.message : String(error) })
   }
 
+  private buildMove(projectId: string, id: string): BuildMove | undefined {
+    return readBuildMove(this.ctx.oplog.get(projectScope(projectId), TASK, id, BUILD_MOVE)?.[BUILD_MOVE])
+  }
+
+  private movingBuild(task: Task, move = this.buildMove(task.projectId, task.id)): boolean {
+    return move?.state === 'waiting' && move.to.ownerNode === task.ownerNode && move.to.agentId === task.agentId
+  }
+
+  private receiveBuildMove(projectId: string, id: string, move: BuildMove, journal = true): void {
+    if (this.gone()) return
+    const self = this.ctx.nodes.self().id
+    const task = this.ctx.projects.task(id, projectId)
+    if (task === undefined) return
+    if (journal && (move.from.ownerNode === self || move.to.ownerNode === self)) {
+      this.ctx.get('log')?.write('info', 'task.moved', {
+        taskId: id, taskCode: task.code, projectId,
+        agentId: (move.to.ownerNode === self ? move.to.agentId : move.from.agentId) ?? undefined,
+        data: move,
+      })
+    }
+    if (move.state !== 'waiting') return
+    if (move.from.ownerNode === self) {
+      const run = this.runs.get(id)
+      const replaced = !this.ctx.projects.owns(task) || run?.state.agentId !== task.agentId
+      const removed = replaced && run?.state.state === 'queued'
+      if (removed) this.removeRun(id)
+      const discardedDeferred = (!this.ctx.projects.owns(task) || move.from.agentId !== task.agentId) && this.deferred.delete(id)
+      if (removed || discardedDeferred) {
+        this.slotWaits.delete(id)
+        this.readyWaits.delete(id)
+        this.activity.forget(id)
+        this.note()
+        this.push(true)
+        this.next()
+      }
+    }
+    this.startMovedBuild(task, move)
+  }
+
+  private resumeMovedBuilds(): void {
+    for (const project of this.ctx.projects.list()) {
+      const scope = projectScope(project.id)
+      for (const { id, fields } of this.ctx.oplog.list(scope, TASK, BUILD_MOVE)) {
+        const move = readBuildMove(fields[BUILD_MOVE])
+        if (move?.state !== 'waiting' || move.to.ownerNode !== this.ctx.nodes.self().id) continue
+        const task = this.ctx.projects.task(id, project.id)
+        if (task !== undefined) this.startMovedBuild(task, move)
+      }
+    }
+  }
+
+  private startMovedBuild(task: Task, move: BuildMove): void {
+    if (task.status !== 'In progress' || (task.dispatchState !== 'queued' && task.dispatchState !== 'after_update')
+        || !this.ctx.projects.owns(task) || !this.movingBuild(task, move) || this.runs.has(task.id) || this.deferred.has(task.id)) return
+    if (this.braked()) {
+      this.moveWait(task, PAUSED)
+      return
+    }
+    if (this.ctx.nodes.updater?.applying) {
+      this.deferBuild(task)
+      return
+    }
+    try { this.startTask(task.id, undefined, true) } catch (error) {
+      this.logStartRefused(task.id, error)
+      this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', waitNotice: null, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private moveWait(task: Task, reason: string): void {
+    if (task.waitNotice === reason) return
+    this.ctx.projects.record(task.id, { waitNotice: reason })
+    this.ctx.get('log')?.write('info', 'task.move_wait', {
+      taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, msg: reason, data: { reason },
+    })
+  }
+
+  private deferBuild(task: Task): void {
+    this.deferred.add(task.id)
+    this.noteReady(task, 'updating')
+    this.ctx.projects.record(task.id, { dispatchState: 'after_update', waitNotice: null })
+    this.ctx.get('log')?.write('info', 'task.start_deferred', {
+      taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, msg: 'Starts after the update',
+    })
+    this.note()
+  }
+
   private deferQueued(): void {
     if (!this.ctx.nodes.updater?.updating) return
     for (const [id, run] of this.runs) {
@@ -1089,15 +1194,13 @@ export class Work extends Service {
       const task = this.ctx.projects.task(id)
       if (!task || !this.ctx.projects.owns(task)) continue
       this.removeRun(id)
-      this.deferred.add(id)
-      this.noteReady(task, 'updating')
-      this.ctx.projects.record(id, { dispatchState: 'after_update' })
+      this.deferBuild(task)
     }
     this.push(true)
   }
 
   private resumeDeferred(): void {
-    if (this.deferred.size === 0 || this.ctx.nodes.updater?.updating || this.braked()) return
+    if (this.deferred.size === 0 || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.applying || this.braked()) return
     for (const taskId of this.deferred) {
       this.deferred.delete(taskId)
       const task = this.ctx.projects.task(taskId)
@@ -1168,7 +1271,7 @@ export class Work extends Service {
     }
     if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, this.ctx.projects.board(task.projectId))
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
-    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
+    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
     this.next()
@@ -1195,7 +1298,7 @@ export class Work extends Service {
     if (this.deferred.delete(taskId)) {
       this.slotWaits.delete(taskId)
       if (subject !== undefined && this.ctx.projects.owns(subject) && subject.dispatchState === 'after_update') {
-        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held' })
+        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null })
         this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject.code, projectId: subject.projectId, agentId: subject.agentId, by })
       }
       this.note()
@@ -1215,7 +1318,7 @@ export class Work extends Service {
     // The person stopped it: a board that runs on its own leaves it until they start it again.
     const review = this.ctx.projects.reviewSummaries(run.state.projectId).find(record => record.id === taskId)
     if (review !== undefined) this.ctx.projects.recordReview(review, { state: 'cancelled', note: 'Review stopped.', finishedAt: Date.now() }, by)
-    else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held' })
+    else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null })
     this.push(true)
     this.next()
   }
@@ -3493,7 +3596,8 @@ export class Work extends Service {
     for (const id of this.deferred) {
       const task = this.ctx.projects.task(id)
       if (task !== undefined && this.ctx.projects.owns(task) && task.dispatchState === 'after_update') {
-        this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
+        if (this.movingBuild(task)) this.moveWait(task, reason)
+        else this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
         count += 1
       }
     }
@@ -3512,7 +3616,10 @@ export class Work extends Service {
         this.removeRun(id)
         this.activity.forget(id)
         const task = this.ctx.projects.task(id)
-        if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
+        if (task !== undefined && this.ctx.projects.owns(task)) {
+          if (run.moved) this.moveWait(task, reason)
+          else this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
+        }
       }
     }
     this.note()
@@ -3535,6 +3642,7 @@ export class Work extends Service {
         count += 1
       }
     }
+    this.resumeMovedBuilds()
     this.resumeDeferred()
     // Silent: reviewTasks journals reconciliation errors as scheduler.failed.
     queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
@@ -3758,6 +3866,9 @@ export class Work extends Service {
       if (updating || this.ctx.nodes.updater?.takingGap) continue
       const task = this.ctx.projects.task(id)
       const agent = this.ctx.bots.get(agentId)
+      // Let the handoff replace this run if dispatch woke before its move handler.
+      if (task?.status === 'In progress' && task.dispatchState === 'queued' && task.agentId !== agentId
+          && this.movingBuild(task)) continue
       if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || agent === undefined) {
         this.removeRun(id)
         this.slotWaits.delete(id)
@@ -3843,6 +3954,7 @@ export class Work extends Service {
         : blocker === undefined
         ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
+      if (run.moved) this.moveWait(task, text ?? 'Waits for its builder to become free.')
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
       if (slotNotice !== undefined && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
@@ -3901,7 +4013,12 @@ export class Work extends Service {
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, observedRuntime: null })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) {
+        this.ctx.projects.record(task.id, {
+          dispatchState: 'working', attempt, observedRuntime: null,
+          ...(run.moved ? { waitNotice: null } : {}),
+        })
+      }
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)

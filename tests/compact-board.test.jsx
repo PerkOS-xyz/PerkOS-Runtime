@@ -679,7 +679,7 @@ it('updates the details when a linked agent starts or finishes work', async () =
 
 it('shows the zero-slot notice and offers a move in both board layouts', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const waiting = { ...task, ownerNode: 'local' }
+  const waiting = { ...task, ownerNode: 'local', status: 'In progress', dispatchState: 'queued' }
   const move = { ownerNode: 'mini', ownerName: 'Mac mini', agentId: 'b', agentName: 'Builder' }
   const moveWaitingBuild = vi.fn().mockResolvedValue(undefined)
   window.perkos = {
@@ -701,5 +701,22 @@ it('shows the zero-slot notice and offers a move in both board layouts', async (
     await act(async () => offer.click())
     expect(moveWaitingBuild).toHaveBeenLastCalledWith(waiting.id, 'mini', 'b')
     expect(host.querySelector('[role="dialog"]')).toBeNull()
+  }
+})
+
+it('shows a moved build’s destination wait in both board layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const render = async patch => act(async () => root.render(<ProjectBoard project={project}
+    tasks={[{ ...task, ownerNode: 'mini', status: 'In progress', ...patch }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const card of ['.board-card', '.board-compact-task']) {
+    await render({ dispatchState: 'after_update' })
+    if (card === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    expect(host.querySelector(card).textContent).toContain('Starts after the update')
+    for (const waitNotice of ['Paused by the emergency stop.', 'Waits for a free builder slot on this computer.']) {
+      await render({ dispatchState: 'queued', waitNotice })
+      expect(host.querySelector(card).textContent).toContain(waitNotice)
+    }
   }
 })
