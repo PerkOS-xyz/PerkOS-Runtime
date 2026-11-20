@@ -1,7 +1,7 @@
 import { SettingRow, SettingSwitch } from '../settings/SettingControls'
 import { useEffect, useState } from 'react'
 import { formatBuildVersion } from '../../../shared/build-version'
-import { computerUpdateLine } from './nodeLine'
+import { computerUpdateLine } from '../../../shared/build-version'
 import type { ComputerVersion } from '../../../shared/contract'
 
 export function computerLabel(name: string, computer: ComputerVersion): string {
