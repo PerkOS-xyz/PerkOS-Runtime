@@ -4,7 +4,7 @@ import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScop
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
-import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { ProposalCard } from '../chat/ProposalCard'

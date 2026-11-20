@@ -13,6 +13,7 @@ import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
+import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
@@ -43,7 +44,7 @@ type WindowCall =
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
   | ['tasks.note' | 'tasks.sendBack', string, string]
   | ['projects.closeCycle', string, string]
-  | ['projects.update', string, { goal: string }]
+  | ['projects.update', string, { goal: string } | { theme: Project['theme'] | null }]
   | ['projects.setReview', string, NonNullable<Project['review']>]
   | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
   | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
@@ -180,6 +181,14 @@ function checkSetting(project: Project, computers: readonly Assignment[], action
   const row = (label: string, current: string, proposed: string, call: WindowCall, before?: unknown): CheckedAction =>
     ({ label: 'Change ' + label, details: ['Current: ' + current, 'Proposed: ' + proposed], setting: true, call, before })
   switch (field) {
+    case 'theme': {
+      const current = project.theme ?? null
+      const label = (theme: typeof value) => typeof theme === 'string' ? builtInThemes[theme]!.label : theme?.name ?? 'No project theme'
+      return {
+        ...row('the project theme', label(current), label(value), ['projects.update', id, { theme: value }]),
+        theme: { current, proposed: value },
+      }
+    }
     case 'review':
       return row('who reviews', reviewLabel(project.review), reviewLabel(value), ['projects.setReview', id, value])
     case 'reviewLimit':
@@ -443,7 +452,11 @@ export function proposalRows(actions: readonly CheckedAction[]): ProposalRow[] {
       while (actions[end]?.call[0] === 'tasks.create' && actions[end]?.group === first.group) end++
     }
     const batch = actions.slice(index, end)
-    rows.push(batch.length === 1 ? { label: first.label, details: first.details, ...(first.setting ? { setting: true } : {}) } : {
+    rows.push(batch.length === 1 ? {
+      label: first.label, details: first.details,
+      ...(first.setting ? { setting: true } : {}),
+      ...(first.theme === undefined ? {} : { theme: first.theme }),
+    } : {
       label: 'Create ' + batch.length + ' tasks' + (first.group === undefined ? '' : ' ' + first.group),
       details: batch.map(each => [each.label, ...each.details].join('\n')),
     })
