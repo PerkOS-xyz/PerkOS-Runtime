@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { Bot, CoreEvent, UsageReport } from '../../../shared/contract'
+import type { Bot, CoreEvent, PerkosApi, UsageReport } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 function tokens(count: number): string {
@@ -11,21 +11,21 @@ function tokens(count: number): string {
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
 /**
- * Settings, Usage: the tokens each agent used today against its daily limit,
+ * Activity, Usage: the tokens each agent used today against its daily limit,
  * the last seven days by agent and by model, and providers resting after
  * they failed.
  */
-export function UsageSection({ bots }: { bots: Bot[] }) {
+export function UsageSection({ bots, api = window.perkos }: { bots: Bot[]; api?: Pick<PerkosApi, 'usage' | 'onEvent'> }) {
   const [report, setReport] = useState<UsageReport | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
     const load = (): void => {
-      window.perkos.usage.report().then(setReport, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+      api.usage.report().then(setReport, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
     }
     load()
-    const off = window.perkos.onEvent((event: CoreEvent) => {
+    const off = api.onEvent((event: CoreEvent) => {
       if (event.type === 'turn/done' || event.type === 'runtimes' || event.type === 'bots') load()
     })
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -33,7 +33,7 @@ export function UsageSection({ bots }: { bots: Bot[] }) {
       off()
       clearInterval(timer)
     }
-  }, [])
+  }, [api])
 
   if (report === undefined) {
     return <section className="settings-section"><div className="conn-section-head"><h3>Usage</h3><p>{error ?? 'Loading…'}</p></div></section>

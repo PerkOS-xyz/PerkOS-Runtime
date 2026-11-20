@@ -3,6 +3,7 @@ import { Activity, ChevronUp, Cpu, Mic, Settings, Smartphone, Sparkles, UserRoun
 import { buildNumber, formatBuildVersion } from '../../../shared/build-version'
 import { useComputer } from '../nodes/useComputer'
 import type { Profile } from '../../../shared/contract'
+import type { ActivityTab } from '../activity/ActivityView'
 import type { SettingsTab } from './SettingsView'
 import { hasVoice } from './SpeechSetting'
 
@@ -21,12 +22,12 @@ function hue(name: string): number {
 
 /**
  * The person at the bottom of the left column, with the settings menu above it.
- * The menu opens Settings on a section, or runs the setup again.
+ * The menu opens Settings on a section, opens Health, or runs setup again.
  */
 export function UserMenu({ profile, active, onSettings, onRunSetup }: {
   profile: Profile
   active: boolean
-  onSettings: (tab: SettingsTab) => void
+  onSettings: (tab: SettingsTab | ActivityTab) => void
   onRunSetup: () => void
 }) {
   const computer = useComputer()
@@ -69,11 +70,12 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('general'))}><Settings aria-hidden="true" />General</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
           {hasVoice() && <button type="button" role="menuitem" onClick={() => pick(() => onSettings('voice'))}><Mic aria-hidden="true" />Voice</button>}
-          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('health'))}><Activity aria-hidden="true" />Health</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('devices'))}><Smartphone aria-hidden="true" />Devices</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('account'))}><UserRound aria-hidden="true" />Account</button>
           <div className="user-pop-line" />
           <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
+          <div className="user-pop-line" />
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('health'))}><Activity aria-hidden="true" />Health</button>
         </div>
       )}
       <button type="button" className="user-row" title={`${profile.name} · Settings`} aria-label={`${profile.name} · Settings`} aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>
