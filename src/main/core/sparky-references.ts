@@ -115,7 +115,10 @@ async function search(folder: string, wanted: Reference[], signal: AbortSignal):
             try {
               const contents = readText(join(root, path))
               if ('text' in contents) { source = contents.text; bytes += Buffer.byteLength(source) }
-            } catch { complete = false }
+            } catch {
+              // Silent: An unreadable file leaves the remaining references unverified.
+              complete = false
+            }
           }
         }
         const flowPath = words(path.replace(/\.[^.\/]+$/, ''))
@@ -129,7 +132,10 @@ async function search(folder: string, wanted: Reference[], signal: AbortSignal):
         }
         if (wanted.length === 0) return true
       }
-    } catch { complete = false }
+    } catch {
+      // Silent: An unreadable directory leaves the scan incomplete, but other directories can still be checked.
+      complete = false
+    }
   }
   return complete
 }
@@ -143,6 +149,7 @@ export async function proposalReferenceNote(folder: string | undefined, actions:
   }
   const wanted = [...unique.values()].slice(0, 40)
   if (!wanted.length) return undefined
+  // Silent: If the local folder cannot be opened, report unverified references and keep the proposal available.
   const complete = folder !== undefined && await search(folder, wanted, signal).catch(() => false)
   const names = wanted.map(ref => ref.kind + ' ' + ref.name).join(', ')
   const note = !names ? '' : complete ? 'Not found in the local project folder: ' + names + '.'

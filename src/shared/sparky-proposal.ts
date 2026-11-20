@@ -6,7 +6,7 @@ export { splitProposal, spokenProposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
 const doneBrief = '{"kind":"done","task":"TASK-2","reason":"..."}. Use only when the person asks to mark a Review task Done because its pull request was closed or its work is already in main. The person must press Do it on the card.'
-const referenceBrief = 'In create or update text, put existing file paths and function names in backticks and write named existing flows as "name" flow. Make clear which things the task will create. The app checks named references in the local project folder and shows any it could not find.'
+const referenceBrief = 'Backtick existing paths and functions. Write existing flows as "name" flow.'
 
 type Fields = {
   name?: string
