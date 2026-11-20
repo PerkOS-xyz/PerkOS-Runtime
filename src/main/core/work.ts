@@ -1012,6 +1012,8 @@ export class Work extends Service {
     let hold: BuilderStatus['hold']
     if (this.ctx.nodes.updater?.applying) {
       hold = { kind: 'installing' }
+    } else if (nodeLoad?.thermalPressure) {
+      hold = { kind: 'pressure', reason: 'temperature' }
     } else if (nodeLoad?.pressure) {
       const latest = nodeLoad.read(Date.now()).latest
       hold = {
@@ -3778,7 +3780,8 @@ export class Work extends Service {
     }
 
     const cores = builders.length === 0 ? 0 : cpus().length
-    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
+    const nodeLoad = this.ctx.get('nodeLoad')
+    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, nodeLoad?.pressure)
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
     builders.sort((a, b) => Number(b.run.manual === true) - Number(a.run.manual === true)
       || PRIORITIES.indexOf(a.task.priority) - PRIORITIES.indexOf(b.task.priority)
@@ -3836,7 +3839,8 @@ export class Work extends Service {
       if (run === first?.run) continue
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
-      const text = blocker === undefined
+      const text = nodeLoad?.thermalPressure ? 'Waits for this computer to cool. It is too hot.'
+        : blocker === undefined
         ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'

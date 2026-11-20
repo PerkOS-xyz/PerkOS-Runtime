@@ -1313,6 +1313,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
     },
+    'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
+    'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
