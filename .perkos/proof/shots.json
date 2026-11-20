@@ -1,8 +1,8 @@
 [
-  {"size":"1280x800","view":"board","density":"full","chat":"closed"},
-  {"size":"1440x960","view":"desk-sparky","chat":"open"},
-  {"size":"1440x960","view":"editor","chat":"open"},
-  {"size":"1440x960","view":"knowledge","chat":"open"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
+  {"chat":"open","size":"1440x960","view":"desk-sparky"},
+  {"chat":"open","size":"1440x960","view":"editor"},
+  {"chat":"open","size":"1440x960","view":"knowledge"},
   {"size":"1440x900","view":"desk-sparky"},
   {"size":"1440x900","view":"desk-project-chat"},
   {"size":"520x900","team":"minimized","view":"desk-sparky"},
