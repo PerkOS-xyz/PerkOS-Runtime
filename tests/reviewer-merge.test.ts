@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { checkLine } from '../src/main/core/check-line'
+import { hostGithub, withGitTiming } from '../src/main/core/git'
+import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
+import { reviewExit } from '../src/shared/review-exits'
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
 
@@ -61,6 +64,47 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each([false, true])('keeps the merge pending through three TLS retries (recovers: %s)', async recovers => {
+  const error = 'Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: OSStatus -26276'
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  let finishLast!: () => void
+  const last = new Promise<void>(resolve => { finishLast = resolve })
+  const attempts: number[] = []
+  const route = 'repos/a/b/pulls/1'
+  const api = (args: string[]) => hostGithub(args, async command => {
+    if (command[1] === route && attempts.length < 4) {
+      attempts.push(performance.now())
+      if (attempts.length === 4) await last
+      if (attempts.length < 4 || !recovers) return { code: 1, stdout: '', stderr: error }
+    }
+    return { code: 0, stdout: await github(command), stderr: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const finished = vi.fn((notice: string) => notice)
+  const pending = withGitTiming({ projectId: task.projectId, taskId: task.id },
+    () => mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, options)).then(finished)
+  try {
+    await expect.poll(() => attempts.length, { timeout: 10_000 }).toBe(4)
+    for (const [index, pauseMs] of [500, 1_000, 2_000].entries()) {
+      expect(attempts[index + 1]! - attempts[index]!).toBeGreaterThanOrEqual(pauseMs - 20)
+    }
+    expect(finished).not.toHaveBeenCalled()
+    expect(write.mock.calls.filter(([, event]) => event === 'network.retry').map(([, , fields]) => fields)).toEqual(
+      [500, 1_000, 2_000].map((pauseMs, index) => expect.objectContaining({
+        taskId: task.id, data: { op: 'gh.api', retry: index + 1, pauseMs, error },
+      })),
+    )
+  } finally {
+    finishLast()
+    try { await pending } finally { stop() }
+  }
+  const notice = await pending
+  expect(notice).toBe(recovers ? "Merged by PerkOS Runtime after Reviewer's review" : `Waiting for you: GitHub could not read pull request: Network retries exhausted: ${error}`)
+  if (!recovers) expect(reviewExit(notice).kind).toBe('person')
+  expect(merged).toBe(recovers)
+})
 it.each([false, true])('reuses matching proof only if the base is contained in the checked head (base moved: %s)', async moved => {
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'

@@ -12,6 +12,16 @@ it.each([
   expect(noticeLine(notice)).toBe(line)
 })
 
+it.each([
+  'Waiting for you: fetch: Network retries exhausted: Could not resolve host: github.com',
+  'Waiting for you: GitHub could not read pull request: Network retries exhausted: The command timed out.',
+  'Waiting for you: fetch: The requested URL returned error: 401',
+  'Waiting for you: GitHub could not read pull request: Run gh auth login.',
+])('stops scheduling automatic merges after %s', notice => {
+  expect(reviewExit(notice).kind).toBe('person')
+  expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+})
+
 it('gives the wait before an approved task is merged again by itself', () => {
   const minute = 60_000
   for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',

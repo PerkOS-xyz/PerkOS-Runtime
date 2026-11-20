@@ -99,7 +99,8 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     ['fetch', 'error: unable to update local ref', 2, 3],
     ['push', 'remote: error: cannot lock ref', 3, 4],
     ['push', 'remote: error: cannot lock ref', 4, 4],
-  ])('retries %s ref lock failures (%s, %i failures)', async (command, output, failures, attempts) => {
+    ['push', 'fatal: unable to access https://github.com/test/cafe.git/: Could not resolve host: github.com', 3, 4],
+  ])('retries %s after %s (%i failures)', async (command, output, failures, attempts) => {
     sh(repo, 'switch', '-qc', 'topic')
     sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/test/cafe.git')
     scratchPush(dir, origin)
@@ -125,7 +126,7 @@ if (args.includes(${JSON.stringify(command)})) {
       else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
     }
     expect(readFileSync(count, 'utf8')).toBe(String(attempts))
-  })
+  }, 15_000)
 
   it.each([
     ['', 'Git could not push. Check that this computer can reach the repository.'],

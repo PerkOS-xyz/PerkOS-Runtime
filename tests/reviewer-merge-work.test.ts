@@ -14,6 +14,7 @@ import { Work, reviewSource } from '../src/main/core/work'
 import { checkLine } from '../src/main/core/check-line'
 import { Coordinator } from '../src/main/core/coordinator'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
+import type { PullRequests } from '../src/main/core/ship'
 import * as gitModule from '../src/main/core/git'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
@@ -161,7 +162,7 @@ const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has confl
  * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
  * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
  */
-async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string } = {}) {
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find'] } = {}) {
   dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
@@ -201,7 +202,7 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
   await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
   const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: previousRemote }
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
-    pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
+    pullRequests: { find: options.find ?? (async () => pr), view: async () => pr, open: async () => pr },
     github: async args => {
       if (args.includes('PUT')) { puts.push(args); return JSON.stringify({ merged: true }) }
       if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
@@ -225,6 +226,33 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
 
 const caught = (journal: { mock: { calls: unknown[][] } }, event: string) => journal.mock.calls.filter(call => call[1] === event)
 const noRepairTry = (task: Task) => { expect(task.repair?.count ?? 0).toBe(0); expect(task.repair?.times ?? []).toEqual([]) }
+
+it('shows Waiting for you on the task only after the last GitHub retry fails', async () => {
+  let release!: () => void
+  const last = new Promise<void>(resolve => { release = resolve })
+  let attempts = 0
+  const error = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout'
+  const { ctx: work, now } = await approved({
+    viaReview: true,
+    find: async () => {
+      await gitModule.hostGithub(['api', 'repos/a/b/pulls/1'], async () => {
+        if (++attempts === 4) await last
+        return { code: 1, stdout: '', stderr: error }
+      })
+      return undefined
+    },
+  })
+  const started = work.work.reviewTasks()
+  try {
+    await expect.poll(() => attempts, mergeWait).toBe(4)
+    expect(now().reviewNotice ?? '').not.toContain('Waiting for you')
+  } finally {
+    release()
+    await started
+  }
+  await expect.poll(() => now().reviewNotice, mergeWait)
+    .toBe(`Waiting for you: GitHub could not read pull request: Network retries exhausted: ${error}`)
+}, 60_000)
 
 it.each(['perkos/feature-123', 'feature'])('ships a rebuilt approved branch only when PerkOS owns it (%s)', async branch => {
   const { ctx: work, repo, origin, head: from, tree, previousRemote, now, journal, puts, task, project } = await approved({ rebuiltBranch: branch, viaReview: true })
@@ -449,19 +477,15 @@ it('gives the person the fourth conflict found before a review, without sending 
   noRepairTry(now())
 }, 60_000)
 
-it('keeps the approval and pushes nothing when the first fetch fails and the pushed branch already holds main', async () => {
-  const fixture = await approved({ notice: CATCH_UP_NOTICE })
-  const { ctx: work, now, task, repo, origin, head } = fixture
-  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main'); git(repo, 'push', '-q', 'origin', 'task')
-  const pushed = git(origin, 'rev-parse', 'task')
-  const original = work.work.bringUpToDate.bind(work.work)
-  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
+it.each(['Could not resolve host: github.com', 'HTTP 401: bad credentials'])('does not replay catch-up after Git stops with %s', async reason => {
+  const { ctx: work, now, task, repo, origin, head } = await approved({ notice: CATCH_UP_NOTICE })
+  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValue(new Error(reason))
   await work.work.catchUp(task.id)
-  expect(update).toHaveBeenCalledTimes(2)
-  expect(git(origin, 'rev-parse', 'task')).toBe(pushed)
-  expect(caught(fixture.journal, 'merge.caught_up')).toHaveLength(0)
+  expect(update).toHaveBeenCalledOnce()
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(head)
+  expect(git(origin, 'rev-parse', 'task')).toBe(head)
   expect(now().approvedHead).toBe(head)
-  expect(now().reviewedBy).toBe('Reviewer')
+  expect(now().reviewNotice).toBe(`Waiting for you: the latest main could not be brought in: ${reason}.`)
   noRepairTry(now())
 }, 60_000)
 
@@ -601,19 +625,6 @@ it('picks up a task that shows the old manual-merge conflict line at the merge l
   noRepairTry(now())
 }, 60_000)
 
-it('tries the update once more after a failed fetch, and pushes what the folder holds', async () => {
-  const fixture = await approved({ notice: CATCH_UP_NOTICE })
-  const { ctx: work, now, task, repo, origin } = fixture
-  // Main is already in the local branch but was never pushed: the first try fails, the second finds it current.
-  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main')
-  const original = work.work.bringUpToDate.bind(work.work)
-  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
-  await work.work.catchUp(task.id)
-  expect(update).toHaveBeenCalledTimes(2)
-  expect(git(origin, 'rev-parse', 'task')).toBe(git(repo, 'rev-parse', 'HEAD'))
-  // The head is git's own merge of main into the approved head, so the approval is carried to it.
-  expect(now().approvedHead).toBe(git(repo, 'rev-parse', 'HEAD'))
-}, 60_000)
 it('records each task and keeps one project question for a shared base failure', async () => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-merge-question-'))
   ctx = new Context()

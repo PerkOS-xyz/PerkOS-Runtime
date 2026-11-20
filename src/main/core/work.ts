@@ -806,7 +806,8 @@ export class Work extends Service {
     }
     const start = async (): Promise<T> => {
       if (this.gone()) throw new Error('Work stopped.')
-      return job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt })
+      return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
+        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt }))
     }
     return start().finally(() => {
       controllers.delete(controller)
@@ -1179,7 +1180,8 @@ export class Work extends Service {
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000), task.id).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
-    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current, repair => this.journalPushRepair(task, repair))
+    const shipped = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
+      () => shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current, repair => this.journalPushRepair(task, repair)))
     if (this.gone()) throw new Error('Work stopped.')
     if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
@@ -1336,9 +1338,10 @@ export class Work extends Service {
       const folder = project.folder
       if (!folder) throw new Error('Choose a project folder on this computer')
       const temporary = join(tmpdir(), 'perkos-approved-merge-' + randomUUID())
-      const fetched = await git(folder, ['fetch', 'origin', request.head])
+      const fetched = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
+        () => git(folder, ['fetch', 'origin', request.head]))
       if (this.gone()) return
-      if (fetched.code !== 0) throw new Error('Could not read the pull request head')
+      if (fetched.code !== 0) throw new Error(fetched.stderr.trim().split('\n')[0] || 'Could not read the pull request head')
       const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
       if (added.code !== 0) throw new Error('Could not prepare the merge folder')
       try {
@@ -1380,7 +1383,7 @@ export class Work extends Service {
   }
 
   private prepareMerge(project: Project, task: Task): Promise<void> {
-    return withGitTiming({ projectId: task.projectId, taskCode: task.code }, () => this.prepareTaskMerge(project, task))
+    return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code }, () => this.prepareTaskMerge(project, task))
   }
 
   private ownerHandlesMerge(project: Project, task: Task): boolean {
@@ -1699,33 +1702,6 @@ export class Work extends Service {
     this.ctx.get('log')?.write('info', 'task.push_repaired', { ...taskJournal(task), data: repair })
   }
 
-  /** Bring main into the branch, trying a fetch or a push that failed once more. */
-  private async updateFromMain(taskId: string, keep: boolean, repaired: (repair: TaskPushRepair) => void): Promise<MergeBaseResult | { kind: 'unavailable' } | { kind: 'failed'; reason: string }> {
-    let reason = ''
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const result = await this.bringUpToDate(taskId, keep, repaired)
-        if (attempt === 0 || result.kind !== 'current') return result
-        // The first try may have merged but not pushed. Only a folder head the remote branch lacks is such a merge;
-        // otherwise the branch already held main and is current.
-        const task = this.ctx.projects.task(taskId)
-        if (task?.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return { kind: 'unavailable' }
-        const local = (await git(task.worktree, ['rev-parse', 'HEAD'])).stdout.trim()
-        const remote = await git(task.worktree, ['ls-remote', 'origin', `refs/heads/${task.branch}`])
-        if (remote.code === 0 && remote.stdout.split(/\s/)[0] === local) return result
-        await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch }, repair => {
-          this.journalPushRepair(task, repair)
-          repaired(repair)
-        })
-        return { kind: 'merged' }
-      } catch (error) {
-        if (this.gone()) return { kind: 'unavailable' }
-        reason = error instanceof Error ? error.message : String(error)
-      }
-    }
-    return { kind: 'failed', reason }
-  }
-
   /**
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
    * checks and nothing else in it: only then the reviewer's approval still covers it.
@@ -1773,12 +1749,10 @@ export class Work extends Service {
       }
       const capped = (task.catchUps ?? 0) >= CATCH_UP_LIMIT
       let repair: TaskPushRepair | undefined
-      const result = await this.updateFromMain(taskId, !capped, next => {
-        repair = { from: repair?.from ?? next.from, to: next.to }
-      })
+      const result = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
+        () => this.bringUpToDate(taskId, !capped, next => { repair = next }))
       if (this.gone()) return
       if (result.kind === 'unavailable') return waiting('the task is not ready to be updated here')
-      if (result.kind === 'failed') return waiting(result.reason.split('\n')[0] ?? 'git failed')
       if (result.kind === 'dirty') return waiting(result.reason ?? 'its folder has changes that are not saved')
       if (result.kind === 'conflicts') {
         if (result.kept !== true) {

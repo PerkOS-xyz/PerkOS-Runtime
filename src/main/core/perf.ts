@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
 import { errorMonitor } from 'node:events'
+import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 
 export const MINUTE_MS = 60_000
@@ -13,6 +14,10 @@ export class PerfJournal {
   private readonly traffic = new Map<string, { count: number; bytes: number }>()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
+
+  networkRetry(fields: LogFields, data: { op: string; retry: number; pauseMs: number; error: string }): void {
+    this.log.write('warn', 'network.retry', { ...fields, data })
+  }
 
   windowEvent(event: { type: string }): void {
     let bytes: number
@@ -71,6 +76,10 @@ export function journalPerformance(log: Pick<Log, 'write'>): () => void {
     const index = journals.indexOf(journal)
     if (index !== -1) journals.splice(index, 1)
   }
+}
+
+export function journalNetworkRetry(fields: LogFields, data: Parameters<PerfJournal['networkRetry']>[1]): void {
+  journals.at(-1)?.networkRetry(fields, data)
 }
 
 export function countWindowEvent(event: { type: string }): void {

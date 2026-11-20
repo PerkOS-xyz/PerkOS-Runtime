@@ -17,7 +17,7 @@ import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
-import { timed } from './perf'
+import { journalNetworkRetry, timed } from './perf'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -30,13 +30,14 @@ interface Run {
   code: number | null
   stdout: string
   stderr: string
+  timedOut?: boolean
 }
 
-type GitFields = { projectId: string; taskCode?: string }
+type GitFields = { projectId: string; taskCode?: string; taskId?: string; signal?: AbortSignal }
 const gitFields = new AsyncLocalStorage<GitFields>()
 
-export function withGitTiming<T>({ projectId, taskCode }: GitFields, run: () => T): T {
-  return gitFields.run({ projectId, taskCode }, run)
+export function withGitTiming<T>(fields: GitFields, run: () => T): T {
+  return gitFields.run(fields, run)
 }
 
 const gitCommands = new Set([
@@ -50,7 +51,7 @@ function operation(binary: string, args: readonly string[]): string {
     const [group, command] = args
     if (group === 'api') return 'gh.api'
     if (group === 'repo' && command === 'view') return 'gh.repo.view'
-    if (group === 'pr' && ['view', 'list', 'create'].includes(command ?? '')) return `gh.pr.${command}`
+    if (group === 'pr' && ['view', 'list', 'create', 'close'].includes(command ?? '')) return `gh.pr.${command}`
     return 'gh.other'
   }
 
@@ -66,16 +67,46 @@ function refLockFailure(result: Run): boolean {
   return result.code !== 0 && /cannot lock ref|unable to update local ref/i.test(result.stderr + '\n' + result.stdout)
 }
 
+function transientNetworkError(result: Run): string | undefined {
+  if (result.code === 0) return undefined
+  const output = result.stderr || result.stdout
+  if (/\b(?:HTTP(?: error)?[ :]+|returned error: )(?:401|409)\b|bad credentials|authentication failed|not (?:logged|signed) in|gh auth login|permission denied|non-fast-forward|merge conflicts?|\bCONFLICT \(/i.test(output)) return undefined
+  const line = output.split('\n').find(line => /x509:|SSL certificate|failed to verify certificate|certificate (?:verification|verify) failed|could not resolve (?:host|proxy|hostname)|temporary failure in name resolution|no such host|EAI_AGAIN|ENOTFOUND|timed?\s*out|\b(?:ETIMEDOUT|(?:i\/o|TLS handshake|connection|operation|request) timeout|timeout was reached)\b|deadline exceeded/i.test(line))
+  return line?.trim().replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@') || (result.timedOut ? 'The command timed out.' : undefined)
+}
+
+async function retryNetwork(op: string, attempt: () => Promise<Run>, signal?: AbortSignal): Promise<Run> {
+  let result = await attempt()
+  for (const [index, pauseMs] of [500, 1_000, 2_000].entries()) {
+    const error = transientNetworkError(result)
+    if (!error || signal?.aborted) return result
+    const { projectId, taskId, taskCode } = gitFields.getStore() ?? {}
+    journalNetworkRetry({ projectId, taskId, taskCode }, { op, retry: index + 1, pauseMs, error })
+    try { await delay(pauseMs, undefined, { signal }) }
+    catch (error) {
+      if (signal?.aborted) return result
+      throw error
+    }
+    if (signal?.aborted) return result
+    result = await attempt()
+  }
+  const error = transientNetworkError(result)
+  return error && !signal?.aborted ? { ...result, stderr: `Network retries exhausted: ${error}` } : result
+}
+
 async function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
   const op = operation(binary, args)
+  const remote = network ?? (op.startsWith('gh.') || op === 'git.push')
+  if (remote) signal ??= gitFields.getStore()?.signal
   const attempt = () => runOnce(op, binary, args, cwd, timeoutMs, env, signal, maxBuffer, network)
-  let result = await attempt()
+  const runCommand = () => remote ? retryNetwork(op, attempt, signal) : attempt()
+  let result = await runCommand()
   if (op === 'git.fetch' || op === 'git.push') {
     for (const wait of [100, 200, 400]) {
       if (signal?.aborted || !refLockFailure(result)) break
       await delay(wait)
       if (signal?.aborted) break
-      result = await attempt()
+      result = await runCommand()
     }
   }
   return result
@@ -95,7 +126,7 @@ function runOnce(op: string, binary: string, args: readonly string[], cwd: strin
     }, (error, stdout, stderr) => {
       const code = typeof error?.code === 'number' ? error.code : error === null ? 0 : null
       timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
-      resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
+      resolve({ code, stdout: String(stdout), stderr: String(stderr) || (timeout ? 'The command timed out.' : error !== null && code === null ? error.message : ''), ...(timeout ? { timedOut: true } : {}) })
     })
   }), {
     ...gitFields.getStore(), thresholdMs: overNetwork ? 15_000 : 2_000,
@@ -440,12 +471,12 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const first = await bring(address.url, ['-c', 'credential.helper=', ...(gh === undefined ? [] : ['-c', `credential.helper=!"${gh.replaceAll('"', '\\"')}" auth git-credential`])])
     // Only when GitHub asked who is there and got no answer. A repository that is gone or misnamed fails in its
     // own words, and is not tried again.
-    if (first.code === 0 || !/could not read Username|terminal prompts disabled|Authentication failed|returned error: 401/i.test(first.stderr)) return first
+    if (first.code === 0 || (signal ?? gitFields.getStore()?.signal)?.aborted || !/could not read Username|terminal prompts disabled|Authentication failed|returned error: 401/i.test(first.stderr)) return first
     // Not let in over https. A person who reads GitHub with an ssh key is let in there: the same repository, at
     // GitHub's ssh address, with ssh told never to stop and ask.
     Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
     const second = await bring(`git@github.com:${address.repo}.git`, [])
-    return second.code === 0 || refLockFailure(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
+    return second.code === 0 || refLockFailure(second) || transientNetworkError(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
   } finally { await rm(clean, { recursive: true, force: true }) }
 }
 
@@ -739,7 +770,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
     const helper = `!"${ghBinary().replaceAll('"', '\\"')}" auth git-credential`
     const url = `https://github.com/${status.github}.git`
     const ref = `refs/heads/${status.branch}`
-    const network = (args: string[]) => run(gitBinary(), ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', `credential.helper=${helper}`, ...args], isolated, NETWORK_MS, env)
+    const network = (args: string[]) => run(gitBinary(), ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', `credential.helper=${helper}`, ...args], isolated, NETWORK_MS, env, undefined, undefined, true)
     const push = (commit: string) => network(['push', '--no-verify', url, `${commit}:${ref}`])
     const fallback = 'Git could not push. Check that this computer can reach the repository.'
     const result = await push(sha)
@@ -749,7 +780,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
         || !destination.branch.startsWith('perkos/') || status.base === undefined
         || !missingRemoteHistory(pushRejection(`${result.stderr}\n${result.stdout}`)?.[1])) throw rejected
       const fetched = await network(['fetch', '--no-tags', '--no-write-fetch-head', url, `${ref}:refs/perkos/push-repair`])
-      if (fetched.code !== 0) throw rejected
+      if (fetched.code !== 0) throw transientNetworkError(fetched) ? failure(fetched, fallback) : rejected
       const remote = await run(gitBinary(), ['rev-parse', '--verify', 'refs/perkos/push-repair^{commit}'], isolated, LOCAL_MS, env)
       const parent = remote.stdout.trim()
       if (remote.code !== 0 || !/^[a-f0-9]{40,64}$/.test(parent)) throw rejected
@@ -1434,7 +1465,14 @@ export async function gitOpenPullRequest(folder: string, title: string, body: st
   if (existing !== undefined && existing.state === 'OPEN') return existing
   if (!destination && (status.upstream === undefined || status.ahead > 0)) await gitPush(folder)
   const result = await run(ghBinary(), ['pr', 'create', '--repo', status.github, '--title', title.trim(), '--body', body.trim(), '--head', status.branch, ...(status.base === undefined ? [] : ['--base', status.base])], folder, NETWORK_MS)
-  if (result.code !== 0) throw failure(result, 'GitHub did not open the pull request. Check that gh is signed in (gh auth status).')
+  if (result.code !== 0) {
+    // GitHub may have opened the PR before the connection dropped.
+    if (/pull request .*already exists/i.test(result.stderr)) {
+      const opened = await view()
+      if (opened?.state === 'OPEN') return opened
+    }
+    throw failure(result, 'GitHub did not open the pull request. Check that gh is signed in (gh auth status).')
+  }
   return (await view()) ?? { number: 0, url: result.stdout.trim().split('\n').pop() ?? '', state: 'OPEN', title: title.trim() }
 }
 
@@ -1550,7 +1588,7 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
 }
 
 /** Host-only API call using this computer's GitHub login. Never exposed to agents. */
-export async function hostGithub(args: string[], runner = (command: string[]) => run(ghBinary(), command, tmpdir(), NETWORK_MS)): Promise<string> {
+export async function hostGithub(args: string[], runner?: (command: string[]) => Promise<Run>): Promise<string> {
   const route = args[1] === '--method' ? args[3] : args[1]
   const repo = 'repos/[\\w.-]+/[\\w.-]+'
   const read = args.length === 2 && args[0] === 'api'
@@ -1563,7 +1601,9 @@ export async function hostGithub(args: string[], runner = (command: string[]) =>
     : read && new RegExp('^' + repo + '/git/ref/heads/[^\\s]+$').test(route ?? '') ? 'read default branch'
     : merge && new RegExp('^' + repo + '/pulls/[1-9][0-9]*/merge$').test(route ?? '') ? 'merge pull request' : undefined
   if (!operation) throw new Error('Unsupported host GitHub operation.')
-  const result = await runner(args)
+  const result = await (runner
+    ? retryNetwork('gh.api', () => runner(args), gitFields.getStore()?.signal)
+    : run(ghBinary(), args, tmpdir(), NETWORK_MS))
   if (result.code !== 0) throw new Error('GitHub could not ' + operation + ': ' + failure(result, 'request failed').message)
   return result.stdout
 }

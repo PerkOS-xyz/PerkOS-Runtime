@@ -1,6 +1,12 @@
 import { expect, it, vi } from 'vitest'
 import { hostGithub } from '../src/main/core/git'
 
+it.each(['HTTP 401: Bad credentials', 'You are not logged into any GitHub hosts. Run gh auth login.', 'HTTP 409: Pull request has conflicts'])('returns %s without a retry', async stderr => {
+  const runner = vi.fn(async () => ({ code: 1, stdout: '', stderr: `${stderr}\nThe initial connection timed out.` }))
+  await expect(hostGithub(['api', 'repos/a/b/pulls/1'], runner)).rejects.toThrow(stderr)
+  expect(runner).toHaveBeenCalledOnce()
+})
+
 it.each([
   ['api', 'repos/a/b/issues'],
   ['api', '--method', 'DELETE', 'repos/a/b'],
