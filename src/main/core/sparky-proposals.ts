@@ -9,14 +9,14 @@ import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
-import { isMergingComputer, neverStarted } from '../../shared/routing'
+import { buildAvailability, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
-type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
-type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
+type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string>; free?: boolean }
+type Assignment = { id: string; name: string; pressure?: boolean; reason?: DestinationReason; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
   const announced = peer?.agents ?? []
@@ -91,13 +91,17 @@ export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonl
   return occupied
 }
 
-export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap<string, readonly WorkState[]>): Assignment[] {
+export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap<string, readonly WorkState[]>,
+  live?: ReadonlyMap<string, { routing?: RouterStatus | undefined }>): Assignment[] {
   const nodes = ctx.nodes
   const roster = ctx.get('roster')?.list() ?? []
   const orgs = new Map(ctx.orgs.list().map(org => [org.id, org.name]))
   const business = orgs.get(project.orgId)
   const occupied = assignmentWork(ctx, remote)
   const localBots = ctx.bots.list()
+  const statuses = Object.fromEntries([...(live ?? [])].flatMap(([id, peer]) =>
+    peer.routing === undefined ? [] : [[id, peer.routing]]))
+  const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: ctx.projects.board(project.id), promised: {} }
   const computers = [
     {
       ...nodes.self(),
@@ -109,6 +113,24 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
     ...nodes.list().map(node => {
       const peer = roster.find(entry => entry.nodeId === node.id)
       const allAgents = peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id))
+      const routing = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
+      if (node.state !== 'online' || routing !== undefined) {
+        const { builders, reason } = node.state === 'online'
+          ? buildAvailability(node.id, input)
+          : { builders: undefined, reason: 'not answering' as const }
+        // The peer reports its own project membership, access, and current work.
+        const byId = new Map(allAgents.map(agent => [agent.id, agent]))
+        for (const builder of routing?.builders ?? []) {
+          const agent = byId.get(builder.id)
+          byId.set(builder.id, { ...agent, ...builder, role: builder.role ?? agent?.role ?? '' })
+        }
+        const agents = [...byId.values()]
+        return {
+          ...node, agents, agentNames: agents.map(agent => agent.name),
+          canCopy: node.state === 'online', ...(reason === undefined ? {} : { reason }),
+          candidates: builders?.map(builder => byId.get(builder.id)!) ?? [],
+        }
+      }
       const agents = allAgents
         .filter(agent => agent.business === undefined || agent.business === business || agent.business === project.orgId)
       const { candidates } = buildersFor(agents.map(agent => ({
@@ -122,7 +144,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
       }
     }),
   ]
-  return computers.map(node => ({
+  return computers.map(node => Object.hasOwn(statuses, node.id) ? node : ({
     ...node,
     candidates: node.candidates.map(bot => {
       const tasks = occupied.get(agentKey(node.id, bot.id))
@@ -364,8 +386,10 @@ export function checkActions(
               details.push('Assignment: router (' + router.name + ')')
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
+              : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
               : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? chosen.name + ' is short of memory'
+              : bot.free === false ? bot.name + ' is busy with another task'
               : eligible === undefined ? bot.name + ' cannot build this task at the project’s access level'
               : !freeFor(eligible, task?.id) ? bot.name + ' is busy with another task'
               : replacement?.id !== bot.id ? 'A builder is preferred for this task' : undefined
