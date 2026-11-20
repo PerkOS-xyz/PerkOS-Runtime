@@ -51,8 +51,8 @@ export const proposalBrief = [
 export const homeProposalBrief = [
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
-  'Only the person can confirm the card. Never claim it already ran. Never propose approval, merging, access changes or project settings.',
-  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
+  'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
+  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits replaces the whole list.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,

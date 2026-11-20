@@ -25,7 +25,8 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
-import { Work } from '../src/main/core/work'
+import { retrySource, taskStop } from '../src/main/core/task-stop'
+import { reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import type { PullRequests } from '../src/main/core/ship'
 import { Milestones, watchMilestones } from '../src/main/milestones'
@@ -116,7 +117,144 @@ function recordRun(ctx: Context, task: Task, source: string, output: string): vo
   })
 }
 
+function stoppedReviewFixture(ctx: Context, result?: string) {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Demo run' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Run the demo loop', ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { status: 'Review', ...(result === undefined ? {} : { result }) })
+  return { project, task }
+}
+
+function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'state' | 'note' | 'decision'>) {
+  const current = ctx.projects.task(task.id)!
+  const id = 'stop-review-' + task.id
+  const record: ReviewRecord = {
+    id, projectId: task.projectId, taskId: task.id, round: (current.reviewRounds ?? 0) + 1,
+    agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: ctx.nodes.self().name,
+    state: 'queued', note: '', createdAt: Date.now(), source: reviewSource(current), prompt: '', diff: '',
+  }
+  ctx.projects.record(task.id, { reviewAttempt: id })
+  ctx.projects.createReview(record)
+  ctx.projects.recordReview(record, { ...verdict, finishedAt: Date.now() })
+}
+
 describe("a project's own chat with Sparky", () => {
+  it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
+    const ctx = await core(true)
+    try {
+      watchMilestones(ctx, dataDir)
+      const { project, task } = stoppedReviewFixture(ctx, 'Bash was denied for the 20-run loop.')
+      ctx.projects.setReviewRoundLimit(project.id, 3)
+      ctx.projects.setSelfRepair(project.id, false)
+      ctx.projects.record(task.id, { reviewRounds: 2, sendBackNotes: ['Earlier send-back: confirm which tasks cover the demo fixes.'] })
+      finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
+      await ctx.work.reviewTasks()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      const [report] = ctx.sparkyDesk.history(project.id)
+      expect(report?.content).toContain(task.code)
+      expect(report?.content).toContain('reached the reviewer round limit')
+      expect(report?.content).toContain('Bash was denied for the 20-run loop')
+      expect(report?.content).toContain('Check the other tasks’ diffs first.')
+      expect(report?.content).toContain('Earlier send-back')
+      expect(report?.card).toMatchObject({ kind: 'proposal', available: true, buttonOnly: true,
+        rows: [{ label: 'Create Check the related diffs for ' + task.code }] })
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+      const decide = api['projects.sparky.decideProposal']!
+      await expect(decide(project.id, report!.id, true, 'voice')).rejects.toThrow('Choose Do it')
+      await ctx.work.reviewTasks()
+      ctx.projects.record(task.id, { feedback: 'Rechecked the same stop.' })
+      await wait(40)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([report])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      await decide(project.id, report!.id, true, 'button')
+      expect(ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'Check the related diffs for ' + task.code, status: 'Backlog' }),
+      ]))
+      expect(ctx.projects.task(task.id)?.reviewNotice).toContain('Stopped after 3 reviewer rounds')
+      await expect(decide(project.id, report!.id, true, 'button')).rejects.toThrow('no longer available')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('explains a reviewer decision and an exhausted review retry once each', async () => {
+    const ctx = await core(true)
+    try {
+      watchMilestones(ctx, dataDir)
+      const { project, task } = stoppedReviewFixture(ctx)
+      finishReview(ctx, task, { state: 'asked the person', decision: 'direction', note: 'Should the report use calendar days or workdays?' })
+      await ctx.work.reviewTasks()
+      const retrying = ctx.projects.createTask({ projectId: project.id, name: 'Crew schedule', ownerNode: ctx.nodes.self().id })
+      const review = ctx.projects.record(retrying.id, { status: 'Review', result: 'Added the crew schedule.' })
+      ctx.projects.record(retrying.id, {
+        reviewRetry: { version: ctx.nodes.self().version ?? 'unknown', attempts: 3, reviewer: ctx.nodes.self().id + ':reviewer', source: retrySource(review) },
+      })
+      finishReview(ctx, retrying, { state: 'failed', note: 'The reviewer could not read the diff from its computer.' })
+      await ctx.work.reviewTasks()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 2)
+      const stopReports = () => ctx.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
+      const reports = stopReports()
+      const decision = reports.find(message => message.content.startsWith(task.code + ' '))
+      const retry = reports.find(message => message.content.startsWith(retrying.code + ' '))
+      expect(decision?.content).toContain('Should the report use calendar days or workdays?')
+      expect(decision?.content).toContain('builder’s last result is missing')
+      expect(decision?.card).toMatchObject({ available: true, rows: [{ label: expect.stringContaining('Prepare decision options') }] })
+      expect(retry?.content).toContain('stopped retrying')
+      expect(retry?.content).toContain('The reviewer could not read the diff from its computer.')
+      expect(retry?.card).toMatchObject({ available: true, rows: [{ label: expect.stringContaining('Investigate what stopped') }] })
+      const stopped = ctx.projects.task(retrying.id)!
+      const { failed, ...retryState } = stopped.reviewRetry!
+      expect(failed).toBe(true)
+      expect(taskStop({ ...stopped, reviewRetry: retryState }, retryState.version)?.kind).toBe('retries')
+      expect(taskStop({ ...stopped, reviewRetry: { ...retryState, failed: false } }, retryState.version)).toBeUndefined()
+      const history = ctx.sparkyDesk.history(project.id)
+      ctx.emit('task/milestone', {
+        type: 'task/milestone', milestone: 'needs-you', projectId: project.id, taskId: retrying.id,
+        at: Date.now(), reason: 'Ready for your review',
+      })
+      await ctx.work.reviewTasks()
+      ctx.projects.record(retrying.id, { feedback: 'Same failed review.' })
+      await wait(275)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual(history)
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+      ctx.projects.record(retrying.id, { status: 'Backlog', reviewNotice: null })
+      expect(stopReports().find(message => message.id === retry?.id)?.card).toMatchObject({ available: false })
+      const invoke = vi.fn()
+      await ctx.sparkyDesk.decideProposal(project.id, retry!.id!, true, 'button', AT_THE_WINDOW.for, invoke)
+      expect(invoke).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('waits for a linked task’s evidence when its stop arrives before its board update', async () => {
+    const ctx = await core()
+    const peerDir = join(dataDir, 'linked-stop')
+    mkdirSync(peerDir)
+    const peer = await core(false, peerDir)
+    try {
+      const project = peer.projects.create({ orgId: peer.orgs.active(), name: 'Linked demo' })
+      const node = peer.nodes.self()
+      const task = peer.projects.createTask({ projectId: project.id, name: 'Run the demo loop', ownerNode: node.id })
+      ctx.projects.adopt(project)
+      const scope = 'project:' + project.id
+      const sync = () => ctx.oplog.apply(scope, peer.oplog.since(scope, ctx.oplog.vector(scope)))
+      sync()
+      const stopped = peer.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The builder’s connection closed twice.' })
+      const event: CoreEvent = {
+        type: 'task/milestone', milestone: 'needs-you', projectId: project.id, taskId: task.id, at: stopped.updatedAt,
+        stopKey: taskStop(stopped, node.version ?? 'unknown')!.key,
+      }
+      ctx.emit('nodes/event', node.id, event)
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([])
+      sync()
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+      expect(ctx.sparkyDesk.history(project.id)[0]?.content).toContain('The builder’s connection closed twice.')
+      ctx.emit('nodes/event', node.id, event)
+      expect(ctx.sparkyDesk.history(project.id)).toHaveLength(1)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally {
+      await peer.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('uses the shared workload charts when Sparky selects the dashboard and completes the live turn', async () => {
     const ctx = await core(true)
     try {
@@ -717,21 +855,22 @@ describe('Sparky proposals', () => {
     })
   }
 
-  it('shows all seven free Mac Studio builders and explains full and offline computers', async () => {
+  it.each(['project', 'Home'])('shows live Mac Studio builders and explains full and offline computers in %s chat', async chat => {
     const ctx = await core(true)
     try {
       const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
       const offline = { ...peer, state: 'offline' as const }
+      const working = chat === 'Home' ? 2 : 1
       const builders = Array.from({ length: 8 }, (_, index) => ({
         id: 'codex-' + (index + 1), name: 'Codex ' + (index + 1), runtime: 'codex',
-        role: 'builder', accessLevels: ['full' as const], free: index !== 0,
+        role: 'builder', accessLevels: ['full' as const], free: index >= working,
       }))
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, offline])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([studio, mini, offline].map(node => ({
-        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 4),
+        nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask'] })),
       })))
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
         if (method === 'bots.list') return builders
@@ -740,15 +879,26 @@ describe('Sparky proposals', () => {
         if (method === 'router.status') return {
           version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: false, updatePending: false, takes: true,
-          limit: 8, working: nodeId === studio.id ? 1 : 8, queued: 0, builders,
+          limit: 8, working: nodeId === studio.id ? working : 8, queued: 0, builders,
           projects: { [project.id]: { folder: true, held: false, builders: builders.map(bot => bot.id) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
 
-      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }])
+      const action = { kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, [{ ...action, project: project.id }], 'Add Menu to Coffee shop for a free Codex on Mac Studio.')
+        : await offer(ctx, project.id, [action])
+      if ('reply' in proposal) {
+        expect(project.router).toBeUndefined()
+        expect(requests.at(-1)?.bot.instructions).toContain('Router: Nobody')
+        expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
+          { details: expect.arrayContaining(['Assignment: Codex 4 on Mac Studio']) },
+        ] })
+        expect(ctx.projects.board(project.id)).toHaveLength(0)
+      }
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
-      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(1).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
+      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
       expect(brief).toContain('Mac mini [mini]: no free slot')
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
@@ -852,8 +1002,8 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.') {
-    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+  async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.', intro = 'Here is what I suggest.') {
+    answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
     const sparky = sparkyOf(ctx.bots.list())!
     const { turnId } = api['home.send']!(message) as { turnId: string }
@@ -864,6 +1014,21 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('shows an unassigned Home proposal when Sparky delegates to a router that is off', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu', router: true }])
+      expect(project.router).toBeUndefined()
+      expect(proposal.reply?.content).toContain('This task will be created unassigned.')
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true })
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task).toBeDefined()
+      expect(task?.agentId).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('finishes a closed pull request on its linked owner after Do it', async () => {
     const pr = { number: 12, url: 'https://github.com/example/repo/pull/12', state: 'CLOSED', title: 'Replaced work' }
@@ -1074,9 +1239,10 @@ describe('Sparky proposals', () => {
       const proposal = await offerAtHome(ctx, [
         { project: project.id, kind: 'create', name: 'Menu' },
         { project: project.id, ...forbidden },
-      ])
+      ], 'Please make these changes.', 'I put the changes on a proposal card.')
       expect(proposal.reply?.card).toBeUndefined()
-      expect(proposal.reply?.content).toContain('No proposal was made.')
+      expect(proposal.reply?.content).toMatch(/^No proposal was made\. /)
+      expect(proposal.reply?.content).not.toContain('I put the changes on a proposal card.')
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
