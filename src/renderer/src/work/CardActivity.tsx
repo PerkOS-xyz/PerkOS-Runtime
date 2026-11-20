@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { WorkState } from '../../../shared/contract'
-import { activityBudget, cardActivity, activityDisplay, activityParts, fitActivityBudget } from '../../../shared/activity'
+import { activityBudget, cardActivity, activityDisplay, activityParts, fitActivityBudget, isBuilderWait } from '../../../shared/activity'
 import { activityStore } from './activity-store'
 
 export function CardActivity({ taskId, nodeId, run, away, online, agent, computer }: { taskId: string; nodeId: string; run?: WorkState; away?: 'working' | 'queued'; online: boolean; agent: string; computer: string }) {
@@ -29,7 +29,8 @@ export function CardActivity({ taskId, nodeId, run, away, online, agent, compute
   }, [])
   const state = cardActivity({ ...(run === undefined ? {} : { run }), ...(away === undefined ? {} : { away }), remote: activityStore.get(taskId), online: activityStore.online(nodeId, online), now, agent, computer })
   const display = activityDisplay(state, budget)
-  const [head, tail] = activityParts(display)
+  const builderWait = isBuilderWait(state.text)
+  const [head, tail] = builderWait ? [display, ''] : activityParts(display)
   useLayoutEffect(() => {
     const el = element.current
     if (el === null || (!state.moving && !state.quiet)) return
@@ -44,5 +45,5 @@ export function CardActivity({ taskId, nodeId, run, away, online, agent, compute
     headEl.textContent = head; tailEl.textContent = tail
     if (fitted !== budget) setBudget(fitted)
   }, [display, budget, state.moving, state.quiet])
-  return <span ref={element} className="board-card-live board-card-current" role="status" aria-live="polite" aria-atomic="true" data-moving={state.moving} data-quiet={state.quiet}><span>{head}</span><span className="board-card-activity-tail">{tail}</span></span>
+  return <span ref={element} className="board-card-live board-card-current" role="status" aria-live="polite" aria-atomic="true" data-builder-wait={builderWait || undefined} data-moving={state.moving} data-quiet={state.quiet}><span>{head}</span><span className="board-card-activity-tail">{tail}</span></span>
 }
