@@ -182,12 +182,19 @@ export class OpLog {
     const extraValue = this.recordedAt ? ', ?' : ''
     this.insertOp = database.prepare(`INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at${extraColumn})
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${extraValue})`)
-    // Start with the scope's writers so each cursor bounds a range on the
-    // existing (scope, node, seq) index. Rowid preserves ties in ops_order.
-    this.sinceOps = database.prepare(`SELECT o.* FROM versions w
-      LEFT JOIN json_each(?) v ON v.key = w.node
-      CROSS JOIN ops o ON o.scope = w.scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
-      WHERE w.scope = ? ORDER BY o.lamport, o.node, o.rowid LIMIT ?`)
+    // Seek to the first index entry for each writer, including writers without
+    // a versions row. Then read each writer's range beyond the caller's cursor.
+    // Rowid preserves ties in ops_order.
+    this.sinceOps = database.prepare(`WITH RECURSIVE writers(node) AS (
+      SELECT (SELECT node FROM ops WHERE scope = $scope ORDER BY node LIMIT 1)
+      UNION ALL
+      SELECT (SELECT node FROM ops WHERE scope = $scope AND node > w.node ORDER BY node LIMIT 1)
+      FROM writers w WHERE w.node IS NOT NULL
+    )
+    SELECT o.* FROM writers w
+      LEFT JOIN json_each($cursor) v ON v.key = w.node
+      CROSS JOIN ops o ON o.scope = $scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
+      WHERE w.node IS NOT NULL ORDER BY o.lamport, o.node, o.rowid LIMIT $limit`)
     this.firstOps = database.prepare('SELECT * FROM ops WHERE scope = ? AND seq > 0 ORDER BY lamport, node LIMIT ?')
     this.seenVersion = database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?')
     this.currentField = database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
@@ -374,7 +381,7 @@ export class OpLog {
     // A new peer can read the first page directly in clock order.
     const rows = Object.keys(cursor).length === 0
       ? this.firstOps.all(scope, count)
-      : this.sinceOps.all(JSON.stringify(cursor), scope, count)
+      : this.sinceOps.all({ $cursor: JSON.stringify(cursor), $scope: scope, $limit: count })
     return (rows as unknown as OpRow[]).map(fromRow)
   }
 
