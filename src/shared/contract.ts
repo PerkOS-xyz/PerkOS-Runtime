@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -272,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -1207,6 +1209,24 @@ export interface UsageReport {
  */
 export type DeviceScope = 'view' | 'act' | 'coordinate'
 
+export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
+export type LinkAction = typeof LINK_ACTIONS[number]
+
+export interface LinkPermissionDraft {
+  agents: 'all' | string[]
+  projects: 'all' | string[]
+  may: LinkAction[]
+  until?: number
+  taskLimit?: number
+}
+
+export interface LinkPermission extends LinkPermissionDraft {
+  givenAt: number
+  givenBy: string
+  completed: number
+  endedAt?: number
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   id: string
@@ -1223,6 +1243,7 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  permission?: LinkPermission
 }
 
 /** A message written for an agent on a linked computer, kept on this computer until that one has it. */
@@ -1254,6 +1275,7 @@ export interface CheckSlots {
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1267,7 +1289,7 @@ export interface ComputerVersion {
   updateDraining?: boolean
   updatePending?: boolean
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }
@@ -1284,6 +1306,7 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  permissionEnded?: number
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1447,7 +1470,11 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  /** Available space on the volume holding the app data. */
+  diskFreeBytes?: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
@@ -1819,6 +1846,8 @@ export interface PerkosApi {
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
+    endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }

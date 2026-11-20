@@ -8,11 +8,13 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
 import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
+import { removeRunTemp } from './run-temp'
+import type { LogFields } from '../../shared/logs'
 import { git, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
@@ -44,7 +46,7 @@ export async function reviewedTree(folder: string): Promise<string> {
     await run(['read-tree', 'HEAD'])
     await run(['add', '-A'])
     return await run(['write-tree'])
-  } finally { isolated.dispose(); await rm(temporary, { recursive: true, force: true }) }
+  } finally { isolated.dispose(); await removeRunTemp(temporary) }
 }
 
 /** Git numstat counts additions and deletions, with dashes for binary files. */
@@ -95,10 +97,15 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
       signal?.throwIfAborted()
       return results.every(check => check.status === 'passed')
     } finally {
-      try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
-      finally { await rm(temporary, { recursive: true, force: true }) }
+      await removeCheckWorktree(folder, temporary, fields)
     }
   })
+}
+
+async function removeCheckWorktree(folder: string, path: string, fields: LogFields = {}): Promise<void> {
+  try { await git(folder, ['worktree', 'remove', '--force', path]) }
+  catch { /* Fall back to removing the folder even if Git cannot unregister the worktree. */ }
+  await removeRunTemp(path, fields)
 }
 
 export interface MergeAttempt {
@@ -527,13 +534,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     options.checksMerged?.(checksToRun.length)
     return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {
-    const remove = async (path: string | undefined) => {
-      if (path === undefined) return
-      try { await git(folder, ['worktree', 'remove', '--force', path]) }
-      finally { await rm(path, { recursive: true, force: true }) }
-    }
     // Both removals update the same repository's worktree metadata.
-    try { await remove(temporary) }
-    finally { await remove(baseWorktree) }
+    if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn?.fields)
+    if (baseWorktree !== undefined) await removeCheckWorktree(folder, baseWorktree, options.checkTurn?.fields)
   }
 }

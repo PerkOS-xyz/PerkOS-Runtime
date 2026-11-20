@@ -118,6 +118,22 @@ it('shows the merge checks on a Done card and labels earlier checks when merge p
   expect(line().dataset.failed).toBe('true')
 })
 
+it('shows missing captures separately on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const checked = { ...task, status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }], proof: [
+    { label: 'Tests', status: 'passed' },
+    { label: 'Screenshot 1', status: 'skipped', captureToolFailure: 'Render frame disposed' },
+    { label: 'Screenshot 2', status: 'failed' },
+  ] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[checked]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const checks = () => [...host.querySelectorAll('.board-card-checks')].map(line => line.textContent)
+  expect(checks()).toEqual(['1 of 2 checks failed', '1 capture could not be taken'])
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(checks()).toEqual(['1 of 2 checks failed', '1 capture could not be taken'])
+})
+
 it('offers all three blocked-proof actions on full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const approve = vi.fn(async () => {})

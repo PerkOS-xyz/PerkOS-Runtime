@@ -1216,6 +1216,15 @@ button { cursor: pointer; }
 .setting-row > :first-child { flex: 1 1 160px; }
 .setting-control { margin-left: auto; min-width: 0; max-width: 100%; }
 .setting-help { display: block; color: var(--text-muted); font-size: 13px; margin-top: 3px; }
+.computer-name-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.computer-name-control input { min-width: 0; max-width: 100%; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+.computer-load-settings { display: grid; gap: 16px; }
+.computer-pressure-notice { display: block; margin-top: 6px; color: var(--warn); }
+.computer-load-card { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
+.computer-load-card h3 { margin: 0 0 12px; }
+.computer-load-card dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 125px), 1fr)); gap: 12px; margin: 0; }
+.computer-load-card dt { color: var(--text-muted); font-size: 13px; }
+.computer-load-card dd { margin: 4px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .setting-switch, .setting-select-trigger { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text); background: var(--bg); font: inherit; }
 .setting-switch-track { width: 26px; padding: 2px; border-radius: 20px; border: 1px solid var(--line-strong); color: var(--text-muted); }
 .setting-switch-track::before { content: ''; display: block; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
@@ -1227,6 +1236,12 @@ button { cursor: pointer; }
 .setting-options button { display: block; width: 100%; padding: 6px 9px; text-align: left; background: none; border: 0; border-radius: 4px; color: var(--text); font: inherit; }
 .setting-options button:is(:focus, :hover, [aria-selected='true']) { background: var(--bg); }
 .setting-options button:focus-visible { outline-offset: -2px; }
+.settings-card { border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
+.settings-card > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; }
+.settings-card h3 { margin: 0; flex: 1 0 auto; }
+.settings-card .setting-row { padding: 8px 14px; border-width: 1px 0 0; border-radius: 0; background: none; }
+.settings-card > p { margin: 0; padding: 8px 14px; }
+.settings-card:has(.setting-options) { position: relative; z-index: 2; }
 .theme-system-settings { margin-bottom: 16px; }
 
 .settings-section { animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
@@ -2588,6 +2603,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .devices-dot[data-online='true'] { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-18); }
 .devices-list li .devices-scope { flex: none; flex-direction: row; gap: 4px; }
 .devices-scope button { flex: none; padding: 5px 10px; font-size: 12px; white-space: nowrap; }
+.link-permission-form { display: grid; gap: 10px; margin-top: 8px; }
+.link-permission-form fieldset { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.link-permission-form label { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.link-permission-form input[type='number'] { width: 7ch; }
+.link-permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 /* Stays for as long as the device may only look, so it is quiet and never in the way of what is under it. */
 .link-banner.looks-only { top: auto; bottom: 8px; padding: 4px 12px; border-color: var(--line-strong); background: var(--bg-raised); font-size: 11.5px; white-space: nowrap; pointer-events: none; animation: none; }
 @media (max-width: 720px) { .link-banner.looks-only { bottom: calc(64px + env(safe-area-inset-bottom)); } }
