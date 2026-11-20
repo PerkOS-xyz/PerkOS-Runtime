@@ -6,6 +6,7 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'full', chat: 'open', measure: true },
+  { view: 'board', density: 'full', chat: 'open', measure: true, offscreen: true },
   { view: 'board', density: 'full', chat: 'open', measure: true, pause: true },
   { view: 'board', density: 'full', chat: 'open', measure: true, pause: true, missingTarget: true },
   { view: 'board', density: 'full', chat: 'open', measure: true, wrongFixture: true },
@@ -36,7 +37,7 @@ it.each([
   { view: 'home-knowledge', density: undefined, chat: 'closed' },
   { view: 'home-knowledge-maximized', density: undefined, chat: 'closed' },
   { view: 'welcome', density: undefined, chat: 'closed' },
-])('loads the $view fixture with density $density (pause: $pause, missing target: $missingTarget, wrong fixture: $wrongFixture, missing animations: $missingAnimations)', async ({ view, density, chat, measure, pause, missingTarget, wrongFixture, missingAnimations, readySelector }) => {
+])('loads the $view fixture with density $density (pause: $pause, missing target: $missingTarget, wrong fixture: $wrongFixture, missing animations: $missingAnimations)', async ({ view, density, chat, measure, offscreen, pause, missingTarget, wrongFixture, missingAnimations, readySelector }) => {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
@@ -82,7 +83,7 @@ it.each([
   }
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
-    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : []), ...(pause ? ['--pause-animation', 'card-working'] : [])], env: {} },
+    process: { argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', view, '--chat', chat, ...(measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : []), ...(pause ? ['--pause-animation', 'card-working'] : []), ...(offscreen ? ['--offscreen'] : [])], env: {} },
     console: { log, error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
     performance: { now: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(10_000) },
   })
@@ -90,10 +91,13 @@ it.each([
   const query = loadFile.mock.calls[0]![1].query
   if (measure) {
     expect(windowOptions).toHaveBeenCalledWith(expect.objectContaining({
-      show: true, webPreferences: expect.objectContaining({ offscreen: false, backgroundThrottling: false }),
+      show: !offscreen, webPreferences: expect.objectContaining({ offscreen: Boolean(offscreen), backgroundThrottling: false }),
     }))
     expect(query).toEqual({ shot: 'board', chat: 'open', team: 'closed', density: 'full', active: 'true' })
-    expect(focus).toHaveBeenCalledOnce()
+    expect(focus).toHaveBeenCalledTimes(offscreen ? 0 : 1)
+    if (offscreen) {
+      expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Emulation.setFocusEmulationEnabled', { enabled: true })
+    }
     expect(debuggerApi.sendCommand).toHaveBeenCalledWith('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
     })
@@ -170,7 +174,7 @@ it.each([undefined, 'NaN', '0', '-1', '3601'])('rejects invalid CPU durations (%
   expect(whenReady).not.toHaveBeenCalled()
 })
 
-it('lists the Settings, Knowledge, and Home graph views in usage', async () => {
+it('lists the Settings, Health, Knowledge, and Home graph views in usage', async () => {
   const error = vi.fn()
   const exit = vi.fn()
   runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
@@ -179,6 +183,6 @@ it('lists the Settings, Knowledge, and Home graph views in usage', async () => {
     console: { error },
   })
   const views = error.mock.calls[0]?.[0].match(/--view (\S+)/)?.[1].split('|')
-  expect(views).toEqual(expect.arrayContaining(['settings-models', 'settings-voice', 'settings-profile', 'knowledge', 'home-knowledge', 'home-knowledge-maximized']))
+  expect(views).toEqual(expect.arrayContaining(['settings-models', 'settings-voice', 'settings-profile', 'health', 'knowledge', 'home-knowledge', 'home-knowledge-maximized']))
   expect(exit).toHaveBeenCalledWith(1)
 })

@@ -3939,7 +3939,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-empty p { max-width: 34ch; font-size: 13px; line-height: 1.5; color: var(--text-muted); }
 
 .sparky-orb { --orb-size: 80px; position: relative; display: grid; place-items: center; width: var(--orb-size); height: var(--orb-size); }
-.sparky-orb-halo { position: absolute; inset: -34%; border-radius: 50%; background: radial-gradient(circle, var(--sparky-45) 0%, var(--sparky-16) 40%, var(--transparent) 68%); filter: blur(6px); animation: orb-breathe 5.2s ease-in-out infinite; }
+.sparky-orb-halo { position: absolute; inset: -34%; animation: orb-breathe 5.2s ease-in-out infinite; }
+.sparky-orb-halo::before { content: ''; position: absolute; inset: 0; border-radius: 50%; background: radial-gradient(circle, var(--sparky-45) 0%, var(--sparky-16) 40%, var(--transparent) 68%); filter: blur(6px); }
 .sparky-orb-ring-layer, .sparky-orb-rings { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .sparky-orb-marks { fill: none; stroke: rgba(var(--warn-rgb), 0.35); stroke-width: 1; stroke-dasharray: 1 2; }
 .sparky-orb-track { fill: none; stroke: rgba(var(--ember-rgb), 0.12); stroke-width: 2; }
@@ -3950,7 +3951,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .sparky-orb-ripple { position: absolute; inset: 16%; border: 1.5px solid rgba(var(--warn-rgb), 0.85); border-radius: 50%; pointer-events: none; animation: orb-ripple 1.4s cubic-bezier(.2, .7, .2, 1) forwards; }
 .sparky-orb[data-phase='thinking'] .sparky-orb-halo { animation-duration: 1.4s; }
 .sparky-orb[data-phase='acting'] .sparky-orb-halo { animation-duration: 0.9s; }
-.sparky-orb[data-phase='speaking'] .sparky-orb-halo { animation-duration: 2s; background: radial-gradient(circle, var(--sparky-75) 0%, var(--sparky-30) 40%, var(--transparent) 68%); }
+.sparky-orb[data-phase='speaking'] .sparky-orb-halo { animation-duration: 2s; }
+.sparky-orb[data-phase='speaking'] .sparky-orb-halo::before { background: radial-gradient(circle, var(--sparky-75) 0%, var(--sparky-30) 40%, var(--transparent) 68%); }
 @keyframes orb-breathe { 0%, 100% { transform: scale(0.92); opacity: 0.72; } 50% { transform: scale(1.06); opacity: 1; } }
 @keyframes orb-core { 0%, 100% { transform: scale(0.97); filter: brightness(0.95); } 50% { transform: scale(1.03); filter: brightness(1.12); } }
 @keyframes orb-job { to { transform: rotate(360deg); } }
