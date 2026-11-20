@@ -32,8 +32,14 @@ it('stays quiet until an update has been pending for ninety minutes', () => {
 })
 
 it('requires ten continuous minutes above eighty percent', () => {
-  const series = Array.from({ length: 301 }, (_, index) => ({ at: now - 600_000 + index * 2000, app: { cpuPercent: 90, memoryBytes: 0 }, work: { agents: 1, checks: 2, reviews: 3, merges: 0, queued: 4 } })) as NodeLoadSample[]
-  expect(computerProblems(self, [], [], { self: series }, now)).toEqual([expect.objectContaining({ kind: 'busy', text: expect.stringContaining('2 checks') })])
+  const series = Array.from({ length: 301 }, (_, index) => ({
+    at: now - 600_000 + index * 2000, cores: 12,
+    app: index === 300 ? { cpuPercent: 7.08, memoryBytes: 0 } : { cpuUnit: 'percentOfOneCore', cpuPercent: 85, memoryBytes: 0 },
+    work: { agents: 1, checks: 2, reviews: 3, merges: 0, queued: 4 },
+  })) as NodeLoadSample[]
+  expect(computerProblems(self, [], [], { self: series }, now)).toEqual([
+    expect.objectContaining({ kind: 'busy', text: expect.stringMatching(/85 percent of one core.*2 checks/) }),
+  ])
   series[150]!.app!.cpuPercent = 79
   expect(computerProblems(self, [], [], { self: series }, now)).toEqual([])
 })
