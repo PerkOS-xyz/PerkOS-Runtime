@@ -10,7 +10,8 @@ import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { HomeCharts } from './HomeCharts'
-import { NeedsYouCard, RecapCard } from './RecapCard'
+import { NeedsYouCard } from './NeedsYouCard'
+import { RecapCard } from './RecapCard'
 import { KnowledgeGraph } from './KnowledgeGraph'
 import { SelfRepairCard, useRepairFacts } from './SelfRepair'
 import { HomeCard } from './HomeCard'
@@ -32,7 +33,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -58,6 +59,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   notice: string | undefined
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
+  onOpenNeedsYou: (item: HomeSummary['review'][number]) => void
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
   /** Open the Nodes view, from a computer's part of the recap's bar. */
@@ -127,7 +129,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
 
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <NeedsYouCard waiting={review} onOpenProject={onOpenProject} />
+      <NeedsYouCard waiting={review} projects={projects} onOpenItem={onOpenNeedsYou} />
       <HomeCharts repair={repair} projects={projects} onOpenProject={onOpenProject} />
       {summary !== undefined && <RecapCard waiting={review} projects={projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
       {latestProject !== undefined && (

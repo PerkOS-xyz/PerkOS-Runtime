@@ -45,6 +45,7 @@ const workload: HomeWorkload = {
   tasks: [],
 }
 const waiting: HomeSummary['review'] = [
+  { questionId: 'research-question', name: 'Coordinator question', projectId: research.projectId, orgId: research.orgId, reason: 'Open question', ownerNode: 'here', since: Date.now() - 3 * hour, action: 'open' },
   { taskId: 'task-22', code: 'TASK-22', name: 'Check the paired phone layout', projectId: project.projectId, orgId: project.orgId, reason: 'Ready for your review', ownerNode: 'mini', since: Date.now() - 2 * hour, action: 'open' },
   { taskId: 'task-23', code: 'TASK-23', name: 'Ship the activity report', projectId: project.projectId, orgId: project.orgId, reason: 'Ready to merge', ownerNode: 'studio', since: Date.now() - hour, action: 'open-pull-request', pr: 'https://github.com/example/runtime/pull/23' },
 ]
@@ -87,7 +88,7 @@ export function ShotHome() {
         profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
         summary={{ projects: [project, research], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
         bots={[sparky]} orgs={[]} runtimes={[]} history={[]} live={undefined} notice={undefined}
-        onOpenChat={noop} onOpenProject={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
+        onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onOpenProjectSettings={noop} onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />
     </AppShell>
