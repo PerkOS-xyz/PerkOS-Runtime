@@ -1,8 +1,24 @@
 import { expect, it } from 'vitest'
-import { boardPace, queueSummary, reviewPace, reviewRoundLine, slowCardLine } from '../src/shared/board-pace'
+import { boardPace, queueSummary, reviewPace, reviewRoundLine, slowCardLine, stillCardLine } from '../src/shared/board-pace'
 import type { StatFacts } from '../src/shared/stats'
 
 const min = 60_000
+
+it('uses the recent Backlog median and shows still time only above three times the median', () => {
+  const durations = [80, 2, 8, 6, 60]
+  const steps = durations.flatMap((duration, i) => [
+    { step: 'task.created' as const, taskId: String(i), projectId: 'p', at: 0 },
+    { step: 'task.started' as const, taskId: String(i), projectId: 'p', at: duration * min },
+  ])
+  const stats: StatFacts = { nodeId: 'local', nodeName: 'PerkOS', from: 0, to: 80 * min, agents: [], projects: [], reviews: [], tasks: [], steps }
+  const typical = boardPace([stats], 'p').Backlog
+  expect(typical).toBe(8 * min)
+  expect(stillCardLine({ statusAt: 0 }, typical, 24 * min)).toBeUndefined()
+  expect(stillCardLine({ statusAt: 0 }, typical, 25 * min)).toBe('Still for 25 min')
+  expect(stillCardLine({}, typical, 25 * min)).toBeUndefined()
+  const sparse = boardPace([{ ...stats, steps: steps.slice(0, -2) }], 'p').Backlog
+  expect(stillCardLine({ statusAt: 0 }, sparse, 25 * min)).toBeUndefined()
+})
 
 it('shows a slow line at 30 minutes or more and strictly above twice a well-sampled typical', () => {
   const samples = Array.from({ length: 5 }, (_, i) => ({

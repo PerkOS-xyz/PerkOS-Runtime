@@ -10,9 +10,10 @@ export function boardPace(facts: readonly StatFacts[], projectId: string): Parti
     const value = rows.find(row => row.metric === metric)?.combined
     return typeof value === 'object' && value !== null && value.n >= 5 ? value.median : undefined
   }
+  const backlog = typical('waitToStart')
   const building = typical('building')
   const review = typical('inReview')
-  return { ...(building === undefined ? {} : { 'In progress': building }), ...(review === undefined ? {} : { Review: review }) }
+  return { ...(backlog === undefined ? {} : { Backlog: backlog }), ...(building === undefined ? {} : { 'In progress': building }), ...(review === undefined ? {} : { Review: review }) }
 }
 
 export function slowCardLine(task: Pick<Task, 'status' | 'statusAt'>, typical: number | undefined, now: number): string | undefined {
@@ -20,6 +21,12 @@ export function slowCardLine(task: Pick<Task, 'status' | 'statusAt'>, typical: n
   const age = now - task.statusAt
   if (age < 30 * 60_000 || age <= 2 * typical) return undefined
   return `In ${task.status === 'In progress' ? 'progress' : task.status} ${took(age)}, typical ${took(typical)}`
+}
+
+export function stillCardLine(task: Pick<Task, 'statusAt'>, typical: number | undefined, now: number): string | undefined {
+  if (task.statusAt === undefined || typical === undefined) return undefined
+  const age = now - task.statusAt
+  return age > 3 * typical ? `Still for ${took(age)}` : undefined
 }
 
 interface QueueComputer {
