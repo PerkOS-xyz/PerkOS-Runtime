@@ -123,7 +123,7 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
 
   const answer = (message: ChatMessage): void => {
     const card = message.card
-    if (message.partial !== true && message.id !== undefined && card?.kind === 'proposal' && card.available && latest.current.onSpokenSend !== undefined) {
+    if (message.partial !== true && message.id !== undefined && card?.kind === 'proposal' && card.available && !card.buttonOnly && latest.current.onSpokenSend !== undefined) {
       if (quiet.current || !canSpeak()) return dispatch({ type: 'off' })
       proposalId.current = message.id
       const request = latest.current.history.findLast(item => item.role === 'user')?.content ?? ''

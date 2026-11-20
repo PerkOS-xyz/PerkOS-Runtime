@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
+import { FINISH_REVIEW, parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
@@ -821,6 +822,115 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('finishes a closed pull request on its linked owner after Do it', async () => {
+    const pr = { number: 12, url: 'https://github.com/example/repo/pull/12', state: 'CLOSED', title: 'Replaced work' }
+    const view = vi.fn().mockResolvedValue(pr)
+    const open = vi.fn()
+    const ctx = await core()
+    const remote = await core(true, join(dataDir, 'owner'), { find: vi.fn(), open, view })
+    try {
+      await remote.plugin(Log, { dataDir: join(dataDir, 'owner') })
+      const owner = remote.nodes.self()
+      const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Coffee shop' })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Review', ownerNode: owner.id })
+      remote.projects.setMerger(project.id, { nodeId: owner.id, agentId: 'merger', name: owner.name })
+      remote.projects.record(task.id, { pr: pr.url, worktree: dataDir, dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: checks' })
+      remote.projects.recordMerge(task, { id: 'blocked', pr: pr.url, head: 'head', summary: '', state: 'blocked', reason: 'Waiting for you', blockedAt: 1 })
+      const scope = 'project:' + project.id
+      ctx.projects.adopt(remote.projects.project(project.id)!)
+      ctx.oplog.apply(scope, remote.oplog.since(scope, {}))
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, url: 'http://peer', linkedAt: 0, queued: [], state: 'online' }])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) =>
+        createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args))
+      const reason = 'V0 Home replaced this work.'
+      const action = { kind: 'done', task: task.code, reason }
+      const proposal = await offerAtHome(ctx, [{ project: project.id, ...action }])
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
+        { label: expect.stringContaining('from Review to Done'), details: [reason] },
+      ] })
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      expect(() => api[FINISH_REVIEW]!(task.id, reason)).toThrow(NOT_AT_THE_WINDOW)
+      expect(() => api['nodes.call']!(owner.id, FINISH_REVIEW, [task.id, reason])).toThrow('proposal card')
+      await expect(proposal.decide(true, 'voice')).rejects.toThrow('Choose Do it')
+      expect(view).not.toHaveBeenCalled()
+      expect(remote.projects.task(task.id)?.status).toBe('Review')
+
+      await proposal.decide(true)
+      expect(call).toHaveBeenCalledWith(owner.id, FINISH_REVIEW, [task.id, reason], AT_THE_WINDOW)
+      expect(view).toHaveBeenCalledExactlyOnceWith(dataDir, pr.url)
+      expect(open).not.toHaveBeenCalled()
+      const done = remote.projects.task(task.id)!
+      expect(done).toMatchObject({
+        status: 'Done', reviewClosed: true, notes: [{ text: 'The pull request was closed. ' + reason, state: 'recorded' }],
+        mergeRequest: { state: 'dismissed', reason: '' },
+      })
+      expect(done.dispatchState).toBeUndefined()
+      expect(done.reviewNotice).toBeUndefined()
+      expect(done.mergeRequest?.blockedAt).toBeUndefined()
+      expect((await remote.log.query()).entries).toEqual(expect.arrayContaining([
+        expect.objectContaining({ event: 'task.note', taskId: task.id, data: expect.objectContaining({ text: done.notes![0]!.text }) }),
+      ]))
+    } finally {
+      await remote.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('finishes a task whose branch commits reach origin main while local main is stale', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      const folder = join(dataDir, 'repo')
+      const origin = join(dataDir, 'origin')
+      mkdirSync(folder)
+      const run = (...args: string[]) => execFileSync('git', args, { cwd: folder, stdio: 'pipe' })
+      run('init', '-q', '--bare', '-b', 'main', origin)
+      run('init', '-q', '-b', 'main')
+      run('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'Initial')
+      run('remote', 'add', 'origin', origin)
+      run('push', '-q', 'origin', 'main')
+      run('switch', '-q', '-c', 'task-work')
+      run('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'Task work')
+      ctx.projects.record(task.id, { branch: 'task-work', worktree: folder })
+      const action = { kind: 'done', task: task.code, reason: 'This work landed separately.' }
+      const early = await offer(ctx, project.id, [action])
+      await early.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('commits are not all in main')
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      run('push', '-q', 'origin', 'task-work:main')
+      const proposal = await offer(ctx, project.id, [action])
+      await proposal.decide(true)
+      expect(ctx.projects.task(task.id)).toMatchObject({
+        status: 'Done', notes: [{ text: 'The task branch’s commits are already in main. ' + action.reason }],
+      })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    ['open', 'The pull request is still open.'],
+    ['unreadable', 'Could not read the pull request'],
+    ['not in Review', 'is not in Review'],
+  ])('refuses to finish a task when the pull request is %s or the task is ineligible', async (condition, message) => {
+    const url = 'https://github.com/example/repo/pull/12'
+    const view = vi.fn().mockResolvedValue(condition === 'unreadable' ? undefined : { number: 12, url, state: 'OPEN', title: 'Open work' })
+    const ctx = await core(true, dataDir, { view, find: vi.fn(), open: vi.fn() })
+    try {
+      const { project, task } = stuck(ctx)
+      ctx.projects.record(task.id, { pr: url, worktree: dataDir })
+      const action = { kind: 'done', task: task.code, reason: 'Replaced by another change.' }
+      const canceled = await offer(ctx, project.id, [action])
+      await canceled.decide(false)
+      expect(view).not.toHaveBeenCalled()
+      const proposal = await offer(ctx, project.id, [action])
+      if (condition === 'not in Review') ctx.projects.record(task.id, { status: 'Backlog' })
+      const before = ctx.projects.task(task.id)
+      await proposal.decide(true)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain(message)
+      expect(ctx.projects.task(task.id)).toEqual(before)
+      expect(view).toHaveBeenCalledTimes(condition === 'not in Review' ? 0 : 1)
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('creates in the named project only after Home confirmation and only once', async () => {
     const ctx = await core()

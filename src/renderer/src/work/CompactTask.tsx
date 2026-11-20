@@ -16,6 +16,7 @@ export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfR
   attention ??= needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []), repairsToday: today }).length > 0
   if (task.dispatchState === 'failed') return { kind: 'stopped', label: 'stopped' }
   if (attention) return { kind: 'attention', label: 'needs you' }
+  if (task.reviewClosed) return { kind: 'done', label: 'done' }
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
   const ownerMerge = ownerMergeLine(project, task)

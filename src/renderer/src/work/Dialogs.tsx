@@ -546,7 +546,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </section>
               )}
               {task?.notes?.map(item => <div className="work-box" key={item.id}>
-                <small>{item.author} · {new Date(item.at).toLocaleString()} · {item.state === 'queued' ? 'Queued for the next run' : 'Delivered to the agent'}</small>
+                <small>{item.author} · {new Date(item.at).toLocaleString()} · {item.state === 'recorded' ? 'Recorded on the task' : item.state === 'queued' ? 'Queued for the next run' : 'Delivered to the agent'}</small>
                 <p>{item.text}</p>
               </div>)}
               {task?.conflicts !== undefined && (
@@ -567,7 +567,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {run === undefined && away === undefined && task?.result !== undefined && (
                 <div className="work-box">
-                  <div className="work-head"><span>{task.status === 'Done' ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
+                  <div className="work-head"><span>{task.status === 'Done' && !task.reviewClosed ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
                   <pre className="work-text">{task.result}</pre>
                 </div>
               )}

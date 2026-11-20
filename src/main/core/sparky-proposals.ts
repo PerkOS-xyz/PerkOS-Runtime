@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -47,6 +47,7 @@ export type SettingCall =
 
 type WindowCall =
   | [typeof PR_RETRY, string, string, string]
+  | [typeof FINISH_REVIEW, string, string]
   | ['tasks.create', TaskDraft]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
@@ -449,6 +450,9 @@ export function checkActions(
         case 'review-again':
           if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
           return { label: 'Review ' + label + ' again', details: [], taskId: task!.id, call: ['tasks.reviewAgain', task!.id] }
+        case 'done':
+          if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
+          return { label: 'Move ' + label + ' from Review to Done', details: [action.reason], taskId: task!.id, call: [FINISH_REVIEW, task!.id, action.reason] }
         case 'note':
           return { label: 'Send a note to ' + label, details: [action.note], taskId: task!.id, call: ['tasks.note', task!.id, action.note] }
         case 'send-back':

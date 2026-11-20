@@ -321,7 +321,7 @@ export interface TaskNote {
   text: string
   author: string
   at: number
-  state: 'queued' | 'delivered'
+  state: 'queued' | 'delivered' | 'recorded'
 }
 
 export interface Task {
@@ -341,6 +341,8 @@ export interface Task {
   /** What the agent should do. */
   prompt: string
   status: TaskStatus
+  /** The current Done status came from closing a replaced review. */
+  reviewClosed?: true
   /** When the task entered its current column, in milliseconds. */
   statusAt?: number
   /** Used to attribute an unassigned task to one computer. */
