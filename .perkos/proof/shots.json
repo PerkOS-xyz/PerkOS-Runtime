@@ -1,6 +1,6 @@
 [
-  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x960","view":"desk-sparky"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x960","view":"editor"},
   {"chat":"open","size":"1440x960","view":"knowledge"},
   {"size":"1440x900","view":"desk-sparky"},

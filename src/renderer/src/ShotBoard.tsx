@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { waitingBuildLine } from '../../shared/build-version'
+import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
@@ -78,13 +80,25 @@ const stopMessage: ChatMessage = {
   },
 }
 const shot = new URLSearchParams(location.search).get('shot')
+const statusShot = shot === 'desk-sparky'
+const localUpdate = waitingBuildLine({
+  version: '1.4.80', updatingTo: 'abcdef0', updatePendingSince: now - 12 * 60_000, updateWaitReason: 'settling',
+}, 82, now)
+const updateStatus = {
+  ...sparkyStatus({ project, tasks, messages, work: [], agentName: id => agents.find(agent => agent.id === id)?.name, here: 'Mac Studio', now }),
+  ...(localUpdate === undefined ? {} : { localUpdate }),
+}
+const statusMessage: ChatMessage = {
+  id: 'status-demo', role: 'assistant', at: now, content: statusText(updateStatus),
+  card: { kind: 'status', status: updateStatus },
+}
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
+const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
@@ -132,7 +146,7 @@ if (shot === 'board' || deskShot) {
         { name: 'README.md', path: 'README.md', kind: 'file', size: 614 },
       ],
       git: { status: async () => ({ repo: false, files: [] }) },
-      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : [], workload: async () => workloadCharts },
+      sparky: { history: async () => stopShot ? [stopMessage] : workloadShot ? [workloadMessage] : statusShot ? [statusMessage] : [], workload: async () => workloadCharts },
     },
     onEvent: () => () => {},
   } as unknown as PerkosApi

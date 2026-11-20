@@ -79,6 +79,7 @@ export interface SparkyStatus {
   running: RunningItem[]
   groups: StatusGroup[]
   computers?: Array<{ name: string; state: 'here' | 'online' | 'offline'; lastSeenAt?: number; waiting: string[] }>
+  localUpdate?: string
   failures?: string
   summary?: {
     counts: Record<TaskStatus, number>
@@ -536,7 +537,7 @@ export function statusText(status: SparkyStatus): string {
   const lines = statusLines(status)
   if (lines === undefined) return ''
   const latest = lines.recent.map(item => `${cut(label(item))}${pullOf(item.pr)}`).join(', ')
-  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers]
+  return [lines.counts, lines.needs, ...lines.tasks, lines.merged + (latest === '' ? '' : `. Latest: ${latest}`), lines.computers, status.localUpdate]
     .filter(Boolean).join('\n')
 }
 

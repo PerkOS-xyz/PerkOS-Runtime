@@ -1,5 +1,5 @@
 import { CommandStatus } from './CommandStatus'
-import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
+import { buildStatus, latestKnownBuild, updateWaitLine } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
@@ -16,21 +16,12 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { computerUpdateLine, nodeLine } from './nodeLine'
+import { nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
-
-const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
-  settling: 'Waiting for merges to settle',
-  'merge check': 'Waiting for a running merge check',
-  'current work': 'Waiting for current work to finish',
-  sparky: 'Waiting for Sparky’s chat',
-  retry: 'Waiting to retry',
-  installing: 'Installing update',
-}
 
 function UpdateWait({ computer }: { computer: ComputerVersion }) {
   const since = computer.updatePendingSince
@@ -41,11 +32,8 @@ function UpdateWait({ computer }: { computer: ComputerVersion }) {
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     return () => clearInterval(timer)
   }, [since])
-  if (!computer.updatingTo) return null
-  const minutes = since === undefined ? undefined : Math.max(0, Math.floor((now - since) / 60_000))
-  const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
-  return <p>{minutes === undefined ? '' : `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · `}{waiting}</p>
+  const line = updateWaitLine(computer, now)
+  return line === undefined ? null : <p>{line}</p>
 }
 
 interface SavedAgent {

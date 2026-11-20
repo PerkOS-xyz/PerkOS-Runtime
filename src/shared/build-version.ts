@@ -1,3 +1,5 @@
+import type { ComputerVersion } from './contract'
+
 /** The build number is global across manual major and minor bumps. */
 export function parseBuildNumber(value: string): number | undefined {
   if (!/^[1-9]\d*$/.test(value)) return undefined
@@ -29,4 +31,34 @@ export function buildStatus(version: string | undefined, latest: number): string
   if (build === undefined || latest < build) return 'Build status unknown'
   const behind = latest - build
   return behind === 0 ? 'Up to date' : behind + (behind === 1 ? ' build behind' : ' builds behind')
+}
+
+const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
+  settling: 'Waiting for merges to settle',
+  'merge check': 'Waiting for a running merge check',
+  'current work': 'Waiting for current work to finish',
+  sparky: 'Waiting for Sparky’s chat',
+  retry: 'Waiting to retry',
+  installing: 'Installing update',
+}
+
+export function computerUpdateLine(computer: ComputerVersion): string | undefined {
+  if (!computer.updatingTo) return undefined
+  return computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs'
+}
+
+export function updateWaitLine(computer: ComputerVersion, now: number): string | undefined {
+  if (!computer.updatingTo) return undefined
+  const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
+    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
+  if (computer.updatePendingSince === undefined) return waiting
+  const minutes = Math.max(0, Math.floor((now - computer.updatePendingSince) / 60_000))
+  return `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · ${waiting}`
+}
+
+export function waitingBuildLine(computer: ComputerVersion, latest: number, now: number): string | undefined {
+  const build = buildNumber(computer.version)
+  if (build === undefined || build >= latest) return undefined
+  const wait = updateWaitLine(computer, now)
+  return wait === undefined ? undefined : `This computer is ${buildStatus(computer.version, latest)} · ${wait}`
 }
