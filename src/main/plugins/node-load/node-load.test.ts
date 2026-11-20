@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
 import { nodeLoadEvents } from './events'
 import { checkLine } from '../../core/check-line'
+import { builderCapacity } from '../../core/work'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 
@@ -185,16 +186,53 @@ it('requires full three-minute windows for pressure and recovery with strict bou
   const high = samples(7, 0)
   expect(pressureOf(high.slice(0, -1))).toBe('none')
   expect(pressureOf(high)).toBe('high')
-  expect(pressureOf(samples(50, 86))).toBe('high')
+  expect(pressureOf(samples(12, 89))).toBe('none')
   expect(pressureOf(samples(8, 85))).toBe('none')
   expect(pressureOf(samples(16, 69).slice(0, -1), 'high')).toBe('high')
   expect(pressureOf(samples(16, 69), 'high')).toBe('none')
   expect(pressureOf(samples(15, 69), 'high')).toBe('high')
-  expect(pressureOf(samples(16, 70), 'high')).toBe('high')
+  expect(pressureOf(samples(16, 89), 'high')).toBe('none')
   expect(pressureOf(samples(7, undefined))).toBe('high')
   expect(pressureOf(samples(16, undefined), 'high')).toBe('none')
   expect(pressureOf([...high, ...samples(16, 69, 182000)])).toBe('none')
   expect(pressureOf([high[0]!, high.at(-1)!])).toBe('none')
+})
+
+it.each([
+  { memory: 76, used: 8900, growth: 0, slots: 4 },
+  { memory: 76, used: 0, growth: 128, slots: 4 },
+  { memory: 7, used: 0, growth: 0, slots: 0 },
+  { memory: 12, used: 0, growth: 128, slots: 0 },
+  { memory: 12, used: 0, growth: 16, slots: 4 },
+])('reports $slots builder slots at $memory% free with $used MiB swapped and $growth MiB growth per read', async ({ memory, used, growth, slots }) => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+  vi.mocked(execFile).mockImplementation(((_file: string, args: string[], _options: unknown, done: Function) => {
+    if (args.includes('kern.memorystatus_level')) done(null, String(memory))
+    else if (args.includes('vm.swapusage')) {
+      // Simulate macOS expanding its swap allocation while usage grows.
+      const reads = Math.floor(Date.now() / 30_000)
+      done(null, `total = ${used === 0 ? reads * 256 : 10000}M used = ${used + reads * growth}M`)
+    } else done(null, '')
+    return {} as ReturnType<typeof execFile>
+  }) as typeof execFile)
+  const ctx = new Context()
+  const publishVersion = vi.fn()
+  ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
+  ctx.provide('work', {
+    builderSlots: (cores: number, load: number) => builderCapacity(4, cores, load, ctx.nodeLoad.pressure).limit,
+    load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
+  })
+  await ctx.plugin(NodeLoadSampler, { appLoad: undefined })
+  try {
+    await vi.advanceTimersByTimeAsync(210_000)
+    const { latest, memoryPressure } = ctx.nodeLoad.read()
+    expect(latest).toMatchObject({ memoryFreePercent: memory, limits: { builders: slots } })
+    if (used === 8900) expect(latest?.swapUsedPercent).toBe(89)
+    expect(memoryPressure).toBe(slots === 0)
+    expect(publishVersion).toHaveBeenCalledTimes(slots === 0 ? 1 : 0)
+  } finally { await ctx.fiber.dispose() }
 })
 
 it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])('sweeps, holds, tells once with process names and resumes after recovery (%s)', async (swap, swapText) => {
