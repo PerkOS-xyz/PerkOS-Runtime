@@ -892,7 +892,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-              window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
+              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text)
+              send.catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
