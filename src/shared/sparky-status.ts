@@ -4,6 +4,7 @@
  * Sparky's answer reads) and the window (the cards and their buttons) alike.
  */
 import type { CoordinationAction, CoordinationMessage, Project, Task, TaskStatus, WorkState } from './contract'
+import { isBuilderWait } from './activity'
 import type { ProjectTheme } from './themes'
 import { cycleTasks } from './cycles'
 import { SPARKY_GROUPS, type SparkyGroup } from './desks'
@@ -332,6 +333,7 @@ export interface StatusInput {
   messages: readonly CoordinationMessage[]
   /** What agents work on now, on this computer: each run's task and state, and the rest of it when it is known. */
   work: readonly (Pick<WorkState, 'taskId' | 'state'> & Partial<WorkState>)[]
+  linkedBuilderWait?: (task: Task) => string | undefined
   /** An agent's name by id, on this computer. */
   agentName: (id: string, nodeId?: string) => string | undefined
   /** This computer's name. */
@@ -371,12 +373,20 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     .sort((a, b) => b.at - a.at || byCode(a, b))
   const merged = allMerged.slice(0, MOST_MERGED)
 
+  const workByTask = new Map(work.map(run => [run.taskId, run]))
+  const builderWait = (task: Task) => {
+    const run = workByTask.get(task.id)
+    if ((run?.state ?? task.dispatchState) !== 'queued') return undefined
+    const activity = run?.activity ?? input.linkedBuilderWait?.(task)
+    return isBuilderWait(activity) ? activity : undefined
+  }
   const running: RunningItem[] = runningTasks(project, board, details)
     .map(task => {
-      const run = work.find(each => each.taskId === task.id)
+      const run = workByTask.get(task.id)
       const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId, task.ownerNode)) ?? task.agentName ?? 'An agent'
       const state: RunningItem['state'] = (run?.state ?? task.dispatchState) === 'queued' ? 'queued' : 'working'
-      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(run?.activity === undefined ? {} : { activity: cut(run.activity) }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
+      const activity = builderWait(task) ?? (run?.activity === undefined ? undefined : cut(run.activity))
+      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(activity === undefined ? {} : { activity }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
     })
   const runningIds = new Set(running.map(each => each.taskId))
 
@@ -460,7 +470,8 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
       ?? merger?.name ?? (merger === undefined ? task.agentName : undefined) ?? (agentId === undefined ? 'Unassigned' : 'Agent name unavailable')
     const computer = activity?.computer ?? run?.computer ?? details?.computers.get(task.ownerNode ?? '') ?? task.ownerName
       ?? (task.ownerNode !== undefined ? 'Computer unknown' : agentId === undefined ? 'No computer assigned' : input.here)
-    const reason = item?.reason ?? (run?.state === 'queued' ? 'Queued' : run?.activity ?? task.status)
+    const reason = item?.reason ?? builderWait(task)
+      ?? (run?.state === 'queued' ? 'Queued' : run?.activity ?? task.status)
     const pr = task.pr ?? task.mergeRequest?.pr
     return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, reason, ...(pr === undefined ? {} : { pr }), agent, computer: shortNodeName(computer) }
   })
@@ -525,7 +536,7 @@ export function statusLines(status: SparkyStatus) {
   return {
     counts: `Done ${counts.Done} (${doneLastDay} in the last 24 hours) · Review ${counts.Review} · In progress ${counts['In progress']} · Backlog ${counts.Backlog}`,
     needs: needsYou.length === 0 ? 'Nothing needs you now' : `Needs you: ${needsYou.map(cut).join(', ')}`,
-    tasks: open.map(item => `${cut(label(item))} · ${cut(item.reason)} · ${cut(item.agent)} · ${cut(item.computer)}${pullOf(item.pr)}`),
+    tasks: open.map(item => `${cut(label(item))} · ${isBuilderWait(item.reason) ? item.reason : cut(item.reason)} · ${cut(item.agent)} · ${cut(item.computer)}${pullOf(item.pr)}`),
     merged: `Merged ${period}: ${mergedCount}`,
     recent,
     computers: computers.length === 0 ? '' : `Computers: ${computers.map(cut).join(', ')}`,

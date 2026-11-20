@@ -1,4 +1,4 @@
-import { incomingActivity, type Activity } from '../../../shared/activity'
+import { incomingActivity, isBuilderWait, type Activity } from '../../../shared/activity'
 import type { CoreEvent } from '../../../shared/contract'
 
 /** Small external store: only subscribers to the changed task are notified. */
@@ -38,14 +38,18 @@ export class ActivityStore {
       for (const id of event.removed) this.clear(id)
       for (const { id, fields, unset } of event.changed) {
         if ((fields.status !== undefined && fields.status !== 'In progress')
-          || (fields.dispatchState !== undefined && fields.dispatchState !== 'working')
+          || (fields.dispatchState !== undefined && !this.keepActivity(id, fields.dispatchState))
           || unset.includes('dispatchState')) this.clear(id)
       }
     }
   }
 
   private clearStopped(tasks: Extract<CoreEvent, { type: 'tasks' }>['tasks']): void {
-    for (const task of tasks) if (task.status !== 'In progress' || task.dispatchState !== 'working') this.clear(task.id)
+    for (const task of tasks) if (task.status !== 'In progress' || !this.keepActivity(task.id, task.dispatchState)) this.clear(task.id)
+  }
+
+  private keepActivity(id: string, state: string | undefined): boolean {
+    return state === 'working' || (state === 'queued' && isBuilderWait(this.entries.get(id)?.text))
   }
 
   private clear(id: string): void {
