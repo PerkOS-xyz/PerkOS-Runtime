@@ -3,6 +3,11 @@ import { MAX_MERGE_MAX_LINES, isMergeMaxDiff, isCheckMinutes, isReviewRoundLimit
 
 export const personOnlySettings = 'Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.'
 
+export const settingFields = [
+  'review', 'reviewLimit', 'reviewRoundLimit', 'router', 'routerMoves', 'merger', 'mergeAfterApproval',
+  'autoRun', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes', 'selfRepair', 'rebalanceWaiting',
+] as const satisfies readonly SettingAction['field'][]
+
 export const settingsBrief = [
   'For a project setting, use {"kind":"setting","field":"...","value":...}. Use one action per field.',
   'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair and rebalanceWaiting (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
@@ -59,7 +64,7 @@ export function parseSetting(field: unknown, value: unknown): SettingAction {
       if (typeof value === 'boolean') return { kind, field, value }
       break
     default:
-      throw new Error('That setting is unavailable in Sparky chat. ' + personOnlySettings)
+      throw new Error('That setting is unavailable. ' + personOnlySettings)
   }
   throw new Error('Invalid value for ' + field + '.')
 }

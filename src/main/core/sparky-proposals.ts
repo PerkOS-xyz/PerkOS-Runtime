@@ -36,6 +36,14 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
   }) ?? announced
 }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
+export type SettingCall =
+  | ['projects.setReview', string, NonNullable<Project['review']>]
+  | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
+  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
+  | ['projects.setRouter', string, true | null | { moves: boolean }]
+  | ['projects.setMerger', string, Project['merger']]
+  | ['projects.setMergePolicy', string, string[], number, number?, number?]
+
 type WindowCall =
   | [typeof PR_RETRY, string, string, string]
   | ['tasks.create', TaskDraft]
@@ -44,12 +52,7 @@ type WindowCall =
   | ['tasks.note' | 'tasks.sendBack', string, string]
   | ['projects.closeCycle', string, string]
   | ['projects.update', string, { goal: string }]
-  | ['projects.setReview', string, NonNullable<Project['review']>]
-  | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
-  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
-  | ['projects.setRouter', string, true | null | { moves: boolean }]
-  | ['projects.setMerger', string, Project['merger']]
-  | ['projects.setMergePolicy', string, string[], number, number?, number?]
+  | SettingCall
   | ['bots.copy', string, string[]]
   | ['nodes.call', string, 'bots.copy', [string, string[]]]
 
@@ -173,11 +176,11 @@ const routerLabel = (router: Project['router']): string => router === undefined 
 const mergerLabel = (merger: Project['merger']): string => merger?.name ?? 'You, on GitHub'
 const numberLabel = (value: number, unit: string): string => value.toLocaleString('en-US') + unit
 
-function checkSetting(project: Project, computers: readonly Assignment[], action: SettingAction): CheckedAction {
+export function checkSetting(project: Project, computers: readonly Assignment[], action: SettingAction): CheckedAction & { call: SettingCall } {
   const { id } = project
   const { field, value } = action
   const queueLimit = (limit: number) => limit === 0 ? '0 (no limit)' : String(limit)
-  const row = (label: string, current: string, proposed: string, call: WindowCall, before?: unknown): CheckedAction =>
+  const row = (label: string, current: string, proposed: string, call: SettingCall, before?: unknown): CheckedAction & { call: SettingCall } =>
     ({ label: 'Change ' + label, details: ['Current: ' + current, 'Proposed: ' + proposed], setting: true, call, before })
   switch (field) {
     case 'review':
@@ -239,6 +242,16 @@ function checkSetting(project: Project, computers: readonly Assignment[], action
     case 'rebalanceWaiting':
       return row('moving waiting tasks', switchLabel(project.rebalanceWaiting !== false), switchLabel(value), ['projects.setRebalanceWaiting', id, value])
   }
+}
+
+export function currentOpenCycle(project: Project) {
+  return project.cycles?.find(cycle => cycle.id === project.currentCycleId && cycle.closedAt === undefined)
+}
+
+export function checkCycleClose(project: Project, number: unknown): CheckedAction & { call: ['projects.closeCycle', string, string] } {
+  const cycle = currentOpenCycle(project)
+  if (cycle === undefined || cycle.number !== number) throw new Error('Choose the current open cycle to close.')
+  return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
 }
 
 type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
@@ -386,10 +399,9 @@ export function checkActions(
           return { label: moveLabel ?? 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }
         case 'close-cycle': {
-          const cycle = project.cycles?.find(each => each.id === project.currentCycleId && each.number === action.cycle && each.closedAt === undefined)
-          if (closed || cycle === undefined) throw new Error('Choose the current open cycle to close.')
+          if (closed) throw new Error('Choose the current open cycle to close.')
           closed = true
-          return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
+          return checkCycleClose(project, action.cycle)
         }
         case 'setting':
           if (settings.has(action.field)) throw new Error('Propose only one change per setting.')
