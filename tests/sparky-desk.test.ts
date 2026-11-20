@@ -382,7 +382,7 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).toContain('Briefs left out:')
       expect(instructions).toContain('Tasks named in the request:')
       expect(instructions).toContain(JSON.stringify({
-        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance,
+        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance: acceptance.trim(),
         waits: [task.code],
       }))
       expect(instructions).toContain(JSON.stringify({
@@ -1929,11 +1929,11 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('checks the length of verbatim proposal acceptance, including whitespace', () => {
-    const acceptance = ' ' + 'A'.repeat(3999)
+  it('checks the length of proposal acceptance after trimming outer whitespace', () => {
+    const acceptance = 'A'.repeat(4000)
     const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
-    expect(parseProposal(proposal(acceptance))).toMatchObject([{ acceptance }])
-    expect(() => parseProposal(proposal(acceptance + ' '))).toThrow('Invalid acceptance')
+    expect(parseProposal(proposal(' ' + acceptance + ' '))).toMatchObject([{ acceptance }])
+    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('Invalid acceptance')
   })
 
   const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
@@ -1944,6 +1944,7 @@ describe('Sparky proposals', () => {
     { scenario: 'verbatim proposal acceptance', request: 'Show menu prices.', proposed: menuAcceptance, expected: menuAcceptance },
     { scenario: 'omitted final sentence', request: 'Done when: ' + menuAcceptance, proposed: menuCriteria, expected: menuAcceptance },
     { scenario: 'instructions after the acceptance section', request: 'Done when: ' + menuAcceptance + '\n\nAssign it to the router and make it High priority.', proposed: menuCriteria, expected: menuAcceptance },
+    { scenario: 'an adjacent labeled section', request: 'Acceptance criteria:  ' + menuAcceptance + '\nPriority: High', proposed: menuCriteria, expected: menuAcceptance },
     { scenario: 'a Done means label', request: 'Done means:\r\n' + menuCriteria + ' ' + approvalSentence + '  ', proposed: menuCriteria, expected: menuCriteria + ' ' + approvalSentence },
     { scenario: 'acceptance resolved by Sparky', request: 'Acceptance: Same as TASK-3 but also show discounts.\n\n' + approvalSentence, proposed: 'Show all prices and discounts in dollars.', expected: 'Show all prices and discounts in dollars.' },
     { scenario: 'a recovered sentence that exceeds the limit', request: 'Done when: ' + longCriteria + ' ' + approvalSentence, proposed: longCriteria, expected: longCriteria },

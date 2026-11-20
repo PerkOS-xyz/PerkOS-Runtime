@@ -87,21 +87,15 @@ export function copyNames(value: unknown, existing: readonly string[] = []): str
 }
 
 const TEXT_FIELDS = [
-  ['name', 120, false], ['prompt', 8000, true], ['agent', 200, false], ['computer', 200, false],
+  ['name', 120, false], ['prompt', 8000, true], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
 ] as const
-const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'acceptance', 'priority', 'waits']
+const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
 
-const MAX_ACCEPTANCE = 4_000
 const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
 
-function proposalAcceptance(acceptance: unknown): string {
-  if (typeof acceptance !== 'string' || acceptance.length > MAX_ACCEPTANCE) throw new Error('Invalid acceptance. Use up to 4,000 characters.')
-  return acceptance
-}
-
 export function restoreApprovalSentence(request: string, acceptance: string): string {
-  const criteria = /^[ \t]*(?:done when|done means|acceptance(?: criteria)?):(?:[ \t]|\r?\n)?/im.exec(request)
-  if (criteria === null || acceptance.trim() === '') return acceptance
+  const criteria = /^[ \t]*(?:done when|done means|acceptance(?: criteria)?):\s*/im.exec(request)
+  if (criteria === null || acceptance === '') return acceptance
 
   const section = request.slice(criteria.index + criteria[0].length)
   if (!section.startsWith(acceptance)) return acceptance
@@ -111,7 +105,9 @@ export function restoreApprovalSentence(request: string, acceptance: string): st
 
   const length = acceptance.length + separator.length + approvalSentence.length
   const following = section.slice(length)
-  if (length > MAX_ACCEPTANCE || (following.trim() !== '' && !/^[ \t]*\r?\n[ \t]*\r?\n/.test(following))) return acceptance
+  // A following paragraph or labeled section is outside the recovered sentence.
+  const sectionBreak = /^[ \t]*\r?\n[ \t]*(?:\r?\n|[a-z][a-z \t]*:)/i
+  if (length > 4000 || (following.trim() !== '' && !sectionBreak.test(following))) return acceptance
   return section.slice(0, length)
 }
 
@@ -120,7 +116,6 @@ function fields(value: Record<string, unknown>): Fields {
   for (const [key, max, empty] of TEXT_FIELDS) {
     if (Object.hasOwn(value, key)) result[key] = string(value[key], key, max, empty)
   }
-  if (Object.hasOwn(value, 'acceptance')) result.acceptance = proposalAcceptance(value.acceptance)
   if (Object.hasOwn(value, 'priority')) {
     const priority = value.priority
     if (priority !== 'High' && priority !== 'Medium' && priority !== 'Low') throw new Error('Invalid priority.')
