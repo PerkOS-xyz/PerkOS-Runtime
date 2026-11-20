@@ -31,7 +31,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
+import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, CommandOutcome, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
@@ -2063,8 +2063,9 @@ export class Work extends Service {
       return assigned
     }
     const { sparky, candidates: builders, waitNotice } = projectBuilders(this.ctx, project)
-    const candidates = builders.filter(eligible)
-    const first = candidates[0]
+    const fitting = builders.filter(eligible)
+    const first = fitting[0]
+    const candidates = first === undefined ? [] : fitting.filter(bot => buildPreference(bot) === buildPreference(first))
     if (first === undefined) return noBuilder(task, waitNotice)
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
@@ -2090,7 +2091,7 @@ export class Work extends Service {
       return current ?? task
     }
     if (settings === undefined || agent === undefined || agent.runtime !== chosen.runtime || !eligible(agent)
-      || !localRuntimeAccess(this.ctx, agent.runtime).includes(settings.access ?? 'ask')) {
+      || !projectBuilders(this.ctx, settings).candidates.some(bot => bot.id === agent.id)) {
       return noBuilder(current, settings === undefined ? undefined : projectBuilders(this.ctx, settings).waitNotice)
     }
     return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name, waitNotice: null, ...retry })

@@ -1,1 +1,38 @@
-[{"size":"1280x800","view":"nodes"},{"size":"520x900","view":"nodes"}]
+[
+  {
+    "size": "1280x800",
+    "view": "nodes"
+  },
+  {
+    "size": "520x900",
+    "view": "nodes"
+  },
+  {
+    "size": "1280x800",
+    "view": "home"
+  },
+  {
+    "size": "1280x800",
+    "view": "devices"
+  },
+  {
+    "size": "1280x800",
+    "view": "welcome"
+  },
+  {
+    "size": "1280x800",
+    "view": "board",
+    "density": "full",
+    "chat": "closed"
+  },
+  {
+    "size": "1280x800",
+    "view": "board",
+    "density": "compact",
+    "chat": "closed"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes"
+  }
+]
