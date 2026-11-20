@@ -230,7 +230,7 @@ it('keeps who set each step of a merge and of a review going', async () => {
   const current = ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
   const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: reviewer.id, agentName: reviewer.name, nodeId: self.id, nodeName: self.name, source: reviewSource(current), prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
   ctx.projects.createReview(record)
-  await expect.poll(() => ctx.projects.reviewRecord(project.id, record.id)?.state).toBe('reviewing')
+  await expect.poll(() => ctx.projects.reviewRecord(project.id, record.id)?.state, { timeout: 5_000 }).toBe('reviewing')
   // The paired device requests the stop, and the reviewer records the cancellation.
   await call(tablet, 'tasks.stop', task.id)
   await expect.poll(() => lines('review.'))

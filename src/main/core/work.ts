@@ -2434,7 +2434,7 @@ export class Work extends Service {
     if (this.gone()) return Promise.resolve()
     if (this.reviewQueued !== undefined) return this.reviewQueued
     if (this.reviewRunning !== undefined || this.reviewCooldown !== undefined) {
-      // The running pass reports its own error.
+      // Silent: the running pass journals its own error.
       const running = this.reviewRunning?.catch(() => undefined) ?? Promise.resolve()
       this.reviewQueued = running.then(() => this.reviewCooldown)
         .then(() => {
@@ -2470,6 +2470,7 @@ export class Work extends Service {
   /** Let dispatch wait for active reconciliation without waiting through the cooldown. */
   async reviewBeforeDispatch(): Promise<void> {
     const requested = this.reviewTasks()
+    // Silent: a queued pass journals its own error even when dispatch does not wait for it.
     void requested.catch(() => undefined)
     await this.reviewRunning
   }
