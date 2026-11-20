@@ -56,7 +56,7 @@ it.each([
 })
 it('groups controls, shows every sensitive glob and removes versions from the merger', async () => {
   await render()
-  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Workspace', 'Review and merge', 'Board', 'How this cycle is going'])
+  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Workspace', 'Review and merge', 'Routing', 'Board', 'How this cycle is going', 'Name and goal'])
   expect(field('Sensitive paths').rows).toBe(5)
   expect(field('Who merges').textContent).toContain('Codex on Mac Studio')
   expect(field('Who merges').textContent).not.toContain('fba0101')
