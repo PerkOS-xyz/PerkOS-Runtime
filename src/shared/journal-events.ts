@@ -51,6 +51,7 @@ export const journalEvents = {
   'log.capped': [],
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
   'merge.again': ['reason', 'attempt', 'stuckMs'],
+  'merge.base_moved': ['attempt'],
   'merge.attempt_finished': ['attempt', 'head', 'durationMs', 'outcome', 'reason', 'permanent', 'retryAt'],
   'merge.blocked': ['reason'],
   'merge.blocked.repeated': repeatFields,
