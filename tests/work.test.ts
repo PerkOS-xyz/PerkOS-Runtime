@@ -68,7 +68,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs'>, log = false): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -146,7 +146,7 @@ it('continues the same build after two drops without sending it to Backlog', asy
 })
 
 it.each([false, true])('rests the provider after five drops and tells the person once (alternate: %s)', async alternate => {
-  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5] }, true)
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5], connectionRestMs: 2_000 }, true)
   try {
     await ctx.plugin(ProjectChat)
     const note = vi.spyOn(ctx.projectChat, 'note')
@@ -163,21 +163,28 @@ it.each([false, true])('rests the provider after five drops and tells the person
     let starts = 0
     reply = async function* () {
       starts++
-      throw new Error('Connection reset without closing handshake')
+      if (starts <= 5) throw new Error('Connection reset without closing handshake')
+      yield 'Finished after the provider rested.'
     }
     ctx.work.start(draft.id, { kind: 'person' })
-    await until(() => ctx.work.states().length === 0 && (alternate
+    await until(() => alternate
       ? ctx.projects.task(draft.id)?.status === 'Review'
-      : ctx.projects.task(draft.id)?.dispatchState === 'held'))
+      : ctx.projects.task(draft.id)?.connectionRetry?.drops === 0)
     expect(starts).toBe(5)
     expect(ctx.projects.task(draft.id)).toMatchObject(alternate
       ? { status: 'Review', agentId: spare?.id, result: 'Finished on the other provider.' }
-      : { status: 'In progress', connectionRetry: { drops: 5, at: null } })
+      : { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 0, at: expect.any(Number) } })
     expect(await ctx.chats.pick(ctx.bots.get(scout)!)).toHaveProperty('status.state', 'busy')
     expect(note).toHaveBeenCalledTimes(1)
     const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_dropped' })
     expect(entries).toHaveLength(5)
     expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ tryNumber: 5, nextTryAt: null }) }))
+    if (!alternate) {
+      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+      expect(ctx.projects.task(draft.id)).toMatchObject({ agentId: scout, result: 'Finished after the provider rested.' })
+      expect(starts).toBe(6)
+      expect(note).toHaveBeenCalledTimes(1)
+    }
   } finally {
     await ctx.fiber.dispose()
   }

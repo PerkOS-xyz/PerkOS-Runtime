@@ -313,6 +313,7 @@ export interface WorkConfig {
   builderSpacingMs?: number
   /** Override connection retry delays for tests. */
   connectionRetryMs?: readonly number[]
+  connectionRestMs?: number
   /** Override the pause between review passes for tests. */
   reviewSpacingMs?: number
   /** How often to take away what finished tasks left behind, in milliseconds; 0 only when asked (tests). */
@@ -378,6 +379,7 @@ export class Work extends Service {
   private readonly started = Date.now()
   private readonly runtimeGraceMs: number
   private readonly connectionRetryMs: readonly number[]
+  private readonly connectionRestMs: number
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
@@ -449,6 +451,7 @@ export class Work extends Service {
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
     this.runtimeGraceMs = config.runtimeGraceMs ?? 0
     this.connectionRetryMs = config.connectionRetryMs ?? CONNECTION_RETRY_MS
+    this.connectionRestMs = config.connectionRestMs ?? CONNECTION_REST_MS
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global') reviewersChanged()
       const projectId = scopeProject(scope)
@@ -4389,9 +4392,10 @@ export class Work extends Service {
       return
     }
 
-    this.ctx.get('runtimes')?.restConnection(runtime, now + CONNECTION_REST_MS)
+    const restUntil = now + this.connectionRestMs
+    this.ctx.get('runtimes')?.restConnection(runtime, restUntil)
     const notice = 'The model service dropped the connection five times. The provider is resting on this computer.'
-    this.ctx.projects.record(task.id, { dispatchState: 'held', connectionRetry: { drops: tryNumber, at: null }, waitNotice: notice })
+    this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice })
     this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? task.name}: ${notice}`, `connection-rest:${attempt.attemptId}`)
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined || task.pin?.agentId !== undefined) return
