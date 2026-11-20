@@ -27,7 +27,8 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  */
 import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
-import { ActivityThrottle, THINKING } from '../../shared/activity'
+import { ActivityThrottle, AGENT_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
+import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
@@ -123,6 +124,7 @@ interface Run {
   /** Who had the task started, kept from the moment it was queued until its run begins. */
   by?: Initiator
   review?: true
+  started?: { name: string; at: number }
   pausedForUpdate?: boolean
   manual?: boolean
   retrySize?: true
@@ -3627,14 +3629,15 @@ export class Work extends Service {
     }
     if (this.ctx.nodes.updater?.applying || this.gone() || this.braked()) return
 
-    const busy = new Set<string>()
-    let working = 0
+    const active = new Map<string, Run>()
+    const slotHolders: string[] = []
     for (const run of this.runs.values()) {
       if (run.state.state !== 'working') continue
-      busy.add(run.state.agentId)
-      if (!run.review) working += 1
+      active.set(run.state.agentId, run)
+      if (!run.review) slotHolders.push(run.started?.name ?? run.state.taskLabel ?? run.state.taskId)
     }
 
+    let working = slotHolders.length
     const builders: { run: Run; task: Task; behindReview: boolean }[] = []
     const reviews = new Map<string, Run>()
     for (const [id, run] of this.runs) {
@@ -3675,7 +3678,7 @@ export class Work extends Service {
       || PRIORITIES.indexOf(a.task.priority) - PRIORITIES.indexOf(b.task.priority)
       || a.task.createdAt - b.task.createdAt)
     const first = working < limit && delay <= 0
-      ? builders.find(({ run, behindReview }) => !busy.has(run.state.agentId) && !behindReview)
+      ? builders.find(({ run, behindReview }) => !active.has(run.state.agentId) && !behindReview)
       : undefined
     if (first !== undefined) {
       this.lastBuilderStart = Date.now()
@@ -3685,11 +3688,12 @@ export class Work extends Service {
         this.ctx.get('log')?.write('warn', 'work.start_time_not_saved', { msg: String(error) })
       }
       working += 1
-      busy.add(first.run.state.agentId)
       this.startRun(first.run)
+      active.set(first.run.state.agentId, first.run)
+      slotHolders.push(first.task.name)
     }
     for (const [agentId, run] of reviews) {
-      if (busy.has(agentId)) continue
+      if (active.has(agentId)) continue
       const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
       if (review === undefined) {
         this.runs.delete(run.state.taskId)
@@ -3707,18 +3711,28 @@ export class Work extends Service {
         void this.reviewTasks().catch(() => undefined)
         continue
       }
-      busy.add(agentId)
       this.startRun(run, review)
+      active.set(agentId, run)
     }
 
     const spacing = first === undefined ? delay : this.builderSpacingMs
-    const text = working >= limit || spacing > 0 ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined
+    const slots = slotHolders.map(name => name.replace(/\s+/g, ' ').trim()).join(', ')
+    const full = working >= limit
+      ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
+      : undefined
+    const slotWait = working >= limit || spacing > 0
     let changed = false
     let logged = false
+    let refreshWait = false
     for (const { run, task, behindReview } of builders) {
       if (run === first?.run) continue
-      if (run.wait && !run.wait.heldBy && (text !== undefined || busy.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
-      if (text !== undefined && !this.slotWaits.has(task.id)) {
+      const blocker = active.get(run.state.agentId)?.started
+      refreshWait ||= blocker !== undefined
+      const text = blocker === undefined
+        ? full ?? (slotWait ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined)
+        : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
+      if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
+      if (slotWait && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
         logged = true
         this.ctx.get('log')?.write('info', 'work.slot_wait', { taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: run.state.agentId, data: { working, limit, loadPerCore } })
@@ -3734,13 +3748,14 @@ export class Work extends Service {
     }
     if (logged) this.note()
     if (changed) this.push(true)
-    if (builders.some(({ run }) => run.state.state === 'queued' && !busy.has(run.state.agentId))) {
+    let retry = refreshWait ? 30_000 : Infinity
+    if (builders.some(({ run }) => run.state.state === 'queued' && !active.has(run.state.agentId))) {
       const autoCanFreeSlot = this.builderLimit === 'auto' && working < builderCapacity('auto', cores, 0).limit
-      const retry = spacing > 0 ? spacing : working < limit ? 0 : autoCanFreeSlot ? BUILDER_SPACING_MS : undefined
-      if (retry !== undefined) {
-        this.builderTimer = setTimeout(() => this.next(), retry)
-        this.builderTimer.unref?.()
-      }
+      retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : autoCanFreeSlot ? BUILDER_SPACING_MS : Infinity)
+    }
+    if (Number.isFinite(retry)) {
+      this.builderTimer = setTimeout(() => this.next(), retry)
+      this.builderTimer.unref?.()
     }
   }
 
@@ -3771,6 +3786,7 @@ export class Work extends Service {
     let identity: RuntimeIdentity = { model: '' }
     const start = async (): Promise<void> => {
       run.state.state = 'working'
+      run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
       if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt })
