@@ -29,6 +29,41 @@ it('discovers independently added views without overlapping files', async () => 
   }
 })
 
+it('uses the configured timeout and reports a disposed frame as a capture tool failure', async () => {
+  const exit = vi.fn()
+  const ready: Array<() => Promise<void>> = []
+  const executeJavaScript = vi.fn()
+  const error = vi.fn()
+  const capturePage = vi.fn(async () => {
+    throw new Error('Render frame was disposed before WebFrameMain could be accessed')
+  })
+  class BrowserWindow {
+    loadFile = vi.fn()
+    webContents = { on: vi.fn(), executeJavaScript, capturePage }
+  }
+  const modules = {
+    './shot-views.cjs': registry,
+    electron: { app: { exit, commandLine: { appendSwitch: vi.fn() }, whenReady: () => ({ then: (fn: () => Promise<void>) => { ready.push(fn); return { catch: vi.fn() } } }) }, BrowserWindow },
+    'node:path': { resolve: (path: string) => path, dirname: () => '.' },
+    'node:fs/promises': { mkdir: vi.fn(), writeFile: vi.fn() },
+  }
+  const setTimeout = vi.fn()
+  runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
+    require: (name: keyof typeof modules) => modules[name],
+    process: {
+      argv: ['electron', 'shot.cjs', '--size', '1280x800', '--view', 'board', '--chat', 'closed', '--out', 'fixture.png'],
+      env: { PERKOS_SHOT_WAIT_MS: '75000' },
+    },
+    console: { log: vi.fn(), error }, setTimeout, clearTimeout: vi.fn(),
+  })
+  await ready[0]!()
+  expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 75000)
+  expect(capturePage).toHaveBeenCalledOnce()
+  expect(modules['node:fs/promises'].writeFile).not.toHaveBeenCalled()
+  expect(error).toHaveBeenCalledWith('Capture tool: Error: Render frame was disposed before WebFrameMain could be accessed')
+  expect(exit).toHaveBeenCalledWith(1)
+})
+
 it('refuses an unknown view and lists every discovered view', async () => {
   const error = vi.fn()
   const exit = vi.fn()

@@ -272,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -1205,6 +1207,24 @@ export interface UsageReport {
  */
 export type DeviceScope = 'view' | 'act' | 'coordinate'
 
+export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
+export type LinkAction = typeof LINK_ACTIONS[number]
+
+export interface LinkPermissionDraft {
+  agents: 'all' | string[]
+  projects: 'all' | string[]
+  may: LinkAction[]
+  until?: number
+  taskLimit?: number
+}
+
+export interface LinkPermission extends LinkPermissionDraft {
+  givenAt: number
+  givenBy: string
+  completed: number
+  endedAt?: number
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   id: string
@@ -1221,6 +1241,7 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  permission?: LinkPermission
 }
 
 /** A message written for an agent on a linked computer, kept on this computer until that one has it. */
@@ -1265,7 +1286,7 @@ export interface ComputerVersion {
   updateDraining?: boolean
   updatePending?: boolean
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }
@@ -1282,6 +1303,7 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  permissionEnded?: number
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1819,6 +1841,8 @@ export interface PerkosApi {
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
+    endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }
