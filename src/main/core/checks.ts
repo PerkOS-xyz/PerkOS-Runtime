@@ -51,9 +51,11 @@ export class Checks extends Service {
   ]
 
   private started: Promise<void> | undefined
+  private closed = false
 
   constructor(ctx: Context) {
     super(ctx, 'checks')
+    ctx.effect(() => () => { this.closed = true })
   }
 
   /** @returns every check and where it stands. */
@@ -66,7 +68,11 @@ export class Checks extends Service {
    * @returns when every check has finished.
    */
   run(): Promise<void> {
-    this.started ??= this.runAll()
+    // The app starts the run and does not wait for it. When the app closes first, the services the rest of the
+    // run reads are gone: that is the end of the run, not an error. Anything else still fails it.
+    this.started ??= this.runAll().catch((error: unknown) => {
+      if (!this.closed) throw error
+    })
     return this.started
   }
 
