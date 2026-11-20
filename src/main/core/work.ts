@@ -949,7 +949,7 @@ export class Work extends Service {
 
   builderStatus(): { cores: number; limit: number; running: number; queued: number } {
     const cores = cpus().length
-    // Under memory pressure the limit is 0, so no other computer sends a waiting task here.
+    // Under pressure the limit is 0, so no other computer sends a waiting task here.
     const { agents: running, queued } = this.load()
     const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
     return { cores, limit, running, queued }
@@ -3615,7 +3615,8 @@ export class Work extends Service {
     }
 
     const cores = builders.length === 0 ? 0 : cpus().length
-    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, this.ctx.get('nodeLoad')?.pressure)
+    const nodeLoad = this.ctx.get('nodeLoad')
+    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, nodeLoad?.pressure)
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
     builders.sort((a, b) => Number(b.run.manual === true) - Number(a.run.manual === true)
       || PRIORITIES.indexOf(a.task.priority) - PRIORITIES.indexOf(b.task.priority)
@@ -3658,7 +3659,8 @@ export class Work extends Service {
     }
 
     const spacing = first === undefined ? delay : this.builderSpacingMs
-    const text = working >= limit || spacing > 0 ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined
+    const text = nodeLoad?.thermalPressure ? 'Waits for this computer to cool. It is too hot.'
+      : working >= limit || spacing > 0 ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined
     let changed = false
     let logged = false
     for (const { run, task, behindReview } of builders) {

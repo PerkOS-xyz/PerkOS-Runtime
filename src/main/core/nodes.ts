@@ -168,7 +168,10 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
-    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
+    const load = this.ctx.get('nodeLoad')
+    this.version.pressure = load?.pressure === true
+    if (load?.thermalPressure) this.version.thermalPressure = true
+    else delete this.version.thermalPressure
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }

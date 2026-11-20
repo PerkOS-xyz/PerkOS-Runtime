@@ -52,6 +52,10 @@ export function NodeLoadPanel({ store, id, offline, fixture }: {
       <Gauge label="Load per core" value={perCore} max={1} detail={perCore.toFixed(2)} />
     </div>
     <dl className="node-load-work">
+      {sample.tempC !== undefined && <div>
+        <dt>CPU package</dt>
+        <dd>{Number(sample.tempC.toFixed(1))} °C{sample.tempCriticalC === undefined ? '' : ` / ${Number(sample.tempCriticalC.toFixed(1))} °C critical`}</dd>
+      </div>}
       <Counter label="Builders" count={sample.work.agents} limit={sample.limits?.builders} />
       <Counter label="Checks" count={sample.work.checks} limit={sample.limits?.checks} />
       <Counter label="Reviews" count={sample.work.reviews} />

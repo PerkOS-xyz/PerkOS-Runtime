@@ -1213,6 +1213,7 @@ export interface CheckSlots {
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1406,6 +1407,8 @@ export interface NodeLoadSample {
   cores: number
   memoryUsedBytes: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad

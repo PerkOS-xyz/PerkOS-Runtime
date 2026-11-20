@@ -1,8 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { Db } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
 import { MINUTE_MS } from '../src/main/core/perf'
+import { builderCapacity } from '../src/main/core/work'
+import { readCpuTemperature } from '../src/main/plugins/node-load/temperature'
 import * as nodeLoad from '../src/main/plugins/node-load'
 
 vi.mock('node:os', async importOriginal => {
@@ -18,6 +23,7 @@ vi.mock('node:os', async importOriginal => {
 })
 
 it('journals one load sample each minute and attaches indexed database counts only on the hour', async () => {
+  const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
   vi.useFakeTimers({ now: new Date('2026-11-18T12:00:00Z'), toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
   const ctx = new Context()
   const write = vi.fn()
@@ -69,5 +75,109 @@ it('journals one load sample each minute and attaches indexed database counts on
   } finally {
     await ctx.fiber.dispose()
     vi.useRealTimers()
+    platform.mockRestore()
+  }
+})
+
+async function writeSensor(root: string, files: Record<string, string>): Promise<void> {
+  for (const [name, value] of Object.entries(files)) {
+    const path = join(root, name)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, value + '\n')
+  }
+}
+
+it('reads package sensors through hwmon links and falls back to a CPU thermal zone with its critical trip', async () => {
+  const sys = await mkdtemp(join(tmpdir(), 'node-load-sys-'))
+  const hwmon = join(sys, 'devices', 'coretemp')
+  try {
+    await writeSensor(hwmon, {
+      name: 'coretemp',
+      temp1_label: 'Package id 0', temp1_input: '99400', temp1_crit: '100000',
+      temp2_label: 'Core 0', temp2_input: '105000', temp2_crit: '100000',
+    })
+    await writeSensor(sys, {
+      'class/thermal/thermal_zone0/type': 'nvme', 'class/thermal/thermal_zone0/temp': '100000',
+      'class/thermal/thermal_zone1/type': 'x86_pkg_temp', 'class/thermal/thermal_zone1/temp': '61500',
+      'class/thermal/thermal_zone1/trip_point_0_type': 'passive', 'class/thermal/thermal_zone1/trip_point_0_temp': '80000',
+      'class/thermal/thermal_zone1/trip_point_1_type': 'critical', 'class/thermal/thermal_zone1/trip_point_1_temp': '105000',
+    })
+    await mkdir(join(sys, 'class/hwmon'))
+    await symlink(hwmon, join(sys, 'class/hwmon/hwmon0'), 'junction')
+    expect(await readCpuTemperature(sys)).toEqual({ tempC: 99.4, tempCriticalC: 100 })
+    await rm(hwmon, { recursive: true })
+    expect(await readCpuTemperature(sys)).toEqual({ tempC: 61.5, tempCriticalC: 105 })
+    await rm(join(sys, 'class/thermal/thermal_zone1/trip_point_1_temp'))
+    expect(await readCpuTemperature(sys)).toEqual({ tempC: 61.5 })
+  } finally {
+    await rm(sys, { recursive: true, force: true })
+  }
+})
+
+it.each(['linux', 'win32', 'darwin'] as const)('samples package temperature and applies the builder hold only on Linux (%s)', async operatingSystem => {
+  const sys = await mkdtemp(join(tmpdir(), 'node-load-sys-'))
+  const sensor = join(sys, 'class/hwmon/hwmon0')
+  const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue(operatingSystem)
+  vi.useFakeTimers({ now: 0, toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
+  const ctx = new Context()
+  const write = vi.fn()
+  const tellOnce = vi.fn()
+  const over = vi.fn()
+  const publishVersion = vi.fn()
+  try {
+    ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Workshop' }), publishVersion })
+    ctx.provide('log', { write })
+    ctx.provide('health', { tellOnce, over })
+    ctx.provide('work', {
+      builderSlots: () => builderCapacity(2, 1, 0, ctx.nodeLoad.pressure).limit,
+      load: () => ({ agents: 0, reviews: 0, checks: 0, merges: 0, queued: 0 }),
+    })
+    await ctx.plugin(nodeLoad, { appLoad: undefined, sysRoot: sys })
+    const samples = () => write.mock.calls.filter(([, event]) => event === 'node.load').map(([, , fields]) => fields.data)
+    let minute = 0
+    const nextSample = async () => {
+      minute += 1
+      await vi.advanceTimersByTimeAsync(minute * MINUTE_MS - Date.now())
+      await vi.waitFor(() => expect(samples()).toHaveLength(minute))
+      await vi.advanceTimersByTimeAsync(2000)
+      return samples().at(-1)
+    }
+
+    expect(await nextSample()).not.toHaveProperty('tempC')
+    await writeSensor(sensor, { name: 'k10temp', temp1_label: 'Tctl', temp1_input: '95000', temp1_crit: '100000' })
+    const firstHot = await nextSample()
+    expect(ctx.nodeLoad.read().latest?.limits?.builders).toBe(2)
+    expect(tellOnce).not.toHaveBeenCalled()
+    if (operatingSystem !== 'linux') {
+      expect(firstHot).not.toHaveProperty('tempC')
+      expect(await nextSample()).not.toHaveProperty('tempC')
+      expect(publishVersion).not.toHaveBeenCalled()
+      return
+    }
+    expect(firstHot).toMatchObject({ tempC: 95, tempCriticalC: 100 })
+    await rm(join(sensor, 'temp1_input'))
+    expect(await nextSample()).not.toHaveProperty('tempC')
+    expect(ctx.nodeLoad.read().latest).not.toHaveProperty('tempC')
+    await writeSensor(sensor, { temp1_input: '99000' })
+    expect(await nextSample()).toMatchObject({ tempC: 99, tempCriticalC: 100 })
+    expect(ctx.nodeLoad.read().latest?.limits?.builders).toBe(2)
+    expect(await nextSample()).toMatchObject({ tempC: 99, tempCriticalC: 100 })
+    expect(ctx.nodeLoad.read().latest).toMatchObject({ tempC: 99, tempCriticalC: 100, limits: { builders: 0 } })
+    expect(tellOnce).toHaveBeenCalledExactlyOnceWith('pressure', 'temperature pressure', expect.stringContaining('Workshop is too hot'))
+    expect(write).toHaveBeenCalledWith('info', 'pressure.held', { data: { reason: 'temperature pressure' } })
+    expect(publishVersion).toHaveBeenCalledTimes(1)
+    await rm(join(sensor, 'temp1_input'))
+    expect(await nextSample()).not.toHaveProperty('tempC')
+    expect(ctx.nodeLoad.read().latest?.limits?.builders).toBe(0)
+    await writeSensor(sensor, { temp1_input: '94900' })
+    expect(await nextSample()).toMatchObject({ tempC: 94.9, tempCriticalC: 100 })
+    expect(ctx.nodeLoad.read().latest?.limits?.builders).toBe(2)
+    expect(over).toHaveBeenCalledWith('pressure', 'temperature pressure')
+    expect(publishVersion).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+    platform.mockRestore()
+    await rm(sys, { recursive: true, force: true })
   }
 })

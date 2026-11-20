@@ -16,6 +16,7 @@ import type {} from '../../core/work'
 import type {} from '../../core/health'
 import type { Handler } from '../../api'
 import { nodeLoadEvents } from './events'
+import { isHot, readCpuTemperature, type Temperature } from './temperature'
 
 export { pressureOf, swapUsedPercent } from './pressure'
 
@@ -28,6 +29,7 @@ export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryM
 export interface SamplerOptions {
   appLoad: (() => AppLoad) | undefined
   electronMetrics?: (() => ElectronMetrics) | undefined
+  sysRoot?: string
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -58,7 +60,15 @@ export class NodeLoadSampler extends Service {
   private previous = cpus()
   private readonly series: NodeLoadSample[] = []
 
-  pressure = false
+  private memoryPressure = false
+  private temperature: Temperature | undefined
+  private lastTemperatureHot = false
+  private thermalHighAt: number | undefined
+  private thermalSettled = false
+
+  get thermalPressure(): boolean { return this.thermalHighAt !== undefined }
+  get pressure(): boolean { return this.memoryPressure || this.thermalPressure }
+
   private pressureSettled = false
   private highAt = 0
   private swap: (NonNullable<ReturnType<typeof readSwap>> & { at: number; growing: boolean }) | undefined
@@ -90,8 +100,8 @@ export class NodeLoadSampler extends Service {
   }
 
   private updatePressure(at: number): void {
-    const high = pressureOf(this.series, this.pressure ? 'high' : 'none', this.growingSwap) === 'high'
-    if (high === this.pressure) {
+    const high = pressureOf(this.series, this.memoryPressure ? 'high' : 'none', this.growingSwap) === 'high'
+    if (high === this.memoryPressure) {
       // A persisted notice can outlive the process that observed the pressure.
       // Require the same clean window as recovery before closing it on startup.
       if (this.pressureSettled || high || pressureOf(this.series, 'high', this.growingSwap) !== 'none') return
@@ -109,7 +119,7 @@ export class NodeLoadSampler extends Service {
       try { this.ctx.emit('node-load/sweep', count => { stopped += count }) }
       catch (error) { log?.write('warn', 'pressure.sweep_failed', { msg: String(error) }) }
       log?.write('info', 'pressure.sweep', { data: { stopped } })
-      this.pressure = true
+      this.memoryPressure = true
       this.highAt = at
       log?.write('info', 'pressure.held')
       const computer = this.ctx.nodes.self()
@@ -124,17 +134,44 @@ export class NodeLoadSampler extends Service {
           const match = /^\s*(\d+)\s+(.+)$/.exec(line)
           return match ? [{ rss: Number(match[1]), name: basename(match[2]!.trim()) }] : []
         }).sort((a, b) => b.rss - a.rss).slice(0, 5).map(row => row.name)
-        if (this.pressure) {
+        if (this.memoryPressure) {
           this.ctx.get('health')?.tellOnce('pressure', 'memory pressure', text + (names.length ? ` Largest processes: ${names.join(', ')}.` : ''))
           log?.write('info', 'pressure.told', { data: { names } })
         }
       })
     } else {
       log?.write('info', 'pressure.passed', { data: { durationMs: at - this.highAt } })
-      this.pressure = false
+      this.memoryPressure = false
       this.ctx.get('health')?.over('pressure', 'memory pressure')
     }
     this.ctx.nodes.publishVersion()
+  }
+
+  private updateTemperature(reading: Temperature | undefined): void {
+    this.temperature = reading
+    const hot = reading !== undefined && isHot(reading)
+    const consecutiveHot = hot && this.lastTemperatureHot
+    this.lastTemperatureHot = hot
+    const log = this.ctx.get('log')
+    const health = this.ctx.get('health')
+    const reason = 'temperature pressure'
+    if (consecutiveHot && !this.thermalPressure) {
+      this.thermalSettled = true
+      this.thermalHighAt = Date.now()
+      log?.write('warn', 'pressure.high', { data: { reason, ...reading } })
+      log?.write('info', 'pressure.held', { data: { reason } })
+      const { name } = this.ctx.nodes.self()
+      health?.tellOnce('pressure', reason, `${name} is too hot: CPU package ${reading.tempC} °C, critical at ${reading.tempCriticalC} °C. The app starts no new builds there until it cools.`)
+      this.ctx.nodes.publishVersion()
+    } else if (!hot && reading?.tempCriticalC !== undefined) {
+      if (this.thermalHighAt !== undefined) {
+        log?.write('info', 'pressure.passed', { data: { reason, durationMs: Date.now() - this.thermalHighAt } })
+        this.thermalHighAt = undefined
+        this.ctx.nodes.publishVersion()
+      } else if (this.thermalSettled) return
+      this.thermalSettled = true
+      health?.over('pressure', reason)
+    }
   }
 
   private memoryLevel: number | undefined
@@ -174,6 +211,7 @@ export class NodeLoadSampler extends Service {
       const sample: NodeLoadSample = {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
+        ...this.temperature,
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad() }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
@@ -188,19 +226,21 @@ export class NodeLoadSampler extends Service {
       }
     }, NODE_LOAD_INTERVAL_MS).unref()
     ctx.effect(() => () => clearInterval(timer))
-    this.journalLoad(options.electronMetrics)
+    this.journalLoad(options)
   }
 
-  private journalLoad(electronMetrics: SamplerOptions['electronMetrics']): void {
+  private journalLoad({ electronMetrics, sysRoot }: SamplerOptions): void {
     const log = this.ctx.get('log')
-    if (log === undefined) return
+    const linux = process.platform === 'linux'
+    if (log === undefined && !linux) return
     const loop = monitorEventLoopDelay({ resolution: 20 })
-    loop.enable()
+    if (log !== undefined) loop.enable()
     let cpu = process.cpuUsage()
     let lastSampleAt = performance.now()
     let lastDbAt = lastSampleAt
     const toMb = (bytes: number): number => bytes / (1024 ** 2)
-    const timer = setInterval(() => {
+    const journal = (temperature?: Temperature): void => {
+      if (log === undefined) return
       const now = performance.now()
       const { user, system } = process.cpuUsage(cpu)
       cpu = { user: cpu.user + user, system: cpu.system + system }
@@ -225,6 +265,7 @@ export class NodeLoadSampler extends Service {
         cores: sample?.cores ?? cpus().length,
         cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
         memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
+        ...temperature,
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
         window: metrics?.window ?? null, gpu: metrics?.gpu ?? null, eventLoopLagMs,
         runningAgents: (work?.agents ?? 0) + (work?.reviews ?? 0),
@@ -232,8 +273,21 @@ export class NodeLoadSampler extends Service {
         ...this.queueMetrics(),
         ...(db === undefined ? {} : { db }),
       } })
+    }
+    let reading = false
+    let disposed = false
+    const timer = setInterval(() => {
+      if (!linux) return journal()
+      if (reading) return
+      reading = true
+      void readCpuTemperature(sysRoot).then(temperature => {
+        reading = false
+        if (disposed) return
+        this.updateTemperature(temperature)
+        journal(temperature)
+      })
     }, MINUTE_MS).unref()
-    this.ctx.effect(() => () => { clearInterval(timer); loop.disable() })
+    this.ctx.effect(() => () => { disposed = true; clearInterval(timer); loop.disable() })
   }
 
   private queueMetrics() {
@@ -276,7 +330,7 @@ export class NodeLoadSampler extends Service {
   read(since?: number): NodeLoad {
     this.trim(Date.now())
     const latest = this.series.at(-1) ?? null
-    return { latest, ...(latest === null ? {} : { memoryPressure: this.pressure }), series: since === undefined || (latest !== null && latest.at < since)
+    return { latest, ...(latest === null ? {} : { memoryPressure: this.memoryPressure }), series: since === undefined || (latest !== null && latest.at < since)
       ? this.series.slice()
       : this.series.filter(sample => sample.at > since) }
   }

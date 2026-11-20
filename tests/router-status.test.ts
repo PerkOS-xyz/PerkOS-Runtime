@@ -210,12 +210,16 @@ it('blocks local models under memory pressure and prefers builders over reviewer
   const cloud = ctx.bots.create({ ...agent, name: 'Cloud builder', role: 'builder' })
 
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
-  ctx.nodeLoad.pressure = true
+  const pressure = vi.spyOn(ctx.nodeLoad, 'pressure', 'get').mockReturnValue(true)
   expect(ctx.router.status().limit).toBe(0)
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([cloud.id, named.id])
   expect(ctx.router.pick(task, bot => bot.id === local.id || bot.id === reviewer.id)).toBeUndefined()
   expect(ctx.router.pick(task)?.builder.id).toBe(cloud.id)
 
-  ctx.nodeLoad.pressure = false
+  const thermalPressure = vi.spyOn(ctx.nodeLoad, 'thermalPressure', 'get').mockReturnValue(true)
+  expect(ctx.router.status().projects[project.id]?.builders).toEqual([])
+  expect(ctx.router.pick(task)).toBeUndefined()
+  thermalPressure.mockRestore()
+  pressure.mockRestore()
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
 })

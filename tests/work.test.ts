@@ -448,6 +448,29 @@ describe('builder slots', () => {
     return release
   }
 
+  it('holds queued builders with a temperature reason and resumes them when the computer cools', async () => {
+    const ctx = await core()
+    try {
+      const pressure = { pressure: true, thermalPressure: true }
+      ctx.provide('nodeLoad', pressure)
+      ctx.nodes.publishVersion()
+      expect(ctx.nodes.self()).toMatchObject({ pressure: true, thermalPressure: true })
+      const release = holdBuilders()
+      const queued = setup(ctx).task('Build after cooling')
+      ctx.work.start(queued.id)
+      await expect.poll(() => ctx.work.states().find(run => run.taskId === queued.id)).toMatchObject({
+        state: 'queued', activity: 'Waits for this computer to cool. It is too hot.',
+      })
+      expect(release.size).toBe(0)
+
+      pressure.pressure = pressure.thermalPressure = false
+      ctx.nodes.publishVersion()
+      expect(ctx.nodes.self()).not.toHaveProperty('thermalPressure')
+      await until(() => release.has(queued.agentId!))
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('spaces starts by 30 seconds, then waits across projects until either slot frees and journals each wait once', async () => {
     const ctx = await core(undefined, undefined, {})
     vi.useFakeTimers()

@@ -1957,13 +1957,13 @@ describe('Sparky proposals', () => {
   })
 })
 
-it('rechecks linked memory pressure and builder preference for proposals and waiting moves', async () => {
+it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: true as const }])('rechecks linked builder pressure ($reason) for proposals and waiting moves', async ({ reason, thermalPressure }) => {
   const ctx = await core(true)
   const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
   try {
     const { project } = stuck(ctx)
-    const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true }
-    const mini = { ...studio, id: 'mini', name: 'Mini', pressure: false }
+    const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true, ...(thermalPressure ? { thermalPressure } : {}) }
+    const mini = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [], pressure: false }
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
     const announced = [
       { nodeId: studio.id, name: studio.name, busy: 0, agents: [
@@ -1982,7 +1982,7 @@ it('rechecks linked memory pressure and builder preference for proposals and wai
     for (const agent of ['local', 'named', 'reviewer']) {
       expect(check(agent)?.call).toMatchObject(['tasks.create', { ownerNode: mini.id, agentId: 'builder' }])
     }
-    expect(check('local')?.assignmentReason).toContain('Studio is short of memory')
+    expect(check('local')?.assignmentReason).toContain(`Studio is ${reason}`)
 
     const waiting = ['One', 'Two'].map(name => ctx.projects.createTask({
       projectId: project.id, name, ownerNode: studio.id, pin: name === 'One',
@@ -1990,7 +1990,7 @@ it('rechecks linked memory pressure and builder preference for proposals and wai
     const waits = await api.handlers['tasks.buildWaits']!(project.id)
     for (const task of waiting) {
       expect(waits).toMatchObject({ [task.id]: {
-        notice: 'Studio has no build slots available because it is short of memory.',
+        notice: `Studio has no build slots available because it is ${reason}.`,
         move: { ownerNode: mini.id, agentId: 'builder' },
       } })
     }
@@ -2004,6 +2004,7 @@ it('rechecks linked memory pressure and builder preference for proposals and wai
     expect(await api.handlers['tasks.buildWaits']!(project.id)).toMatchObject({ [waiting[1]!.id]: { move: undefined } })
 
     studio.pressure = false
+    delete studio.thermalPressure
     expect(check('local')?.call).toMatchObject(['tasks.create', { ownerNode: studio.id, agentId: 'local' }])
     expect(await api.handlers['tasks.buildWaits']!(project.id)).toEqual({})
   } finally { api.dispose(); await ctx.fiber.dispose() }
