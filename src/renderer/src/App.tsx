@@ -1111,12 +1111,14 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   return <HomeView {...props} live={live} completed={completed} />
 }
 
-function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live'> & {
+function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live' | 'completed'> & {
   onVisible: (projectId: string) => () => void
 }) {
   useLayoutEffect(() => onVisible(props.project.id), [onVisible, props.project.id])
-  const live = useLiveTurn(projectChatId(props.project.id, props.speaker))
-  return <ProjectChat {...props} live={live} />
+  const chatId = projectChatId(props.project.id, props.speaker)
+  const live = useLiveTurn(chatId)
+  const completed = useCompletedTurn(chatId)
+  return <ProjectChat {...props} live={live} completed={completed} />
 }
 
 function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' | 'completed'>) {
