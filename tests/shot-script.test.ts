@@ -17,6 +17,10 @@ it.each([
   { view: 'project-settings', density: undefined, chat: 'closed' },
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
+  { view: 'settings', density: undefined, chat: 'closed' },
+  { view: 'voice', density: undefined, chat: 'closed' },
+  { view: 'account', density: undefined, chat: 'closed' },
+  { view: 'devices', density: undefined, chat: 'closed' },
   { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
@@ -53,11 +57,12 @@ it.each([
   const painted = settings || view === 'nodes-map'
   expect(query).toEqual({ shot: maximized || settings ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
-  expect(executeJavaScript).toHaveBeenCalledTimes(painted ? 3 : view === 'editor' ? 2 : 1)
+  expect(executeJavaScript).toHaveBeenCalledTimes(painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
+  if (view === 'devices') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.devices-mcp')
   if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
   if (painted) {
     expect(once).toHaveBeenCalledWith('paint', expect.any(Function))

@@ -1,3 +1,4 @@
+import { SettingRow, SettingSwitch } from './SettingControls'
 import { formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useState } from 'react'
 import type { HealthComputer, HealthDay, HealthReport } from '../../../shared/contract'
@@ -120,16 +121,15 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
             <p>Kept on this computer only; nothing is sent anywhere. The same crash in a newer version counts as one.</p>
           </div>
           {onWatchdog !== undefined && report.watchdogEnabled !== undefined && (
-            <label className="health-watchdog">
-              <input type="checkbox" role="switch" checked={report.watchdogEnabled} disabled={changingWatchdog} onChange={async event => {
+            <SettingRow label="Restart the app when it stops answering or ends by itself" help="Automatically recover from a stopped or unresponsive app.">
+              <SettingSwitch label="Restart the app when it stops answering or ends by itself" checked={report.watchdogEnabled} disabled={changingWatchdog} onChange={async on => {
                 setChangingWatchdog(true)
                 setWatchdogError(undefined)
-                try { await onWatchdog(event.target.checked) } catch (failure) {
+                try { await onWatchdog(on) } catch (failure) {
                   setWatchdogError(failure instanceof Error ? failure.message : String(failure))
                 } finally { setChangingWatchdog(false) }
               }} />
-              <span>Restart the app when it stops answering or ends by itself</span>
-            </label>
+            </SettingRow>
           )}
           {watchdogError !== undefined && <p role="alert">{watchdogError}</p>}
           {crashes.length === 0

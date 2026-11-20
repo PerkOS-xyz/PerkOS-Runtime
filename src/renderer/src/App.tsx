@@ -147,7 +147,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
   const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
   const [profile, setProfile] = useState<Profile>({ name: 'You', introduced: true })
   // The app opens on the welcome and then on Home. The first time on a computer, Sparky first asks the names and
