@@ -382,7 +382,7 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).toContain('Briefs left out:')
       expect(instructions).toContain('Tasks named in the request:')
       expect(instructions).toContain(JSON.stringify({
-        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance: acceptance.trim(),
+        task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance,
         waits: [task.code],
       }))
       expect(instructions).toContain(JSON.stringify({
@@ -1877,6 +1877,21 @@ describe('Sparky proposals', () => {
       expect(charts).toMatchObject({ code: expect.any(String), acceptance: 'Pie charts show totals' })
       expect(exports.parents).toEqual([charts.id])
       expect(ctx.projects.task(task.id)?.parents).toEqual([charts.id, exports.id])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('stores the full acceptance and prompt from a confirmed create proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const lastSentence = 'Do not open a pull request: the app opens it when the person approves.'
+      const prompt = 'Show menu prices. ' + lastSentence
+      const acceptance = '  All prices are shown.\n\n' + lastSentence
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', prompt, acceptance }])
+      await proposal.decide(true)
+      const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
+      expect(task?.acceptance).toBe(acceptance)
+      expect(task?.prompt).toBe(prompt)
     } finally { await ctx.fiber.dispose() }
   })
 

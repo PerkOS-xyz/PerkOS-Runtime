@@ -29,11 +29,14 @@ export type ProposedAction =
   | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
   | SettingAction
 
+const exactAcceptance = 'When the person supplies acceptance criteria for a task, copy them verbatim into "acceptance", including the final sentence.'
+
 export const proposalBrief = [
   'When the person asks you to change this project, end your reply with a separate line starting PROPOSE: followed by a JSON array of up to 50 actions in execution order.',
   'The app shows one card and only the person can confirm it. Never claim it already ran. Never propose approval, merging, access or permission changes.',
   'Use only these objects and include only fields needed:',
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
+  exactAcceptance,
   '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
@@ -53,6 +56,7 @@ export const homeProposalBrief = [
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
   'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
+  exactAcceptance,
   '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits replaces the whole list.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,
@@ -83,14 +87,19 @@ export function copyNames(value: unknown, existing: readonly string[] = []): str
 }
 
 const TEXT_FIELDS = [
-  ['name', 120, false], ['prompt', 8000, true], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
+  ['name', 120, false], ['prompt', 8000, true], ['agent', 200, false], ['computer', 200, false],
 ] as const
-const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
+const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'acceptance', 'priority', 'waits']
 
 function fields(value: Record<string, unknown>): Fields {
   const result: Fields = {}
   for (const [key, max, empty] of TEXT_FIELDS) {
     if (Object.hasOwn(value, key)) result[key] = string(value[key], key, max, empty)
+  }
+  if (Object.hasOwn(value, 'acceptance')) {
+    const acceptance = value.acceptance
+    if (typeof acceptance !== 'string' || acceptance.trim().length > 4000) throw new Error('Invalid acceptance.')
+    result.acceptance = acceptance
   }
   if (Object.hasOwn(value, 'priority')) {
     const priority = value.priority
