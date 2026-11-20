@@ -54,6 +54,23 @@ async function mount(task, tasks = board) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={[]} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('offers a merge retry in the open task when checks also fail on main', async () => {
+  const pr = 'https://github.com/a/b/pull/1'
+  const reason = 'Checks fail without this change: Typecheck: missing types'
+  const { node } = await mount({
+    ...board[0], status: 'Review', approvalBy: 'person', dispatchState: 'awaiting_merge', pr,
+    mergeRequest: { id: 'request', head: 'head', pr, summary: '', state: 'blocked', reason },
+  })
+  const mergeDecision = vi.fn().mockResolvedValue(undefined)
+  window.perkos.tasks.mergeDecision = mergeDecision
+  expect(node.textContent).toContain(reason)
+  const retry = [...node.querySelectorAll('button')].find(button => button.textContent === 'Try the merge again')
+  expect(retry).toBeDefined()
+  await act(async () => retry.click())
+  expect(mergeDecision).toHaveBeenCalledExactlyOnceWith(board[0].id, 'request', true)
+})
+
 it.each([
   [undefined, 'Nobody yet', 'Sparky picks'],
   [{ nodeId: 'here', name: 'Here', moves: false }, 'Nobody yet', 'Sparky picks'],

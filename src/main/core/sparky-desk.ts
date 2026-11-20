@@ -549,7 +549,7 @@ export class SparkyDesk extends Service {
       this.buildContext(project, peers)].join('\n')
   }
 
-  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+  private liveBuilders(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
     const self = this.ctx.nodes.self()
     const local = this.ctx.get('router')?.status()
     const statuses = Object.fromEntries([...peers].flatMap(([id, peer]) =>
@@ -557,9 +557,15 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: this.ctx.projects.board(project.id), promised: {} }
     return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
+      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: 'not answering' as const }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
-      const { builders, reason } = buildAvailability(node.id, input)
+      return { node, status, ...buildAvailability(node.id, input) }
+    })
+  }
+
+  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+    return this.liveBuilders(project, peers).map(({ node, status, builders, reason }) => {
+      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
       if (status === undefined || reason === 'old status' || reason === 'other version') {
         return node.name + ': slots unknown (' + reason + ').'
       }
@@ -571,12 +577,11 @@ export class SparkyDesk extends Service {
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const computers = assignments(this.ctx, project, this.peerWork(peers), peers).slice(0, 20)
-    const builders = computers.map(node => {
+    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
       if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
-      return label + (node.candidates.filter(bot => bot.busyOn === undefined).slice(0, 20)
-        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') || node.reason || 'No free fitting builder')
+      return label + (builders?.slice(0, 20)
+        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason)
     }).join('\n')
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
