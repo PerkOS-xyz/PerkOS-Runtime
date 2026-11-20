@@ -41,7 +41,7 @@ function fixture(remoteError?: string, offline = false) {
   const peerReads: Record<string, unknown> = {
     ...stats,
     'nodes.load': { latest: null, series: [] },
-    'router.status': { working: 0, limit: 2, load: { cpuBusy: 22.27 } },
+    'router.status': { working: 0, limit: 2, load: { cpuBusy: 22.27 }, hold: { kind: 'installing' } },
     'bots.list': [reviewer],
     'tasks.work': [{ ...run(reviewer.id, 'review-round'), phase: 'review' }],
   }
@@ -117,6 +117,7 @@ it('returns compact project counts, live work, rounded load, and chart series', 
       {
         id: remote.id, online: true, lastSeenAt: expect.any(Number), cpuBusyPercent: 22.3, loadAverage: null, swapUsedPercent: null,
         builderSlots: { used: 0, allowed: 2 },
+        builderHold: { kind: 'installing' },
         agents: [{ ...reviewer, model: 'default', activity: 'reviewing', task: { code: 'TASK-2', name: 'Review it', column: 'Review' } }],
       },
     ],
