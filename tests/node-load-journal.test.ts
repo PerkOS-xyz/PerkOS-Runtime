@@ -55,9 +55,13 @@ it('journals one load sample each minute and attaches indexed database counts on
     vi.advanceTimersByTime(MINUTE_MS - 1)
     expect(samples()).toEqual([])
     vi.advanceTimersByTime(1)
+    expect(ctx.nodeLoad.read().latest?.app).toEqual({
+      cpuUnit: 'percentOfOneCore', cpuPercent: expect.closeTo(115, 1), memoryBytes: 10 * 1024 ** 2,
+    })
     expect(samples()).toEqual([{
       load1: 1, cores: 12, cpuIdlePct: 75, memFreePct: 50,
       main: { cpuPct: expect.any(Number), rssMb: expect.any(Number), heapUsedMb: expect.any(Number) },
+      processCpuUnit: 'percentOfOneCore',
       window: { cpuPct: expect.closeTo(85, 1), memoryMb: 4 },
       gpu: { cpuPct: 30, memoryMb: 6 },
       eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,

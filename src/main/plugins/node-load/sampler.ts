@@ -16,6 +16,7 @@ import type {} from '../../core/work'
 import type {} from '../../core/health'
 import type { Handler } from '../../api'
 import { nodeLoadEvents } from './events'
+import { NODE_LOAD_CPU_UNIT } from '../../../shared/logs'
 
 export { pressureOf, swapUsedPercent } from './pressure'
 
@@ -228,6 +229,7 @@ export class NodeLoadSampler extends Service {
         cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
         memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
+        processCpuUnit: NODE_LOAD_CPU_UNIT,
         window: metrics?.window ?? null,
         gpu: metrics?.gpu ?? null,
         eventLoopLagMs,
