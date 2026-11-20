@@ -197,8 +197,8 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
           expect(contrast(token(ink), token(surface)), `${id} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
         }
       }
-      for (const fill of ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb']) {
-        expect(contrast(token('--primary-ink'), token(fill)), `${id} button ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
+      for (const fill of ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
+        expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
       }
     }
   } finally {

@@ -802,6 +802,7 @@ export interface ProjectHome {
   problems: { failed: number; sentBack: number; mergeBlocked: number }
   pullRequests: number
   merges: number
+  mergedToday?: number
 }
 
 /** A project to pick up, from any business. */
@@ -814,6 +815,7 @@ export interface ProjectProgress {
   doneToday: number
   review: number
   working: number
+  building?: Array<Pick<Task, 'id' | 'code' | 'name' | 'ownerNode' | 'ownerName' | 'agentName'>>
   home?: ProjectHome
   /** The agents with tasks on the board. */
   agentIds: string[]
@@ -1668,7 +1670,7 @@ export interface PerkosApi {
     send(text: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
-    workload(projectId: string): Promise<HomeWorkload>
+    workload(projectId?: string): Promise<HomeWorkload>
   }
   /** The checks the app runs as it starts. */
   checks: {

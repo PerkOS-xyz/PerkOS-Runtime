@@ -1,0 +1,165 @@
+import { type CSSProperties, useEffect, useState } from 'react'
+import { ArrowRight } from 'lucide-react'
+import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
+import { duration } from '../../../shared/recap'
+
+type Waiting = HomeSummary['review'][number]
+type Computer = HomeWorkload['computers'][number]
+const day = 86_400_000
+const percent = ({ done, total }: ProjectProgress) => total === 0 ? 0 : Math.round(done / total * 100)
+const width = (value: number) => ({ '--progress': `${value}%` } as CSSProperties)
+const plural = (value: number, noun: string) => `${value} ${noun}${value === 1 ? '' : 's'}`
+
+function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id: string) => void) | undefined }) {
+  const load = computer.loadPerCorePercent?.[0]
+  const level = load == null ? 'unknown' : load < 70 ? 'healthy' : load < 100 ? 'high' : 'full'
+  const { used, allowed } = computer.builderSlots
+  return <li className="home-computer" data-load={level}>
+    {onOpen === undefined ? <strong>{computer.name}</strong> :
+      <button type="button" onClick={() => onOpen(computer.id)}>{computer.name}</button>}
+    <div className="home-gauge">
+      <svg viewBox="0 0 108 57" aria-hidden="true">
+        <path className="home-gauge-track" d="M 5 52 A 49 49 0 0 1 103 52" />
+        {load != null && <path className="home-gauge-fill" d="M 5 52 A 49 49 0 0 1 103 52"
+          pathLength={100} strokeDasharray={`${Math.min(100, Math.max(0, load))} 100`} />}
+      </svg>
+      {load != null && <b>{load}%</b>}
+    </div>
+    <small>{load == null ? computer.reason ?? computer.errors?.['nodes.load'] ?? 'No load sample yet.' : 'Load per core'}</small>
+    {used != null && allowed != null && <div className="home-slots">
+      <span aria-hidden="true">{Array.from({ length: Math.max(used, allowed) }, (_, index) => <i key={index} data-used={index < used} />)}</span>
+      <small><b>{used}/{allowed}</b> builder slots</small>
+    </div>}
+  </li>
+}
+
+export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes }: {
+  projects: readonly ProjectProgress[]
+  waiting: readonly Waiting[]
+  onOpenProject: (id: string, orgId: string) => void
+  onOpenItem: (item: Waiting) => void
+  onOpenNodes: ((id: string) => void) | undefined
+}) {
+  const [selected, setSelected] = useState('')
+  const [expanded, setExpanded] = useState(false)
+  const [now, setNow] = useState(Date.now)
+  const [computers, setComputers] = useState<Computer[] | 'failed'>()
+  useEffect(() => {
+    let active = true
+    const refresh = () => {
+      setNow(Date.now())
+      void window.perkos.home?.workload?.().then(result => {
+        if (active) setComputers(result.computers)
+      }, () => { if (active) setComputers('failed') })
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 60_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [])
+
+  const active = projects.filter(project => project.total > 0)
+  const empty = projects.length - active.length
+  const focus = projects.find(project => project.projectId === selected) ?? active[0] ?? projects[0]
+  const ordered = [...waiting].sort((a, b) => a.since - b.since)
+  const readings = Array.isArray(computers) ? computers : []
+  const names = new Map(readings.map(computer => [computer.id, computer.name]))
+  const projectNames = new Map(projects.map(project => [project.projectId, project.name]))
+  const age = (item: Waiting) => Math.max(0, now - item.since)
+  const total = (count: (project: ProjectProgress) => number) => projects.reduce((sum, project) => sum + count(project), 0)
+  const builders = new Set(projects.flatMap(project => (project.building ?? []).map(task => task.ownerNode ?? readings[0]?.id ?? '')))
+  const headlines = [
+    ['Needs you', waiting.length, ordered[0] === undefined ? 'Nothing waiting' : `Oldest · ${duration(age(ordered[0]))}`],
+    ['Building', total(project => project.working), `On ${plural(builders.size, 'computer')}`],
+    ['In review', total(project => project.review), `${plural(total(project => project.home?.pullRequests ?? 0), 'pull request')} open`],
+    ['Merged today', total(project => project.home?.mergedToday ?? 0), ''],
+  ] as const
+  const flow = focus === undefined ? [] : [
+    ['Waiting', Math.max(0, focus.total - focus.working - focus.review - focus.done)],
+    ['Building', focus.working], ['Review', focus.review], ['Done', focus.done],
+  ] as const
+  const problems = focus?.home?.problems
+  const issues = problems === undefined ? [] : ([
+    [problems.failed, 'failed'], [problems.sentBack, 'sent back'], [problems.mergeBlocked, 'merge blocked'],
+  ] as const).filter(([count]) => count > 0)
+
+  return <section className="home-data" aria-label="Work at a glance">
+    <dl className="home-headlines" aria-label="Work totals">
+      {headlines.map(([label, count, note]) => <div key={label}>
+        <dt>{label}</dt><dd><b>{count}</b>{note && <small>{note}</small>}</dd>
+      </div>)}
+    </dl>
+    <section aria-label="Needs you">
+      <h2>Needs you</h2>
+      {ordered.length === 0 ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
+        {ordered.slice(0, expanded ? undefined : 3).map(item => {
+          const project = projectNames.get(item.projectId) ?? item.projectId
+          const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
+          const type = item.questionId !== undefined ? 'Question' :
+            item.action === 'open-pull-request' || /^(Ready to merge|Needs a decision)$/.test(item.reason) ? 'Approve' : 'Review'
+          const subject = [item.code, item.taskId === undefined ? project : item.name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
+          const sentence = type === 'Question' ? `The coordinator has a question about “${subject}”.` :
+            type === 'Approve' ? `“${subject}” needs a decision.` : `“${subject}” needs your review.`
+          const pr = item.action === 'open-pull-request' ? item.pr : undefined
+          const elapsed = age(item)
+          return <li key={JSON.stringify([item.orgId, item.projectId, item.taskId, item.questionId])}>
+            <span className="home-chip" data-kind={type}>{type}</span>
+            <div><p>{sentence}</p><small>{project} · {computer}</small></div>
+            <div className="home-age" data-overdue={elapsed >= day}>
+              <time>{duration(elapsed)}</time><i aria-hidden="true" style={width(Math.max(4, Math.min(100, elapsed / day * 100)))} />
+            </div>
+            <button type="button" onClick={() => pr === undefined ? onOpenItem(item) : void window.perkos.openExternal(pr)}>
+              {pr !== undefined ? 'Open PR' : type === 'Question' ? 'Open question' : item.taskId === undefined ? 'Open project' : 'Open task'}
+            </button>
+          </li>
+        })}
+      </ul>}
+      {ordered.length > 3 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Show fewer' : `${ordered.length - 3} more`}
+      </button>}
+    </section>
+    <section aria-label="Project focus">
+      <header><h2>Project focus</h2>
+        {focus !== undefined && <select aria-label="Focus project" value={focus.projectId} onChange={event => setSelected(event.target.value)}>
+          {projects.map(project => <option key={project.projectId} value={project.projectId}>{project.name}</option>)}
+        </select>}
+      </header>
+      {focus === undefined ? <p>No projects yet.</p> : <>
+        <div className="home-focus-meta">
+          <b>{percent(focus)}%</b><span><b>{focus.done}/{focus.total}</b> done</span>
+          <span><b>{focus.doneToday ?? 0}</b> done today</span>
+          <span className="home-chip" data-kind={issues.length ? 'issues' : 'healthy'}>
+            {issues.length ? issues.map(([count, label]) => `${count} ${label}`).join(' · ') : 'No problems'}
+          </span>
+        </div>
+        <div className="home-segments" aria-hidden="true">{flow.map(([label, count]) => count > 0 &&
+          <i key={label} data-step={label} style={{ flexGrow: count }} />)}</div>
+        <ol className="home-flow-counts" aria-label="Task flow">{flow.map(([label, count]) =>
+          <li key={label} data-step={label}><i aria-hidden="true" />{label} <b>{count}</b></li>)}</ol>
+        {(focus.building?.length ?? 0) > 0 && <>
+          <h3>Building now</h3>
+          <ul className="home-building">{focus.building?.map(task => <li key={task.id}>
+            <button type="button" onClick={() => onOpenItem({ projectId: focus.projectId, orgId: focus.orgId, taskId: task.id,
+              name: task.name, reason: 'Building', since: focus.at, action: 'open' })}><code>{task.code}</code> {task.name}</button>
+            <small>{task.agentName ?? 'Unassigned'} · {names.get(task.ownerNode ?? '') ?? task.ownerName ?? task.ownerNode ?? 'Computer unknown'}</small>
+          </li>)}</ul>
+        </>}
+      </>}
+    </section>
+    <section aria-label="Computers">
+      <h2>Computers</h2>
+      {readings.length > 0 ? <ul className="home-computers">{readings.map(computer =>
+        <ComputerGauge key={computer.id} computer={computer} onOpen={onOpenNodes} />)}</ul> :
+        <p>{computers === 'failed' ? 'Could not read computer load.' : computers === undefined ? 'Reading computer load…' : 'No computers found.'}</p>}
+    </section>
+    <section aria-label="Active projects">
+      <h2>Active projects</h2>
+      {active.length > 0 && <ul className="home-active">{active.map(project => <li key={project.projectId}>
+        <button type="button" onClick={() => onOpenProject(project.projectId, project.orgId)}>
+          <span>{project.name}</span><i aria-hidden="true" style={width(percent(project))} />
+          <b>{percent(project)}%</b><ArrowRight size={14} aria-hidden="true" />
+        </button>
+      </li>)}</ul>}
+      {empty > 0 ? <p>{plural(empty, 'project')} with no tasks</p> : active.length === 0 && <p>No active projects.</p>}
+    </section>
+  </section>
+}
