@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { needsYou } from '../../shared/needs-you'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
@@ -71,12 +72,15 @@ const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-lig
 const stopShot = shot === 'sparky-task-stop'
 const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
-const deskShot = sparkyShot || projectChatShot || shot === 'desk-sparky'
+const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
+const knowledgeShot = shot === 'knowledge'
+const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
     files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
+    center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
     sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: shot === 'sparky-workload-light' ? 320 : 360,
   }))
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
@@ -99,7 +103,19 @@ if (shot === 'board' || deskShot) {
       },
     } : {} },
     coordination: { get: async () => ({ messages }) },
+    knowledge: {
+      overview: async () => project.goal,
+      notes: async () => [
+        { title: 'Release readiness', category: 'Goal', excerpt: 'Review the runtime changes before release.' },
+        { title: 'Screenshot proof', category: 'Decisions', excerpt: 'Capture each project tab with chat open.' },
+        { title: 'Local model checks', category: 'Learned', excerpt: 'Test small tasks on the built-in model.' },
+      ].map((note, i) => ({ ...note, id: `note-${i}`, scopeId: 'project:demo', path: `note-${i}.md`, updatedAt: now })),
+    },
     projects: {
+      file: async (_id: string, path: string) => ({ path, text: [
+        '# PerkOS Runtime', '', project.goal, '', '## Release checklist', '',
+        ...Array.from({ length: 120 }, (_, i) => `- [ ] Runtime check ${i + 1}`),
+      ].join('\n') }),
       folder: async () => [
         { name: 'src', path: 'src', kind: 'folder', size: 0 },
         { name: 'tests', path: 'tests', kind: 'folder', size: 0 },
@@ -112,6 +128,7 @@ if (shot === 'board' || deskShot) {
   } as unknown as PerkosApi
 }
 export function ShotBoard() {
+  const [knowledge, setKnowledge] = useState(knowledgeShot)
   const params = new URLSearchParams(location.search)
   const maximized = params.get('maximized') === 'true'
   const density = params.get('density')
@@ -123,7 +140,7 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard {...(deskShot ? { desk: {
+      <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
