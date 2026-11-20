@@ -891,7 +891,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             }}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
-            onOpenProjectSettings={(id, orgId) => { openProject(id, orgId); setSettingFocus({ projectId: id, field: 'reviewLimit' }) }}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return

@@ -916,7 +916,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         async call<T>(method: string, args: unknown[] = []) {
           return await handlers[method]!(...args) as T
         },
-      }, text(projectId, 'project'), true)
+      }, projectId === undefined ? undefined : text(projectId, 'project'), true)
       return {
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,

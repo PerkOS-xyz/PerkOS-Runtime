@@ -11,9 +11,7 @@ import { ProposalCard } from '../chat/ProposalCard'
 import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
-import { HomeCharts } from './HomeCharts'
-import { NeedsYouCard } from './NeedsYouCard'
-import { RecapCard } from './RecapCard'
+import { HomeDataPanel } from './HomeDataPanel'
 import { KnowledgeGraph } from './KnowledgeGraph'
 import { SelfRepair } from './SelfRepair'
 import { HomeCard } from './HomeCard'
@@ -35,7 +33,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -64,10 +62,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   onOpenNeedsYou: (item: HomeSummary['review'][number]) => void
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
-  /** Open the Nodes view, from a computer's part of the recap's bar. */
+  /** Open the Nodes view at a computer. */
   onOpenNodes?: (nodeId: string) => void
-  /** Open a project's settings at its Review limit. */
-  onOpenProjectSettings?: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
@@ -139,14 +135,10 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
-  const review = summary?.review ?? []
-  const projects = known
-  const recentProjects = projects.slice(0, PICK)
   const chats = (summary?.chats ?? []).flatMap(item => {
     const agent = bots.find(bot => bot.id === item.botId && bot.id !== sparky?.id)
     return agent === undefined ? [] : [{ item, agent }]
   }).slice(0, PICK)
-  const latestProject = recentProjects[0]
   const latestChat = chats[0]?.item
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
@@ -154,24 +146,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
 
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <NeedsYouCard waiting={review} projects={projects} onOpenItem={onOpenNeedsYou} />
-      <HomeCharts projects={projects} onOpenProject={onOpenProject} />
-      {summary !== undefined && <RecapCard waiting={review} projects={projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
-      {latestProject !== undefined && (
-        <HomeCard kind="projects" count={recentProjects.length} action={{ label: 'Open latest project', run: () => onOpenProject(latestProject.projectId, latestProject.orgId) }}>
-          {recentProjects.map(item => (
-            <button key={item.projectId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-              <span className="resume-project" aria-hidden="true" />
-              <span className="resume-text">
-                <span className="resume-name">{item.name}</span>
-                <span className="resume-progress" aria-label={`${item.done} of ${item.total} done`}><i style={{ width: `${item.total === 0 ? 0 : Math.round((item.done / item.total) * 100)}%` }} /></span>
-                <span className="resume-meta">{[`${item.done} of ${item.total} done`, item.working > 0 ? `${item.working} in progress` : '', item.review > 0 ? `${item.review} to review` : '', businessOf(item.orgId)].filter(Boolean).join(' · ')}</span>
-              </span>
-              <ArrowRight className="resume-go" aria-hidden="true" />
-            </button>
-          ))}
-        </HomeCard>
-      )}
+      <HomeDataPanel projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+        onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {latestChat !== undefined && (
         <HomeCard kind="conversations" count={chats.length} action={{ label: 'Resume latest conversation', run: () => onOpenChat(latestChat.botId, latestChat.orgId) }}>
           {chats.map(({ item, agent }) => (
