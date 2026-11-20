@@ -1,8 +1,8 @@
-import { readTheme, hueColor, useThemeRevision } from '../theme'
+import { readTheme, useThemeRevision } from '../theme'
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
 import sparkyHead from '../avatars/sparky-head.webp'
-import { categoryHue } from './categories'
+import { drawGraphDiamond, drawGraphDot, drawGraphFace, drawGraphLabel, drawGraphSquare, graphColor } from '../graphDrawing'
 
 /** One scope and its notes, as the brain draws them. */
 export interface BrainScope {
@@ -21,7 +21,6 @@ interface Item {
   count?: number
   /** How big it draws, when not by its count. */
   weight?: number
-  hue?: number
   excerpt?: string
 }
 type Node = Item & { x: number; y: number; z: number }
@@ -36,12 +35,11 @@ function spokes(source: BrainScope, center: string, items: Item[], links: Link[]
   for (const note of source.notes) groups.set(note.category, [...(groups.get(note.category) ?? []), note])
   for (const [category, notes] of groups) {
     const id = `cat:${source.scope.id}:${category}`
-    const hue = categoryHue(category)
-    items.push({ id, kind: 'category', label: category, scopeId: source.scope.id, category, count: notes.length, ...(small ? { weight: Math.max(1, notes.length * 0.5) } : {}), hue })
+    items.push({ id, kind: 'category', label: category, scopeId: source.scope.id, category, count: notes.length, ...(small ? { weight: Math.max(1, notes.length * 0.5) } : {}) })
     links.push({ source: center, target: id, kind: 'category' })
     for (const note of notes) {
       const noteId = `note:${source.scope.id}:${note.id}`
-      items.push({ id: noteId, kind: 'note', label: note.title, scopeId: source.scope.id, category, noteId: note.id, hue, excerpt: note.excerpt })
+      items.push({ id: noteId, kind: 'note', label: note.title, scopeId: source.scope.id, category, noteId: note.id, excerpt: note.excerpt })
       links.push({ source: id, target: noteId, kind: 'note' })
     }
   }
@@ -155,79 +153,28 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
   const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const { x, y } = node
-    const r = radius(node)
-    const color = (alpha = 1) => hueColor(node.hue ?? theme('--knowledge-default-hue'), theme('--knowledge-category-sl'), alpha)
+    const depthScale = node.kind === 'center' ? 1 : 0.9 + node.z * 0.2
+    const r = radius(node) * depthScale
+    const hovered = hover === node.id
+    const category = node.kind === 'category'
     ctx.save()
-    ctx.globalAlpha = lit(String(node.id)) ? 1 : 0.12
+    ctx.globalAlpha = (lit(node.id) ? 1 : 0.25) * (node.kind === 'center' ? 1 : 0.76 + node.z * 0.24)
     if (node.kind === 'center') {
-      ctx.shadowColor = theme('--ember')
-      ctx.shadowBlur = 30
-      if (center.scope.kind === 'global' && face !== undefined) {
-        ctx.beginPath()
-        ctx.arc(x, y, r * 0.9, 0, Math.PI * 2)
-        ctx.fillStyle = theme('--sparky-16')
-        ctx.fill()
-        ctx.shadowBlur = 0
-        ctx.drawImage(face, x - r * 1.25, y - r * 1.25, r * 2.5, r * 2.5)
-      } else {
-        ctx.beginPath()
-        ctx.moveTo(x, y - r)
-        ctx.lineTo(x + r, y)
-        ctx.lineTo(x, y + r)
-        ctx.lineTo(x - r, y)
-        ctx.closePath()
-        const gradient = ctx.createLinearGradient(x - r, y - r, x + r, y + r)
-        gradient.addColorStop(0, theme('--ember-soft'))
-        gradient.addColorStop(1, theme('--ember'))
-        ctx.fillStyle = gradient
-        ctx.fill()
-      }
+      drawGraphFace(ctx, x, y, r, theme(graphColor.sparky), face, 36)
     } else if (node.kind === 'hub') {
-      ctx.shadowColor = theme('--ember')
-      ctx.shadowBlur = hover === node.id ? 18 : 8
-      ctx.beginPath()
-      ctx.moveTo(x, y - r)
-      ctx.lineTo(x + r, y)
-      ctx.lineTo(x, y + r)
-      ctx.lineTo(x - r, y)
-      ctx.closePath()
-      ctx.fillStyle = theme('--ember')
-      ctx.fill()
-    } else if (node.kind === 'category') {
-      ctx.shadowColor = color()
-      ctx.shadowBlur = hover === node.id ? 20 : 10
-      ctx.beginPath()
-      ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fillStyle = color(0.9)
-      ctx.fill()
+      drawGraphDiamond(ctx, x, y, r, theme(graphColor.project))
+    } else if (category) {
+      drawGraphSquare(ctx, x, y, r, theme(graphColor.business), node.label, theme, hovered)
     } else {
-      ctx.beginPath()
-      ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fillStyle = color(hover === node.id ? 1 : 0.72)
-      ctx.fill()
+      drawGraphDot(ctx, x, y, r, theme(graphColor.task), hovered ? 10 : 5)
     }
     ctx.shadowBlur = 0
-    const named = node.kind !== 'note' || hover === node.id || scale > 2.6
-    if (named) {
-      const text = node.kind === 'category' ? `${node.label} · ${node.count ?? 0}` : node.label
-      const short = text.length > 30 ? `${text.slice(0, 29)}…` : text
-      const big = node.kind === 'center' || node.kind === 'hub'
-      ctx.font = `${big ? 700 : 500} ${Math.max(2.5, (big ? 12.5 : node.kind === 'category' ? 10.5 : 9) / scale)}px ${big ? "'Bricolage Grotesque', sans-serif" : "'IBM Plex Mono', monospace"}`
-      // Labels point away from the center, so the middle of the star stays readable.
-      const outward = node.kind === 'center' ? 1 : x >= 0 ? 1 : -1
-      ctx.textAlign = node.kind === 'center' ? 'center' : outward > 0 ? 'left' : 'right'
-      ctx.textBaseline = node.kind === 'center' ? 'top' : 'middle'
-      const at = node.kind === 'center' ? x : x + outward * (r + 4 / scale)
-      const top = node.kind === 'center' ? y + r + 4 / scale : y
-      ctx.lineJoin = 'round'
-      ctx.lineWidth = 3.2 / scale
-      ctx.strokeStyle = theme('--graph-label-outline')
-      ctx.strokeText(short, at, top)
-      ctx.fillStyle = node.kind === 'category' ? color() : node.kind === 'note' ? theme('--graph-text') : theme('--graph-brain-text')
-      ctx.fillText(short, at, top)
+    if (node.kind !== 'note' || hovered) {
+      const top = y + r * (node.kind === 'center' ? 1.35 : 1.25) + 2 / scale
+      drawGraphLabel(ctx, x, top, node.label, scale, (node.kind === 'note' ? 9 : 11) * depthScale, category, theme)
     }
     ctx.restore()
-  }, [lit, hover, face, center.scope.kind, theme])
+  }, [lit, hover, face, theme])
 
   const pixels = window.devicePixelRatio || 1
   useEffect(() => {
@@ -244,12 +191,10 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
       ctx.beginPath()
       ctx.moveTo(source.x, source.y)
       ctx.lineTo(target.x, target.y)
-      ctx.strokeStyle = lit(link.target) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-40') : theme('--line-ink-10')
-      ctx.lineWidth = link.kind === 'hub' ? 1.1 : 0.7
-      ctx.setLineDash(link.kind === 'hub' ? [3, 3] : [])
+      ctx.strokeStyle = lit(link.target) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-28') : theme('--line-ink-10')
+      ctx.lineWidth = 0.7
       ctx.stroke()
     }
-    ctx.setLineDash([])
     for (const node of projected) draw(node, ctx, zoom)
   }, [data, draw, focus, hover, lit, pixels, projected, size, theme, zoom])
 
@@ -275,6 +220,16 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     setTurning(false)
   }
 
+  const categories = data.nodes.filter(node => node.kind === 'category').length
+  const notes = data.nodes.filter(node => node.kind === 'note').length
+  const projects = satellites.filter(item => item.scope.kind === 'project').length
+  const otherScopes = satellites.length - projects
+  const countLine = [
+    ...(projects > 0 ? [`${projects} ${projects === 1 ? 'project' : 'projects'}`] : []),
+    ...(otherScopes > 0 ? [`${otherScopes} ${otherScopes === 1 ? 'scope' : 'scopes'}`] : []),
+    `${categories} ${categories === 1 ? 'category' : 'categories'}`,
+    `${notes} ${notes === 1 ? 'note' : 'notes'}`,
+  ].join(' · ')
   const hoveredNote = projected.find(node => node.id === hover && node.kind === 'note')
   return (
     <div className="brain" ref={box} data-shown="true">
@@ -322,6 +277,13 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
           }
         }}
       />
+      <div className="home-legend" role="group" aria-label="Knowledge graph legend">
+        <span data-kind="sparky">Sparky</span>
+        {satellites.length > 0 && <span data-kind="project">{otherScopes === 0 ? 'Projects' : 'Scopes'}</span>}
+        {categories > 0 && <span data-kind="business">Categories</span>}
+        {notes > 0 && <span data-kind="task">Notes</span>}
+      </div>
+      <p className="home-map-stats">{countLine}</p>
     </div>
   )
 }

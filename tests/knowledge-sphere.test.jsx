@@ -3,23 +3,25 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { KnowledgeView } from '../src/renderer/src/knowledge/KnowledgeView'
-import { categoryHue } from '../src/renderer/src/knowledge/categories'
+import { BrainGraph } from '../src/renderer/src/knowledge/BrainGraph'
+import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
 
 const scope = { id: 'project:p', kind: 'project', label: 'Launch' }
 const globalScope = { id: 'global', kind: 'global', label: 'Global' }
-const note = { id: 'plan', scopeId: scope.id, title: 'Launch plan', category: 'Decisions', excerpt: 'Pick a date', body: 'Launch on Monday.', path: 'plan.md', updatedAt: 0 }
+const note = { id: 'plan', scopeId: scope.id, title: 'Launch plan for the next release', category: 'Decisions', excerpt: 'Pick a date', body: 'Launch on Monday.', path: 'plan.md', updatedAt: 0 }
+const noteLabel = 'Launch plan for the next …'
 let root, container, context, circles, read
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
-  const methods = ['setTransform', 'clearRect', 'translate', 'scale', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'setLineDash', 'drawImage', 'save', 'restore']
+  const methods = ['setTransform', 'clearRect', 'translate', 'scale', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'roundRect', 'drawImage', 'save', 'restore']
   context = Object.fromEntries(methods.map(name => [name, vi.fn()]))
   context.createLinearGradient = () => ({ addColorStop: vi.fn() })
   circles = []
   context.clearRect.mockImplementation(() => { circles = [] })
   context.arc = (x, y, radius) => { circles.push({ x, y, radius }) }
-  context.fill = vi.fn(() => context.fillStyle)
+  context.fill = vi.fn(() => [context.fillStyle, context.shadowBlur, context.globalAlpha])
   context.stroke = vi.fn(() => [context.strokeStyle, context.lineWidth])
   context.fillText = vi.fn((text) => [text, context.font, context.fillStyle])
   context.strokeText = vi.fn((text) => [text, context.strokeStyle])
@@ -28,9 +30,9 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(320)
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
   for (const [name, value] of Object.entries({
-    '--knowledge-category-sl': '70%, 60%', '--line-ink-10': '#112233',
-    '--line-ink-40': '#334455', '--graph-label-outline': '#000',
-    '--graph-text': '#eee', '--graph-brain-text': '#fff',
+    '--sparky': '#ff69b4', '--ember': '#ff9900', '--ember-soft': '#ffbbaa',
+    '--text-muted': '#999', '--line-ink-10': '#112233', '--line-ink-28': '#334455',
+    '--graph-label-outline': '#000', '--graph-text': '#eee', '--graph-business-text': '#fff',
   })) document.documentElement.style.setProperty(name, value)
   read = vi.fn(async () => note)
   window.perkos = {
@@ -70,32 +72,64 @@ function pointer(canvas, type, { x, y }) {
   canvas.dispatchEvent(event)
 }
 
-const notePosition = () => circles.find(circle => circle.radius === 2.4)
+const notePosition = () => circles.find(circle => circle.radius < 3)
+const noteOpacity = () => context.fill.mock.results.map(result => result.value).findLast(([color]) => color === '#999')[2]
 
-it('keeps the existing shapes, theme colors, link styles and label styling', async () => {
+it('draws the System map shapes, glow and labels with a legend and counts', async () => {
   const canvas = await show({ scope: globalScope, onBrowse: () => {} })
-  const color = alpha => `hsla(${categoryHue(note.category)}, 70%, 60%, ${alpha})`
-  expect(canvas.closest('.home-card').querySelector('h2').textContent).toBe('Knowledge graph')
-  expect(canvas.closest('.home-card').querySelector('[aria-label="Maximize Knowledge graph"]')).not.toBeNull()
-  expect(canvas.closest('.brain').dataset.shown).toBe('true')
-  expect(context.fill.mock.results.map(result => result.value)).toEqual(expect.arrayContaining([color(0.9), color(0.72)]))
-  expect(context.setLineDash).toHaveBeenCalledWith([3, 3])
-  expect(context.stroke.mock.results.map(result => result.value)).toEqual(expect.arrayContaining([['#112233', 0.7], ['#112233', 1.1]]))
-  expect(context.fillText.mock.results.map(result => result.value)).toContainEqual(
-    ['Decisions · 1', "500 10.5px 'IBM Plex Mono', monospace", color(1)],
-  )
-  expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual(['Decisions · 1', '#000'])
-  expect(context.fillText.mock.calls.some(([text]) => text === note.title)).toBe(false)
+  const graph = canvas.closest('.brain')
+  const legend = graph.querySelector('[aria-label="Knowledge graph legend"]')
+  expect([...legend.children].map(item => item.textContent)).toEqual(['Sparky', 'Projects', 'Categories', 'Notes'])
+  expect(graph.querySelector('.home-map-stats').textContent).toBe('1 project · 1 category · 1 note')
+  expect(context.roundRect).toHaveBeenCalled()
+  expect(context.closePath).toHaveBeenCalled()
+  expect(context.fill.mock.results.map(result => result.value)).toEqual(expect.arrayContaining([
+    ['rgb(from #ff69b4 r g b / 0.13333333333333333)', 36, 1],
+    ['#ff9900', 10, expect.any(Number)],
+    ['#999', 5, expect.any(Number)],
+  ]))
+  expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#112233', 0.7])
+  for (const [label, color] of [['Global', '#eee'], ['Launch', '#eee'], ['Decisions', '#fff']]) {
+    expect(context.fillText.mock.results.map(result => result.value)).toContainEqual(
+      [label, expect.stringContaining("'IBM Plex Mono', monospace"), color],
+    )
+    expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual([label, '#000'])
+  }
+  expect(context.fillText.mock.calls.some(([text]) => text.startsWith('Launch plan'))).toBe(false)
   act(() => pointer(canvas, 'pointermove', notePosition()))
   expect(context.fillText.mock.results.map(result => result.value)).toContainEqual(
-    [note.title, "500 9px 'IBM Plex Mono', monospace", '#eee'],
+    [noteLabel, expect.stringContaining("'IBM Plex Mono', monospace"), '#eee'],
   )
+  expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual([noteLabel, '#000'])
   expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#334455', 0.7])
+  context.fillText.mockClear()
+  act(() => {
+    pointer(canvas, 'pointermove', { x: 220, y: 150 })
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1000 }))
+  })
+  expect(context.fillText.mock.calls.some(([text]) => text.startsWith('Launch plan'))).toBe(false)
+})
+
+it('draws Sparky’s head at the center once the image loads', async () => {
+  const face = new Image()
+  vi.stubGlobal('Image', function () { return face })
+  await show({ scope: globalScope, onBrowse: () => {} })
+  expect(face.getAttribute('src')).toBe(sparkyHead)
+  act(() => face.dispatchEvent(new Event('load')))
+  expect(context.drawImage).toHaveBeenCalledWith(face, -18, -18, 36, 36)
+})
+
+it('omits absent kinds from the legend', () => {
+  act(() => root.render(<BrainGraph center={{ scope: globalScope, notes: [] }} onCategory={() => {}} onNote={() => {}} />))
+  const legend = container.querySelector('[aria-label="Knowledge graph legend"]')
+  expect([...legend.children].map(item => item.textContent)).toEqual(['Sparky'])
+  expect(container.querySelector('.home-map-stats').textContent).toBe('0 categories · 0 notes')
 })
 
 it('rotates on a mouse drag and opens a project note at its new position on click', async () => {
   const canvas = await show({ scope: globalScope, onBrowse: () => {} })
   const start = notePosition()
+  const startOpacity = noteOpacity()
   const end = { x: start.x + 65, y: start.y + 45 }
   act(() => {
     pointer(canvas, 'pointerdown', start)
@@ -105,6 +139,8 @@ it('rotates on a mouse drag and opens a project note at its new position on clic
   const turned = notePosition()
   expect(turned.x).not.toBeCloseTo(start.x)
   expect(turned.y).not.toBeCloseTo(start.y)
+  expect(turned.radius).toBeGreaterThan(start.radius)
+  expect(noteOpacity()).toBeGreaterThan(startOpacity)
   act(() => pointer(canvas, 'pointerup', end))
   expect(read).not.toHaveBeenCalled()
   await act(async () => {
