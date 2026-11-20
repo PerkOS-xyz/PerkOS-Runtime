@@ -3,8 +3,10 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
-it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact']])('renders screenshot board with team %s and density %s', async (team, density) => {
-  history.replaceState({}, '', `/?shot=board${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
+it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
+  ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
+])('renders the board fixture with team %s, density %s and view %s', async (team, density, view = 'board') => {
+  history.replaceState({}, '', `/?shot=${view}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -32,6 +34,13 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (view.startsWith('sparky-workload')) {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      expect(panel.querySelectorAll('.sparky-workload .workload-chart')).toHaveLength(6)
+      expect(panel.querySelector('.workload-summary').textContent).toContain('Mac Studio')
+      expect(document.documentElement.dataset.theme).toBe(view.endsWith('-light') ? 'ember-day' : undefined)
+      return
+    }
     expect(host.querySelector('.board-col-hold').textContent).toBe('New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
     expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
     expect(host.querySelector('.room .project-computers')).toBeNull()
@@ -71,6 +80,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     errors.mockRestore()
     canvas.mockRestore()
     localStorage.clear()
+    delete document.documentElement.dataset.theme
     vi.unstubAllGlobals()
     window.perkos = previousApi
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment

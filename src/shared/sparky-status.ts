@@ -11,7 +11,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { MERGE_CHECK_TIMEOUT, noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
+import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -51,6 +51,11 @@ export interface StatusItem {
   name: string
   reason: string
   pr?: string
+  causeCode?: string
+  since?: number
+  repairing?: boolean
+  personAction?: string
+  activity?: { phase: 'review' | 'merge'; agent?: string; computer: string; state: 'working' | 'queued' }
   /** For a wait: the task it waits for. */
   parentId?: string
   /** Sparky's open questions about it, with the action each one offers. */
@@ -66,7 +71,7 @@ export interface StatusGroup {
 }
 
 export interface MergedItem { taskId: string; code?: string; name: string; pr?: string; by?: string; at: number }
-export interface RunningItem { taskId: string; code?: string; name: string; agent: string; computer: string; state: 'working' | 'queued'; activity?: string }
+export interface RunningItem { taskId: string; code?: string; name: string; agent: string; computer: string; state: 'working' | 'queued'; activity?: string; phase?: 'build' | 'checks' }
 
 export interface SparkyStatus {
   at: number
@@ -100,12 +105,18 @@ export interface NewsItem {
 /** What the app drew as cards in a Sparky chat. The model never reads these. */
 export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
+  | { kind: 'workload'; charts: import('./sparky-workload').WorkloadCharts }
   | { kind: 'news'; items: NewsItem[] }
   | { kind: 'done'; action: DeskAction; taskIds: string[] }
   | { kind: 'proposal'; intro: string; rows: Array<{
     label: string; details: string[]; setting?: true
     theme?: { current: ProjectTheme | null; proposed: ProjectTheme | null }
   }>; available: boolean }
+
+/** Whether a message completes the running turn. */
+export function isSparkyAnswer(card: SparkyCard | undefined): boolean {
+  return card === undefined || card.kind === 'proposal' || card.kind === 'workload'
+}
 
 const DAY_MS = 24 * 60 * 60_000
 const MOST_MERGED = 10
@@ -163,36 +174,114 @@ function mergedAt(task: Task): number {
 const questionGroup = (message: CoordinationMessage): Decision =>
   message.action?.kind === 'drop-wait' ? 'waiting' : noticeKind(message) === 'rounds' ? 'rounds' : 'decide'
 
-/** Where one task stands, when it waits on the person or runs through a review or a merge. */
-function classify(project: Project, task: Task, board: readonly Task[], pending: boolean, today: number): { decision: Decision; reason: string; parentId?: string } | undefined {
+const NEXT_PERSON_ACTION: Readonly<Record<string, string>> = {
+  'the builder still declined after a size retry': 'Resize the task on the board.',
+  'both reviewers ran out of time': 'Review the work yourself on the task card.',
+  'the reviewer ran out of time twice': 'Review the work yourself on the task card.',
+  'the reviewer round limit was reached': 'Record your review decision on the task card.',
+  'the reviewer sent it back three times': 'Record your review decision on the task card.',
+  'diff too large for every reviewer': 'Review the work yourself on the task card.',
+  'the reviewer asks you to decide': 'Record your decision on the task card after reading the reviewer’s question.',
+  'the reviewer asks you to look': 'Record your decision on the task card after checking what the reviewer asked you to look at.',
+  'the person stopped it': 'Review the work yourself on the task card.',
+  'it is larger than the merge limit': 'Raise the merge limit in Project settings.',
+  'the checks need the person': 'Resolve the check setup shown on the card in Project settings.',
+  'the latest main could not be brought in': 'Send the work back with a note about the conflict.',
+  'main conflicted with it again after 3 resolutions': 'Split the change into smaller tasks.',
+  'tests it did not change keep failing': 'Check the failing tests on the default branch.',
+  'waiting for a fresh approval': 'Approve the task again from its card.',
+}
+
+function personActionFor(reason: string): string | undefined {
+  return NEXT_PERSON_ACTION[reason] ?? PERSON_ACTIONS[reason]
+}
+
+type Classification = Pick<StatusItem, 'reason' | 'parentId' | 'causeCode' | 'repairing' | 'personAction' | 'activity'> & {
+  decision: Decision
+  sinceField?: string
+  since?: number
+}
+
+function classify(input: StatusInput, task: Task, today: number): Classification | undefined {
+  const { project, tasks: board, details } = input
   const sparky = project.selfRepair !== false
-  if (task.conflicts !== undefined) return { decision: 'decide', reason: 'Changed on two computers. Open it and pick the value to keep.' }
-  if (task.dispatchState === 'failed') return { decision: 'decide', reason: `Stopped trying: ${task.error ?? 'its runs failed twice in a row'}.` }
+  if (details !== undefined && task.dispatchState === 'after_update') return { decision: 'running', reason: 'Paused while the app updates. The task resumes after the update.', causeCode: 'app-updating', sinceField: 'dispatchState', repairing: true }
+  if (task.conflicts !== undefined) return { decision: 'decide', reason: 'Changed on two computers. Open it and pick the value to keep.', causeCode: 'concurrent-edits', personAction: 'Pick the value to keep on the task card.', sinceField: 'conflicts' }
+  if (task.dispatchState === 'failed' || (details !== undefined && task.dispatchState === 'held' && task.error)) return { decision: 'decide', reason: `Stopped trying: ${task.error ?? 'its runs failed twice in a row'}.`, causeCode: 'dispatch-failed', personAction: 'Start the task again from its card.', sinceField: 'dispatchState' }
   const merge = mergeCardState(project, task)
-  if (task.mergeRequest !== undefined && (merge === 'blocked' || merge === 'retry') && MERGE_CHECK_TIMEOUT.test(task.mergeRequest.reason)) {
-    return { decision: 'running', reason: noticeLine(task.mergeRequest.reason, sparky, task.repair, task.mergeRequest.tries ?? 0, today) }
+  const card = task.mergeRequest
+  if (card !== undefined && (merge === 'blocked' || merge === 'retry')) {
+    const timedOut = MERGE_CHECK_TIMEOUT.test(card.reason)
+    const retrying = merge === 'retry' || task.approvalBy === 'person' && task.approvedHead === card.head
+      && mergeAgainAfter(card.reason, card.tries ?? 0) !== undefined
+    if (details === undefined ? timedOut : retrying && (timedOut || UNTOUCHED_FAILURES.test(card.reason))) {
+      const reason = noticeLine(card.reason, sparky, task.repair, card.tries ?? 0, today)
+      return { decision: 'running', reason: timedOut ? reason : `${card.reason}. The merge runs again by itself.`,
+        causeCode: timedOut ? 'merge-check-timeout' : 'untouched-tests-failed', repairing: true, sinceField: 'mergeRequest' }
+    }
   }
-  if (task.mergeRequest !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging') {
-    const pr = pullLabel(task.mergeRequest.pr)
-    return { decision: 'decide', reason: merge === 'ready' ? `Ready to merge${pr === '' ? '' : ` ${pr}`}. Accept it on its card on the board.` : `Its merge waits${task.mergeRequest.reason === '' ? '' : `: ${task.mergeRequest.reason}`}. Look at it on its card on the board.` }
+  if (card !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging') {
+    const pr = pullLabel(card.pr)
+    const cause = reviewExit(card.reason)
+    const exit = cause.reason === 'unknown' ? reviewExit(`Waiting for you: ${card.reason}`) : cause
+    return merge === 'ready'
+      ? { decision: 'decide', reason: `Ready to merge${pr === '' ? '' : ` ${pr}`}. Accept it on its card on the board.`, personAction: 'Accept the merge on its card.' }
+      : { decision: 'decide', reason: `Its merge waits${card.reason === '' ? '' : `: ${card.reason}`}. Look at it on its card on the board.`,
+          causeCode: exit.reason === 'unknown' || exit.kind === 'none' ? 'merge-blocked' : causeCode(exit.reason),
+          personAction: MERGE_CHECK_TIMEOUT.test(card.reason) ? 'Review the current change and approve it again from the task card.'
+            : personActionFor(exit.reason) ?? 'Open the merge card and address the reason shown there.', sinceField: 'mergeRequest' }
   }
+  const review = task.reviews?.find(record => record.id === task.reviewAttempt && (record.state === 'queued' || record.state === 'reviewing'))
   const owner = ownerMergeLine(project, task)
-  if (owner !== undefined) return { decision: 'running', reason: owner }
-  if (task.reviewNotice !== undefined && task.reviewNotice !== '') {
-    const decision = decisionOf(task.reviewNotice)
-    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, undefined, today) }
+  const mergeNode = (task.dispatchState === 'awaiting_merge' || card?.state === 'merging') && owner === undefined ? project.merger?.nodeId : undefined
+  const offline = details?.offline.get(review?.nodeId ?? mergeNode ?? task.ownerNode ?? '')
+  if (offline !== undefined && (review !== undefined || mergeNode !== undefined || task.dispatchState === 'awaiting_merge'
+    || task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working')) {
+    return { decision: 'decide', reason: `Waiting for ${offline.name} to come online.`, causeCode: 'computer-offline', personAction: `Bring ${offline.name} online.`, since: offline.lastSeenAt === undefined ? undefined : Math.max(task.statusAt ?? task.updatedAt, offline.lastSeenAt) }
   }
-  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today, project.reviewRoundLimit) }
-  if (task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging') return { decision: 'running', reason: 'Approved. Waiting for its merge.' }
+  const merging = (): Classification['activity'] => ({
+    phase: 'merge', computer: details?.computers.get(mergeNode ?? task.ownerNode ?? '') ?? task.ownerName ?? input.here,
+    state: task.mergeRequest?.state === 'merging' || owner?.startsWith('Merging on') ? 'working' : 'queued',
+  })
+  if (owner !== undefined && (details === undefined || owner !== 'Merge stopped by the person.')) return { decision: 'running', reason: owner, activity: merging() }
+  if (details !== undefined && review !== undefined) return { decision: 'running', reason: reviewCardLine(project.review, task, review, sparky, today, project.reviewRoundLimit),
+    activity: reviewActivity(review) }
+  if (task.reviewNotice !== undefined && task.reviewNotice !== '') {
+    const exit = reviewExit(task.reviewNotice)
+    const decision = decisionForExit(exit)
+    const retrying = isWorkRetryNotice(task.reviewNotice) || /^No reachable reviewer|^Available reviewers cannot guarantee/.test(task.reviewNotice)
+      || mergeAgainTries(task) !== undefined
+    const repairing = retrying || (exit.kind === 'retry' || exit.kind === 'another reviewer' || exit.kind === 'local reviewer' || exit.kind === 'send back' && task.agentId !== undefined)
+      && (project.review === 'reviewer' || exit.reason === 'a test may add a secret') && canRepairTask(sparky, task.repair, today)
+    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, details === undefined ? undefined : mergeAgainTries(task), today),
+      ...(details !== undefined && exit.reason === 'waiting for a fresh approval' && { decision: 'look' as const }),
+      ...((exit.kind !== 'none' || retrying) && { causeCode: causeCode(exit.reason), sinceField: 'reviewNotice', repairing }),
+      personAction: personActionFor(exit.reason) }
+  }
+  if (review !== undefined) return { decision: 'running', reason: reviewCardLine(project.review, task, review, sparky, today, project.reviewRoundLimit),
+    activity: reviewActivity(review) }
+  if (task.dispatchState === 'awaiting_merge' || card?.state === 'merging') return { decision: 'running', reason: 'Approved. Waiting for its merge.', activity: merging() }
   if (task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined) {
-    return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.' }
+    return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.', personAction: 'Record your review decision on the task card.' }
   }
   if (task.status === 'Backlog') {
     const stuck = stuckParent(task, board)
-    if (stuck !== undefined) return { decision: 'waiting', reason: `Waits for ${taskLabel(stuck)}, which is stuck in Review.`, parentId: stuck.id }
+    if (stuck !== undefined) return { decision: 'waiting', reason: `Waits for ${taskLabel(stuck)}, which is stuck in Review.`, parentId: stuck.id,
+      causeCode: 'blocked-by-task', personAction: 'Drop the wait from the task card.' }
+    if (details !== undefined && task.waitNotice) {
+      const full = task.waitNotice.startsWith('Waits: every builder slot is taken')
+      return { decision: full ? 'running' : 'decide', reason: task.waitNotice, causeCode: full ? 'builder-slots-full' : 'builder-unavailable',
+        sinceField: 'waitNotice', repairing: full, personAction: 'Choose an available builder on the task card.' }
+    }
   }
   return undefined
 }
+
+const reviewActivity = (review: NonNullable<Task['reviews']>[number]): Classification['activity'] => ({
+  phase: 'review', agent: review.agentName, computer: review.nodeName, state: review.state === 'queued' ? 'queued' : 'working',
+})
+
+const causeCode = (reason: string): string => reason.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-$/, '')
 
 /**
  * The task a task waits for that is stuck in Review. Such a wait lasts until someone moves it: the same rule
@@ -207,11 +296,12 @@ export function stuckParent(task: Pick<Task, 'parents'>, board: readonly Task[])
  * The tasks of a project that run now or wait for their turn, as its status lists them.
  * @param board - the project's board, every cycle.
  */
-export function runningTasks(project: Project, board: readonly Task[]): Task[] {
-  return cycleTasks(project, board)
+export function runningTasks(project: Project, board: readonly Task[], details?: StatusInput['details']): Task[] {
+  return (details?.complete ? [...board] : cycleTasks(project, board))
+    .filter(task => details === undefined || (task.dispatchState !== 'after_update' && !details.offline.has(task.ownerNode ?? '')))
     .filter(task => task.status !== 'Done' && !wasMerged(task) && (task.status === 'In progress' || task.dispatchState === 'working' || task.dispatchState === 'queued'))
     .sort(byCode)
-    .slice(0, MOST_RUNNING)
+    .slice(0, details?.complete ? undefined : MOST_RUNNING)
 }
 
 export interface StatusInput {
@@ -229,6 +319,12 @@ export interface StatusInput {
   now: number
   /** The groups the project's desk shows; every group when absent. */
   groups?: readonly Decision[]
+  details?: {
+    complete: boolean
+    changedAt: (field: string, id: string) => number | undefined
+    offline: ReadonlyMap<string, { name: string; lastSeenAt?: number }>
+    computers: ReadonlyMap<string, string>
+  }
 }
 
 /**
@@ -239,10 +335,11 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   const { project, messages, work, now } = input
   const board = input.tasks
   const today = repairsToday(board, now)
-  const tasks = cycleTasks(project, board)
+  const { details } = input
+  const tasks = details?.complete ? board : cycleTasks(project, board)
 
   const merged: MergedItem[] = tasks
-    .filter(task => wasMerged(task) && now - mergedAt(task) <= DAY_MS)
+    .filter(task => wasMerged(task) && (details?.complete || now - mergedAt(task) <= DAY_MS))
     .map(task => {
       const pr = task.pr ?? task.mergeRequest?.pr
       const by = (task.mergeRequest?.mergedBy ?? /^Merged by (.+?)\.?$/.exec(task.reviewNotice ?? '')?.[1])?.replace(/^Merged by /, '')
@@ -251,23 +348,36 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     .sort((a, b) => b.at - a.at || byCode(a, b))
     .slice(0, MOST_MERGED)
 
-  const running: RunningItem[] = runningTasks(project, board)
+  const running: RunningItem[] = runningTasks(project, board, details)
     .map(task => {
       const run = work.find(each => each.taskId === task.id)
       const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId)) ?? task.agentName ?? 'An agent'
       const state: RunningItem['state'] = (run?.state ?? task.dispatchState) === 'queued' ? 'queued' : 'working'
-      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(task.ownerName ?? input.here), state, ...(run?.activity === undefined ? {} : { activity: cut(run.activity) }) }
+      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(run?.activity === undefined ? {} : { activity: cut(run.activity) }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
     })
   const runningIds = new Set(running.map(each => each.taskId))
 
   const items = new Map<string, StatusItem & { decision: Decision }>()
   for (const task of tasks) {
     if (task.status === 'Done' || wasMerged(task) || runningIds.has(task.id)) continue
-    const pending = task.reviews?.some(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing')) === true
-    const found = classify(project, task, board, pending, today)
+    const found = classify(input, task, today)
     if (found === undefined) continue
     const pr = task.pr ?? task.mergeRequest?.pr
-    items.set(task.id, { decision: found.decision, taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, reason: cut(found.reason), ...(pr === undefined ? {} : { pr }), ...(found.parentId === undefined ? {} : { parentId: found.parentId }) })
+    const item: StatusItem & { decision: Decision } = { decision: found.decision, taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }),
+      name: task.name, reason: cut(found.reason), ...(pr === undefined ? {} : { pr }), ...(found.parentId === undefined ? {} : { parentId: found.parentId }) }
+    if (details !== undefined) {
+      item.causeCode = found.causeCode
+      item.repairing = found.causeCode === undefined ? undefined : found.repairing ?? false
+      item.since = found.causeCode === undefined ? undefined :
+        found.since ?? (found.sinceField === 'mergeRequest' ? task.mergeRequest?.blockedAt : undefined)
+        ?? (found.sinceField === undefined ? undefined : details.changedAt(found.sinceField, task.id))
+        ?? (found.parentId === undefined ? undefined : details.changedAt('reviewNotice', found.parentId))
+        ?? task.statusAt ?? task.updatedAt
+      item.personAction = found.repairing || found.decision === 'running' ? undefined : found.personAction ?? suggestedAction(found.decision, task, item, board)
+      item.activity = found.activity
+    }
+    if (item.repairing) item.decision = 'running'
+    items.set(task.id, item)
   }
 
   // Sparky's open questions join their task's item, so a task shows once; one about a computer stands alone.
@@ -288,11 +398,18 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
         ...(task?.pr === undefined ? {} : { pr: task.pr }),
         ...(parentId === undefined ? {} : { parentId }),
         messages: [asked],
+        ...(details && { since: message.ts, causeCode: message.action?.kind ?? noticeKind(message), repairing: false, personAction: message.action?.label ?? 'Open the Sparky notice and follow its request.' }),
       })
       continue
     }
     item.messages = [...(item.messages ?? []), asked]
     if (parentId !== undefined) item.parentId ??= parentId
+    if (details !== undefined && item.messages.length === 1) {
+      item.personAction = message.action?.label ?? item.personAction ?? 'Open the Sparky notice and follow its request.'
+      item.since ??= message.ts
+      item.causeCode ??= message.action?.kind ?? noticeKind(message)
+      item.repairing = false
+    }
     // What runs by itself is not a question: once Sparky asks, the person's answer is what moves it.
     if (item.decision === 'running') {
       item.decision = questionGroup(message)
@@ -302,9 +419,14 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
 
   const groups: StatusGroup[] = DECISIONS.flatMap(decision => {
     const all = [...items.values()].filter(item => item.decision === decision).map(({ decision: _decision, ...item }) => item).sort(byCode)
-    return all.length === 0 ? [] : [{ decision, label: DECISION_LABELS[decision], items: all.slice(0, MOST_ITEMS), more: Math.max(0, all.length - MOST_ITEMS) }]
+    return all.length === 0 ? [] : [{ decision, label: DECISION_LABELS[decision], items: details?.complete ? all : all.slice(0, MOST_ITEMS), more: details?.complete ? 0 : Math.max(0, all.length - MOST_ITEMS) }]
   })
   return forDesk({ at: now, merged, running, groups }, input.groups)
+}
+
+function suggestedAction(decision: Decision, task: Task, item: StatusItem, board: readonly Task[]): string {
+  const action = actionsFor(decision).find(action => canDo(action, task, item, board))
+  return action === undefined ? 'Open the task card and address the reason shown there.' : ACTION_LABELS[action] + ' from the task card.'
 }
 
 /**

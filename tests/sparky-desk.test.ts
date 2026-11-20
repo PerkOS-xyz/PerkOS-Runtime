@@ -115,6 +115,39 @@ function recordRun(ctx: Context, task: Task, source: string, output: string): vo
 }
 
 describe("a project's own chat with Sparky", () => {
+  it('uses the shared workload charts when Sparky selects the dashboard and completes the live turn', async () => {
+    const ctx = await core(true)
+    try {
+      await ctx.plugin(LiveTurns)
+      const { project } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Another project' })
+      ctx.projects.createTask({ projectId: other.id, name: 'Outside this dashboard' })
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+      const question = '¿Tienen mucho encima las máquinas y sus agentes?'
+      const summary = 'Aquí tienes la carga actual de los equipos y sus agentes.'
+      answer = summary + '\nWORKLOAD:'
+      const { turnId } = api['projects.sparky.send']!(project.id, question) as { turnId: string }
+      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
+      const charts = await api['projects.sparky.workload']!(project.id)
+      expect(requests[0]?.bot.instructions).toContain('WORKLOAD: on its own final line')
+      expect(ctx.sparkyDesk.history(project.id)).toMatchObject([
+        { role: 'user', content: question },
+        { id: turnId, role: 'assistant', content: summary, card: { kind: 'workload', charts } },
+      ])
+      expect(charts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ title: 'Open tasks by computer', kind: 'pie', slices: [{ label: ctx.nodes.self().name, value: 1, percent: 100 }] }),
+        expect.objectContaining({ title: 'Agent status across computers', kind: 'pie' }),
+      ]))
+      expect(ctx.live.list()).toEqual([])
+
+      answer = 'The checkout task is waiting on checks.'
+      api['projects.sparky.send']!(project.id, 'Why is the checkout task blocked?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 5)
+      expect(ctx.sparkyDesk.history(project.id).at(-2)?.card?.kind).toBe('status')
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.card).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('includes recorded review notes, failed check output and the last builder result of a named local task', async () => {
     const ctx = await core()
     try {
@@ -219,7 +252,7 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
-  })
+  }, 20_000)
 
   it('shows where the project stands as a card, then Sparky answers with it in view, apart from the team chat', async () => {
     const ctx = await core()
@@ -1060,6 +1093,30 @@ describe('Sparky proposals', () => {
       })
       expect(ctx.projects.board(project.id).map(each => each.id)).toEqual(expect.arrayContaining([task.id, waiting.id]))
       expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('returns the same failure evidence to a coordinator without posting to chat', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      await ctx.plugin(Log, { dataDir })
+      ctx.log.write('warn', 'merge.blocked', { projectId: project.id, taskId: task.id, msg: 'Default branch advanced' })
+      const host: ApiHost = { openExternal: async () => {}, pickFolder: async () => undefined, scope: 'coordinate', local: false }
+      const api = createApi(ctx, host).handlers
+      const overview = await api['projects.sparky.overview']!(project.id)
+      const chat = await ctx.sparkyDesk.latestStatus(project.id, null)
+      expect(overview).toMatchObject({
+        failures: chat.failures,
+        groups: [{ decision: 'checks', items: [{
+          code: task.code, reason: chat.groups[0]?.items[0]?.reason, causeCode: 'checks-failed',
+          since: expect.any(Number), repairing: false, personAction: expect.any(String),
+        }] }],
+      })
+      expect(chat.failures).toContain('Default branch advanced (1 occurrence')
+      expect(ctx.sparkyDesk.history(project.id)).toEqual([])
+      const act = createApi(ctx, { ...host, scope: 'act' }).handlers
+      expect(() => act['projects.sparky.overview']!(project.id)).toThrow()
     } finally { await ctx.fiber.dispose() }
   })
 

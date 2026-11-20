@@ -1,3 +1,4 @@
+import { isSparkyAnswer } from '../../../shared/sparky-status'
 import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage } from '../../../shared/contract'
 import { LIVE_OFF, type LiveEvent, type LiveState, liveStep, spokenLanguage } from '../../../shared/live-talk'
@@ -169,7 +170,7 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     }
     if (answering(live)) { asked.current.began = true; return }
     if (newAnswer) return answer(completed)
-    const last = history.slice(asked.current.length).findLast(message => message.role === 'assistant' && (message.card === undefined || message.card.kind === 'proposal'))
+    const last = history.slice(asked.current.length).findLast(message => message.role === 'assistant' && isSparkyAnswer(message.card))
     if (asked.current.began && last !== undefined) return answer(last)
     const began = asked.current.began
     const timer = window.setTimeout(() => dispatch(began ? { type: 'answered', text: '' } : { type: 'failed', why: `${latest.current.name} did not answer, so the live conversation stopped.` }), began ? ANSWER_SHOWS_MS : TURN_STARTS_MS)

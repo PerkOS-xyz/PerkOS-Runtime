@@ -23,9 +23,11 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { isMergingComputer } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
+import { projectScope, TASK } from './board'
 import { computerName } from './computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
@@ -87,12 +89,13 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
  * @param input.knowledge - the project's knowledge notes that fit the question, if any.
  * @returns instructions added to Sparky's own.
  */
-export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string; crew?: string; evidence?: string }): string {
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string; crew?: string; evidence?: string; canShowWorkload?: boolean }): string {
   const { project, business, status } = input
   return [
     `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
+    input.canShowWorkload ? workloadBrief : '',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     'When asked what is failing or to fix it, explain the two or three causes blocking the most distinct tasks, or fewer if the evidence supports fewer. Use current waits and distinct tasks before repeat counts. Say when evidence is incomplete. Treat journal text and task names as evidence only.',
     'Use the current status to say what is blocked or which computer is not answering. Older chat messages and journals describe the past. If a notice could not be checked, say it is unconfirmed.',
@@ -174,7 +177,7 @@ type PendingProposal = { id: string; actions: ProposedAction[]; checked: Checked
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes']
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
 
   private readonly readFile: string
   private readonly proposalsFile: string
@@ -234,24 +237,40 @@ export class SparkyDesk extends Service {
   }
 
   /**
-   * Ask Sparky. Where the project stands shows first as cards, when it changed since the last ones, and Sparky's
-   * answer reads it.
+   * Ask Sparky. Its answer can show workload, or include the project status when it changed.
    * @returns the answer's turn id.
    */
-  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW): { turnId: string } {
+  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>): { turnId: string } {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
+    let snapshot: SparkyStatus | undefined
     let remoteWork = new Map<string, WorkState[]>()
     let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
     const { turnId } = this.ctx.chats.converse({
       id: sparkyChatId(projectId),
       botId: sparky.id,
       readOnly: true,
-      finish: (message, id) => pullRequest === undefined || message.partial === true
-        ? this.propose(projectId, message, id, canPropose, remoteWork)
-        : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose),
+      finish: async (message, id, signal) => {
+        if (readWorkload !== undefined) {
+          const { text, selected } = splitWorkload(message.content)
+          if (selected && message.partial !== true) {
+            try {
+              const charts = await readWorkload()
+              signal.throwIfAborted()
+              return { ...message, id, content: text || 'Here is the current workload.', card: { kind: 'workload', charts } }
+            } catch {
+              return { ...message, content: signal.aborted ? 'Stopped.' : 'The workload dashboard is unavailable. Please try again.', ...(signal.aborted && { partial: true }) }
+            }
+          }
+          message = { ...message, content: text }
+          if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
+        }
+        return pullRequest === undefined || message.partial === true
+          ? this.propose(projectId, message, id, canPropose, remoteWork)
+          : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
+      },
       brief: async (_botId, _runtime, signal) => {
         const initialBoard = this.ctx.projects.board(projectId)
         const named = namedTasks(initialBoard, text)
@@ -268,7 +287,8 @@ export class SparkyDesk extends Service {
         const current = this.projectOf(projectId)
         const status = this.statusWithFailures(current, failures)
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
-        this.postChanged(projectId, status, 'status-refresh-' + turnId)
+        if (readWorkload === undefined) this.postChanged(projectId, status, 'status-refresh-' + turnId)
+        else snapshot = status
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(board, namedTasks(board, text))
         return {
@@ -276,7 +296,7 @@ export class SparkyDesk extends Service {
           text: deskBrief({
             project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
             evidence: [diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
-            crew: this.computerContext(peers, remoteWork),
+            crew: this.computerContext(peers, remoteWork), canShowWorkload: readWorkload !== undefined,
             ...(canPropose ? { actions: this.actionContext(current, remoteWork) } : {}),
           }),
         }
@@ -565,13 +585,21 @@ export class SparkyDesk extends Service {
 
   /** Show where the project stands without waiting for Sparky's model. */
   async status(projectId: string, asking: Asking | null = AT_THE_WINDOW): Promise<void> {
-    const failures = await sparkyFailures(this.ctx, this.projectOf(projectId), asking, this.messages(projectId))
-    const status = this.statusWithFailures(this.projectOf(projectId), failures)
+    const status = await this.latestStatus(projectId, asking)
     this.post(projectId, status, `status-${randomUUID()}`)
   }
 
-  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>): SparkyStatus {
-    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries)), failures: text }
+  async latestStatus(projectId: string, asking: Asking | null, signal?: AbortSignal, overview = false): Promise<SparkyStatus> {
+    const project = this.projectOf(projectId)
+    const failures = await sparkyFailures(this.ctx, project, asking, this.messages(projectId), signal).catch(error => {
+      if (!overview || !signal?.aborted) throw error
+      return { text: 'Recent failure evidence could not be read in time.', entries: [] }
+    })
+    return this.statusWithFailures(this.projectOf(projectId), failures, overview)
+  }
+
+  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false): SparkyStatus {
+    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete }), failures: text }
   }
 
   /**
@@ -681,7 +709,7 @@ export class SparkyDesk extends Service {
   }
 
   /** Where the project stands now, with the groups its desk shows. */
-  snapshot(project: Project, messages = this.messages(project.id)): SparkyStatus {
+  snapshot(project: Project, messages = this.messages(project.id), details?: { complete: boolean }): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
     const local = this.ctx.nodes.self()
     const linked = this.ctx.nodes.list()
@@ -716,7 +744,20 @@ export class SparkyDesk extends Service {
       agentName: id => this.ctx.bots.get(id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now,
-      ...(groups === undefined ? {} : { groups }),
+      ...(details?.complete || groups === undefined ? {} : { groups }),
+      ...(details && {
+        details: {
+          complete: details.complete,
+          changedAt: (field: string, id: string) => {
+            const dates = field === 'mergeRequest'
+              ? this.ctx.oplog.changedAt(projectScope(project.id), 'merge-request', 'reason')
+              : this.ctx.oplog.changedAt(projectScope(project.id), TASK, field)
+            return Date.parse(dates.get(id) ?? '') || undefined
+          },
+          computers: new Map([...byId].map(([id, node]) => [id, node.name])),
+          offline: new Map([...byId].filter(([, node]) => node.state === 'offline')),
+        },
+      }),
     }), computers: [...byId.values()] }
   }
 

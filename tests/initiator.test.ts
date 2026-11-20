@@ -18,7 +18,7 @@ import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work } from '../src/main/core/work'
+import { reviewSource, Work } from '../src/main/core/work'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
 import type { Task } from '../src/shared/contract'
@@ -223,13 +223,18 @@ it('keeps who set each step of a merge and of a review going', async () => {
   ctx.projects.recordMerge(task, { ...card, state: 'merged' }, { kind: 'person' })
   expect((await lines('merge.'))).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person:window', 'merge.merged person:window'])
 
-  ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
-  const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
+  const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'builtin', model: '', instructions: '' })
+  ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
+  hold = new Promise(resolve => { release = resolve })
+  ctx.projects.setReview(project.id, 'reviewer')
+  const current = ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
+  const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: reviewer.id, agentName: reviewer.name, nodeId: self.id, nodeName: self.name, source: reviewSource(current), prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
   ctx.projects.createReview(record)
-  ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
+  await expect.poll(() => ctx.projects.reviewRecord(project.id, record.id)?.state).toBe('reviewing')
   // The paired device requests the stop, and the reviewer records the cancellation.
   await call(tablet, 'tasks.stop', task.id)
-  expect(await lines('review.')).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet', 'review.cancelled reviewer'])
+  await expect.poll(() => lines('review.'))
+    .toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet', 'review.cancelled reviewer'])
 })
 
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {

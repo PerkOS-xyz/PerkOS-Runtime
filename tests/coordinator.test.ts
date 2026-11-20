@@ -289,6 +289,7 @@ describe('project rules', () => {
     const dataDir = folders.at(-1)!
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rules project' })
+    ctx.projects.setReview(project.id, 'person')
     answers = {}
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
     vi.spyOn(ctx.work, 'consult').mockResolvedValue('Run the type check before handing in.')
@@ -329,6 +330,9 @@ describe('project rules', () => {
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
     const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
     await ctx.work.reviewAnswer(reviewer.id, prompt)
-    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse().map(entry => entry.data)).toEqual([{ titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }, { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }])
+    const rulesSent = { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }
+    const journal = async (agentId: string) => (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId })).entries.map(entry => entry.data)
+    expect(await journal(builder.id)).toEqual([rulesSent])
+    expect(await journal(reviewer.id)).toEqual([rulesSent])
   })
 })

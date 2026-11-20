@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events'
 import { AT_THE_WINDOW, type Asking } from '../../shared/initiator'
 import type { Context } from '@deepseek-ai/cordis'
 import { logLevels, logTimeBounds, type LogPage, type LogQuery, type LogResults, type LogEntry } from '../../shared/logs'
@@ -34,7 +35,7 @@ export function journalComputers(value: unknown = 'all'): 'all' | string[] {
   return value
 }
 
-export async function queryAll(ctx: Context, value: unknown = {}, targets?: unknown, asking: Asking = AT_THE_WINDOW): Promise<LogResults> {
+export async function queryAll(ctx: Context, value: unknown = {}, targets?: unknown, asking: Asking = AT_THE_WINDOW, signal?: AbortSignal): Promise<LogResults> {
   const filter = journalFilter(value)
   const computers = journalComputers(targets)
   const self = ctx.nodes.self()
@@ -51,11 +52,16 @@ export async function queryAll(ctx: Context, value: unknown = {}, targets?: unkn
     const status = { id, name: known.find(node => node.id === id)?.name ?? id, answered: false, truncated: false }
     if (previous?.[id] === null) return { status: { ...status, answered: true }, page: { entries: [], truncated: false, cursor: null } as LogPage }
     let timer: ReturnType<typeof setTimeout> | undefined
+    let abort: Disposable | undefined
     try {
+      signal?.throwIfAborted()
       const request = { ...filter, cursor: previous?.[id] ?? null, positions: true }
       const page = await Promise.race([
         id === self.id ? localJournal(ctx, request) : ctx.nodes.call(id, 'logs.query', [request], asking) as Promise<LogPage>,
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Journal request timed out after 15 seconds.')), 15_000) }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Journal request timed out after 15 seconds.')), 15_000)
+          if (signal !== undefined) abort = addAbortListener(signal, () => reject(signal.reason))
+        }),
       ])
       if (!page || !Array.isArray(page.entries) || !Array.isArray(page.positions)
         || !page.entries.every(entry => typeof entry?.ts === 'string' && Number.isFinite(Date.parse(entry.ts)) && typeof entry.event === 'string')
@@ -66,7 +72,7 @@ export async function queryAll(ctx: Context, value: unknown = {}, targets?: unkn
       return { status: { ...status, answered: true, truncated: page.truncated }, page }
     } catch (error) {
       return { status: { ...status, error: error instanceof Error ? error.message : String(error) }, page: undefined }
-    } finally { clearTimeout(timer) }
+    } finally { clearTimeout(timer); abort?.[Symbol.dispose]() }
   }))
   const merged = pages.flatMap((source, index) => (source.page?.entries ?? []).map(entry => ({ entry: redact(entry) as LogEntry, index })))
     .sort((a, b) => b.entry.ts.localeCompare(a.entry.ts) || a.index - b.index)

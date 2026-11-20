@@ -48,9 +48,20 @@ beforeEach(async () => {
       calls.push(message)
       const results: Record<string, unknown> = {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
+        'projects.sparky.overview': message.args[0] === 'project' ? {
+          merged: [{ taskId: 'merged', code: 'TASK-3', name: 'Shipped', at: 900 }],
+          running: [{ taskId: 'live', code: 'TASK-4', name: 'Building', agent: 'Builder', computer: 'Other computer', state: 'working' }],
+          groups: [
+            { decision: 'checks', items: [{ taskId: 'task-id', code: 'TASK-1', name: 'Build', reason: 'Checks failed.', causeCode: 'checks-failed', since: 500, repairing: false, personAction: 'Send back from the task card.' }] },
+            { decision: 'running', items: [{ taskId: 'retry', reason: 'The merge runs again by itself.', causeCode: 'merge-check-timeout', since: 600, repairing: true }] },
+          ],
+          failures: 'Merge blocks: checks failed (1 occurrence)',
+        } : { merged: [], running: [], groups: [] },
+        'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
+        'nodes.builderStatus': { cores: 4, running: 1, limit: 2 },
         'tasks.list': [task, movedTask],
         'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
-        'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240' }],
+        'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240', state: 'offline', lastSeenAt: 700 }],
         'bots.list': [{ id: 'agent', name: 'Builder' }],
         'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }],
       }
@@ -204,7 +215,13 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     return replies.find(r => r.id === id)!
   }
   send(1, 'initialize')
-  expect((await response(1)).result.capabilities).toEqual({ tools: {} })
+  const initialized = (await response(1)).result
+  expect(initialized.capabilities).toEqual({ tools: {} })
+  expect(initialized.instructions.split('\n\n')).toHaveLength(3)
+  expect(initialized.instructions).toMatch(/^Call overview first/)
+  expect(initialized.instructions).toMatch(/Sparky[\s\S]*Backlog[\s\S]*In progress[\s\S]*Review[\s\S]*Done/)
+  expect(initialized.instructions).toContain('Never approve work, merge it, or change access or permissions.')
+  expect(initialized.instructions).toContain('Use workload for charts.')
   send(2, 'tools/call', { name: 'pair', arguments: { code: '123456' } })
   expect((await response(2)).result.isError).toBeUndefined()
   send(3, 'tools/call', { name: 'wait_for', arguments: { milestones: ['merged'], timeout_ms: 2000 } })
@@ -214,6 +231,23 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     inputSchema: { required: ['project', 'name', 'prompt'], properties: { pin: { type: 'boolean' } } },
   })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
+  expect(listed.find(t => t.name === 'overview')?.description).toContain('Use workload for charts.')
+  send(5, 'tools/call', { name: 'overview', arguments: {} })
+  const overview = JSON.parse((await response(5)).result.content[0].text)
+  expect(overview.summary).toContain('TASK-1 (Send back from the task card)')
+  expect(overview.summary).not.toContain('\n')
+  expect(overview).toMatchObject({
+    needsPerson: [{ code: 'TASK-1', action: 'Send back from the task card.' }],
+    running: [{ code: 'TASK-4', agent: 'Builder', computer: 'Other computer', phase: 'build' }],
+    stuck: [{ causeCode: 'checks-failed', since: 500, repairing: false }, { causeCode: 'merge-check-timeout', since: 600, repairing: true }],
+    lastMerges: [{ code: 'TASK-3', at: 900 }],
+    computers: [
+      { id: 'local-id', online: true, loadPerCorePercent: [50, 25, 12.5], builderSlots: { used: 1, allowed: 2 } },
+      { id: 'other-id', online: false, lastSeenAt: 700, loadPerCorePercent: null, builderSlots: { used: null, allowed: null } },
+    ],
+    failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
+  })
+  expect(calls.map(call => call.method)).not.toContain('logs.query')
   expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()

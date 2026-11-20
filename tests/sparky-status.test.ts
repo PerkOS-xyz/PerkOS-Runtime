@@ -59,6 +59,20 @@ describe("a project's status for its Sparky chat", () => {
     expect(group(status, 'running')?.items[0]?.reason).toContain(reason)
   })
 
+  it('uses the current merge approval to tell whether a timed-out merge will retry', () => {
+    const reason = 'Merge checks without this change: Stopped after 20 minutes (Tests)'
+    const pr = 'https://github.com/shop/site/pull/12'
+    const status = (approvedHead: string) => snapshot({
+      project: { ...project, merger: { nodeId: 'self', agentId: 'reviewer', name: 'Studio' } },
+      tasks: [task(1, { pr, approvalBy: 'person', approvedHead, dispatchState: 'awaiting_merge',
+        mergeRequest: { id: 'm1', head: 'abc', pr, summary: '', state: 'blocked', reason } })],
+      messages: [], work: [],
+      details: { complete: true, changedAt: () => undefined, computers: new Map(), offline: new Map() },
+    })
+    expect(group(status('abc'), 'running')?.items[0]).toMatchObject({ causeCode: 'merge-check-timeout', repairing: true })
+    expect(group(status('old'), 'decide')?.items[0]).toMatchObject({ repairing: false, personAction: expect.any(String) })
+  })
+
   it('groups real-looking tasks by the decision they wait for, each with its plain reason', () => {
     const status = snapshot()
     expect(status.groups.map(each => each.decision)).toEqual(['look', 'decide', 'conflicts', 'too-large', 'rounds', 'checks', 'cancelled', 'waiting', 'running'])
@@ -104,6 +118,44 @@ describe("a project's status for its Sparky chat", () => {
     expect(text).toContain('Merged in the last day: TASK-1 Task 1 (PR #12).')
     expect(text).toContain('Running now: TASK-10 Task 10 · Builder on Mac mini.')
     expect(text).toContain('Waiting on the person, Conflicts with main:')
+  })
+
+  it('reports current review activity, automatic repairs and the action that settles a question', () => {
+    const since = NOW - 2 * HOUR
+    const status = snapshot({
+      details: {
+        complete: true,
+        changedAt: (field, id) => field === 'reviewNotice' && id === 't6' ? since : undefined,
+        computers: new Map([['self', 'Studio']]),
+        offline: new Map(),
+      },
+    })
+    expect(group(status, 'running')?.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'TASK-6', causeCode: 'checks-failed', since, repairing: true, personAction: undefined }),
+      expect.objectContaining({ code: 'TASK-9', activity: { phase: 'review', agent: 'Reviewer', computer: 'Studio', state: 'working' } }),
+    ]))
+    expect(group(status, 'waiting')?.items[0]).toMatchObject({
+      code: 'TASK-11', causeCode: 'blocked-by-task', repairing: false, personAction: 'Drop the wait',
+    })
+    expect(status.merged.map(item => item.code)).toEqual(['TASK-1', 'TASK-2'])
+  })
+
+  it('reports offline computers for active work without treating idle backlog cards as stuck', () => {
+    const since = NOW - HOUR
+    const status = snapshot({
+      tasks: [task(1, { status: 'Backlog' }), task(2, { status: 'In progress', dispatchState: 'working' })],
+      messages: [],
+      details: {
+        complete: true,
+        changedAt: () => undefined,
+        computers: new Map([['self', 'Studio']]),
+        offline: new Map([['self', { name: 'Studio', lastSeenAt: since }]]),
+      },
+    })
+    expect(status.running).toEqual([])
+    expect(group(status, 'decide')?.items).toMatchObject([
+      { code: 'TASK-2', causeCode: 'computer-offline', since, repairing: false, personAction: 'Bring Studio online.' },
+    ])
   })
 
   it('gives the same snapshot for the same board, in the same order', () => {
