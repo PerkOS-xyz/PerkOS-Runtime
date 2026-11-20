@@ -8,6 +8,16 @@ const mini = { nodeId: 'mini', name: 'Mac mini', local: false, online: true, ver
 const studio = { nodeId: 'studio', name: 'Mac Studio', local: false, online: false, agents: 0, reviewers: [], problem: 'It no longer knows this computer.' }
 const problem = { id: 'a', nodeId: 'mini', computer: 'Mac mini', text: 'Mac mini kept finding no reviewer it could reach, so its tasks waited in Review.', fix: 'Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.', version: '0.1.1234', at: Date.UTC(2026, 10, 12, 3, 0), times: 1, over: false, projects: ['PerkOS Runtime'] }
 
+it('shows main-thread warnings under a heading for this computer', () => {
+  const warning = { at: problem.at, op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 }
+  const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop, mini], problems: [], mainThreadWarnings: [warning] }} />)
+  const container = document.createElement('div')
+  container.innerHTML = markup
+  const section = container.querySelector('section[aria-labelledby="health-main-thread"]')
+  expect(section.querySelector('h3').textContent).toBe('Main-thread warnings on this computer')
+  expect(section.textContent).toContain('task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).')
+})
+
 it('says nothing keeps failing when nothing does', () => {
   const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [] }} />)
   expect(markup).toContain('Nothing keeps failing on your computers.')

@@ -34,5 +34,6 @@
   {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
   {"size":"1440x1050","view":"home"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
-  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"}
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
+  {"size":"1280x800","view":"health"}
 ]

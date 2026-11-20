@@ -37,7 +37,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -1367,7 +1367,7 @@ export class Work extends Service {
       const fields = { ...mergeJournal(local), by }
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
-      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
+      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
@@ -4093,7 +4093,10 @@ export class Work extends Service {
         })
       }
       // The project's own checks run on the work before the person sees it.
-      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields)
+      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields, {
+        taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
+        attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
+      })
       if (this.gone()) return
       const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
@@ -4199,7 +4202,7 @@ export class Work extends Service {
    * Run the project's checks on a task's worktree, showing each on its card.
    * A check list that cannot be read is a failed check, not lost work.
    */
-  private async check(run: Run, worktree: string, project: Project, fields: LogFields): Promise<TaskProof[]> {
+  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun): Promise<TaskProof[]> {
     const onFinished = checkJournal(this.ctx.get('log'), fields)
     try {
       return await checkLine.run({
@@ -4237,7 +4240,7 @@ export class Work extends Service {
         // Silent: a tree that cannot be read again counts as changed, so the proof stays unpinned.
         const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
           && await reviewedTree(worktree).catch(() => undefined) === tree
-        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
       })
     } finally {
       if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)

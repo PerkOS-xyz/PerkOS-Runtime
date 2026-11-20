@@ -1,5 +1,5 @@
 import { readTaskAttempt } from './attempt-journal'
-import { validProofImage } from '../../shared/proof'
+import { readProofShot, validProofImage } from '../../shared/proof'
 import { readRuntimeIdentity } from '../../shared/model'
 /**
  * The project board as shared data. Each task is an entity `task` in its
@@ -50,7 +50,19 @@ export function fit(value: string, longest = LONGEST): string {
   return cut
 }
 
-function readProof(value: unknown): TaskProof[] | undefined {
+function readCapture(taskId: string, value: unknown): TaskProof['capture'] {
+  if (typeof value !== 'object' || value === null) return undefined
+  const raw = value as Record<string, unknown>
+  const { attemptId, runNumber } = raw
+  const computer = text(raw.computer)
+  const taskCode = text(raw.taskCode)
+  const shot = readProofShot(raw.shot)
+  if (raw.taskId !== taskId || typeof runNumber !== 'number' || !Number.isSafeInteger(runNumber) || runNumber < 1
+    || attemptId !== `${taskId}:${runNumber}` || computer === undefined || shot === undefined) return undefined
+  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), attemptId, runNumber, computer, shot }
+}
+
+function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
   if (!Array.isArray(value)) return undefined
   const proof = value.flatMap((item): TaskProof[] => {
     if (typeof item !== 'object' || item === null) return []
@@ -65,7 +77,8 @@ function readProof(value: unknown): TaskProof[] | undefined {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
-    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    const capture = readCapture(taskId, raw.capture)
+    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -88,7 +101,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const priority = fields['priority']
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
-  const proof = readProof(fields['proof'])
+  const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
   if (status === 'Done' && typeof fields.reviewClosedAt === 'number' && fields.reviewClosedAt === fields.statusAt) optional.reviewClosed = true
   const attempt = readTaskAttempt(id, fields.attempt)
