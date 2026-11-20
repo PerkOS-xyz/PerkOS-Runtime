@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
-import { type ApiHost, COORDINATOR_NO_AGENTS, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
+import { type ApiHost, COORDINATOR_CANNOT_APPROVE, COORDINATOR_NO_AGENTS, createApi, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
@@ -12,11 +12,12 @@ import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Stats } from '../src/main/core/stats'
-import { RemoteAccess } from '../src/main/remote'
+import { fromJson, RemoteAccess } from '../src/main/remote'
 import type { Bot, NodeView } from '../src/shared/contract'
 import { askingOf, type Asking } from '../src/shared/initiator'
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator } from '../src/coordinator/client'
+import { personOnlySettings } from '../src/shared/sparky-settings'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
@@ -188,6 +189,90 @@ describe('a coordinator creating and editing agents', () => {
     expect(here.bots.get(local.id)?.name).toBe('Cook')
     await expect(callTool(client, 'agent_update', { agent: 'Cook', avatar: 'x' })).rejects.toThrow('Remove unknown field avatar.')
     expect(calls.filter(([method]) => method === 'nodes.call').map(([, args]) => args[1])).toEqual(['runtimes.list', 'bots.create', 'bots.list', 'bots.update'])
+  })
+})
+
+describe('coordinator project settings and cycles', () => {
+  let client: Coordinator
+  let project: string
+
+  beforeEach(async () => {
+    await here.plugin(Projects, { dataDir: dirs[0]! })
+    project = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime' }).id
+    const api = createApi(here, helper(false)).handlers
+    client = { call: async (method: string, args: unknown[] = []) => api[method]!(...fromJson(JSON.parse(JSON.stringify(args)))) } as unknown as Coordinator
+  })
+
+  it('reads and changes all supported settings and journals the device', async () => {
+    const before = here.projects.setMergePolicy(project, ['private/**'], 700, 80_000, 12)
+    const { id: nodeId, name } = here.nodes.self()
+    const agent = here.bots.create({ name: 'Merger', role: 'merger', runtime: 'codex', model: '', instructions: '' })
+    expect(await callTool(client, 'project_settings', { project })).toEqual({
+      project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
+      router: null, routerMoves: false, merger: null, mergeAfterApproval: false, autoRun: false,
+      mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true,
+    })
+
+    const changes = {
+      review: 'person', reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
+      merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
+      checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+    }
+    for (const [field, value] of Object.entries(changes)) {
+      await callTool(client, 'project_set_setting', { project, field, value })
+    }
+    expect(await callTool(client, 'project_settings', { project })).toMatchObject({
+      ...changes, router: { nodeId, name }, merger: { ...changes.merger, name: agent.name + ' on ' + name.split(' · ')[0] },
+    })
+    expect(here.projects.project(project)).toMatchObject({ mergeSensitivePaths: ['private/**'] })
+    expect(here.projects.project(project)?.access).toBe(before.access)
+    await expect(callTool(client, 'project_set_setting', { project, field: 'merger', value: null })).resolves.toMatchObject({ merger: null })
+    await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'nobody' })).resolves.toMatchObject({ router: null, routerMoves: false })
+    const entries = (await here.log.query({ projectId: project, eventPrefix: 'project.setting_changed' })).entries
+    expect(entries).toHaveLength(Object.keys(changes).length + 2)
+    for (const [field, value] of Object.entries(changes)) {
+      expect(entries).toContainEqual(expect.objectContaining({ by: 'coordinator:Helper', data: { field, value } }))
+    }
+  })
+
+  it('carries unfinished tasks to the next cycle and refuses a stale retry', async () => {
+    const done = here.projects.createTask({ projectId: project, name: 'Finished', status: 'Done' })
+    const pending = here.projects.createTask({ projectId: project, name: 'Pending' })
+    await expect(callTool(client, 'cycle_close', { project, cycle: 1 })).resolves.toEqual({ closedCycle: 1, currentCycle: 2 })
+    await expect(callTool(client, 'cycle_close', { project, cycle: 1 })).rejects.toThrow('current open cycle')
+    expect(here.projects.task(done.id)?.cycleId).toBe(done.cycleId)
+    expect(here.projects.task(pending.id)?.cycleId).toBe(here.projects.project(project)?.currentCycleId)
+    expect((await here.log.query({ projectId: project, eventPrefix: 'project.cycle_closed' })).entries).toEqual([
+      expect.objectContaining({ by: 'coordinator:Helper', data: { cycle: 1 } }),
+    ])
+  })
+
+  it('checks scope and refuses privileged fields and invalid changes without writing', async () => {
+    const before = here.projects.project(project)
+    const change = (field: string, value: unknown) => callTool(client, 'project_set_setting', { project, field, value })
+    const host = helper(false)
+    const view: ApiHost = { ...host, scope: 'view' }
+    const agent: ApiHost = { ...remote, local: false, peer: 'peer', asking: { for: { kind: 'agent', agentId: 'builder' } } }
+    await expect(call(here, view, 'projects.getSettings', project)).resolves.toMatchObject({ project })
+    for (const [device, refusal] of [[view, VIEW_ONLY], [{ ...host, scope: 'act' }, NOT_FROM_A_DEVICE], [agent, NOT_FOR_AN_AGENT]] as const) {
+      await expect(call(here, device, 'projects.closeCurrentCycle', project, 1)).rejects.toThrow(refusal)
+      await expect(call(here, device, 'projects.changeSetting', project, { field: 'review', value: 'person' })).rejects.toThrow(refusal)
+    }
+    for (const field of ['access', 'allow', 'allowedCommands', 'folder', 'mergeSensitivePaths', 'routerSettings']) {
+      await expect(change(field, 'full')).rejects.toThrow(personOnlySettings)
+      await expect(call(here, host, 'projects.changeSetting', project, { field, value: 'full' })).rejects.toThrow(personOnlySettings)
+    }
+    await expect(call(here, host, 'projects.changeSetting', project, { field: 'review', value: 'person', access: 'full' })).rejects.toThrow(personOnlySettings)
+    await expect(call(here, host, 'projects.setReview', project, 'person')).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
+    await expect(call(here, host, 'projects.setMergePolicy', project, [], 100)).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
+    await expect(call(here, host, 'tasks.approve', 'task')).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
+    await expect(change('merger', { nodeId: 'missing', agentId: 'missing' })).rejects.toThrow('available merging agent')
+    await expect(change('routerMoves', true)).rejects.toThrow('routing computer first')
+    await expect(change('checkMinutes', 4)).rejects.toThrow('Invalid value')
+    await expect(change('autoRun', 'true')).rejects.toThrow('Invalid value')
+    await expect(callTool(client, 'cycle_close', { project, cycle: 1.5 })).rejects.toThrow('valid cycle')
+    expect(here.projects.project(project)).toEqual(before)
+    expect((await here.log.query({ projectId: project, eventPrefix: 'project.' })).entries).toEqual([])
   })
 })
 

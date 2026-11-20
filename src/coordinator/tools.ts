@@ -6,6 +6,7 @@ import type { LogPage, LogQuery } from '../shared/logs'
 import { selfRepairScore } from '../shared/self-repair'
 import type { StatFacts } from '../shared/stats'
 import { workload } from './workload'
+import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -20,6 +21,13 @@ export const tools = [
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
+  tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
+  tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
+  tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here or nobody. Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. ' + personOnlySettings, {
+    project: string,
+    field: { ...string, description: 'Supported settings: ' + settingFields.join(', ') },
+    value: { type: ['string', 'integer', 'boolean', 'object', 'null'] },
+  }, ['project', 'field', 'value']),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt']),
@@ -40,16 +48,25 @@ export const tools = [
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
   const spec = tools.find(t => t.name === name)
   if (!spec) throw new Error('Unknown tool. Use tools/list to choose a coordinator tool.')
-  for (const key of spec.inputSchema.required) if (typeof input[key] !== 'string' || !String(input[key]).trim()) throw new Error(`Provide ${key}.`)
+  for (const key of spec.inputSchema.required) {
+    const schema = spec.inputSchema.properties[key] as { type: string | string[] }
+    if (!Object.hasOwn(input, key) || (schema.type === 'string' && (typeof input[key] !== 'string' || !String(input[key]).trim()))) throw new Error(`Provide ${key}.`)
+  }
   for (const [key, value] of Object.entries(input)) {
     const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[]; minimum?: number; maximum?: number } | undefined
-    if (!schema) throw new Error(`Remove unknown field ${key}.`)
+    if (!schema) throw new Error(name === 'project_set_setting' ? personOnlySettings : `Remove unknown field ${key}.`)
     if (schema.type === 'boolean' && typeof value !== 'boolean') throw new Error(`Provide a valid ${key}.`)
     const maximum = name === 'digest' && key === 'hours' ? Infinity : schema.maximum ?? 600000
     if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > maximum)) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'project_settings') return client.call('projects.getSettings', [input.project])
+  if (name === 'cycle_close') return client.call('projects.closeCurrentCycle', [input.project, input.cycle])
+  if (name === 'project_set_setting') {
+    const { field, value } = parseSetting(input.field, input.value)
+    return client.call('projects.changeSetting', [input.project, { field, value }])
+  }
   if (name === 'workload') return workload(client, input.project as string | undefined)
   if (name === 'logs_query') {
     const self = await client.call<{ id: string; name: string }>('nodes.self')
