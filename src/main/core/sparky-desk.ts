@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
+import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId } from '../../shared/chats'
 import type { BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
@@ -79,6 +80,18 @@ const MOST_FEEDBACK = 4_000
 const MOST_SEEN = 5_000
 const STATUS_REPLY = 'PROJECT_STATUS'
 const generalStatus = /^(?:status(?: update)?(?: please)?|(?:what(?:'s| is) (?:the |our )?(?:project )?status)|(?:how (?:are we|is the project) doing)|where (?:do we stand|does the project stand))[?.!]*$/i
+
+const aboutRuntime = /\b(?:build(?:er)?s?|merg(?:e[sd]?|ing)|pull[ -]requests?|PRs?|computers?|machines?|nodes?|Mac(?:s| Studio| mini)?)\b/i
+
+function withLocalUpdate(message: ChatMessage, line: string | undefined): ChatMessage {
+  if (line === undefined || message.partial === true) return message
+  const append = (text: string) => [text, line].filter(Boolean).join('\n\n')
+  return {
+    ...message,
+    content: append(message.content),
+    ...(message.card?.kind === 'proposal' && { card: { ...message.card, intro: append(message.card.intro) } }),
+  }
+}
 
 const ACTIONS: readonly DeskAction[] = ['approve', 'review-again', 'drop-wait', 'start', 'send-back']
 
@@ -320,30 +333,32 @@ export class SparkyDesk extends Service {
         const idle = snapshot?.idleReason === undefined || snapshot.waitingGroups === undefined
           ? undefined : builderIdleText({ idleReason: snapshot.idleReason, waitingGroups: snapshot.waitingGroups })
         const content = builders ? [this.liveBuilderAnswer(this.projectOf(projectId), peers), idle].filter(Boolean).join('\n') : reply.text
+        const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
         if (readWorkload !== undefined && showWorkload && message.partial !== true) {
           try {
             const charts = await readWorkload()
             signal.throwIfAborted()
             const intro = content || 'Here is the current workload.'
-            return { ...message, id, content: !builders && idle ? intro + '\n' + idle : intro, card: { kind: 'workload', charts } }
+            return withLocalUpdate({ ...message, id, content: !builders && idle ? intro + '\n' + idle : intro, card: { kind: 'workload', charts } }, update)
           } catch {
             if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
             const unavailable = 'The workload dashboard is unavailable. Please try again.'
-            return { ...message, content: builders ? content + '\n\n' + unavailable : unavailable }
+            return withLocalUpdate({ ...message, content: builders ? content + '\n\n' + unavailable : unavailable }, update)
           }
         }
         message = { ...message, content }
-        if (builders) return { ...message, id }
+        if (builders) return withLocalUpdate({ ...message, id }, update)
         if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
         if (snapshot !== undefined && message.partial !== true
           && (message.content.trim() === STATUS_REPLY || generalStatus.test(text.trim()))) {
           this.post(projectId, snapshot, 'status-refresh-' + id)
           return { ...message, content: statusText(snapshot) }
         }
-        return pullRequest === undefined || message.partial === true
-          ? this.propose(projectId, message, id, canPropose, peers, text, signal)
+        const result = pullRequest === undefined || message.partial === true
+          ? await this.propose(projectId, message, id, canPropose, peers, text, signal)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
+        return withLocalUpdate(result, update)
       },
       brief: async (_botId, _runtime, signal) => {
         const initialBoard = this.ctx.projects.board(projectId)
@@ -429,7 +444,10 @@ export class SparkyDesk extends Service {
     let peers = new Map<string, PeerStatus>()
     const turn = this.ctx.chats.send(sparky.id, text, undefined, {
       readOnly: true,
-      finish: (message, id, signal) => this.propose(scope, message, id, true, peers, text, signal, true),
+      finish: async (message, id, signal) => withLocalUpdate(
+        await this.propose(scope, message, id, true, peers, text, signal, true),
+        aboutRuntime.test(text) || builderQuestion.test(text) || generalStatus.test(text.trim()) ? this.localUpdate() : undefined,
+      ),
       brief: async (_botId, _runtime, signal) => {
         peers = await this.peerStatus(AT_THE_WINDOW, { routing: true })
         signal?.throwIfAborted()
@@ -906,6 +924,10 @@ export class SparkyDesk extends Service {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
   }
 
+  private localUpdate(local = this.ctx.nodes.self(), linked = this.ctx.nodes.list(), now = Date.now()): string | undefined {
+    return waitingBuildLine(local, latestKnownBuild([local, ...linked]), now)
+  }
+
   /** Where the project stands now, with the groups its desk shows. */
   snapshot(project: Project, messages = this.messages(project.id), details?: { complete: boolean; since?: number; freeComputers?: string[]; builderIdle?: BuilderIdleReason | undefined }): SparkyStatus {
     const tasks = this.ctx.projects.board(project.id)
@@ -934,6 +956,7 @@ export class SparkyDesk extends Service {
     } catch {
       // A desk this computer does not have: every group, as for a project made by hand.
     }
+    const localUpdate = this.localUpdate(local, linked, now)
     return { ...details?.builderIdle, ...sparkyStatus({
       project,
       tasks,
@@ -961,7 +984,7 @@ export class SparkyDesk extends Service {
           offline: new Map([...byId].filter(([, node]) => node.state === 'offline')),
         },
       }),
-    }), computers: [...byId.values()] }
+    }), computers: [...byId.values()], ...(localUpdate === undefined ? {} : { localUpdate }) }
   }
 
   private messages(projectId: string): CoordinationMessage[] {

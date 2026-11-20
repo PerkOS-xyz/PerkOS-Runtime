@@ -481,6 +481,61 @@ describe("a project's own chat with Sparky", () => {
     }
   })
 
+  it('reports the local build lag and pending wait in status until the update is current', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.80', latestBuild: 82, updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'settling',
+      }
+      const line = 'This computer is 2 builds behind · Update waiting 12 min · Waiting for merges to settle'
+      await ctx.sparkyDesk.status(project.id)
+      const behind = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(behind?.content.split('\n')).toContain(line)
+      expect(behind?.card).toMatchObject({ status: { localUpdate: line } })
+
+      ctx.nodes.version.version = '1.4.82'
+      await ctx.sparkyDesk.status(project.id)
+      const current = cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)
+      expect(current?.content).not.toContain('Update waiting')
+      expect(current?.card).not.toHaveProperty('status.localUpdate')
+
+      ctx.nodes.version = { version: '1.4.80', latestBuild: 82 }
+      await ctx.sparkyDesk.status(project.id)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).not.toContain('builds behind')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('adds the pending update to builder, merge and computer replies', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.nodes.version = {
+        version: '1.4.81', updatingTo: 'abcdef0',
+        updatePendingSince: Date.now() - 12 * 60_000, updateWaitReason: 'merge check',
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'studio', name: 'Mac Studio', url: 'http://studio', state: 'offline', linkedAt: 0, queued: [], latestBuild: 82 },
+      ])
+      const line = 'This computer is 1 build behind · Update waiting 12 min · Waiting for a running merge check'
+      const replies = new Map<string, ChatMessage>()
+      ctx.on('turn/event', event => {
+        if (event.type === 'turn/done') replies.set(event.turnId, event.message)
+      })
+      for (const question of ['Which builders are free?', 'What merged today?', 'Is the Mac Studio online?', 'What is the project goal?']) {
+        const { turnId } = ctx.sparkyDesk.send(project.id, question)
+        await until(() => replies.has(turnId))
+        const updateLines = replies.get(turnId)!.content.split('\n').filter(text => text.includes('Update waiting'))
+        expect(updateLines).toEqual(question === 'What is the project goal?' ? [] : [line])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps the thread across a restart, and counts what the person has not read', async () => {
     const ctx = await core()
     const { project, task } = stuck(ctx)
