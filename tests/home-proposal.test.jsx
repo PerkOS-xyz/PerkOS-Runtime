@@ -322,7 +322,22 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(rows('.home-computer:first-child .home-slots i').map(slot => slot.dataset.used)).toEqual(['true', 'false', 'false'])
   expect(query('[data-load="unknown"]').textContent).toContain('Link closed')
   expect(query('[data-load="unknown"] .home-gauge-fill')).toBeNull()
-  expect(rows('.home-active li')).toHaveLength(2)
+  const donuts = rows('.home-active button')
+  expect(donuts).toHaveLength(2)
+  const segments = donut => [...donut.querySelectorAll('circle')].map(circle => [
+    circle.dataset.step, circle.getAttribute('stroke-dasharray'), circle.getAttribute('stroke-dashoffset'),
+  ])
+  expect(segments(donuts[0])).toEqual([
+    ['Done', '37.5 100', '0'], ['Review', '25 100', '-37.5'],
+    ['Building', '25 100', '-62.5'], ['Waiting', '12.5 100', '-87.5'],
+  ])
+  expect(segments(donuts[1])).toEqual([['Waiting', null, '0']])
+  expect(donuts.map(donut => donut.querySelector('.home-donut-center').textContent)).toEqual(['38%done', '0%done'])
+  expect(donuts.map(donut => [...donut.querySelectorAll('.home-donut-legend > span')].map(item => item.textContent))).toEqual([
+    ['Done 3', 'Review 2', 'Building 2', 'Waiting 1'], ['Done 0', 'Review 0', 'Building 0', 'Waiting 4'],
+  ])
+  const chart = donuts[0].querySelector('svg[role="img"]')
+  expect(document.getElementById(chart.getAttribute('aria-labelledby')).textContent).toBe('38% done. Done 3, Review 2, Building 2, Waiting 1.')
   expect(query('[aria-label="Active projects"] p').textContent).toBe('2 projects with no tasks')
   await act(async () => { const select = query('[aria-label="Focus project"]'); select.value = 'p2'; select.dispatchEvent(new Event('change', { bubbles: true })) })
   expect(query('.home-focus-meta .home-chip').textContent).toBe('2 failed · 1 merge blocked')
@@ -335,4 +350,28 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(css).toContain('--load-ink: var(--home-load-full)')
   expect(css).toContain('stroke: var(--load-ink, var(--ok))')
   expect(css).toMatch(/data-load='unknown'[^\n]+stroke-dasharray: 4 5/)
+})
+
+it('shows a full Done ring and reveals active projects beyond the first six', async () => {
+  const projects = Array.from({ length: 7 }, (_, index) => ({
+    ...summary.projects[0], projectId: `project-${index}`, name: `Project ${index + 1}`, done: 4,
+  }))
+  await home([], undefined, { summary: { ...summary, projects } })
+  const section = container.querySelector('[aria-label="Active projects"]')
+  const donuts = () => [...section.querySelectorAll('.home-active button')]
+  expect(donuts()).toHaveLength(6)
+  const fullRing = donuts()[0].querySelectorAll('circle')
+  expect(fullRing).toHaveLength(1)
+  expect(fullRing[0].dataset.step).toBe('Done')
+  expect(fullRing[0].hasAttribute('stroke-dasharray')).toBe(false)
+  expect(donuts()[0].querySelector('.home-donut-center').textContent).toBe('100%done')
+  const more = section.querySelector('button[aria-expanded="false"]')
+  expect(more.textContent).toBe('More (1)')
+  await act(async () => { more.click() })
+  expect(more.getAttribute('aria-expanded')).toBe('true')
+  expect(donuts()).toHaveLength(7)
+  await act(async () => { donuts()[6].click() })
+  expect(opened).toHaveBeenCalledExactlyOnceWith('project-6', 'o1')
+  await act(async () => { more.click() })
+  expect(donuts()).toHaveLength(6)
 })
