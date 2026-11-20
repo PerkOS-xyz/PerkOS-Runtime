@@ -1,3 +1,4 @@
+import { SettingSelect } from './SettingControls'
 import { Fragment, useEffect, useState, type FormEvent } from 'react'
 import type { PerkosApi } from '../../../shared/contract'
 import { logLevels, logTimeBounds, type LogEntry, type LogLevel, type LogQuery, type LogResults } from '../../../shared/logs'
@@ -34,6 +35,9 @@ export function LogsSection({ api = window.perkos, initialComputer = 'this' }: {
   const [self, setSelf] = useState<string>()
   const [linked, setLinked] = useState<Awaited<ReturnType<LogsApi['nodes']['list']>>>([])
   const [projects, setProjects] = useState<Awaited<ReturnType<LogsApi['projects']['list']>>>([])
+  const [computerFilter, setComputerFilter] = useState<string>(initialComputer)
+  const [levelFilter, setLevelFilter] = useState('')
+  const markDirty = () => { setDirty(true); setSaved(false) }
   const [time, setTime] = useState<keyof typeof hours | 'custom'>('day')
   const [selection, setSelection] = useState<Selection>()
   const [results, setResults] = useState<LogResults>()
@@ -131,28 +135,21 @@ export function LogsSection({ api = window.perkos, initialComputer = 'this' }: {
   const unanswered = results?.computers.filter(computer => !computer.answered) ?? []
   return (
     <section className="settings-section logs" aria-label="Logs">
-      <form className="logs-filters" onSubmit={apply} onChange={() => { setDirty(true); setSaved(false) }}>
-        <label className="field">Computer
-          <select name="computer" defaultValue={initialComputer}>
-            <option value="this">This computer</option>
-            <option value="all">All computers</option>
-            {linked.filter(node => node.id !== self).map(node => <option key={node.id} value={'node:' + node.id}>{node.name}</option>)}
-          </select>
-        </label>
-        <label className="field">Time
-          <select name="time" value={time} onChange={event => setTime(event.target.value as typeof time)}>
-            <option value="hour">Last hour</option>
-            <option value="day">Last 24 hours</option>
-            <option value="week">Last 7 days</option>
-            <option value="custom">Custom range</option>
-          </select>
-        </label>
-        <label className="field">Minimum level
-          <select name="level">
-            <option value="">Any level</option>
-            {logLevels.map(level => <option key={level} value={level}>{level}</option>)}
-          </select>
-        </label>
+      <form className="logs-filters" onSubmit={apply} onChange={markDirty}>
+        <div className="field">Computer
+          <SettingSelect label="Computer" name="computer" value={computerFilter} onChange={value => { setComputerFilter(value); markDirty() }}
+            options={[{ value: 'this', label: 'This computer' }, { value: 'all', label: 'All computers' },
+              ...linked.filter(node => node.id !== self).map(node => ({ value: 'node:' + node.id, label: node.name }))]} />
+        </div>
+        <div className="field">Time
+          <SettingSelect label="Time" name="time" value={time} onChange={value => { setTime(value as typeof time); markDirty() }}
+            options={[{ value: 'hour', label: 'Last hour' }, { value: 'day', label: 'Last 24 hours' },
+              { value: 'week', label: 'Last 7 days' }, { value: 'custom', label: 'Custom range' }]} />
+        </div>
+        <div className="field">Minimum level
+          <SettingSelect label="Minimum level" name="level" value={levelFilter} onChange={value => { setLevelFilter(value); markDirty() }}
+            options={[{ value: '', label: 'Any level' }, ...logLevels.map(value => ({ value, label: value }))]} />
+        </div>
         <label className="field">Event prefix<input name="eventPrefix" placeholder="Any event" /></label>
         <label className="field">Task code<input name="taskCode" placeholder="Any task" /></label>
         <label className="field">Project<input name="projectId" list="logs-projects" placeholder="Any project" /></label>

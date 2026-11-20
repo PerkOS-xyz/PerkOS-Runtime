@@ -1,3 +1,4 @@
+import { SettingRow, SettingSwitch } from '../settings/SettingControls'
 import { useEffect, useState } from 'react'
 import { formatBuildVersion } from '../../../shared/build-version'
 import { computerUpdateLine } from './nodeLine'
@@ -27,17 +28,17 @@ export function ComputerUpdateSetting() {
   const [error, setError] = useState('')
   if (!computer.updatesSupported) return null
   return (
-    <section className="profile-actions">
-      <label>
-        <input type="checkbox" checked={computer.keepLatest === true} onChange={event => {
-          void window.perkos.nodes.keepLatest(event.target.checked).catch(failure => setError(String(failure)))
-        }} /> Keep this computer on the latest main · {computer.keepLatest === true ? 'On' : 'Off'}
-      </label>
-      <label>
-        <input type="checkbox" checked={computer.updateEvenWhenBusy !== false} onChange={event => {
-          void window.perkos.nodes.updateEvenWhenBusy(event.target.checked).catch(failure => setError(String(failure)))
-        }} /> Update even when busy
-      </label>
+    <section className="setting-stack">
+      <SettingRow label="Keep this computer on the latest main" help="Install available updates automatically.">
+        <SettingSwitch label="Keep this computer on the latest main" checked={computer.keepLatest === true} onChange={on => {
+          void window.perkos.nodes.keepLatest(on).catch(failure => setError(String(failure)))
+        }} />
+      </SettingRow>
+      <SettingRow label="Update even when busy" help="Allow updates while the computer is working.">
+        <SettingSwitch label="Update even when busy" checked={computer.updateEvenWhenBusy !== false} onChange={on => {
+          void window.perkos.nodes.updateEvenWhenBusy(on).catch(failure => setError(String(failure)))
+        }} />
+      </SettingRow>
       {error && <p role="alert">{error}</p>}
     </section>
   )

@@ -13,7 +13,7 @@ const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|health|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
+const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -35,8 +35,8 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
-        : view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
-        : view === 'settings-profile' ? '[data-shot-ready] #computer-name[value]:not([value=""])'
+        : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
+        : view === 'account' || view === 'settings-profile' ? '[data-shot-ready] #computer-name[value]:not([value=""])'
         : view === 'knowledge' ? '[data-shot-ready] .brain canvas'
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
@@ -113,21 +113,26 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
         })()`)
       }
       if ((editorWithChat || view === 'knowledge' || view === 'desk-sparky') && Number(size[1]) >= 1280) {
-        await window.webContents.executeJavaScript(`(() => {
+        const layoutError = await window.webContents.executeJavaScript(`(() => {
           const workspace = document.querySelector('.desk-workspace')
+          if (!workspace) return 'Project desk did not render'
           const files = workspace.querySelector('.desk-left')
           const chat = workspace.querySelector('.desk-right[data-open="true"]')
           const center = workspace.querySelector('.board-area')
           const editor = ${editorWithChat}
-          if (!chat || (editor ? files?.dataset.open !== 'true' : files !== null)) {
-            throw new Error('Chat must be open and Files must appear only on Editor')
-          }
+          if (!chat) return 'Project chat panel must be open'
+          if (editor && files?.dataset.open !== 'true') return 'Files must be open on Editor'
+          if (!editor && files) return 'Files must appear only on Editor'
+          if (!center) return 'Project desk center did not render'
           const left = editor ? files.getBoundingClientRect().right : workspace.getBoundingClientRect().left
           const bounds = center.getBoundingClientRect()
-          if (Math.abs(bounds.left - left) > 1 || Math.abs(bounds.right - chat.getBoundingClientRect().left) > 1) {
-            throw new Error('The center must fill the space between the visible panels')
+          const right = chat.getBoundingClientRect().left
+          if (Math.abs(bounds.left - left) > 1 || Math.abs(bounds.right - right) > 1) {
+            return 'The center must fill the space between the visible panels: expected ' + left + '–' + right +
+              ', measured ' + bounds.left + '–' + bounds.right
           }
         })()`)
+        if (layoutError) throw new Error(`${view} at ${size[0]}: ${layoutError}`)
       }
       if (view === 'devices') {
         await window.webContents.executeJavaScript(`new Promise((resolve, reject) => {
