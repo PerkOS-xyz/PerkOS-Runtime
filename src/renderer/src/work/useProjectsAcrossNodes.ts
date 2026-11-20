@@ -107,6 +107,10 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
         if (event.type === 'node/reset') {
           cancelSource(source)
           source.assignments = []
+          if (event.sharingChanged) {
+            source.snapshot = []
+            setRemote(current => ({ ...current, [event.nodeId]: [] }))
+          }
           read(source, event.nodeId)
         } else {
           const inner = event.event
