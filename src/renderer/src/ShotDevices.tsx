@@ -1,4 +1,5 @@
 import type { AgentConnection } from '../../shared/agent-setup'
+import { LINK_ACTIONS } from '../../shared/contract'
 import { DevicesSection } from './settings/DevicesSection'
 import { SettingsShell } from './settings/SettingsShell'
 
@@ -19,7 +20,13 @@ export function ShotDevices() {
       onEvent: () => () => {},
       remote: { status: async () => ({
         enabled: true, port: 3170, reach: 'network', urls: ['http://studio.local:3170/'],
-        devices: [{ id: 'phone', name: 'Ana’s phone', online: true, pairedAt: Date.now(), scope: 'act' }],
+        devices: [
+          { id: 'phone', name: 'Ana’s phone', online: true, pairedAt: Date.now(), scope: 'act' },
+          { id: 'studio', name: 'Studio', online: true, pairedAt: Date.now(), computer: true,
+            permission: { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: Date.now(), givenBy: 'Ana' } },
+          { id: 'laptop', name: 'Laptop', online: false, pairedAt: Date.now(), computer: true,
+            permission: { agents: ['agent'], projects: ['project'], may: ['see state', 'assign tasks'], taskLimit: 10, completed: 3, givenAt: Date.now(), givenBy: 'Ana' } },
+        ],
       }) },
     },
   })
