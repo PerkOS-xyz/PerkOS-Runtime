@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { Db } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
 import { MINUTE_MS } from '../src/main/core/perf'
+import { electronLoad } from '../src/main/electron-load'
 import * as nodeLoad from '../src/main/plugins/node-load'
 
 vi.mock('node:os', async importOriginal => {
@@ -24,7 +25,10 @@ it('journals one load sample each minute and attaches indexed database counts on
   vi.useFakeTimers({ now: new Date('2026-11-18T12:00:00Z'), toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
   const ctx = new Context()
   const write = vi.fn()
-  const metrics = { window: { cpuPct: 7.08, memoryMb: 4 }, gpu: { cpuPct: 2.5, memoryMb: 6 } }
+  const options = electronLoad(() => [
+    { pid: 1, type: 'Tab', creationTime: 0, cpu: { percentCPUUsage: 7.08, idleWakeupsPerSecond: 0 }, memory: { workingSetSize: 4096, peakWorkingSetSize: 4096 } },
+    { pid: 2, type: 'GPU', creationTime: 0, cpu: { percentCPUUsage: 2.5, idleWakeupsPerSecond: 0 }, memory: { workingSetSize: 6144, peakWorkingSetSize: 6144 } },
+  ])
   try {
     ctx.provide('nodes')
     ctx.set('nodes', { self: () => ({ id: 'self' }) })
@@ -43,7 +47,7 @@ it('journals one load sample each minute and attaches indexed database counts on
       reviewSummaries: () => [{ nodeId: 'self', state: 'queued' }, { nodeId: 'remote', state: 'queued' }],
     })
     await ctx.plugin(Db, { dataDir: '.', file: ':memory:' })
-    await ctx.plugin(nodeLoad, { appLoad: undefined, electronMetrics: () => metrics })
+    await ctx.plugin(nodeLoad, options)
     const samples = () => write.mock.calls.filter(([, event]) => event === 'node.load').map(([, , fields]) => fields.data)
     const oplog = new OpLog(ctx.db.database, 'self', ctx.db.transaction)
     oplog.write('global', 'node', 'self', { agents: [] })
