@@ -73,9 +73,17 @@ function DevelopmentFlow({ flow, onOpen }: { flow: NonNullable<ProjectHome['flow
 }
 
 function OpenTasksByComputer({ workload, status, refresh }: ReturnType<typeof useHomeWorkload>) {
-  const parts = workload?.openTasks.slices.map(({ label, value, percent }, index) => ({
-    label, count: value, percent, color: `var(--chart-${index % 3 + 1})`,
-  })) ?? []
+  const slices = workload?.openTasks.slices ?? []
+  const colors = [working, review, backlog]
+  const wedgeCount = slices.filter(slice => slice.value > 0).length
+  let wedgeIndex = 0
+  const parts = slices.map(({ label, value, percent }) => {
+    const colorIndex = wedgeIndex % colors.length
+    // Only visible wedges touch, and the last one also touches the first.
+    const closesOnFirstColor = value > 0 && wedgeCount > 1 && wedgeIndex === wedgeCount - 1 && colorIndex === 0
+    if (value > 0) wedgeIndex += 1
+    return { label, count: value, percent, color: colors[closesOnFirstColor ? 1 : colorIndex]! }
+  })
   const message = status === 'failed' ? 'Could not refresh open tasks.' : 'Reading open tasks…'
 
   return <HomeCard kind="openTasks" count={parts.reduce((sum, part) => sum + part.count, 0)}
