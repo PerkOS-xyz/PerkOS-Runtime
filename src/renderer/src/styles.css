@@ -3097,6 +3097,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .kn-brain { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 320px); gap: 14px; }
 .brain { position: relative; min-height: 260px; border-radius: 18px; border: 1px solid var(--line); background: radial-gradient(circle at 50% 48%, var(--ember-08), var(--transparent) 60%), var(--bg-raised); overflow: hidden; opacity: 0; transition: opacity 360ms ease; }
 .brain[data-shown='true'] { opacity: 1; }
+.home-map .brain .home-legend { top: 20px; }
+.brain .home-legend [data-kind='sparky']::before { background: var(--sparky); box-shadow: 0 0 6px var(--sparky-40); }
+.brain .home-map-stats { white-space: nowrap; }
 .brain canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 .home-card > .home-knowledge { flex: none; width: 100%; padding: 0; }
 .home-knowledge .kn-brain { display: block; }
