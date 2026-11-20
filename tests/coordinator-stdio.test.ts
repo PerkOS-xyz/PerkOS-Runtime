@@ -25,6 +25,16 @@ let projectRouter: typeof router | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
 const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
+const image = { id: 'a'.repeat(64), name: 'board.png', width: 1280, height: 800 }
+const pngData = 'iVBORw0KGgoAAAANSUhEUg=='
+const capturedTask = {
+  ...task, status: 'Review', proof: [
+    { status: 'passed', label: 'Screenshot 1', at: 200, image, command: 'npm run shot -- --size 1280x800 --view board --out old.png' },
+    { status: 'passed', label: 'Screenshot 2', at: 100, image: { id: 'b'.repeat(64), name: 'home.png', width: 960, height: 600 },
+      capture: { taskId: task.id, taskCode: task.code, attemptId: 'task-id:2', runNumber: 2, computer: 'other-id', shot: { size: '960x600', view: 'home', chat: 'open' } } },
+    { status: 'failed', label: 'Screenshot 3', at: 300 },
+  ],
+}
 beforeEach(async () => {
   pairs = []; calls = []; connections = []
   initialSeq = 1
@@ -59,7 +69,8 @@ beforeEach(async () => {
         } : { merged: [], running: [], groups: [] },
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
-        'tasks.list': [task, movedTask],
+        'tasks.list': message.args[0] === 'project' ? [capturedTask, movedTask] : [],
+        'proof.image': pngData,
         'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
         'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240', state: 'offline', lastSeenAt: 700 }],
         'bots.list': [{ id: 'agent', name: 'Builder' }],
@@ -144,6 +155,20 @@ it('shows pins and move notices on the board when present', async () => {
   expect(board[0]).not.toHaveProperty('pinned')
   expect(board[0]).not.toHaveProperty('moved')
   expect(board[1]).toMatchObject({ code: 'TASK-2', computer: 'Other computer', pinned: true, moved: movedTask.rebalanceNotice })
+})
+
+it('lists task card captures by code with shot details and scopes capture calls to the project', async () => {
+  await client.pair('123456')
+  const input = { project: 'project', task: 'TASK-1' }
+  expect(await callTool(client, 'task_captures', input)).toEqual({ captures: [
+    expect.objectContaining({ taskId: task.id, taskCode: task.code, status: 'passed', at: 100, attemptId: 'task-id:2', runNumber: 2, computer: 'other-id', shot: { size: '960x600', view: 'home', chat: 'open' }, width: 960, height: 600 }),
+    expect.objectContaining({ ...image, shot: { size: '1280x800', view: 'board' }, attemptId: null }),
+  ] })
+  expect(await callTool(client, 'task_captures', { ...input, task: 'TASK-2' })).toEqual({ captures: [], note: 'This task has no proof captures.' })
+  await expect(callTool(client, 'task_captures', { ...input, project: 'other-project' })).rejects.toThrow('was not found')
+  await expect(callTool(client, 'task_capture', { ...input, project: 'other-project', image: image.id })).rejects.toThrow('was not found')
+  await expect(callTool(client, 'task_capture', { ...input, image: 'c'.repeat(64) })).rejects.toThrow('not proof')
+  expect(calls.map(call => call.method)).not.toContain('proof.image')
 })
 
 it('waits for a matching milestone, leaves unmatched events queued and times out', async () => {
@@ -248,6 +273,9 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
   expect(calls.map(call => call.method)).not.toContain('logs.query')
+  send(6, 'tools/call', { name: 'task_capture', arguments: { project: 'project', task: 'TASK-1', image: image.id } })
+  expect((await response(6)).result).toEqual({ content: [{ type: 'image', mimeType: 'image/png', data: pngData }] })
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'proof.image', args: [task.id, image.id, task.projectId] }))
   expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
