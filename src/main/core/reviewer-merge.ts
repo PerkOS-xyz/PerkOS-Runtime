@@ -1,7 +1,7 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -152,6 +152,8 @@ function errorLine(output: string): { line: string; priority: number } | undefin
   return { line, priority: /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line) ? 1 : 0 }
 }
 
+class MergeBaseMoved extends Error {}
+
 class MergeChecksNeedIdleRetry extends Error {}
 
 class MergeChecksOutsideTest extends Error {
@@ -188,8 +190,7 @@ const PASSING: ReadonlyArray<{ match: RegExp; pauseMs: number; once?: true }> = 
 ]
 
 /**
- * Run every merge gate and merge. A stop for a passing reason is tried again, up to three times in all, before
- * anyone is asked.
+ * Run every merge gate and merge. A stop for a passing reason is tried again within its retry budget.
  * @returns the notice for the task: merged, waiting for the person with the reason, or needing a manual merge.
  */
 export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
@@ -204,12 +205,15 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const timer = setTimeout(finish, ms)
     signal?.addEventListener('abort', finish, { once: true })
   }))
-  const limit = options.attempts ?? 3
+  let limit = options.attempts ?? 3
+  let consecutiveBaseMoves = 0
   let checksTried = false
   let idleRetry = options.idle === true
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
-  let settingsRerun = false
+  let retryingBaseMove = isMergeBaseMoved(task.reviewNotice) || task.reviewNotice === MERGE_BASE_MOVED
+    || task.mergeRequest?.reason === MERGE_BASE_MOVED
+  let rerunChecks = retryingBaseMove
   let branch: { head: string; diff: string } | undefined
   const validate = () => {
     signal?.throwIfAborted()
@@ -236,7 +240,9 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     try {
       const run = () => {
         startedAt = performance.now()
-        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, options, idleRetry, compared, settingsRerun, observed => {
+        const attemptOptions = retryingBaseMove && options.checkTurn
+          ? { ...options, checkTurn: { ...options.checkTurn, waiting: undefined, ready: undefined } } : options
+        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -251,13 +257,30 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof MergeBaseMoved) {
+        consecutiveBaseMoves += 1
+        const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
+        log?.write('info', 'merge.base_moved', { ...fields, data: { attempt } })
+        if (consecutiveBaseMoves === 5) {
+          finished('blocked', MERGE_BASE_MOVED_STOP)
+          return MERGE_BASE_MOVED_BLOCK
+        }
+        finished('blocked', MERGE_BASE_MOVED, 0)
+        options.waitingToRetry?.(MERGE_BASE_MOVED)
+        retryingBaseMove = true
+        rerunChecks = true
+        attempt += 1
+        limit += 1 // A host merge race has its own retry budget.
+        continue
+      }
+      consecutiveBaseMoves = 0
       if (error instanceof MergeSettingsChanged) {
         // Keep the approval and retry budget, but discard comparisons made with the old settings.
         finished('blocked', reason, 0)
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
         log?.write('info', 'merge.retried', { ...fields, msg: reason, data: { attempt, settings: error.settings } })
         project = error.project
-        settingsRerun = true
+        rerunChecks = true
         compared.clear()
         continue
       }
@@ -317,7 +340,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<{ outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, rerunChecks: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<{ outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -421,7 +444,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const full = project.access === 'full'
     // When the base is an ancestor, a merge commit has exactly the head's tree.
     const proof = ancestor === base ? (task.proof ?? []).filter(check => check.tree === headTree) : []
-    const proofMatches = !settingsRerun && proof.length === checksToRun.length && checksToRun.every(({ label, command }, index) => {
+    const proofMatches = !rerunChecks && proof.length === checksToRun.length && checksToRun.every(({ label, command }, index) => {
       const checked = proof[index]
       return checked?.status === 'passed' && checked.label === label && checked.command === command && (full || isSafeCheck(command))
     })
@@ -527,7 +550,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     await validateChecks()
     if (current.object.sha !== base) wait('default branch changed during checks')
     options.checkTurn?.signal?.throwIfAborted()
-    const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
+    const raw = await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]).catch(error => {
+      if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
+      throw error
+    })
+    const result = JSON.parse(raw)
+    if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved()
     if (result.merged !== true) wait('GitHub refused the merge')
     return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {
