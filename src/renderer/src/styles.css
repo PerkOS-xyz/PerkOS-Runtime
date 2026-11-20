@@ -3790,6 +3790,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 }
 
 .board-card-open { background: none; border: 0; padding: 0; color: inherit; text-align: left; cursor: pointer; border-radius: 0; }
+.board-card-proof-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.board-card-proof-actions button { padding: 4px 6px; font-size: 11px; }
 .board-card-footer { display: flex; align-items: center; gap: 8px; }
 .board-card-footer > .board-card-foot { flex: 1; min-width: 0; }
 .board-card-approve { flex: none; margin-left: auto; padding: 5px; display: inline-flex; }
