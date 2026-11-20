@@ -68,7 +68,7 @@ export const journalEvents = {
   'merge.stopped': [],
   'node.check-failed': ['reason'],
   'node.closed': ['peerNodeId', 'why'],
-  'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'main', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
+  'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'main', 'processCpuUnit', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
   'node.load_db_failed': [],
   'node.offline': ['peerNodeId', 'direction', 'reason', 'durationMs'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
