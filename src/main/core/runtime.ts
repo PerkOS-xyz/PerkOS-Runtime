@@ -122,9 +122,13 @@ export function projectBuilders(ctx: Context, project: Project) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
   const available = builders.filter(bot => !cannotRunCommands(bot) && ctx.get('runtimes')?.connectionRestUntil(bot.runtime) === undefined)
   const fitting = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
-  const candidates = buildCandidates(fitting, ctx.get('nodeLoad')?.pressure)
+  const load = ctx.get('nodeLoad')
+  const candidates = load?.thermalPressure ? [] : buildCandidates(fitting, load?.pressure)
+  const pressureNotice = load?.thermalPressure
+    ? 'This computer is too hot. Try again when it cools.'
+    : 'This computer is short of memory. Try again when memory is available.'
   const waitNotice = candidates.length > 0 ? undefined
-    : fitting.length > 0 ? 'This computer is short of memory. Try again when memory is available.'
+    : fitting.length > 0 ? pressureNotice
     : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
   return { sparky, candidates, waitNotice }
 }

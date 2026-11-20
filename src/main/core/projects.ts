@@ -29,7 +29,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -1082,6 +1082,18 @@ export class Projects extends Service {
     const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
     const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode) : current
+    const waiting = current.dispatchState === 'queued' || current.dispatchState === 'after_update'
+    const move: BuildMove | undefined = reassigned && current.status === 'In progress'
+      && (waiting || current.dispatchState === 'working')
+      && (assignment.ownerNode !== current.ownerNode || (assignment.agentId ?? undefined) !== current.agentId)
+      ? {
+          id: randomUUID(),
+          from: { ownerNode: current.ownerNode ?? this.ctx.nodes.self().id, agentId: current.agentId ?? null },
+          to: { ownerNode: assignment.ownerNode ?? null, agentId: assignment.agentId ?? null },
+          state: waiting ? 'waiting' : 'running',
+        }
+      : undefined
+    const transfer = move?.state === 'waiting' && move.to.agentId !== null && (patch.status ?? current.status) === 'In progress'
     this.ctx.oplog.write(scope, TASK, id, {
       ...(place ? { pin: null, placement: { at: Date.now() } } : pinFields(patch.pin, reassigned, assignment, by)),
       ...(!place && current.placement !== undefined && (reassigned || patch.pin === true || (patch.status ?? current.status) !== 'Backlog')
@@ -1098,6 +1110,8 @@ export class Projects extends Service {
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
+      ...(transfer && move !== undefined ? { dispatchState: 'queued', ...(move.from.ownerNode !== move.to.ownerNode ? { worktree: null } : {}) } : {}),
+      ...(move === undefined ? {} : { [BUILD_MOVE]: move }),
     })
     const updated = this.task(id, project.id)!
     this.transition(current, updated, by)

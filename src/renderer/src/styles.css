@@ -1204,9 +1204,8 @@ button { cursor: pointer; }
 .settings-search input { min-width: 0; width: 100%; padding: 0; border: 0; background: none; color: var(--text); font: inherit; }
 .settings-search svg, .settings-tab svg, .setting-select-trigger svg { width: 15px; height: 15px; flex: none; }
 .settings-tab { display: flex; align-items: center; gap: 8px; padding: 9px; text-align: left; border: 1px solid var(--transparent); border-radius: 8px; background: none; color: var(--text-muted); font: inherit; font-weight: 600; }
-.settings-tab[data-utility] { margin-top: 12px; }
-.settings-tab:hover, .settings-tab[aria-current='true'] { color: var(--text); background: var(--bg); border-color: var(--line); }
-.settings-tab[aria-current='true'] svg { color: var(--ember-soft); }
+.settings-tab:hover, .settings-tab:is([aria-current='true'], [aria-current='page']) { color: var(--text); background: var(--bg); border-color: var(--line); }
+.settings-tab:is([aria-current='true'], [aria-current='page']) svg { color: var(--ember-soft); }
 .settings-body { min-width: 0; overflow: auto; padding: 24px 32px 48px; display: flex; flex-direction: column; gap: 16px; }
 .settings-body h2 { margin: 0 0 4px; }
 .settings-results { display: grid; gap: 8px; list-style: none; padding: 0; margin: 0; }
@@ -2601,6 +2600,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .devices-dot[data-online='true'] { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-18); }
 .devices-list li .devices-scope { flex: none; flex-direction: row; gap: 4px; }
 .devices-scope button { flex: none; padding: 5px 10px; font-size: 12px; white-space: nowrap; }
+.link-permission-form { display: grid; gap: 10px; margin-top: 8px; }
+.link-permission-form fieldset { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.link-permission-form label { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.link-permission-form input[type='number'] { width: 7ch; }
+.link-permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 /* Stays for as long as the device may only look, so it is quiet and never in the way of what is under it. */
 .link-banner.looks-only { top: auto; bottom: 8px; padding: 4px 12px; border-color: var(--line-strong); background: var(--bg-raised); font-size: 11.5px; white-space: nowrap; pointer-events: none; animation: none; }
 @media (max-width: 720px) { .link-banner.looks-only { bottom: calc(64px + env(safe-area-inset-bottom)); } }
@@ -3418,9 +3422,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .user-version-short { display: none; }
 .user-version-updating { display: block; font-size: 8.5px; }
 .user-version:hover { color: var(--text-muted); }
-/* On a phone the bar gives its six places the same width, and the version is read in Settings, under Health. */
+/* On a phone the bar gives its places the same width, and the version is read in Activity, under Health. */
 @media (max-width: 720px) {
-  .rail-tabs-home { flex: 2; }
+  .rail-tabs-home { flex: 3; }
   .user-version { display: none; }
 }
 @media (720px < width < 1100px) {
@@ -3473,7 +3477,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* A word under a field when what it says would not work as written. */
 .field-hint.field-warn { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--warn-35); background: var(--warn-06); color: var(--warn); line-height: 1.45; }
 
-/* ── Settings, Health: each computer, and what kept failing on them ── */
+/* ── Activity, Health: each computer, and what kept failing on them ── */
 .health-computers, .health-problems { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .health-computers li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raised); }
 .health-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-12); }
