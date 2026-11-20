@@ -3991,6 +3991,8 @@ export class Work extends Service {
         }
         // The app's notes in the worktree (its setup's log) and the agents' proof files never show as the work's changes.
         await gitExclude(folder, '.perkos/')
+        // A project can allow .perkos itself in .gitignore, for example to track a proof manifest.
+        await gitExclude(folder, '/.perkos/.perkos-*-tmp-*/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
         if (task.connectionRetry === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
