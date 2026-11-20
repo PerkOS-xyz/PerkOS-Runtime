@@ -58,8 +58,8 @@ import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
-  appLoad?: () => nodeLoad.AppLoad
-  electronMetrics?: () => nodeLoad.ElectronMetrics
+  appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
+  electronMetrics?: (() => nodeLoad.ElectronMetrics) | undefined
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
   /** Enable the built-in router. Defaults to true. */

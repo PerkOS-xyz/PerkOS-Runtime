@@ -8,10 +8,12 @@ const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
+const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
+const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|welcome|desk-wizard'
+const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -30,7 +32,7 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
       const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
         : view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
@@ -40,6 +42,29 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (homeKnowledge) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const waitFor = async selector => {
+            let element = document.querySelector(selector)
+            while (!element) {
+              await new Promise(resolve => setTimeout(resolve, 50))
+              element = document.querySelector(selector)
+            }
+            return element
+          }
+          document.querySelector('[aria-label="Minimize the knowledge graph and notes"]')?.click()
+          const graph = await waitFor('.home-card .home-knowledge .brain canvas')
+          const card = graph.closest('.home-card')
+          if (${homeKnowledgeMaximized}) {
+            card.querySelector('[aria-label="Maximize Knowledge graph"]').click()
+            await waitFor('dialog[open] .brain canvas')
+          } else {
+            card.scrollIntoView({ block: 'center', behavior: 'instant' })
+          }
+          await document.fonts.ready
+          await new Promise(resolve => setTimeout(resolve, 450))
+        })()`)
+      }
       if (view === 'editor') {
         await window.webContents.executeJavaScript(`(() => {
           const pane = document.querySelector('.board-area')

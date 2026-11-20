@@ -42,8 +42,8 @@ async function fixture() {
         'board.read': { count: 3, mainThreadMs: 30 },
         'task.write': { count: 15, mainThreadMs: 10 },
       }),
-      line(30, 'node.load', { cores: 8, load1: 12, cpuIdlePct: 10, memFreePct: 20, runningAgents: 3,
-        main: { cpuPct: 105 }, window: { cpuPct: 10 }, gpu: null, eventLoopLagMs: { p99: 30, max: 90 } }),
+      line(30, 'node.load', { cores: 12, processCpuUnit: 'percentOfOneCore', load1: 12, cpuIdlePct: 10, memFreePct: 20, runningAgents: 3,
+        main: { cpuPct: 105 }, window: { cpuPct: 85 }, gpu: { cpuPct: 30 }, eventLoopLagMs: { p99: 30, max: 90 } }),
       line(31, 'run.finished'),
     ],
     remote: [
@@ -81,9 +81,9 @@ it('lists performance and reports the last 15 minutes across two paged journals 
     from: time(15), to: time(30),
     computers: [
       { ...computers[0], answered: true, loadSamples: 2,
-        cpuBusyPercent: { median: 60, max: 90 }, loadPerCore: { median: 1, max: 1.5 },
+        cpuBusyPercent: { median: 60, max: 90 }, loadPerCore: { median: 0.75, max: 1 },
         memoryFreePercent: { median: 40, max: 60 }, runningAgents: { median: 2, max: 3 },
-        processCpuPercentOfOneCore: { main: { median: 75, max: 105 }, window: { median: 60, max: 80 }, gpu: { median: 0, max: 0 } },
+        processCpuPercentOfOneCore: { main: { median: 75, max: 105 }, window: { median: 62.5, max: 85 }, gpu: { median: 15, max: 30 } },
         eventLoopLagMs: { medianP99: 20, worst: 90 },
         topOperations: [
           { operation: 'task.read', calls: 30, mainThreadMs: 250, estimated: true, callsPerMinute: 2 },
