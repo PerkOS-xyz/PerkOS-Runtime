@@ -1,6 +1,10 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE } from './review-exits'
+
+export function mergeBlockedOnBase(request: Task['mergeRequest']): boolean {
+  return request?.state === 'blocked' && request.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+}
 
 type OwnerMergeTask = Pick<Task, 'dispatchState' | 'approvalBy' | 'ownerNode' | 'ownerName' | 'reviewNotice'>
 
