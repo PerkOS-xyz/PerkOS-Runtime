@@ -950,12 +950,8 @@ export class SparkyDesk extends Service {
         ? undefined : byId.get(project.merger?.nodeId ?? '')
       if (merger !== undefined && merger !== owner) merger.waiting.push(taskLabel(task) + ' (merge)')
     }
-    let groups: ReturnType<typeof deskSparky>['groups'] | undefined
-    try {
-      groups = project.desk === undefined ? undefined : deskSparky(this.ctx.get('desks')?.get(project.desk.id)).groups
-    } catch {
-      // A desk this computer does not have: every group, as for a project made by hand.
-    }
+    const descriptor = project.desk?.descriptor ?? this.ctx.get('desks')?.forProject(project.desk)
+    const groups = descriptor === undefined ? undefined : deskSparky(descriptor).groups
     const localUpdate = this.localUpdate(local, linked, now)
     return { ...details?.builderIdle, ...sparkyStatus({
       project,

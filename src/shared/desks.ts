@@ -116,11 +116,17 @@ export interface Desk {
 /** How a desk shows in a list, before it is opened. */
 export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'description'> & { seats: number }
 
-/** What a project keeps of the desk it came from: enough to say so, and nothing that changes when the desk does. */
+export interface DeskPickerCatalogue {
+  desks: DeskCard[]
+  offlineSince?: number
+}
+
+/** The version and descriptor a project was created with. */
 export interface DeskOrigin {
   id: string
   version: number
   name: string
+  descriptor?: Desk
 }
 
 const ID = /^[a-z][a-z0-9-]{0,39}$/
