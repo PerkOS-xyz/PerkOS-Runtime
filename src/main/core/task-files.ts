@@ -7,7 +7,7 @@ import { changedLinesOf } from '../../shared/diff-lines'
 import { gitListed, gitTaskDiff } from './git'
 
 export const TASK_FILE_LIMIT = 200_000
-const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
+export const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
   /^(?:\.git|\.perkos|\.env.*|\.npmrc|\.pypirc|\.netrc|secrets\..*|credentials.*|id_.*)$/i.test(name)
   || /\.(pem|key|p12|pfx|p8|der|crt|cer)$/i.test(name))
 
@@ -92,7 +92,7 @@ async function readFolder(folder: string, value: unknown, where: Where = 'task')
 const hashText = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 const binaryText = /[\x00-\x08\x0e-\x1f]/
 
-function readText(target: string): { text: string; hash: string; mode: number } | { reason: 'unsupported' | 'size-limit' | 'binary' } {
+export function readText(target: string): { text: string; hash: string; mode: number } | { reason: 'unsupported' | 'size-limit' | 'binary' } {
   const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = fstatSync(fd)

@@ -8,6 +8,7 @@ export function BuilderLimitSetting() {
   const [limit, setLimit] = useState<BuilderLimit>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [confirmation, setConfirmation] = useState('')
   useEffect(() => {
     if (onDevice) return
     void window.perkos.nodes.builderLimit().then(setLimit, failure => setError(String(failure)))
@@ -16,11 +17,16 @@ export function BuilderLimitSetting() {
 
   const save = async (value: string): Promise<void> => {
     setError('')
+    setConfirmation('')
     setSaving(true)
     try {
-      setLimit(await window.perkos.nodes.setBuilderLimit(value === 'auto' ? 'auto' : Number(value)))
+      const saved = await window.perkos.nodes.setBuilderLimit(value === 'auto' ? 'auto' : Number(value))
+      setLimit(saved)
+      setConfirmation(saved === 'auto'
+        ? 'Saved. This computer now sets its builder limit automatically.'
+        : `Saved. This computer now runs up to ${saved} ${saved === 1 ? 'builder' : 'builders'} at once.`)
     } catch (failure) {
-      setError(String(failure))
+      setError(`Could not save the builder limit. ${failure}`)
     } finally {
       setSaving(false)
     }
@@ -35,6 +41,7 @@ export function BuilderLimitSetting() {
           return { value, label: value }
         })]} />
     </SettingRow>
+    {confirmation && <p role="status">{confirmation}</p>}
     {error && <p role="alert">{error}</p>}
   </section>
 }

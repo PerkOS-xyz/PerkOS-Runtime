@@ -27,7 +27,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  */
 import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
-import { ActivityThrottle, AGENT_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
+import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -447,6 +447,7 @@ export class Work extends Service {
     const builderSettings = readJson(this.builderSettings, {})
     const setting = field(builderSettings, 'limit')
     this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= 8 ? setting : 'auto'
+    ctx.get('log')?.write('info', 'work.builder_limit_loaded', { data: { setting: this.builderLimit } })
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart
     this.github = config.github ?? hostGithub
@@ -1001,7 +1002,7 @@ export class Work extends Service {
     } else if (limit === 0 && this.builderLimit === 0) {
       hold = { kind: 'limit', limit: this.builderLimit }
     }
-    return { cores, limit, running, queued, ...(hold === undefined ? {} : { hold }) }
+    return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
@@ -1366,7 +1367,7 @@ export class Work extends Service {
       const fields = { ...mergeJournal(local), by }
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
-      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
+      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
@@ -3662,8 +3663,10 @@ export class Work extends Service {
   }
 
   setBuilderLimit(limit: BuilderLimit): BuilderLimit {
+    const before = this.builderLimit
     writeJson(this.builderSettings, { limit, lastStart: this.lastBuilderStart })
     this.builderLimit = limit
+    this.ctx.get('log')?.write('info', 'work.builder_limit_changed', { data: { before, after: limit } })
     this.next()
     return limit
   }
@@ -3777,7 +3780,9 @@ export class Work extends Service {
     const full = working >= limit
       ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
       : undefined
-    const slotWait = working >= limit || spacing > 0
+    const slotNotice = full ?? (spacing > 0
+      ? `${BUILDER_SPACING_WAIT}${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
+      : undefined)
     let changed = false
     let logged = false
     let refreshWait = false
@@ -3786,10 +3791,10 @@ export class Work extends Service {
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
       const text = blocker === undefined
-        ? full ?? (slotWait ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined)
+        ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
-      if (slotWait && !this.slotWaits.has(task.id)) {
+      if (slotNotice !== undefined && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
         logged = true
         this.ctx.get('log')?.write('info', 'work.slot_wait', { taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: run.state.agentId, data: { working, limit, loadPerCore } })
@@ -3846,7 +3851,7 @@ export class Work extends Service {
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, observedRuntime: null })
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)

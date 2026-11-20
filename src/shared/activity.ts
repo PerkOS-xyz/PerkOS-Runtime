@@ -3,12 +3,15 @@ import type { WorkState } from './contract'
 export interface Activity { text: string; at: number }
 export const THINKING = 'Thinking...'
 export const AGENT_WAIT = 'Waiting for the agent to finish '
-export const FULL_BUILDER_WAIT = 'This computer is at its builder limit'
+export const FULL_BUILDER_WAIT = 'Waits for a free slot on this computer'
+export const BUILDER_SPACING_WAIT = 'Starts in about '
+const PREVIOUS_FULL_BUILDER_WAIT = 'This computer is at its builder limit'
 
-type BuilderWait = `${typeof AGENT_WAIT}${string}` | `${typeof FULL_BUILDER_WAIT}${string}`
+const builderWaitPrefixes = [AGENT_WAIT, FULL_BUILDER_WAIT, BUILDER_SPACING_WAIT, PREVIOUS_FULL_BUILDER_WAIT] as const
+type BuilderWait = `${typeof builderWaitPrefixes[number]}${string}`
 
 export function isBuilderWait(text: string | undefined): text is BuilderWait {
-  return text !== undefined && (text.startsWith(AGENT_WAIT) || text.startsWith(FULL_BUILDER_WAIT))
+  return text !== undefined && builderWaitPrefixes.some(prefix => text.startsWith(prefix))
 }
 
 export function activityLimit(text: string): number {
