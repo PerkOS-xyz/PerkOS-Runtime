@@ -46,7 +46,7 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('home', () => {
-  it('rebuilds the summary from known runtime health after work and turn events', async () => {
+  it('shares the running summary and ignores work and turn events that only affect overviews', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)
     await ctx.plugin(Orgs, { dataDir })
@@ -57,18 +57,32 @@ describe('home', () => {
     await ctx.plugin(Home)
     const known = vi.spyOn(ctx.runtimes, 'known')
     const statuses = vi.spyOn(ctx.runtimes, 'statuses')
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
     try {
       const first = ctx.home.summary()
+      await Promise.resolve()
+      ctx.emit('work/changed', [], true)
+      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
+      ctx.orgs.create('New business')
       expect(ctx.home.summary()).toBe(first)
       await first
+      expect(known).toHaveBeenCalledTimes(1)
+      clock.mockReturnValue(now + 4_999)
+      expect(ctx.home.summary()).toBe(first)
+      clock.mockReturnValue(now + 5_000)
+      const next = ctx.home.summary()
+      expect(next).not.toBe(first)
+      expect(ctx.home.summary()).toBe(next)
+      expect((await next).graph.nodes).toContainEqual(expect.objectContaining({ label: 'New business' }))
       ctx.emit('work/changed', [], true)
-      await ctx.home.summary()
-      expect(known).toHaveBeenCalledTimes(2)
       ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
-      await ctx.home.summary()
-      expect(known).toHaveBeenCalledTimes(3)
+      clock.mockReturnValue(now + 10_000)
+      expect(ctx.home.summary()).toBe(next)
+      expect(known).toHaveBeenCalledTimes(2)
       expect(statuses).not.toHaveBeenCalled()
     } finally {
+      clock.mockRestore()
       await ctx.fiber.dispose()
     }
   })
