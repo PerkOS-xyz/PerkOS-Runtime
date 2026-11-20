@@ -258,6 +258,10 @@ it('always shows Needs you and project rings, and switches cards with the select
     { ...baseline, projectId: 'p3', orgId: 'o2', name: 'Folder only', done: 4, home: { ...development, repository: false } },
     { ...baseline, projectId: 'p4', name: 'No desk', total: 0, done: 0 },
   ]
+  const review = projects.map((project, index) => ({
+    projectId: project.projectId, orgId: project.orgId, name: project.name + ' task',
+    taskId: 't' + index, since: index, reason: 'Ready for your review', action: 'open',
+  }))
   const computers = [
     { id: 'here', name: 'Laptop', builderSlots: { used: 1, allowed: 3 }, agents: [{ id: 'builder', name: 'Builder', activity: 'building', task: { code: 'TASK-1', name: 'Ship bars' } }] },
     { id: 'peer', name: 'Studio', builderSlots: { used: 0, allowed: 2 }, agents: [] },
@@ -273,12 +277,21 @@ it('always shows Needs you and project rings, and switches cards with the select
     tasks: [{ computerId: 'off', byColumn: { Backlog: 2 } }],
   }))
   window.perkos.home = { workload }
-  await home([], undefined, { summary: { ...summary, projects } })
+  await home([], undefined, { summary: { ...summary, projects, review } })
   const cards = () => [...container.querySelectorAll('.home-chart-grid > section')].map(card => card.querySelector('h2, h3').textContent)
   const ringCard = () => container.querySelector('.home-card:has([aria-label="Maximize Project rings"])')
   const rings = () => [...ringCard().querySelectorAll('.home-rings button')]
-  const always = () => {
-    expect(container.querySelector('.recap-wait h3').textContent).toBe('Needs you')
+  const always = (waiting = review) => {
+    const card = container.querySelector('.home-card:has([aria-label="Maximize Needs you"])')
+    expect(card.querySelector('h2').textContent).toBe('Needs you')
+    expect([...card.querySelectorAll('.needs-you-items li')].map(row =>
+      [...row.children].map(child => [child.tagName, child.textContent]),
+    )).toEqual(
+      waiting.map(item => [
+        ['P', '“' + item.name + '” needs your attention.'],
+        ['BUTTON', 'Open task'],
+      ]),
+    )
     expect(ringCard().querySelector('h2').textContent).toBe('Project rings')
   }
 
@@ -352,11 +365,12 @@ it('always shows Needs you and project rings, and switches cards with the select
   await act(async () => { ringCard().querySelector('[data-home-quick]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p3', 'o2')
   await act(async () => { rings()[3].click() })
+  always()
   expect(cards()).toEqual([])
   expect(rings()).toHaveLength(projects.length)
 
   await home([], undefined, { summary: undefined })
-  always()
+  always([])
   expect(rings()).toHaveLength(0)
   expect(ringCard().querySelector('[data-home-quick]').disabled).toBe(true)
 })

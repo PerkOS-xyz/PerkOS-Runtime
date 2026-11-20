@@ -13,7 +13,7 @@ const sparky = { id: 'sparky', name: 'Sparky', role: '', avatar: 'sparky', runti
 const scout = { ...sparky, id: 'scout', name: 'Scout' }
 const waiting = [
   { taskId: 't1', code: 'P-1', name: 'Fix the menu', projectId: 'p1', orgId: 'o1', reason: 'Ready for your review', ownerNode: 'n1', since: Date.now() - 3_600_000, action: 'open' },
-  { taskId: 't2', code: 'P-2', name: 'Ship the page', projectId: 'p1', orgId: 'o1', reason: 'Ready to merge', ownerNode: 'n1', since: Date.now() - 7_200_000, action: 'open-pull-request' },
+  { taskId: 't2', code: 'P-2', name: 'Ship the page', projectId: 'p1', orgId: 'o1', reason: 'Ready to merge', pr: 'https://github.com/o/r/pull/7', ownerNode: 'n1', since: Date.now() - 7_200_000, action: 'open-pull-request' },
 ]
 const summary = { chats: [], review: waiting, agents: [], graph: { nodes: [], links: [] }, projects: [{ projectId: 'p1', orgId: 'o1', name: 'Cafe site', total: 4, done: 2, review: 2, working: 0, agentIds: [], at: 1 }] }
 const facts = (extra = {}) => ({ nodeId: 'n1', nodeName: 'Mac mini', from: 0, to: 1, projects: [{ id: 'p1', name: 'Cafe site' }], agents: [], steps: [], reviews: [], tasks: [], done: [], held: [], ...extra })
@@ -58,11 +58,14 @@ it('gives each Home card one working quick action and keeps details behind Maxim
   const cards = [...container.querySelectorAll('.home-card:has([data-home-quick])')]
   expect(cards.map(card => card.querySelector('h2').textContent)).toEqual(['Project rings', 'Recap', 'Projects', 'Conversations', 'Self-repair'])
   expect(container.querySelector('.home-pick').textContent).not.toContain(raw)
-  const needsYou = container.querySelector('.recap-wait')
-  expect(needsYou.textContent).toContain('Needs your attention · Mac mini')
+  const needsYou = container.querySelector('.home-card:has(.needs-you-items)')
+  expect(needsYou.textContent).not.toContain('Mac mini')
   await maximize('Needs you')
   const waitingDialog = needsYou.querySelector('dialog[open]')
-  expect(waitingDialog.querySelector('dd').textContent).toContain('Ready to merge')
+  expect(waitingDialog.querySelector('dd').textContent).toBe('Ready to merge')
+  expect(waitingDialog.textContent).toContain('Computer: Mac mini')
+  expect(waitingDialog.textContent).toContain('Project: Cafe site')
+  expect(waitingDialog.textContent).toContain('Waiting for')
   expect([...waitingDialog.querySelectorAll('dd')].map(reason => reason.textContent)).toContain(raw)
   await act(async () => { waitingDialog.querySelector('header button').click() })
   expect(needsYou.textContent).not.toContain(raw)
@@ -99,17 +102,21 @@ it('lists what waits once, under Needs you beside the recap', async () => {
   const text = container.querySelector('.home-pick').textContent
   expect(text).toContain('Needs you')
   expect(text).not.toContain('Waiting for your review')
-  expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
+  expect(container.querySelectorAll('.needs-you-items li')).toHaveLength(2)
   // The longest wait first, with its own button.
-  const rows = [...container.querySelectorAll('.recap-wait li')]
-  expect(rows[0].textContent).toContain('P-2')
-  expect(rows[0].querySelector('.recap-meta').textContent).toContain('Mac Studio')
+  const rows = [...container.querySelectorAll('.needs-you-items li')]
+  expect(rows.map(row => [...row.children].map(child => child.tagName))).toEqual([['P', 'BUTTON'], ['P', 'BUTTON']])
+  expect(rows.map(row => row.querySelector('p').textContent)).toEqual([
+    'The pull request for “P-2 Ship the page” needs your attention.',
+    '“P-1 Fix the menu” needs your attention.',
+  ])
+  expect(rows[0].textContent).not.toContain('Mac Studio')
   expect(rows[0].querySelector('button').textContent).toBe('Open the pull request')
-  expect(rows[1].querySelector('button').textContent).toBe('Open')
+  expect(rows[1].querySelector('button').textContent).toBe('Open task')
   expect(text.split('Fix the menu')).toHaveLength(2)
   await maximize('Recap')
-  expect(container.querySelectorAll('.recap-wait li')).toHaveLength(2)
-  expect(container.querySelector('.home-card-detail .recap-wait')).toBeNull()
+  expect(container.querySelectorAll('.needs-you-items li')).toHaveLength(2)
+  expect(container.querySelector('.home-card-detail .home-card:has(.needs-you-items)')).toBeNull()
   expect(container.querySelector('.recap-hero').textContent).toBe('1 task Done')
   expect(container.querySelector('.recap-head h3').textContent).toBe('Since you looked, 6 h ago')
 })
@@ -161,15 +168,17 @@ it('opens Project settings at Review limit from Change the limit', async () => {
   expect(onOpenProject).not.toHaveBeenCalled()
 })
 
-it('opens the pull request, not the project, from Open the pull request', async () => {
+it('opens the decision for each item and falls back to the task when the pull request link is missing', async () => {
   const openExternal = vi.fn(async () => {})
-  const onOpenProject = vi.fn()
-  const shown = { ...summary, review: summary.review.map(item => item.action === 'open-pull-request' ? { ...item, pr: 'https://github.com/o/r/pull/7' } : item) }
-  await home({ recap, stats: { get: async () => facts() }, nodes, openExternal }, shown, { onOpenProject })
-  const button = [...container.querySelectorAll('.recap-wait button')].find(item => item.textContent === 'Open the pull request')
-  await act(async () => { button.click() })
-  expect(openExternal).toHaveBeenCalledWith('https://github.com/o/r/pull/7')
-  expect(onOpenProject).not.toHaveBeenCalled()
+  const onOpenNeedsYou = vi.fn()
+  const question = { questionId: 'q1', name: 'Coordinator question', projectId: 'p1', orgId: 'o1', since: Date.now(), reason: 'Open question', action: 'open' }
+  const missingLink = { ...waiting[1], taskId: 't3', pr: undefined }
+  await home({ openExternal }, { ...summary, review: [...waiting, question, missingLink] }, { onOpenNeedsYou })
+  const buttons = [...container.querySelectorAll('.needs-you-items button')]
+  expect(buttons.map(button => button.textContent)).toEqual(['Open the pull request', 'Open task', 'Open task', 'Open question'])
+  for (const button of buttons) await act(async () => { button.click() })
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(waiting[1].pr)
+  expect(onOpenNeedsYou.mock.calls).toEqual([[missingLink], [waiting[0]], [question]])
 })
 
 it('shows a plain headline when nothing waits', async () => {
