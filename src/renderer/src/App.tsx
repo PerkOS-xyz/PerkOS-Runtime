@@ -1,5 +1,6 @@
 import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
+import { READ_CACHE_MS } from '../../shared/read-cache'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
@@ -480,9 +481,21 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (screen !== 'app') return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    let followUp: ReturnType<typeof setTimeout> | undefined
+    let generation = 0
+    const read = async (): Promise<void> => {
+      const next = await window.perkos.home.summary()
+      if (alive) setSummary(next)
+    }
     const load = (): void => {
       if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => void window.perkos.home.summary().then(next => { if (alive) setSummary(next) }), 300)
+      if (followUp !== undefined) clearTimeout(followUp)
+      const current = ++generation
+      timer = setTimeout(() => void read().then(() => {
+        if (!alive || current !== generation) return
+        // The first read may have shared a summary computed before the event.
+        followUp = setTimeout(() => void read(), READ_CACHE_MS)
+      }), 300)
     }
     load()
     const off = window.perkos.onEvent(event => {
@@ -491,6 +504,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     return () => {
       alive = false
       if (timer !== undefined) clearTimeout(timer)
+      if (followUp !== undefined) clearTimeout(followUp)
       off()
     }
   }, [screen])

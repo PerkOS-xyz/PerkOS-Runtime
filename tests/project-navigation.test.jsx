@@ -101,6 +101,19 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion) {
   if (welcomeVersion === undefined) await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; liveOf = async () => []; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('reads Home again after the cache window when the last change may have shared an old summary', async () => {
+  await start()
+  const summary = window.perkos.home.summary
+  summary.mockClear()
+  act(() => listeners.forEach(fn => fn({ type: 'runtimes', runtimes: thinksWith })))
+  await act(async () => { vi.advanceTimersByTime(300) })
+  expect(summary).toHaveBeenCalledTimes(1)
+  await act(async () => { vi.advanceTimersByTime(4_999) })
+  expect(summary).toHaveBeenCalledTimes(1)
+  await act(async () => { vi.advanceTimersByTime(1) })
+  expect(summary).toHaveBeenCalledTimes(2)
+})
+
 it('keeps the welcome open through playback and the fade when a clip starts late', async () => {
   const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
   try {
