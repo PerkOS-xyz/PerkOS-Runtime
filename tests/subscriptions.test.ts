@@ -428,8 +428,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
   describe('with a sign-in of their own for the agents', () => {
     /**
      * A program that keeps its sign-in in its home folder and writes down each run with the home it ran in. Files
-     * in the test's folder change how it behaves: `slow` makes its status read, its sign-in and its turns take a
-     * moment, `fail-login` makes its sign-in fail, `limit` makes its turns say the plan's limit was reached.
+     * in the test's folder change how it behaves: `slow` delays status reads and turns, `hold-login` keeps sign-in
+     * pending, `fail-login` makes sign-in fail, and `limit` makes turns say the plan's limit was reached.
      */
     const homed = (name: string): void => fakeCli(name, `
 home="\${CLAUDE_CONFIG_DIR:-personal}"
@@ -442,7 +442,10 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   exit 0
 fi
 if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
-  if [ -f "${dir}/slow" ]; then sleep 0.5; fi
+  if [ -f "${dir}/hold-login" ]; then
+    echo "$$" > "${dir}/login.pid"
+    while [ -f "${dir}/hold-login" ]; do sleep 0.05; done
+  fi
   if [ -f "${dir}/fail-login" ]; then exit 1; fi
   echo signed-in > "$home/auth"; exit 0
 fi
@@ -624,20 +627,30 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
       homed('half-way')
       const ctx = await core([as(CLAUDE_CODE, 'half-way')], undefined, [])
       const runtime = ctx.runtimes.get('claude-code')!
-      await runtime.act?.('connect')
-      await runtime.act?.('own-home')
-      writeFileSync(join(dir, 'slow'), '')
-      // The agents' sign-in begins, and before it ends the person goes back to their own.
-      await runtime.act?.('login')
-      expect((await runtime.status()).state).toBe('busy')
-      rmSync(join(dir, 'slow'))
-      await runtime.act?.('shared-home')
-      // The card is the person's own at once, and that sign-in is stopped: it does not finish behind their back.
-      expect((await runtime.status()).state).toBe('ready')
-      await new Promise(resolve => setTimeout(resolve, 800))
-      expect(existsSync(join(own(), 'auth'))).toBe(false)
-      expect((await runtime.status()).state).toBe('ready')
-      await ctx.fiber.dispose()
+      const hold = join(dir, 'hold-login')
+      try {
+        await runtime.act?.('connect')
+        await runtime.act?.('own-home')
+        writeFileSync(hold, '')
+        // Keep the login pending until the switch cancels it, even if either process is delayed.
+        await runtime.act?.('login')
+        const pid = await vi.waitFor(() => {
+          const value = readFileSync(join(dir, 'login.pid'), 'utf8')
+          expect(value).toMatch(/^\d+\n$/)
+          return Number(value)
+        }, { timeout: 5_000 })
+        expect((await runtime.status()).state).toBe('busy')
+        await runtime.act?.('shared-home')
+        expect((await runtime.status()).state).toBe('ready')
+        await vi.waitFor(() => {
+          expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+        }, { timeout: 5_000 })
+        expect(existsSync(join(own(), 'auth'))).toBe(false)
+        expect((await runtime.status()).state).toBe('ready')
+      } finally {
+        await ctx.fiber.dispose()
+        rmSync(hold, { force: true })
+      }
     })
 
     it('sets the home\'s mode again when the folder was already there with a wider one', async () => {

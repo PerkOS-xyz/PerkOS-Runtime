@@ -557,8 +557,8 @@ it('goes to Settings and to Sparky on Home when a menu of the app asks, and not 
     await start()
     expect(current()).toContain('Home')
     await act(async () => { go('settings') })
-    // Settings shows, on its first tab, and it is no section of the sidebar.
-    expect(container.querySelector('[data-settings="models"]')).not.toBeNull()
+    // Settings shows, on its first section, and it is no section of the sidebar.
+    expect(container.querySelector('[data-settings="general"]')).not.toBeNull()
     expect(current()).toBe('')
     await act(async () => { go('help') })
     expect(container.querySelector('[data-settings]')).toBeNull()
@@ -573,7 +573,7 @@ it('goes to Settings and to Sparky on Home when a menu of the app asks, and not 
     await act(async () => { go('settings') })
     expect(container.querySelector('[data-settings]')).toBeNull()
     await act(async () => { vi.advanceTimersByTime(10001) })
-    expect(container.querySelector('[data-settings="models"]')).not.toBeNull()
+    expect(container.querySelector('[data-settings="general"]')).not.toBeNull()
 
     // The first run has no Settings to show yet: a menu asked for is left alone, and the app opens on Home after it.
     act(() => root.unmount()); root = undefined

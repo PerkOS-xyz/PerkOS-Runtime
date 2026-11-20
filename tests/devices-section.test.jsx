@@ -37,15 +37,12 @@ it('defaults reachability to the network and saves Only this computer', async ()
   const root = createRoot(container)
   try {
     await act(async () => { root.render(<DevicesSection />) })
-    const select = container.querySelector('select[aria-label="Who can reach it"]')
-    expect(select.value).toBe('network')
-    await act(async () => {
-      select.value = 'local'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    expect(call).toHaveBeenCalledWith('remote.setReach', 'local')
+    const select = container.querySelector('button[aria-label="Who can reach it"]')
+    expect(select.textContent).toBe('This computer and your network')
+    await act(async () => { select.click() })
+    await act(async () => { [...container.querySelectorAll('[role="option"]')].find(option => option.textContent === 'Only this computer').click() })
     expect(setReach).toHaveBeenCalledExactlyOnceWith('local')
-    expect(select.value).toBe('local')
+    expect(select.textContent).toBe('Only this computer')
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -76,11 +73,9 @@ it('opens a code, copies the selected client configuration and tests the same pa
     expect(pair).toHaveBeenCalledOnce()
     expect(container.textContent).toContain('012345')
     expect(container.textContent).toContain('~/.claude.json')
-    const select = container.querySelector('.devices-mcp-client select')
-    await act(async () => {
-      select.value = 'openclaw'
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    const select = container.querySelector('button[aria-label="MCP client"]')
+    await act(async () => { select.click() })
+    await act(async () => { [...container.querySelectorAll('[role="option"]')].find(option => option.textContent === 'OpenClaw').click() })
     expect(container.textContent).toContain('~/.openclaw/openclaw.json')
     await click('Copy configuration')
     expect(JSON.parse(writeText.mock.calls[0][0]).mcp.servers.perkos.args).toEqual(['/app/index.cjs', '3170', 'openclaw'])

@@ -1,8 +1,7 @@
-import { Settings } from 'lucide-react'
 import type { NodeView } from '../../shared/contract'
 import type { LogEntry } from '../../shared/logs'
 import { LogsSection } from './settings/LogsSection'
-import { SettingsTabs } from './settings/SettingsView'
+import { SettingsShell } from './settings/SettingsShell'
 
 const self = { id: 'local', name: 'MacBook Pro', version: '0.1.0' }
 const linked: NodeView = { id: 'studio', name: 'Mac Studio', version: '0.1.0', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 }
@@ -41,14 +40,6 @@ const api = {
 }
 
 export function ShotLogs() {
-  return (
-    <main className="stage settings" data-shot-ready>
-      <header className="stage-head">
-        <span className="head-tile"><Settings aria-hidden="true" /></span>
-        <h1>Settings</h1>
-      </header>
-      <SettingsTabs tab="logs" onTab={() => {}} />
-      <div className="settings-body"><LogsSection api={api} initialComputer="all" /></div>
-    </main>
-  )
+  return <SettingsShell tab="logs" onTab={() => {}} shot voice
+    entries={{ logs: [{ names: ['Logs'], content: <LogsSection api={api} initialComputer="all" /> }] }} />
 }
