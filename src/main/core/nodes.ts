@@ -516,6 +516,11 @@ export class Nodes extends Service {
     if (link === undefined || !link.open) return this.saved(node, method, args)
     const result = await link.call(method, args, asking)
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
+    if (method === 'bots.copy' && Array.isArray(result)) this.remember(nodeId, cache => {
+      const bots = new Map(cache.bots.map(bot => [bot.id, bot]))
+      for (const bot of result as Bot[]) bots.set(bot.id, bot)
+      cache.bots = [...bots.values()]
+    })
     if (method === 'runtimes.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.runtimes = result as RuntimeStatus[] })
     // Without what is happening now: a computer that is away has nothing running that this one can see.
     if (method === 'projects.overview' && Array.isArray(result)) this.remember(nodeId, cache => { cache.projects = (result as ProjectOverview[]).map(project => ({ ...project, working: 0, threads: project.threads.map(({ state: _state, ...thread }) => thread) })) })

@@ -176,10 +176,10 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   const model = (sparky === undefined ? undefined : readRuntimeIdentity(sparky.observedRuntime)?.model) || sparky?.model || runtime?.defaultModel || ''
   const thinksWith = runtime === undefined ? 'No model yet' : `${runtime.label}${model === '' ? '' : ` · ${model}`}`
 
-  const send = (text: string): void => {
+  const send = (text: string): Promise<boolean> => {
     onNotice(undefined)
     setHistory(current => [...current, { role: 'user', content: text, at: Date.now() }])
-    window.perkos.projects.sparky.send(project.id, text).catch((error: unknown) => onNotice(reason(error)))
+    return window.perkos.projects.sparky.send(project.id, text).then(() => true, (error: unknown) => { onNotice(reason(error)); return false })
   }
   const spokenSend = (text: string, answerId: string): string | undefined => {
     const answer = spokenProposalDecision(text)
@@ -225,6 +225,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
           : (
             <Conversation
               compact
+              draftKey={'project:' + project.id}
               speaker={sparky}
               history={history}
               live={visibleLive}

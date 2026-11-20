@@ -9,6 +9,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
 import { readRuntimeIdentity } from '../../shared/model'
+import { copyNames } from '../../shared/sparky-proposal'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -135,6 +136,21 @@ export class Bots extends Service {
     return bot
   }
 
+  copy(id: string, names: unknown): Bot[] {
+    const source = this.get(id)
+    if (source === undefined) throw new Error('The source agent no longer exists on this computer.')
+    const { id: _id, name: _name, createdAt: _created, observedRuntime: _observed,
+      commandOutcome: _outcome, commandDeniedUntil: _denied, ...settings } = source
+    const copies = copyNames(names, this.items.map(bot => bot.name)).map(name => ({
+      ...settings, name, id: randomUUID(), createdAt: Date.now(),
+    }))
+    const items = [...this.items, ...copies]
+    this.persist(items)
+    this.items = items
+    this.ctx.emit('bots/changed', this.list())
+    return copies
+  }
+
   /**
    * @param id - bot id.
    * @param patch - fields to change.
@@ -181,8 +197,8 @@ export class Bots extends Service {
     this.save()
   }
 
-  private persist(): void {
-    writeJson(this.file, this.items.map(bot => bot.orgId === undefined && !worksEverywhere(bot) ? { ...bot, orgId: null } : bot))
+  private persist(items = this.items): void {
+    writeJson(this.file, items.map(bot => bot.orgId === undefined && !worksEverywhere(bot) ? { ...bot, orgId: null } : bot))
   }
 
   private save(): void {

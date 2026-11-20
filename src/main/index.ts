@@ -8,18 +8,21 @@ import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { timed } from './core/perf'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
+import { sparkyChatProject } from '../shared/chats'
+import { sparkyOf } from '../shared/setup'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
+import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
 import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
@@ -175,6 +178,21 @@ async function main(): Promise<void> {
   })
   ipcMain.on('perkos:appearance', setAppearance)
   window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
+  const drafts = new SparkyDrafts(join(dataDir, 'sparky-drafts.json'))
+  const sparkyDraft = (event: Electron.IpcMainEvent, key: unknown, text?: unknown): void => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
+      || !ownUrl(event.senderFrame.url) || typeof key !== 'string' || !/^(home|project:[\w-]+)$/.test(key)) {
+      event.returnValue = null
+      return
+    }
+    if (text === undefined) event.returnValue = drafts.read(key)
+    else if (typeof text === 'string') {
+      try { drafts.write(key, text); event.returnValue = true }
+      catch (error) { ctx.log.error('work.step', 'Save Sparky draft', error); event.returnValue = false }
+    } else event.returnValue = null
+  }
+  ipcMain.on('perkos:sparky-draft', sparkyDraft)
+  window.once('closed', () => ipcMain.removeListener('perkos:sparky-draft', sparkyDraft))
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
   })
@@ -208,6 +226,8 @@ async function main(): Promise<void> {
         const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
         const saved = readUpdateSettings()
         const nodeId = ctx.nodes.self().id
+        const isSparkyChat = (chatId: string): boolean =>
+          sparkyChatProject(chatId) !== undefined || chatId === sparkyOf(ctx.bots.list())?.id
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
@@ -227,7 +247,16 @@ async function main(): Promise<void> {
             const task = ctx.projects.task(run.taskId)
             return task?.code ?? run.taskLabel ?? run.taskId
           }),
-          busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
+          busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
+          sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
+          confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {
+            type: 'question',
+            message: 'Restart for the update while Sparky’s chat is in use?',
+            detail: 'Your drafts will be restored after the restart. Any answer in progress will stop.',
+            buttons: ['Keep waiting', 'Restart now'],
+            defaultId: 0,
+            cancelId: 0,
+          })).response === 1,
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
