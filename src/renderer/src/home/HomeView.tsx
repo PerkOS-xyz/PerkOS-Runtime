@@ -246,7 +246,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               )}
           </section>
         )}
-        {pickUp}
+        {/* Knowledge takes the data side's place: one or the other, and Sparky's talk stays beside it. */}
+        {!knowledge && pickUp}
       </div>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
