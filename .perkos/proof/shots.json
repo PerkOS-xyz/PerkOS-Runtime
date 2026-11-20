@@ -41,5 +41,7 @@
   {"size":"1280x800","view":"voice"},
   {"size":"1280x800","view":"account"},
   {"density":"full","size":"1280x800","team":"minimized","view":"board"},
-  {"density":"compact","size":"1280x800","team":"minimized","view":"board"}
+  {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
+  {"size":"1280x800","view":"settings-computer"},
+  {"size":"1280x800","view":"settings-computer-held"}
 ]

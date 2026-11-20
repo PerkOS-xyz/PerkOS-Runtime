@@ -116,6 +116,52 @@ it('shows Auto and the eight computer-wide builder limits and saves the selected
   expect(container.textContent).not.toContain('Saved. This computer')
 })
 
+it('shows live pressure and explains a zero builder limit only while pressure holds it', async () => {
+  const listeners = new Set()
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  window.perkos.nodes.watchLoad = vi.fn(async () => {})
+  await settings('computer')
+  const builder = control('Builder runs at once on this computer')
+  const notice = () => builder.closest('.setting-row').querySelector('[role="status"]')
+  const card = container.querySelector('[aria-labelledby="computer-load-title"]')
+  const values = () => [...card.querySelectorAll('dd')].map(value => value.textContent)
+  expect(notice()).toBeNull()
+  expect(values()).toEqual(Array(5).fill('Unavailable'))
+  expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
+
+  const sample = {
+    cpuBusy: 42, cores: 8, loadAverage: [2, 2, 2],
+    memoryFreePercent: 7, memoryUsedBytes: 30 * 1024 ** 3, swapUsedPercent: 89,
+    diskFreeBytes: 100 * 1024 ** 3, work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
+  }
+  let at = 0
+  const load = async (memoryPressure, builders) => {
+    const latest = { ...sample, at: ++at, limits: { builders, checks: 2 } }
+    await act(async () => {
+      for (const receive of listeners) receive({ type: 'nodes/load', local: { latest, memoryPressure, series: [latest] }, linked: {} })
+    })
+  }
+
+  await load(false, 0)
+  expect(notice()).toBeNull()
+  await load(true, 2)
+  expect(notice()).toBeNull()
+  await load(true, 0)
+  expect(notice().textContent).toBe('New builder runs are held at zero. Memory pressure · 7% memory free, 89% swap used.')
+  expect([...card.querySelectorAll('dt')].map(label => label.textContent)).toEqual([
+    'Memory', 'Swap', 'Processor', 'Active builder runs', 'Free disk',
+  ])
+  expect(values()).toEqual(['7% free', '89% used', '42% busy', '1', '100.0 GiB'])
+  await load(false, 2)
+  expect(notice()).toBeNull()
+
+  await settings('general')
+  expect(window.perkos.nodes.watchLoad.mock.calls).toEqual([[true], [false]])
+})
+
 it('handles a failed model refresh when Settings opens', async () => {
   const error = new Error('Runtime unavailable')
   const report = vi.spyOn(console, 'error').mockImplementation(() => {})
