@@ -43,5 +43,6 @@
   {"size":"1280x800","view":"voice"},
   {"size":"1280x800","view":"account"},
   {"size":"1280x800","view":"settings-computer"},
-  {"size":"1280x800","view":"settings-computer-held"}
+  {"size":"1280x800","view":"settings-computer-held"},
+  {"size":"1440x960","view":"settings"}
 ]
