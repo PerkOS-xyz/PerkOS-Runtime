@@ -484,13 +484,15 @@ beforeEach(() => {
 afterEach(() => rmSync(repo, { recursive: true, force: true }))
 
 it('shows reviewed and merged trees as the same after folder removal', async () => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
   const write = vi.fn()
   const stop = journalPerformance({ write })
   try {
     const result = await versions(task, repo)
     vi.advanceTimersByTime(MINUTE_MS)
-    expect(write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data['git.rev-parse']?.count).toBe(7)
+    const counters = write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data
+    expect(counters?.['git.rev-parse']?.count).toBe(5)
+    expect(counters?.['git.rev-parse.cache-hit']?.count).toBe(2)
     expect(result.reviewedAndMerged).toBe('same')
     for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
       const version = result.versions.find(version => version.name === name)!
