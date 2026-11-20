@@ -12,6 +12,7 @@ import { cannotRunCommands } from '../../shared/command-status'
 import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
+import { PR_RETRY } from './pull-request-retry'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[] }
@@ -31,6 +32,7 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
 }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
+  | [typeof PR_RETRY, string, string, string]
   | ['tasks.create', TaskDraft]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
@@ -462,7 +464,7 @@ export async function runProposal(
           if (taskId === undefined) throw new Error('The window did not return the created task.')
           if (action.creates !== undefined) created.set(action.creates, taskId)
         }
-        results.push('Done: ' + action.label + '.')
+        results.push(call[0] === PR_RETRY ? 'The pull request is open. You can review it on GitHub.' : 'Done: ' + action.label + '.')
         outcome = 'done'
       } catch (error) {
         results.push('Could not ' + action.label.charAt(0).toLowerCase() + action.label.slice(1) + ': ' + errorText(error))
