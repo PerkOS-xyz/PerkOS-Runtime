@@ -1979,18 +1979,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .room-conversation > .transcript { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .room-conversation > .transcript > * { flex-shrink: 0; }
 .room-conversation > .composer, .room > .room-head, .room > .room-tabs-wrap { flex-shrink: 0; }
-/* The composer reserves its full height below the transcript, including its floating controls. */
+/* Reserve the full composer height so growing the draft reduces the transcript viewport. */
 .room-conversation:has(> .composer > .project-composer) {
   display: grid;
   grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
 }
 .room-conversation:has(> .composer > .project-composer) > .transcript {
-  padding-block: 0;
-}
-.room-conversation:has(> .composer > .project-composer) > .transcript::before,
-.room-conversation:has(> .composer > .project-composer) > .transcript::after {
-  content: '';
-  flex: 0 0 2px;
+  padding-block: 6px;
 }
 .room-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line); }
 .room-head h2 { margin: 0; font-size: 14px; letter-spacing: -0.01em; }
@@ -3733,12 +3728,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-composer textarea {
   flex: none;
   width: 100%;
+  min-width: 0;
   field-sizing: content;
   line-height: 1.4;
   min-height: 3lh;
   max-height: 8lh;
   padding: 0;
   overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 .project-composer textarea::placeholder { white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-composer textarea:focus-visible { outline: 2px solid var(--ember-soft); }
@@ -3908,7 +3905,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 /* ── a project's desk: files, the board, and chats ── */
 
-.desk-workspace { position: relative; grid-template-columns: auto minmax(0, 1fr) auto; }
+.desk-workspace { position: relative; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); }
 .desk-workspace > .desk-left { grid-column: 1; grid-row: 1; }
 .desk-workspace > .board-area { grid-column: 2; grid-row: 1; }
 .desk-workspace > .desk-right { grid-column: 3; grid-row: 1; }
