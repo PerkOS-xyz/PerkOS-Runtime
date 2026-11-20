@@ -23,6 +23,8 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { mainThreadWarningText } from '../../shared/main-thread'
+import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { buildAvailability, isMergingComputer, type RouterStatus } from '../../shared/routing'
@@ -353,7 +355,8 @@ export class SparkyDesk extends Service {
         signal?.throwIfAborted()
         peers = live
         const current = this.projectOf(projectId)
-        const status = this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
+        const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
+        signal?.throwIfAborted()
         snapshot = status
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         const board = this.ctx.projects.board(projectId)
@@ -739,7 +742,7 @@ export class SparkyDesk extends Service {
       this.peerStatus(asking, { routing: true }),
     ])
     const current = this.projectOf(projectId)
-    const status = this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
+    const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
     this.post(projectId, status, `status-${randomUUID()}`)
   }
 
@@ -752,9 +755,14 @@ export class SparkyDesk extends Service {
     return this.statusWithFailures(this.projectOf(projectId), failures, overview)
   }
 
-  private statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false,
-    period?: { since?: number; freeComputers: string[] }): SparkyStatus {
-    return { ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete, ...period }), failures: text }
+  private async statusWithFailures(project: Project, { text, entries }: Awaited<ReturnType<typeof sparkyFailures>>, complete = false,
+    period?: { since?: number; freeComputers: string[] }): Promise<SparkyStatus> {
+    // Silent: If the journal read fails, Sparky can still report the rest of the status.
+    const [warning] = await mainThreadWarnings(this.ctx.get('log'), Date.now(), 1).catch(() => [])
+    return {
+      ...this.snapshot(project, currentHealthNotes(this.messages(project.id), entries), { complete, ...period }), failures: text,
+      ...(warning === undefined ? {} : { mainThreadWarning: `This computer · ${mainThreadWarningText(warning)}` }),
+    }
   }
 
   /**

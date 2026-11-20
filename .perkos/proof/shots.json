@@ -10,6 +10,7 @@
   {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
   {"chat":"open","size":"1440x960","view":"knowledge"},
+  {"size":"1280x800","view":"health"},
   {"chat":"open","size":"1440x960","view":"desk-sparky"},
   {"chat":"open","size":"1440x960","view":"editor"},
   {"size":"1440x900","view":"desk-sparky"},

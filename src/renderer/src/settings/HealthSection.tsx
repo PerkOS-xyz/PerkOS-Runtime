@@ -1,5 +1,6 @@
 import { SettingRow, SettingSwitch } from './SettingControls'
 import { formatBuildVersion } from '../../../shared/build-version'
+import { mainThreadWarningText } from '../../../shared/main-thread'
 import { useEffect, useState } from 'react'
 import type { HealthComputer, HealthDay, HealthReport } from '../../../shared/contract'
 
@@ -76,6 +77,22 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
           })}
         </ul>
       </section>
+
+      {report.mainThreadWarnings !== undefined && report.mainThreadWarnings.length > 0 && (
+        <section className="settings-section health" aria-labelledby="health-main-thread">
+          <div className="conn-section-head">
+            <h3 id="health-main-thread">Main-thread warnings on this computer</h3>
+          </div>
+          <ul className="health-crashes">
+            {report.mainThreadWarnings.map(warning => (
+              <li key={`${warning.at}:${warning.op}`}>
+                <b>{mainThreadWarningText(warning)}</b>
+                <small>{when(warning.at)}</small>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {report.day !== undefined && (
         <section className="settings-section health" aria-labelledby="health-day">
