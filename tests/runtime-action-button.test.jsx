@@ -40,6 +40,7 @@ it('runs an ordinary button at once', async () => {
 
 it('asks once more before deleting a model, and forgets the question when the person looks away', async () => {
   await render()
+  container.querySelector('details').open = true
   expect(button('Delete GPT-OSS 20B (11.6 GB)').className).toBe('ghost')
 
   // The first press deletes nothing: the button asks.
@@ -66,6 +67,7 @@ it('stops asking by itself after a few seconds, and on Escape, even when the pre
   vi.useFakeTimers()
   try {
     await render()
+    container.querySelector('details').open = true
     // A press that arrives with no focus on the button, as an assistive tool sends it.
     expect(document.activeElement).not.toBe(button('Delete GPT-OSS 20B (11.6 GB)'))
     await click('Delete GPT-OSS 20B (11.6 GB)')

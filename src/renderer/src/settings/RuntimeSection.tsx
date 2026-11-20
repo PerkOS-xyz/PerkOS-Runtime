@@ -2,13 +2,28 @@ import { olderCliNotice } from "../../../shared/cli-version"
 import { useState } from 'react'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { BuiltinModels } from './BuiltinModels'
+import { ModelActionDetails } from './ModelActionDetails'
 import { RuntimeActionButton } from './RuntimeActionButton'
 
 const STATE_LABEL: Record<RuntimeStatus['state'], string> = {
   ready: 'Ready',
   busy: 'Working',
-  'needs-setup': 'Set up',
+  'needs-setup': 'Needs setup',
   unavailable: 'Not installed',
+}
+
+function stateLabel(runtime: RuntimeStatus, action?: RuntimeAction): string {
+  if (runtime.builtin !== undefined && runtime.state === 'unavailable') return "Can't run here"
+  if (runtime.progress !== undefined) return 'Downloading'
+  if (runtime.cooling?.length) return 'Usage limit reached'
+  if (runtime.state === 'busy' && runtime.actions.some(item => item.id === 'cancel')) return 'Signing in'
+  if (runtime.state === 'needs-setup') {
+    if (action?.id === 'login') return 'Signed out'
+    if (action?.id === 'connect') return 'Not connected'
+    if (action?.id === 'start') return 'Stopped'
+    if (action?.id === 'pull') return 'No models installed'
+  }
+  return STATE_LABEL[runtime.state]
 }
 
 /** How to install a model source: numbered steps, each command with a copy button. */
@@ -70,11 +85,14 @@ export function RuntimeSection({ id, title, lead, runtimes, cliComparison }: { i
       <div className="local-grid">
         {runtimes.map(runtime => {
           const notice = cliComparison && olderCliNotice(runtime, cliComparison.computer, cliComparison.peers)
+          const action = runtime.actions.find(item => item.primary) ?? runtime.actions[0]
+          const more = runtime.actions.filter(item => item !== action)
+          const hasSteps = (runtime.steps?.length ?? 0) > 0
           return (
-            <section className={runtime.builtin !== undefined ? 'card builtin' : 'card'} key={runtime.id}>
+            <section aria-label={runtime.label} className={runtime.builtin !== undefined ? 'card builtin' : 'card'} key={runtime.id}>
               <div className="card-head">
                 <strong>{runtime.label}</strong>
-                <span className="badge" data-state={runtime.state}>{runtime.builtin !== undefined && runtime.state === 'unavailable' ? "Can't run here" : STATE_LABEL[runtime.state]}</span>
+                <span className="badge" data-state={runtime.state}>{stateLabel(runtime, action)}</span>
               </div>
               <div className="where">{runtime.where}</div>
               {runtime.builtin !== undefined ? <BuiltinModels view={runtime.builtin} onAct={actionId => act(runtime, actionId)} onCheck={() => window.perkos.runtimes.refresh()} /> : (
@@ -82,7 +100,6 @@ export function RuntimeSection({ id, title, lead, runtimes, cliComparison }: { i
                   <p>{runtime.detail}</p>
                   {runtime.cliVersion && <p>{runtime.label} {runtime.cliVersion}</p>}
                   {notice && <p>{notice}</p>}
-                  {runtime.steps !== undefined && runtime.steps.length > 0 && <SetupSteps steps={runtime.steps} />}
                   {runtime.progress !== undefined && (
                     <>
                       <div className="progress" role="progressbar" aria-valuenow={runtime.progress.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
@@ -99,11 +116,15 @@ export function RuntimeSection({ id, title, lead, runtimes, cliComparison }: { i
                       {runtime.models.map(model => <li key={model}>{model}</li>)}
                     </ul>
                   )}
-                  {runtime.actions.length > 0 && (
-                    <div className="actions">
-                      {runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => run(runtime, action)} />)}
-                    </div>
-                  )}
+                  <div className="actions">
+                    {action === undefined
+                      ? <button type="button" className="ghost" disabled>{runtime.state === 'busy' ? 'Please wait' : 'No action available'}</button>
+                      : <RuntimeActionButton key={action.id} action={action} onRun={() => run(runtime, action)} />}
+                  </div>
+                  {(more.length > 0 || hasSteps) && <ModelActionDetails key={action?.id} label={hasSteps ? 'Setup details' : undefined}>
+                    {hasSteps && runtime.steps !== undefined && <SetupSteps steps={runtime.steps} />}
+                    {more.map(item => <RuntimeActionButton key={item.id} action={item} onRun={() => run(runtime, item)} />)}
+                  </ModelActionDetails>}
                 </>
               )}
             </section>

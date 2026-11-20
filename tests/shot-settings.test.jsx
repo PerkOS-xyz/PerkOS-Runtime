@@ -22,6 +22,16 @@ it.each([
     expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
     const field = host.querySelector(`[data-shot-ready] ${selector}`)
     expect(field instanceof HTMLInputElement ? field.value : field.textContent).toBe(sample)
+    if (view === 'models') {
+      const [local, online] = host.querySelector('.models-layout').children
+      expect([...local.querySelectorAll('h3')].map(heading => heading.textContent)).toEqual(['On this computer'])
+      expect(local.textContent).toContain('GPT-OSS 20B')
+      expect(local.textContent).toContain('Ollama')
+      expect([...online.querySelectorAll('h3')].map(heading => heading.textContent)).toEqual(['Your subscriptions', 'Free online'])
+      expect(online.textContent).toContain('Codex')
+      expect(online.textContent).toContain('Groq')
+      expect(host.querySelector('select, input[type="checkbox"]')).toBeNull()
+    }
     if (view === 'profile') expect(host.querySelector('#profile-name').value).toBe('Alex Rivera')
   } finally {
     act(() => root.unmount())
