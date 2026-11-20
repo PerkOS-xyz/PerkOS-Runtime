@@ -193,6 +193,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
             <div className="proof-row">
               <Icon className="proof-icon" aria-label={line.status} />
               <span className="proof-label">{line.label}</span>
+              {line.captureToolFailure && <span title={line.captureToolFailure}>Could not capture (tool)</span>}
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
@@ -478,6 +479,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
               {inReview && note === undefined && (

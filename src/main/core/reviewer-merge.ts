@@ -6,10 +6,15 @@ import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
 import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
+import { agentEnvironment } from './agent-env'
+import { removeRunTemp } from './run-temp'
+import type { LogFields } from '../../shared/logs'
 import { git, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
@@ -18,7 +23,6 @@ import { checkJournal, readChecks, runChecks, type CheckFinished, type CheckRetr
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
-export { reviewedTree } from './reviewed-tree'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
 
@@ -30,6 +34,21 @@ export async function requireGithubChecks(repo: string, head: string, github = h
   if (failed.length) throw new Error('Checks failed or are still running: ' + failed.map((c: { name: string }) => c.name).join(', '))
   const status = JSON.parse(await github(['api', `repos/${repo}/commits/${head}/status`]))
   if (status.total_count > 0 && status.state !== 'success') throw new Error('Checks failed or are still running: ' + (status.statuses ?? []).filter((s: { state: string }) => s.state !== 'success').map((s: { context: string }) => s.context).join(', '))
+}
+
+/** Capture all content, including untracked files, without changing the real index. */
+export async function reviewedTree(folder: string): Promise<string> {
+  const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
+  const isolated = agentEnvironment()
+  try {
+    for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
+    const filters = await git(folder, ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'])
+    const overrides = filters.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
+    const run = async (args: string[]) => (await promisify(execFile)('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd: folder, env: { ...isolated.env, GIT_INDEX_FILE: join(temporary, 'index') } })).stdout.trim()
+    await run(['read-tree', 'HEAD'])
+    await run(['add', '-A'])
+    return await run(['write-tree'])
+  } finally { isolated.dispose(); await removeRunTemp(temporary) }
 }
 
 /** Git numstat counts additions and deletions, with dashes for binary files. */
@@ -80,10 +99,15 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
       signal?.throwIfAborted()
       return results.every(check => check.status === 'passed')
     } finally {
-      try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
-      finally { await rm(temporary, { recursive: true, force: true }) }
+      await removeCheckWorktree(folder, temporary, fields)
     }
   })
+}
+
+async function removeCheckWorktree(folder: string, path: string, fields: LogFields = {}): Promise<void> {
+  try { await git(folder, ['worktree', 'remove', '--force', path]) }
+  catch { /* Fall back to removing the folder even if Git cannot unregister the worktree. */ }
+  await removeRunTemp(path, fields)
 }
 
 export interface MergeAttempt {
@@ -496,13 +520,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (result.merged !== true) wait('GitHub refused the merge')
     return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {
-    const remove = async (path: string | undefined) => {
-      if (path === undefined) return
-      try { await git(folder, ['worktree', 'remove', '--force', path]) }
-      finally { await rm(path, { recursive: true, force: true }) }
-    }
     // Both removals update the same repository's worktree metadata.
-    try { await remove(temporary) }
-    finally { await remove(baseWorktree) }
+    if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn?.fields)
+    if (baseWorktree !== undefined) await removeCheckWorktree(folder, baseWorktree, options.checkTurn?.fields)
   }
 }
