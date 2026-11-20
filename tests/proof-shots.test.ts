@@ -5,6 +5,7 @@ import { afterEach, expect, it } from 'vitest'
 import { hasShotScript, readProofImages, runShots } from '../src/main/core/proof'
 import { validProofImage } from '../src/shared/proof'
 import { workPrompt } from '../src/main/core/work'
+import { unionShotManifests } from '../src/main/core/proof-manifest'
 
 const dirs: string[] = []
 async function fixture() {
@@ -51,4 +52,31 @@ it('ignores manifests without a shot script and gates agent instructions', async
   const input = { project: { name: 'Test', goal: '' }, business: 'Test', task: { name: 'Test', prompt: '' }, agent: {} } as Parameters<typeof workPrompt>[0]
   expect(workPrompt(input)).not.toContain('shots.json')
   expect(workPrompt({ ...input, shots: true })).toContain('shots.json')
+  expect(workPrompt({ ...input, shots: true })).toContain('Put each complete object on its own line')
+  expect(workPrompt({ ...input, shots: true })).toContain('Put up to 8 shots for this task first, followed by any inherited entries you keep.')
+  expect(workPrompt({ ...input, shots: true })).toContain('The app captures only the first 8 entries')
+})
+
+it('reads the tracked manifest with one complete shot per line', async () => {
+  const text = await readFile('.perkos/proof/shots.json', 'utf8')
+  const lines = text.trimEnd().split(/\r?\n/)
+  expect(lines[0]).toBe('[')
+  expect(lines.at(-1)).toBe(']')
+  const entries = lines.slice(1, -1).map(line => JSON.parse(line.trim().replace(/,$/, '')))
+  expect(entries).toEqual(JSON.parse(text))
+  expect(entries.every(entry => typeof entry.size === 'string' && typeof entry.view === 'string')).toBe(true)
+})
+
+it('processes the first eight entries of a larger merged manifest', async () => {
+  const dir = await fixture()
+  await mkdir(join(dir, 'out/renderer'), { recursive: true })
+  await writeFile(join(dir, 'out/renderer/index.html'), '')
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { shot: 'exit 1' } }))
+  const entries = Array.from({ length: 9 }, (_, i) => ({ view: `view-${i}` }))
+  const manifest = unionShotManifests([JSON.stringify(entries.slice(0, 5)), JSON.stringify(entries.slice(4))])!
+  expect(JSON.parse(manifest)).toEqual(entries)
+  await writeFile(join(dir, '.perkos/proof/shots.json'), manifest)
+  const proof = await runShots(dir, dir)
+  expect(proof.map(line => line.label)).toEqual(Array.from({ length: 8 }, (_, i) => `Screenshot ${i + 1}`))
+  expect(proof.every(line => line.note?.includes('Invalid shot options'))).toBe(true)
 })

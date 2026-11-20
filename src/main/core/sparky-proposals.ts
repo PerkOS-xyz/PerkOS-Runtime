@@ -12,6 +12,7 @@ import { cannotRunCommands } from '../../shared/command-status'
 import { isMergingComputer, neverStarted } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
+import { PR_RETRY } from './pull-request-retry'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string> }
 type Assignment = { id: string; name: string; pressure?: boolean; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
@@ -36,6 +37,7 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
 }
 type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
 type WindowCall =
+  | [typeof PR_RETRY, string, string, string]
   | ['tasks.create', TaskDraft]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
@@ -244,7 +246,7 @@ type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
-  created: ReadonlyMap<string, string> = new Map(),
+  created: ReadonlyMap<string, string> = new Map(), requireFreeBuilder = false,
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -406,6 +408,13 @@ export function checkActions(
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
           if (computers.some(node => node.id === task!.ownerNode && node.pressure)) throw new Error(label + ' is on a computer that is short of memory.')
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
+          if (requireFreeBuilder) {
+            const node = task!.ownerNode === undefined ? computers[0] : computers.find(each => each.id === task!.ownerNode)
+            const agent = node?.candidates.find(each => each.id === task!.agentId)
+            if (node === undefined || isMergingComputer(project, node.id) || agent === undefined || !freeFor(agent, task!.id)) {
+              throw new Error('Assign a free fitting builder outside the merging computer to ' + label + ' before starting it.')
+            }
+          }
           if (task!.parents?.some(id => board.some(parent => parent.id === id && parent.status !== 'Done'))) throw new Error(label + ' still waits for another task.')
           return { label: 'Start ' + label, details: [], taskId: task!.id, call: ['tasks.start', task!.id] }
         case 'stop':
@@ -466,12 +475,12 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
 }
 
 export async function runProposal(
-  ctx: Context, projectId: string, proposalId: string, by: Initiator, via: 'button' | 'voice',
+  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: 'button' | 'voice',
   actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
   const results: string[] = []
-  const created = new Map<string, string>()
+  const createdByProject = new Map<string, Map<string, string>>()
   let skipped = 0
   let stopped = false
   try {
@@ -481,6 +490,9 @@ export async function runProposal(
     results.push('The proposal could not run. ' + errorText(error))
   }
   for (const [index, action] of actions.entries()) {
+    const projectId = projectFor(index)
+    const created = createdByProject.get(projectId) ?? new Map<string, string>()
+    createdByProject.set(projectId, created)
     let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
     let outcome = 'skipped'
     if (!stopped) {
@@ -498,7 +510,7 @@ export async function runProposal(
           if (taskId === undefined) throw new Error('The window did not return the created task.')
           if (action.creates !== undefined) created.set(action.creates, taskId)
         }
-        results.push('Done: ' + action.label + '.')
+        results.push(call[0] === PR_RETRY ? 'The pull request is open. You can review it on GitHub.' : 'Done: ' + action.label + '.')
         outcome = 'done'
       } catch (error) {
         results.push('Could not ' + action.label.charAt(0).toLowerCase() + action.label.slice(1) + ': ' + errorText(error))

@@ -7,7 +7,9 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{above}<button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}
+  {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => onSpokenSend(text, history.at(-1)?.id)} />)}
+  <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
 vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -119,6 +121,26 @@ it('turns what Sparky proposed into a button, and does nothing until it is press
   expect(opened).not.toHaveBeenCalled()
   await act(async () => { container.querySelector('.home-start[data-proposed]').click() })
   expect(opened).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+})
+
+it.each([['yes', true], ['no', false], ['maybe', false]])('uses the Home card’s voice reply %s once', async (reply, accepted) => {
+  const decideProposal = vi.fn(async () => {})
+  window.perkos.home = { decideProposal }
+  const history = [
+    { role: 'user', content: 'Add a menu', at: 1 },
+    { id: 'proposal', role: 'assistant', content: 'Create Menu in Cafe site.', at: 2,
+      card: { kind: 'proposal', intro: '', rows: [{ label: 'Cafe site · Create Menu', details: [] }], available: true } },
+  ]
+  await talk(history)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Cafe site · Create Menu')
+  await act(async () => { container.querySelector('[data-spoken=""]').click() })
+  expect(decideProposal).not.toHaveBeenCalled()
+  expect(container.querySelector('.sparky-proposal-buttons button').textContent).toBe('Do it')
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledExactlyOnceWith('proposal', accepted, 'voice')
+  expect(container.querySelector('.sparky-proposal-buttons')).toBeNull()
+  await act(async () => { container.querySelector('[data-spoken="' + reply + '"]').click() })
+  expect(decideProposal).toHaveBeenCalledOnce()
 })
 
 it('starts a desk with the name and goal that were talked through', async () => {

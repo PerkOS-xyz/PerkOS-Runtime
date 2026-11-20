@@ -1,6 +1,7 @@
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
+import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
@@ -597,7 +598,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
-        (method, ...args) => handlers[method]!(...args))
+        (...call) => {
+          const [method, ...args] = call
+          if (method !== PR_RETRY) return handlers[method]!(...args)
+          const [, taskId, owner, token] = call
+          const task = ctx.projects.task(taskId)
+          if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
+          return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
+        })
     },
     'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project'), host.peer === undefined ? through() : null),
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
@@ -765,6 +773,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
+    [PR_DIAGNOSIS]: (projectId, taskId) => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.pullRequestDiagnosis(text(projectId, 'project'), text(taskId, 'task'))
+    },
+    [PR_RETRY]: (taskId, token) => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.retryPullRequest(text(taskId, 'task'), text(token, 'pull request failure'), by)
+    },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -814,6 +830,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'checks.setSlots': setting => {
       if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
       return saveCheckSlots(ctx.db.dataDir, setting)
+    },
+    'home.send': message => {
+      if (!host.local) throw new Error('Use Sparky’s Home chat in the PerkOS Runtime window to propose task changes.')
+      return ctx.sparkyDesk.sendHome(text(message, 'message'))
+    },
+    'home.decideProposal': (proposalId, accept, via) => {
+      if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
+      if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
+      return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
+        (method, ...args) => handlers[method]!(...args))
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
@@ -1129,6 +1155,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer

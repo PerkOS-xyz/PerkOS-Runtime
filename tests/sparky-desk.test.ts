@@ -24,6 +24,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
 import { Work } from '../src/main/core/work'
+import * as git from '../src/main/core/git'
+import type { PullRequests } from '../src/main/core/ship'
 import { Milestones, watchMilestones } from '../src/main/milestones'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -56,7 +58,7 @@ const echo: BotRuntime = {
 }
 
 /** @param lead - with the coordinator, whose settled messages the chat reads. */
-async function core(lead = false, testDataDir = dataDir): Promise<Context> {
+async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests): Promise<Context> {
   const ctx = new Context()
   const dataDir = testDataDir
   await ctx.plugin(Runtimes)
@@ -67,7 +69,7 @@ async function core(lead = false, testDataDir = dataDir): Promise<Context> {
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(ProjectChat)
   if (lead) {
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
   }
@@ -569,6 +571,86 @@ describe("a project's own chat with Sparky", () => {
 
 describe('Sparky proposals', () => {
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+  it.each(['current failure', 'older handoff'])('diagnoses a linked owner’s %s and retries it once after confirmation', async kind => {
+    const tlsError = 'Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: OSStatus -26276'
+    const find = vi.fn().mockRejectedValue(new Error(tlsError))
+    const open = vi.fn()
+    const access = vi.spyOn(git, 'githubPullRequestAccess').mockResolvedValue({
+      signIn: 'I could not verify GitHub CLI sign-in.', certificate: 'The CLI failed to verify GitHub’s certificate.',
+    })
+    const ctx = await core()
+    const remote = await core(true, join(dataDir, 'owner'), { find, open, view: vi.fn() })
+    try {
+      const owner = { ...remote.nodes.self(), name: 'Build Mac mini' }
+      vi.spyOn(remote.nodes, 'self').mockReturnValue(owner)
+      const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Peer project' })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'A task in Review', status: 'Review', ownerNode: owner.id })
+      remote.projects.record(task.id, { worktree: dataDir, pushRepo: 'example/repo', branch: 'feature', reviewNotice: 'Stale local notice' })
+      const scope = 'project:' + project.id
+      ctx.projects.adopt(project)
+      ctx.oplog.apply(scope, remote.oplog.since(scope, {}))
+      if (kind === 'current failure') {
+        await expect(remote.work.approve(task.id)).rejects.toThrow(tlsError)
+      } else {
+        remote.projects.record(task.id, { reviewNotice: 'Waiting for you: ' + tlsError })
+      }
+      find.mockClear()
+      expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Stale local notice')
+
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, url: 'http://peer', linkedAt: 0, queued: [], state: 'online' }])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) =>
+        createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args))
+      const approve = vi.spyOn(remote.work, 'approve')
+      const merge = vi.spyOn(remote.work, 'mergeDecision')
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const ask = async () => {
+        // The model cannot add an approval or merge even if its output asks for one.
+        answer = 'PROPOSE: [{"kind":"approve","task":"' + task.code + '"},{"kind":"merge","task":"' + task.code + '"}]'
+        const { turnId } = api['projects.sparky.send']!(project.id, 'Can you retry the pull request for ' + task.code + '?') as { turnId: string }
+        await until(() => ctx.sparkyDesk.history(project.id).some(message => message.id === turnId))
+        return ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)!
+      }
+      let proposal: ChatMessage
+      if (kind === 'current failure') {
+        ctx.emit('nodes/event', owner.id, {
+          type: 'task/milestone', milestone: 'needs-you', projectId: project.id, taskId: task.id, at: Date.now(),
+          reason: remote.projects.task(task.id)!.reviewNotice!.replace('Waiting for you: ', ''),
+        })
+        await until(() => cards(ctx.sparkyDesk.history(project.id), 'proposal').length === 1)
+        proposal = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!
+      } else {
+        proposal = await ask()
+      }
+      expect(call).toHaveBeenCalledWith(owner.id, 'tasks.pullRequestDiagnosis', [project.id, task.id], expect.anything())
+      expect(access).toHaveBeenCalledTimes(1)
+      expect(proposal.content).toContain('GitHub’s certificate could not be verified.')
+      expect(proposal.content).toContain('On Build Mac mini, I could not verify GitHub CLI sign-in. The CLI failed to verify GitHub’s certificate.')
+      expect(proposal.card).toMatchObject({ kind: 'proposal', rows: [{ label: 'Retry opening the pull request on Build Mac mini' }] })
+      expect(find).not.toHaveBeenCalled()
+      expect(() => api['tasks.retryPullRequest']!(task.id, 'token')).toThrow(NOT_AT_THE_WINDOW)
+
+      const confirm = () => api['projects.sparky.decideProposal']!(project.id, proposal.id, true, 'button')
+      const pending = confirm()
+      await expect(confirm()).rejects.toThrow('no longer available')
+      await pending
+      expect(find).toHaveBeenCalledTimes(1)
+      expect(call.mock.calls.filter(([, method]) => method === 'tasks.retryPullRequest')).toHaveLength(1)
+      expect(open).not.toHaveBeenCalled()
+      expect(approve).not.toHaveBeenCalled()
+      expect(merge).not.toHaveBeenCalled()
+      const result = ctx.sparkyDesk.history(project.id).at(-1)?.content
+      expect(result).toContain('On Build Mac mini, open Terminal and run `gh auth status --hostname github.com`')
+      expect(result).toContain('If Terminal shows the same certificate error, ask your administrator to fix certificate verification for api.github.com on that Mac.')
+      expect((await ask()).card).toBeUndefined()
+      expect(find).toHaveBeenCalledTimes(1)
+      expect(remote.projects.task(task.id)?.status).toBe('Review')
+    } finally {
+      access.mockRestore()
+      await remote.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
   const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.') => {
     answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
@@ -689,6 +771,127 @@ describe('Sparky proposals', () => {
       await current.decide(true)
       expect(ctx.bots.list().find(bot => bot.name === 'Codex 5')).toMatchObject({ model: source.model, runtime: source.runtime })
       expect(ctx.projects.project(project.id)?.team).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.') {
+    answer = 'Here is what I suggest.\nPROPOSE: ' + JSON.stringify(actions)
+    const api = createApi(ctx, { ...host, local: true }).handlers
+    const sparky = sparkyOf(ctx.bots.list())!
+    const { turnId } = api['home.send']!(message) as { turnId: string }
+    const history = () => ctx.chats.history(sparky.id)
+    await until(() => history().at(-1)?.role === 'assistant')
+    return {
+      reply: history().at(-1), history,
+      decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
+    }
+  }
+
+  it('creates in the named project only after Home confirmation and only once', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bakery' })
+      const proposal = await offerAtHome(ctx, [{ project: other.id, kind: 'create', name: 'Menu' }], 'Add Menu to Bakery.')
+      expect(requests.at(-1)?.bot.instructions).toContain(other.id)
+      expect(proposal.reply?.card).toMatchObject({
+        kind: 'proposal', available: true, rows: [{ label: expect.stringMatching(/^Create Menu in Bakery /) }],
+      })
+      expect(ctx.projects.board(other.id)).toHaveLength(0)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      await Promise.all([proposal.decide(true), expect(proposal.decide(true)).rejects.toThrow('no longer available')])
+      expect(ctx.projects.board(other.id).map(task => task.name)).toEqual(['Menu'])
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      expect(proposal.history().at(-1)?.content).toContain('Done: Create Menu in Bakery')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('scopes interleaved Home actions and created task references to their own projects', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: ctx.orgs.create('Bakery business').id, name: 'Bakery' })
+      const builder = ctx.bots.create({ orgId: project.orgId, name: 'Studio builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      const baker = ctx.bots.create({ orgId: other.orgId, name: 'Bakery builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      linkPeer(ctx)
+      const start = vi.spyOn(ctx.work, 'assignAndStart').mockResolvedValue()
+      const proposal = await offerAtHome(ctx, [
+        { project: project.id, kind: 'create', key: 'new', name: 'Coffee prices' },
+        { project: other.id, kind: 'create', key: 'new', name: 'Bread prices' },
+        { project: project.id, kind: 'update', task: task.code, computer: peer.id, agent: 'codex' },
+        { project: other.id, kind: 'update', task: '@new', priority: 'High', agent: baker.id },
+        { project: other.id, kind: 'start', task: '@new' },
+        { project: project.id, kind: 'update', task: '@new', priority: 'Low' },
+      ])
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', rows: [
+        { label: expect.stringContaining('in Coffee shop') },
+        { label: expect.stringContaining('in Bakery (Bakery business)') },
+        { label: expect.stringContaining('in Coffee shop') },
+        { label: expect.stringContaining('in Bakery (Bakery business)') },
+        { label: expect.stringContaining('in Bakery (Bakery business)') },
+        { label: expect.stringContaining('in Coffee shop') },
+      ] })
+      expect(ctx.projects.task(task.id)?.ownerNode).not.toBe(peer.id)
+      expect(start).not.toHaveBeenCalled()
+      await proposal.decide(true, 'voice')
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: peer.id, agentId: 'codex' })
+      expect(ctx.projects.board(project.id).find(task => task.name === 'Coffee prices')?.priority).toBe('Low')
+      const bread = ctx.projects.board(other.id).find(task => task.name === 'Bread prices')
+      expect(bread).toMatchObject({ priority: 'High' })
+      expect(start).toHaveBeenCalledExactlyOnceWith(bread!.id, expect.anything())
+      expect(proposal.history().at(-1)?.content).not.toContain('Could not')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['busy', 'merger', 'access'] as const)('refuses to start a Home task on a %s assignment', async reason => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
+      if (reason === 'busy') ctx.projects.createTask({ projectId: project.id, name: 'Busy work', agentId: builder.id, status: 'In progress' })
+      if (reason === 'merger') ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: builder.id, name: 'Builder' })
+      if (reason === 'access') ctx.bots.update(builder.id, { runtime: 'grok' })
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'start', task: task.code }])
+      expect(proposal.reply?.card).toBeUndefined()
+      expect(proposal.reply?.content).toContain('Assign a free fitting builder')
+      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('consumes a Home proposal declined by voice without running it', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      await proposal.decide(false, 'voice')
+      expect(proposal.history().at(-1)?.content).toBe('Proposal canceled.')
+      await expect(proposal.decide(true)).rejects.toThrow('no longer available')
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    { kind: 'approve', task: 'TASK-1' },
+    { kind: 'merge', task: 'TASK-1' },
+    { kind: 'setting', field: 'access', value: 'full' },
+    { kind: 'update', task: 'TASK-1', access: 'full' },
+    { kind: 'update', task: 'TASK-1', status: 'Done' },
+    { kind: 'create', name: 'Missing project', project: undefined },
+    { kind: 'create', name: 'Unknown project', project: 'unknown' },
+  ])('rejects the whole Home proposal containing $kind with an unsupported action or target', async forbidden => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [
+        { project: project.id, kind: 'create', name: 'Menu' },
+        { project: project.id, ...forbidden },
+      ])
+      expect(proposal.reply?.card).toBeUndefined()
+      expect(proposal.reply?.content).toContain('No proposal was made.')
+      await expect(proposal.decide(true)).rejects.toThrow('no longer available')
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
   })
 
