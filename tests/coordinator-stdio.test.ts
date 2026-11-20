@@ -58,7 +58,7 @@ beforeEach(async () => {
           failures: 'Merge blocks: checks failed (1 occurrence)',
         } : { merged: [], running: [], groups: [] },
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
-        'nodes.builderStatus': { cores: 4, running: 1, limit: 2 },
+        'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
         'tasks.list': [task, movedTask],
         'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
         'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240', state: 'offline', lastSeenAt: 700 }],
@@ -242,8 +242,8 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     stuck: [{ causeCode: 'checks-failed', since: 500, repairing: false }, { causeCode: 'merge-check-timeout', since: 600, repairing: true }],
     lastMerges: [{ code: 'TASK-3', at: 900 }],
     computers: [
-      { id: 'local-id', online: true, loadPerCorePercent: [50, 25, 12.5], builderSlots: { used: 1, allowed: 2 } },
-      { id: 'other-id', online: false, lastSeenAt: 700, loadPerCorePercent: null, builderSlots: { used: null, allowed: null } },
+      { id: 'local-id', online: true, loadPerCorePercent: [50, 25, 12.5], builderSlots: { used: 1, allowed: 2, setting: 2 } },
+      { id: 'other-id', online: false, lastSeenAt: 700, loadPerCorePercent: null, builderSlots: { used: null, allowed: null, setting: null } },
     ],
     failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
