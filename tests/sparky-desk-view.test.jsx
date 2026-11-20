@@ -128,6 +128,8 @@ it('shows Sparky’s own head with a glow inside the board panel rings', async (
   expect(orb.querySelector('img').getAttribute('src')).toBe(sparkyHead)
   expect(orb.querySelector('.sparky-orb-halo')).not.toBeNull()
   expect(orb.querySelectorAll('.sparky-orb-rings circle')).toHaveLength(2)
+  expect(orb.querySelector('span.sparky-orb-marks-layer svg .sparky-orb-marks')).not.toBeNull()
+  expect(orb.querySelector('.sparky-orb-marks-layer .sparky-orb-track')).toBeNull()
 })
 
 it('keeps the transcript and status cards out of the typing path on a 230-task board', async () => {
@@ -170,7 +172,7 @@ it('keeps the transcript and status cards out of the typing path on a 230-task b
 
   await act(async () => render({ turnId: 'live', source: 'Echo', text: 'Reviewing the board.' }))
   expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Speaking')
-  expect(container.querySelector('.sparky-orb[data-phase="speaking"] .sparky-orb-job')).not.toBeNull()
+  expect(container.querySelector('.sparky-orb[data-phase="speaking"][data-job="open"] span.sparky-orb-job-layer svg .sparky-orb-job')).not.toBeNull()
   expect(drawCard).not.toHaveBeenCalled()
   expect(input.value).toBe(draft + 'Check the latest reviews.')
   await act(async () => render(undefined))

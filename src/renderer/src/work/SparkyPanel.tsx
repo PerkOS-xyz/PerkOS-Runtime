@@ -43,11 +43,21 @@ export function SparkyOrb({ phase, progress, ripple, size = 80 }: { phase: Spark
   return (
     <div className="sparky-orb" data-phase={phase} data-job={progress === undefined ? undefined : progress === 'open' ? 'open' : 'known'} style={{ '--orb-size': `${size}px` } as React.CSSProperties} aria-hidden="true">
       <span className="sparky-orb-halo" />
+      <span className="sparky-orb-ring-layer sparky-orb-marks-layer">
+        <svg className="sparky-orb-rings" viewBox="0 0 100 100">
+          <circle className="sparky-orb-marks" cx="50" cy="50" r="46" pathLength="120" />
+        </svg>
+      </span>
       <svg className="sparky-orb-rings" viewBox="0 0 100 100">
-        <circle className="sparky-orb-marks" cx="50" cy="50" r="46" pathLength="120" />
         <circle className="sparky-orb-track" cx="50" cy="50" r="46" />
-        {progress !== undefined && <circle className="sparky-orb-job" cx="50" cy="50" r="46" strokeDasharray={`${circumference * filled} ${circumference}`} />}
       </svg>
+      {progress !== undefined && (
+        <span className="sparky-orb-ring-layer sparky-orb-job-layer">
+          <svg className="sparky-orb-rings" viewBox="0 0 100 100">
+            <circle className="sparky-orb-job" cx="50" cy="50" r="46" strokeDasharray={`${circumference * filled} ${circumference}`} />
+          </svg>
+        </span>
+      )}
       <img className="sparky-orb-head" src={sparkyHead} alt="" draggable={false} />
       {ripple > 0 && <span key={ripple} className="sparky-orb-ripple" />}
     </div>

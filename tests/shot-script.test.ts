@@ -40,9 +40,11 @@ it.each([
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn()
+  const cardPulse = { name: 'card-working', target: 'board-card', pseudoElement: '::after', properties: ['opacity'] }
   if (measure) {
-    const running = { foreground: true, names: pause ? ['tool-pulse'] : ['tool-pulse', 'card-working'] }
-    const empty = { foreground: true, names: [] }
+    const pillPulse = { name: 'tool-pulse', target: 'i', pseudoElement: '', properties: ['opacity'] }
+    const running = { foreground: true, animations: pause ? [pillPulse] : [pillPulse, cardPulse] }
+    const empty = { foreground: true, animations: [] }
     executeJavaScript.mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(!wrongFixture)
     if (pause) executeJavaScript.mockResolvedValueOnce(missingTarget ? 0 : 4)
@@ -118,6 +120,7 @@ it.each([
     expect(getAppMetrics).toHaveBeenCalledTimes(2)
     expect(log).toHaveBeenCalledWith('CPU over 10.00s: renderer 85.00% of one core, GPU 5.00% of one core')
     expect(log).toHaveBeenCalledWith('Running animations:', pause ? '["tool-pulse"]' : '["tool-pulse","card-working"]')
+    if (!pause) expect(log).toHaveBeenCalledWith('Animation targets and properties:', expect.stringContaining(JSON.stringify(cardPulse)))
     expect(writeFile).not.toHaveBeenCalled()
     expect(capturePage).not.toHaveBeenCalled()
     expect(exit).toHaveBeenCalledWith(0)

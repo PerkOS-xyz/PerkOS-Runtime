@@ -216,17 +216,28 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
           console.log(`Paused ${paused} instance(s) of ${pausedAnimation}`)
         }
         const runningAnimations = async () => {
-          const { foreground, names } = await contents.executeJavaScript(`({
+          const { foreground, animations } = await contents.executeJavaScript(`({
             foreground: !document.hidden && document.hasFocus(),
-            names: document.getAnimations()
+            animations: document.getAnimations()
               .filter(animation => animation.playState === 'running')
-              .map(animation => animation.animationName || animation.transitionProperty || animation.id || '(unnamed)'),
+              .map(animation => {
+                const effect = animation.effect
+                const target = effect?.target
+                const properties = effect?.getKeyframes().flatMap(frame =>
+                  Object.keys(frame).filter(key => !['offset', 'computedOffset', 'easing', 'composite'].includes(key))) ?? []
+                return {
+                  name: animation.animationName || animation.transitionProperty || animation.id || '(unnamed)',
+                  target: target?.getAttribute('class') || target?.localName || '',
+                  pseudoElement: effect?.pseudoElement || '',
+                  properties: [...new Set(properties)].sort(),
+                }
+              }),
           })`)
-          if (activeBoard && names.length === 0) {
+          if (activeBoard && animations.length === 0) {
             throw new Error('Running animations: []; the active board must animate during CPU measurement. Keep the shot window visible and focused.')
           }
           if (!foreground) throw new Error('Keep the shot window visible and focused for CPU measurement.')
-          return names
+          return animations
         }
         await runningAnimations()
         const rendererPid = contents.getOSProcessId()
@@ -246,7 +257,8 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
         const animations = await runningAnimations()
         if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
         console.log(`CPU over ${elapsed.toFixed(2)}s: renderer ${cpu(metric => metric.pid === rendererPid)}, GPU ${cpu(metric => metric.type === 'GPU')}`)
-        console.log('Running animations:', JSON.stringify(animations))
+        console.log('Running animations:', JSON.stringify(animations.map(animation => animation.name)))
+        console.log('Animation targets and properties:', JSON.stringify(animations))
         clearTimeout(timeout); finish(0)
         return
       }
