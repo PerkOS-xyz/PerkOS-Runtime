@@ -17,13 +17,16 @@ export function taskStop(task: Task, version: string) {
   if (task.status === 'Review' && task.reviewAttempt === undefined && task.dispatchState !== 'awaiting_merge'
     && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && !task.reviewedBy) {
     const retry = task.reviewRetry
-    const exhausted = retry?.failed === true && retry.version === version
+    const lastReview = task.reviews?.at(-1)
+    const failed = retry?.failed ?? (lastReview?.finishedAt !== undefined
+      && (lastReview.state === 'failed' || lastReview.state === 'not started') && lastReview.note === notice)
+    const exhausted = failed && retry?.version === version
       && retry.attempts >= MAX_REVIEW_ATTEMPTS && retry.source === retrySource(task)
     if (/^Stopped after \d+ reviewer rounds\b/.test(notice)) kind = 'round-limit'
     else if (notice.startsWith(ASKS_TO_DECIDE + ' (')) kind = 'decision'
     else if (notice === REVIEW_ATTEMPTS_EXHAUSTED || notice.startsWith(BUILD_SIZE_RETRY_STOPPED)
       || /^(Both reviewers ran out of time|The reviewer ran out of time twice|Multipart review failed\.)/.test(notice)
-      || (notice !== '' && exhausted)) kind = 'retries'
+      || exhausted) kind = 'retries'
   } else if (task.status !== 'Done' && task.dispatchState === 'failed') kind = 'retries'
   if (kind === undefined) return undefined
   const key = createHash('sha256').update(JSON.stringify([
