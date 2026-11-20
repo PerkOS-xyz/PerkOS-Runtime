@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS } from '../src/shared/notice-prefs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 // Stand in for sections that require their own settings fixtures.
 vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
 vi.mock('../src/renderer/src/settings/RuntimeSection', () => ({ RuntimeSection: ({ title }) => <section><h3>{title}</h3></section> }))
 vi.mock('../src/renderer/src/settings/FreeProviders', () => ({ FreeProviders: () => null }))
-vi.mock('../src/renderer/src/settings/UsageSection', () => ({ UsageSection: () => null }))
-vi.mock('../src/renderer/src/settings/HealthSection', () => ({ HealthSection: () => null }))
 vi.mock('../src/renderer/src/settings/DevicesSection', () => ({ DevicesSection: () => null }))
 const { SettingsView } = await import('../src/renderer/src/settings/SettingsView')
 const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
@@ -16,12 +15,28 @@ const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
 let container
 let root
 const onTab = vi.fn()
-const setDailyHour = vi.fn(async value => value)
+let dailyHour
+let noticePrefs
+let computer
+let listener
+const setDailyHour = vi.fn(async value => { dailyHour = value; return dailyHour })
+const setPrefs = vi.fn(async patch => { noticePrefs = { ...noticePrefs, ...patch }; return noticePrefs })
+const sendTest = vi.fn(async () => {})
 const setBuilderLimit = vi.fn(async value => value)
-const keepLatest = vi.fn(async () => {})
+const updateComputer = async patch => {
+  computer = { ...computer, ...patch }
+  listener?.({ type: 'computer', computer })
+}
+const keepLatest = vi.fn(on => updateComputer({ keepLatest: on }))
+const updateEvenWhenBusy = vi.fn(on => updateComputer({ updateEvenWhenBusy: on }))
+const reopenGeneral = async () => {
+  act(() => root.unmount())
+  root = createRoot(container)
+  await settings('general')
+}
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
-  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
+  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
   await settle()
 }
 const tabs = () => [...container.querySelectorAll('.settings-tab')].map(tab => tab.textContent)
@@ -36,10 +51,18 @@ beforeEach(() => {
   setBuilderLimit.mockClear()
   setDailyHour.mockClear()
   keepLatest.mockClear()
+  updateEvenWhenBusy.mockClear()
+  setPrefs.mockClear()
+  sendTest.mockClear()
+  dailyHour = 18
+  noticePrefs = { ...DEFAULT_NOTICE_PREFS, conflicts: false }
+  computer = { updatesSupported: true, keepLatest: true }
+  listener = undefined
   vi.stubGlobal('perkos', {
-    reports: { dailyHour: async () => 18, setDailyHour },
-    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => ({ updatesSupported: true, keepLatest: true }), keepLatest },
-    onEvent: () => () => {},
+    reports: { dailyHour: async () => dailyHour, setDailyHour },
+    notices: { prefs: async () => noticePrefs, setPrefs, test: sendTest },
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => computer, keepLatest, updateEvenWhenBusy },
+    onEvent: callback => { listener = callback; return () => { listener = undefined } },
     router: { takes: async () => true },
     runtimes: { refresh: vi.fn(async () => {}) },
   })
@@ -49,22 +72,59 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
 
-it('says updates are on in Settings and lets the person turn them off', async () => {
+it('shows three General cards with shared controls and saves and reloads both update options', async () => {
   await settings('computer')
-  const button = control('Keep this computer on the latest main')
-  const help = document.getElementById(button.getAttribute('aria-describedby'))
-  expect(help.textContent).toBe('Install available updates automatically.')
-  expect(button.closest('.setting-row').querySelector('strong').textContent).toBe('Keep this computer on the latest main')
-  expect(button.textContent).toBe('On')
-  expect(button.getAttribute('aria-checked')).toBe('true')
-  await click(button)
+  const latest = 'Keep this computer on the latest version'
+  const busy = 'Update even when busy'
+  expect(control(latest)).toBeNull()
+  expect(control(busy)).toBeNull()
+  await settings('general')
+  expect(headings()).toEqual(['Notifications', 'Daily summary', 'Updates'])
+  expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
+  for (const label of [latest, busy]) {
+    expect(control(label).getAttribute('role')).toBe('switch')
+    expect(control(label).textContent).toBe('On')
+    await click(control(label))
+    expect(control(label).textContent).toBe('Off')
+  }
   expect(keepLatest).toHaveBeenCalledExactlyOnceWith(false)
+  expect(updateEvenWhenBusy).toHaveBeenCalledExactlyOnceWith(false)
+  await reopenGeneral()
+  expect(control(latest).textContent).toBe('Off')
+  expect(control(busy).textContent).toBe('Off')
+})
+
+it('loads the five notification settings, updates the count, and reloads saved changes', async () => {
+  await settings('general')
+  const card = container.querySelector('[aria-labelledby="notifications-title"]')
+  const count = card.querySelector('[aria-live]')
+  expect(count.textContent).toBe('4 of 5 on')
+  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(5)
+  for (const { id, label } of NOTICE_KINDS) {
+    const wasOn = id !== 'conflicts'
+    expect(control(label).textContent).toBe(wasOn ? 'On' : 'Off')
+    await click(control(label))
+    expect(setPrefs).toHaveBeenLastCalledWith({ [id]: !wasOn })
+    expect(count.textContent).toBe(`${Object.values(noticePrefs).filter(Boolean).length} of 5 on`)
+  }
+  await reopenGeneral()
+  for (const { id, label } of NOTICE_KINDS) {
+    expect(control(label).textContent).toBe(id === 'conflicts' ? 'On' : 'Off')
+  }
+  expect(container.querySelector('[aria-live="polite"]').textContent).toBe('1 of 5 on')
+})
+
+it('sends a test notification from General', async () => {
+  await settings('general')
+  await click([...container.querySelectorAll('button')].find(button => button.textContent === 'Send test'))
+  expect(sendTest).toHaveBeenCalledOnce()
+  expect(container.querySelector('[role="status"]').textContent).toContain('Test notice sent.')
 })
 
 it('gives Voice its own section beside Models', async () => {
   await settings('models')
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
-  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs'])
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
@@ -177,7 +237,7 @@ it('handles a failed model refresh when Settings opens', async () => {
 it('has no Voice section where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs'])
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Devices', 'Themes', 'Account'])
   // Were it ever opened on that section, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')
@@ -192,12 +252,15 @@ it('opens Settings on Voice from the menu under the person\'s name, at the compu
     return [...container.querySelectorAll('[role="menuitem"]')]
   }
   const items = await menu()
-  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Health', 'Devices', 'Account', 'Run setup again'])
+  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Devices', 'Account', 'Run setup again', 'Health'])
   await act(async () => { items[2].click() })
   expect(onSettings).toHaveBeenCalledExactlyOnceWith('voice')
+  await click(container.querySelector('.user-row'))
+  await click([...container.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Health'))
+  expect(onSettings).toHaveBeenLastCalledWith('health')
   act(() => root.unmount()); root = createRoot(container)
   delete window.runtimeSpeech
-  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Health', 'Devices', 'Account', 'Run setup again'])
+  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Devices', 'Account', 'Run setup again', 'Health'])
 })
 
 it('shows the saved daily hour and lets the person turn the summary off', async () => {
@@ -209,6 +272,13 @@ it('shows the saved daily hour and lets the person turn the summary off', async 
   await click(options()[0])
   expect(setDailyHour).toHaveBeenCalledExactlyOnceWith(null)
   expect(select.textContent).toBe('Off')
+  await reopenGeneral()
+  expect(control('Daily summary').textContent).toBe('Off')
+  await click(control('Daily summary'))
+  await click(options().find(option => option.textContent === '22:00'))
+  expect(setDailyHour).toHaveBeenLastCalledWith(22)
+  await reopenGeneral()
+  expect(control('Daily summary').textContent).toBe('22:00')
 })
 
 it('filters by setting name across sections and clears search when navigating', async () => {
@@ -228,8 +298,10 @@ it('filters by setting name across sections and clears search when navigating', 
   expect(control('Daily summary').textContent).toBe('18:00')
   await search('Light theme')
   expect(results()).toEqual(['Light theme'])
-  await search('no matching setting')
-  expect(container.querySelector('[role="status"]').textContent).toBe('No settings found.')
+  for (const formerSection of ['Usage', 'Health', 'Logs']) {
+    await search(formerSection)
+    expect(container.querySelector('[role="status"]').textContent).toBe('No settings found.')
+  }
   await click([...container.querySelectorAll('.settings-tab')].find(button => button.textContent === 'Models'))
   expect(input.value).toBe('')
   expect(onTab).toHaveBeenLastCalledWith('models')

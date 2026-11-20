@@ -1,18 +1,15 @@
 import { SpeechSetting } from './SpeechSetting'
-import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
+import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
+import type { CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
-import { HealthSection } from './HealthSection'
-import { LogsSection } from './LogsSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
-import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
@@ -21,10 +18,9 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup, shot }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot }: {
   shot?: boolean
   tab: SettingsTab
-  bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
   cliComparison?: CliComparison
@@ -34,6 +30,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   onRunSetup: () => void
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
+  const [dailyStatus, setDailyStatus] = useState('')
   const [dailyHour, setDailyHour] = useState<number | null>()
   const [savingDailyHour, setSavingDailyHour] = useState(false)
   useEffect(() => {
@@ -41,18 +38,38 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   }, [])
   const saveDailyHour = async (hour: number | null): Promise<void> => {
     setSavingDailyHour(true)
-    setNoticeStatus('')
+    setDailyStatus('')
     try {
       setDailyHour(await window.perkos.reports.setDailyHour(hour))
     } catch (error) {
-      setNoticeStatus(error instanceof Error ? error.message : String(error))
+      setDailyStatus(error instanceof Error ? error.message : String(error))
     } finally {
       setSavingDailyHour(false)
     }
   }
   const [sendingNotice, setSendingNotice] = useState(false)
   const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
-  useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
+  const [savingNoticePrefs, setSavingNoticePrefs] = useState(false)
+  const [noticePrefsLoaded, setNoticePrefsLoaded] = useState(false)
+  const [noticePrefsError, setNoticePrefsError] = useState('')
+  useEffect(() => {
+    void Promise.resolve().then(() => window.perkos.notices.prefs())
+      .then(setNoticePrefs, () => undefined).finally(() => setNoticePrefsLoaded(true))
+  }, [])
+  const saveNoticePref = async (id: NoticeKind, on: boolean): Promise<void> => {
+    setSavingNoticePrefs(true)
+    setNoticePrefsError('')
+    setNoticePrefs({ ...noticePrefs, [id]: on })
+    try {
+      setNoticePrefs(await window.perkos.notices.setPrefs({ [id]: on }))
+    } catch (error) {
+      setNoticePrefs(noticePrefs)
+      setNoticePrefsError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingNoticePrefs(false)
+    }
+  }
+  const noticesOn = NOTICE_KINDS.filter(({ id }) => noticePrefs[id]).length
   const testNotice = async (): Promise<void> => {
     setSendingNotice(true)
     setNoticeStatus('')
@@ -72,33 +89,39 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
     entries={{
       general: [
-        { names: ['Desktop notifications', 'Send test notice'], content: <>
-          <SettingRow label="Desktop notifications" help="Check desktop notification delivery.">
-            <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
-          </SettingRow>
-          {noticeStatus && <p className="hint" role="status">{noticeStatus}</p>}
-        </> },
-        { names: ['Daily summary'], content: <SettingRow label="Daily summary" help="Choose when to receive the daily summary.">
-          <SettingSelect label="Daily summary" value={String(dailyHour === undefined ? '' : dailyHour ?? 'off')}
-            options={[{ value: 'off', label: 'Off' }, ...Array.from({ length: 17 }, (_, index) => {
-              const hour = String(index + 6)
-              return { value: hour, label: hour.padStart(2, '0') + ':00' }
-            })]} disabled={dailyHour === undefined || savingDailyHour}
-            onChange={value => void saveDailyHour(value === 'off' ? null : Number(value))} />
-        </SettingRow> },
-        ...NOTICE_KINDS.map(({ id, label }) => ({
-          names: [label], content: <SettingRow label={label} help="Show a desktop notice for this activity.">
-            <SettingSwitch label={label} checked={noticePrefs[id]} onChange={on => {
-              setNoticePrefs(previous => ({ ...previous, [id]: on }))
-              void window.perkos.notices.setPrefs({ [id]: on }).then(setNoticePrefs, () => setNoticePrefs(previous => ({ ...previous, [id]: !on })))
-            }} />
-          </SettingRow>,
-        })),
+        { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
+          <section className="settings-card" aria-labelledby="notifications-title">
+            <header><h3 id="notifications-title">Notifications</h3>
+              {noticePrefsLoaded && <span className="hint" aria-live="polite">{noticesOn} of {NOTICE_KINDS.length} on</span>}
+              <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test</button>
+            </header>
+            {NOTICE_KINDS.map(({ id, label }) => <SettingRow key={id} label={label} help="Show a desktop notice for this activity.">
+              <SettingSwitch label={label} checked={noticePrefs[id]} disabled={!noticePrefsLoaded || savingNoticePrefs}
+                onChange={on => void saveNoticePref(id, on)} />
+            </SettingRow>)}
+            {noticePrefsError && <p className="hint" role="alert">{noticePrefsError}</p>}
+            {noticeStatus && <p className="hint" role="status">{noticeStatus}</p>}
+          </section>,
+        },
+        { names: ['Daily summary'], content:
+          <section className="settings-card" aria-labelledby="daily-summary-title">
+            <header><h3 id="daily-summary-title">Daily summary</h3></header>
+            <SettingRow label="Summary hour" help="Choose when to receive the daily summary.">
+              <SettingSelect label="Daily summary" value={String(dailyHour === undefined ? '' : dailyHour ?? 'off')}
+                options={[{ value: 'off', label: 'Off' }, ...Array.from({ length: 17 }, (_, index) => {
+                  const hour = String(index + 6)
+                  return { value: hour, label: hour.padStart(2, '0') + ':00' }
+                })]} disabled={dailyHour === undefined || savingDailyHour}
+                onChange={value => void saveDailyHour(value === 'off' ? null : Number(value))} />
+            </SettingRow>
+            {dailyStatus && <p className="hint" role="alert">{dailyStatus}</p>}
+          </section>,
+        },
+        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
-        { names: ['Keep this computer on the latest main', 'Update even when busy'], content: <ComputerUpdateSetting /> },
       ],
       models: [
         { names: ['On this computer', ...runtimes.filter(runtime => runtime.local).map(runtime => runtime.label)], content: <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} /> },
@@ -115,9 +138,6 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
-      usage: [{ names: ['Usage'], content: <UsageSection bots={bots} /> }],
-      health: [{ names: ['Restart the app when it stops answering or ends by itself'], content: <HealthSection /> }],
-      logs: [{ names: ['Computer', 'Time', 'Minimum level', 'Event prefix', 'Task code', 'Project'], content: <LogsSection /> }],
     }} />
 }
 
