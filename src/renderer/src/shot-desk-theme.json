@@ -1,0 +1,14 @@
+{
+  "name": "Midnight blue",
+  "scheme": "dark",
+  "version": 1,
+  "tokens": {
+    "--bg-rgb": "#101727",
+    "--bg-raised-rgb": "#1e2940",
+    "--surface-hover-rgb": "#334461",
+    "--line-strong": "#566a8f",
+    "--ember-rgb": "#8fb5ff",
+    "--logo-start-rgb": "#899fff",
+    "--logo-end-rgb": "#65d4ec"
+  }
+}

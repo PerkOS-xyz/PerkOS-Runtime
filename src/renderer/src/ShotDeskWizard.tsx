@@ -1,5 +1,6 @@
 import { readDesk } from '../../shared/desks'
 import { DeskWizard } from './desks/DeskWizard'
+import theme from './shot-desk-theme.json'
 
 const descriptor = readDesk({
   id: 'studio',
@@ -13,20 +14,7 @@ const descriptor = readDesk({
     { id: 'project', title: 'The project', questions: [{ id: 'name', kind: 'text', fills: 'project.name', label: 'What do we call this project?' }] },
     { id: 'team', title: 'The team', questions: [{ id: 'builder-seat', kind: 'seat', seat: 'builder' }] },
   ],
-  theme: {
-    name: 'Midnight blue',
-    scheme: 'dark',
-    version: 1,
-    tokens: {
-      '--bg-rgb': '#101727',
-      '--bg-raised-rgb': '#1e2940',
-      '--surface-hover-rgb': '#334461',
-      '--line-strong': '#566a8f',
-      '--ember-rgb': '#8fb5ff',
-      '--logo-start-rgb': '#899fff',
-      '--logo-end-rgb': '#65d4ec',
-    },
-  },
+  theme,
 })
 const getDesk = async () => descriptor
 
