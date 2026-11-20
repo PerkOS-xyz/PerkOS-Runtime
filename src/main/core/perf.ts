@@ -1,17 +1,21 @@
 import type { ChildProcess } from 'node:child_process'
 import { errorMonitor } from 'node:events'
 import type { LogFields } from '../../shared/logs'
+import { MAIN_THREAD_BUSY, type MainThreadWarning } from '../../shared/main-thread'
 import type { Log } from './log'
 
 export const MINUTE_MS = 60_000
 
 type Outcome = { failed?: boolean; timeout?: boolean }
 type Fields = { projectId?: string; taskCode?: string; thresholdMs?: number }
-type Samples = { durations: number[]; failures: number; timeouts: number }
+type Samples = { durations: number[]; failures: number; timeouts: number; mainThreadMs: number }
+type BusyRun = { minutes: number; elapsedMs: number; calls: number; mainThreadMs: number }
 
 export class PerfJournal {
   private readonly samples = new Map<string, Samples>()
   private readonly traffic = new Map<string, { count: number; bytes: number }>()
+  private readonly busy = new Map<string, BusyRun>()
+  private lastFlush = performance.now()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
 
@@ -31,13 +35,14 @@ export class PerfJournal {
     this.traffic.set(event.type, totals)
   }
 
-  start(op: string, fields: Fields = {}): (outcome?: Outcome) => void {
+  start(op: string, fields: Fields = {}): (outcome?: Outcome, synchronous?: boolean) => void {
     const since = performance.now()
-    return ({ failed, timeout } = {}) => {
+    return ({ failed, timeout } = {}, synchronous = false) => {
       const durationMs = performance.now() - since
-      const samples = this.samples.get(op) ?? { durations: [], failures: 0, timeouts: 0 }
+      const samples = this.samples.get(op) ?? { durations: [], failures: 0, timeouts: 0, mainThreadMs: 0 }
       this.samples.set(op, samples)
       samples.durations.push(durationMs)
+      if (synchronous) samples.mainThreadMs += durationMs
       if (failed || timeout) samples.failures += 1
       if (timeout) samples.timeouts += 1
       const { thresholdMs = Infinity, projectId, taskCode } = fields
@@ -47,7 +52,39 @@ export class PerfJournal {
     }
   }
 
+  private warnAboutBusyOperations(elapsedMs: number): void {
+    // A missed sample cannot establish a streak across the gap.
+    if (elapsedMs >= 2 * MINUTE_MS) {
+      this.busy.clear()
+      return
+    }
+    const thresholdMs = elapsedMs * 0.20
+    for (const op of this.busy.keys()) {
+      if ((this.samples.get(op)?.mainThreadMs ?? 0) <= thresholdMs) this.busy.delete(op)
+    }
+    for (const [op, { durations, mainThreadMs }] of this.samples) {
+      if (mainThreadMs <= thresholdMs) continue
+      const run = this.busy.get(op) ?? { minutes: 0, elapsedMs: 0, calls: 0, mainThreadMs: 0 }
+      this.busy.set(op, run)
+      if (run.minutes === 5) continue
+      run.minutes += 1
+      run.elapsedMs += elapsedMs
+      run.calls += durations.length
+      run.mainThreadMs += mainThreadMs
+      if (run.minutes === 5) {
+        const scale = MINUTE_MS / run.elapsedMs
+        this.log.write('warn', MAIN_THREAD_BUSY, { data: {
+          op, callsPerMinute: run.calls * scale, secondsPerMinute: run.mainThreadMs * scale / 1000,
+        } satisfies Omit<MainThreadWarning, 'at'> })
+      }
+    }
+  }
+
   flush(): void {
+    const now = performance.now()
+    const elapsedMs = now - this.lastFlush
+    this.lastFlush = now
+    this.warnAboutBusyOperations(elapsedMs)
     if (this.samples.size === 0 && this.traffic.size === 0) return
     const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts }]) => {
       durations.sort((a, b) => a - b)
@@ -87,7 +124,7 @@ export function countWindowEvent(event: { type: string }): void {
 }
 
 const ignore = (): void => {}
-function start(op: string, fields?: Fields): (outcome?: Outcome) => void {
+function start(op: string, fields?: Fields): (outcome?: Outcome, synchronous?: boolean) => void {
   return journals.at(-1)?.start(op, fields) ?? ignore
 }
 
@@ -96,14 +133,14 @@ export function timed<T>(op: string, fn: () => Promise<T>, fields?: Fields & { o
 export function timed<T>(op: string, fn: () => T, fields?: Fields & { outcome?: (value: T) => Outcome }): T
 export function timed<T>(op: string, fn: () => T | Promise<T>, fields?: Fields & { outcome?: (value: T) => Outcome }): T | Promise<T> {
   const finish = start(op, fields)
-  const ok = (value: T): T => { finish(fields?.outcome?.(value)); return value }
-  const fail = (error: unknown): never => {
-    finish({ failed: true, timeout: error instanceof Error && error.name === 'TimeoutError' })
+  const ok = (value: T, synchronous: boolean): T => { finish(fields?.outcome?.(value), synchronous); return value }
+  const fail = (error: unknown, synchronous: boolean): never => {
+    finish({ failed: true, timeout: error instanceof Error && error.name === 'TimeoutError' }, synchronous)
     throw error
   }
   let value: T | Promise<T>
-  try { value = fn() } catch (error) { return fail(error) }
-  return value instanceof Promise ? value.then(ok, fail) : ok(value)
+  try { value = fn() } catch (error) { return fail(error, true) }
+  return value instanceof Promise ? value.then(result => ok(result, false), error => fail(error, false)) : ok(value, true)
 }
 
 const cliRunning = new Map<string, number>()

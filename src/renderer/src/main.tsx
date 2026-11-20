@@ -15,6 +15,7 @@ import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ShotDeskWizard } from './ShotDeskWizard'
 import { ThemesSection } from './settings/ThemesSection'
+import { HealthView } from './settings/HealthSection'
 import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
@@ -52,6 +53,17 @@ if (root !== null) {
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>
+              </main>
+            ) : shot === 'health' ? (
+              <main className="stage settings" data-shot-ready>
+                <header className="stage-head"><h1>Settings</h1></header>
+                <div className="settings-body">
+                  <HealthView report={{
+                    computers: [{ nodeId: 'local', name: 'PerkOS', local: true, online: true, agents: 3, reviewers: ['Reviewer'] }],
+                    problems: [],
+                    mainThreadWarnings: [{ at: Date.UTC(2026, 10, 20, 15), op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 }],
+                  }} />
+                </div>
               </main>
             ) : shot === 'theme-proposal' ? (
               <main className="shot-chat" data-shot-ready>

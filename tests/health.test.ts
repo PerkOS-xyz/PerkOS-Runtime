@@ -15,6 +15,7 @@ import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
+import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 afterEach(async () => {
@@ -54,6 +55,14 @@ function project(ctx: Context, pushRepo?: string) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it('reads local main-thread warnings from the journal for Health', async () => {
+  const { ctx } = await machine()
+  const data = { op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14 }
+  ctx.log.write('warn', MAIN_THREAD_BUSY, { data })
+  expect((await ctx.health.report()).mainThreadWarnings).toEqual([{ ...data, at: expect.any(Number) }])
+  expect((await ctx.health.report(Date.now() + 86_401_000)).mainThreadWarnings).toEqual([])
+})
 
 it('watches a silent computer across versions and settles after five minutes answering', async () => {
   const { ctx } = await machine()

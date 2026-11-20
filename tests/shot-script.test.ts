@@ -18,6 +18,7 @@ it.each([
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
   { view: 'themes', density: undefined, chat: 'closed' },
+  { view: 'health', density: undefined, chat: 'closed' },
   { view: 'theme-proposal', density: undefined, chat: 'closed' },
   { view: 'agents', density: undefined, chat: 'open' },
   { view: 'editor', density: undefined, chat: 'closed' },

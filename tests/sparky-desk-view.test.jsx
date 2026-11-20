@@ -86,6 +86,14 @@ async function type(element, value) {
   })
 }
 
+it('renders the local main-thread warning once in the status card', async () => {
+  const mainThreadWarning = 'This computer · task.read kept the main thread busy for five minutes (19668 calls/min, 14.2 seconds/min).'
+  api.projects.sparky.history.mockResolvedValue([{ ...card, card: { kind: 'status', status: { ...status, mainThreadWarning } } }])
+  await mount()
+  const rendered = container.querySelector('.sparky-status')
+  expect(rendered.textContent.split(mainThreadWarning)).toHaveLength(2)
+})
+
 it('renders all workload charts and refreshes the dashboard in place', async () => {
   const charts = [
     { kind: 'bar', title: 'Load per core', labels: ['Studio'], series: [{ label: '1 minute', values: [125] }] },

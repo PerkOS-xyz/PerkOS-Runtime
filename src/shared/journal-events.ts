@@ -73,6 +73,7 @@ export const journalEvents = {
   'node.offline': ['peerNodeId', 'direction', 'reason', 'durationMs'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
   'perf.counters': [],
+  'perf.main_thread_busy': ['op', 'callsPerMinute', 'secondsPerMinute'],
   'perf.slow': ['op', 'durationMs', 'timeout'],
   'network.retry': ['op', 'retry', 'pauseMs', 'error'],
   'pressure.held': [],
