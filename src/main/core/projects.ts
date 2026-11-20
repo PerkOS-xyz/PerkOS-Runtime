@@ -1,3 +1,4 @@
+import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type MergePath } from './task-journal'
 import { journalModel } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
@@ -250,7 +251,8 @@ export class Projects extends Service {
         if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), this.project(projectId)?.rebalanceWaiting])
+      const project = this.project(projectId)
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.theme])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -340,7 +342,17 @@ export class Projects extends Service {
     const business = this.sharedBusiness(project.id)
     project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
     const router = this.router(project.id)
-    return { ...project, ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    const theme = this.projectTheme(project.id)
+    return { ...project, ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+  }
+
+  private projectTheme(id: string): Project['theme'] {
+    try {
+      return validateProjectTheme(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['theme']) ?? undefined
+    } catch {
+      // A peer can relay a palette this version does not support.
+      return undefined
+    }
   }
 
   private sharedBusiness(id: string): string | undefined {
@@ -626,18 +638,20 @@ export class Projects extends Service {
 
   /**
    * @param id - the project.
-   * @param patch - a new name or goal.
+   * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown }): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
+    const theme = validateProjectTheme(patch.theme)
+    const shared: Record<string, unknown> = theme === undefined ? {} : { theme }
     if (patch.key !== undefined) {
       const key = patch.key.trim().toUpperCase()
       if (!/^[A-Z]{1,4}$/.test(key)) throw new Error('Use one to four letters for the task code prefix.')
       if (key === 'PR') throw new Error('PR looks like a pull request. Pick another key.')
-      this.ctx.oplog.write(projectScope(id), PROJECT, id, { key, taskCodePrefixMigrated: true })
+      Object.assign(shared, { key, taskCodePrefixMigrated: true })
     }
     const next: Project = {
       ...current,
@@ -645,6 +659,7 @@ export class Projects extends Service {
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
       updatedAt: Date.now(),
     }
+    if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
     this.items[index] = next
     this.saveProjects()
     return this.withBoard(next)

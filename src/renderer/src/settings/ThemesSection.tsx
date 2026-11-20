@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 
-type ThemeScheme = 'dark' | 'light'
-type ThemeFile = { name: string; scheme: ThemeScheme; version: 1; tokens: Record<string, string> }
+import type { ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
 type Appearance = NonNullable<Window['perkosTheme']>
 type Form = { kind: 'import'; theme: ThemeFile }
   | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
@@ -27,6 +26,9 @@ declare global {
       renameTheme: (id: string, name: string) => void
       deleteTheme: (id: string) => void
       getPreference: () => string
+      getUseProjectThemes: () => boolean
+      setUseProjectThemes: (enabled: boolean) => void
+      setProjectTheme: (theme?: ProjectTheme, animate?: boolean) => void
       getSystemTheme: (scheme: ThemeScheme) => string
       choose: (id: string) => void
       chooseSystemTheme: (scheme: ThemeScheme, id: string) => void
@@ -81,6 +83,7 @@ export function ThemesSection() {
 }
 
 function ThemeControls({ appearance }: { appearance: Appearance }) {
+  const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
   const [selected, setSelected] = useState(appearance.getPreference)
   const readSystemThemes = () => ({ dark: appearance.getSystemTheme('dark'), light: appearance.getSystemTheme('light') })
   const [systemThemes, setSystemThemes] = useState(readSystemThemes)
@@ -203,6 +206,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
         </form>
       ) : (
         <>
+          <label className="theme-system">
+            <input type="checkbox" role="switch" checked={useProjectThemes} onChange={event => {
+              setUseProjectThemes(event.target.checked)
+              appearance.setUseProjectThemes(event.target.checked)
+            }} />
+            <span><strong>Use project themes</strong></span>
+          </label>
           <label className="theme-system">
             <input type="checkbox" checked={selected === 'system'} onChange={event => choose(event.target.checked ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
             <span>

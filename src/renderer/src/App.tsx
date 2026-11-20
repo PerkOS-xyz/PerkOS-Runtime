@@ -5,7 +5,7 @@ import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
@@ -621,6 +621,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     setDeskAsk({ projectId: id, open: 'sparky' })
   }
   const inProject = view === 'project' && project !== undefined
+  const projectTheme = screen === 'app' && inProject ? project.theme : undefined
+  useLayoutEffect(() => {
+    window.perkosTheme?.setProjectTheme(projectTheme, projectTheme !== undefined)
+  }, [projectTheme])
+  useLayoutEffect(() => () => window.perkosTheme?.setProjectTheme(undefined, false), [])
   const maximizeProject = inProject && boardMaximized
   useEffect(() => {
     if (maximizeProject) return
