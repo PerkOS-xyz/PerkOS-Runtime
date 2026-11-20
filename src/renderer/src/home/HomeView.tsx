@@ -299,7 +299,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               startAtTop
               empty={null}
               liveTalk={!onDevice}
-              voiceFirst
+              showVoiceLabels
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               card={message => {

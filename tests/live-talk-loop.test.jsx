@@ -101,16 +101,6 @@ it('restores separate Home and project drafts after the renderer is recreated', 
   }
 })
 
-it('puts the voice action before typing in the voice-first composer', async () => {
-  await show([], undefined, { voiceFirst: true })
-  const talk = container.querySelector('.home-voice')
-  expect(talk.textContent).toBe('Talk to Sparky')
-  expect(talk.compareDocumentPosition(container.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  await press(talk)
-  expect(talk.textContent).toBe('End conversation')
-  expect(mic.begin).toHaveBeenCalled()
-})
-
 it('leaves each step of the conversation in the journal, with how long things were and never the words', async () => {
   const kept = []
   window.runtimeSpeech = { note: vi.fn(async (step, detail) => { kept.push([step, detail]) }) }
@@ -203,7 +193,7 @@ it('listens, sends what was said, speaks the answer and listens again', async ()
   expect(phases.filter((phase, index) => phase !== phases[index - 1])).toEqual(['off', 'listening', 'answering', 'speaking', 'listening'])
 })
 
-it('speaks a fast reply on Home when the turn starts and finishes between renders', async () => {
+it('starts and stops Home Live and mutes fast replies without stopping listening', async () => {
   const store = new LiveStore()
   const chatId = sparky.id
   const event = { chatId, botId: sparky.id, turnId: 'fast' }
@@ -222,9 +212,19 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
   try {
     await act(async () => { root.render(<LiveStoreContext.Provider value={store}><Home /></LiveStoreContext.Provider>) })
     const face = container.querySelector('.home-sparky-face')
-    const talk = container.querySelector('button.home-voice')
-    expect(talk.textContent).toBe('Talk to Sparky')
+    const box = container.querySelector('.home-sparky .composer-box')
+    const talk = box.querySelector('button[role="switch"]')
+    const mute = box.querySelector('button.live-mute')
+    expect(box.querySelector('textarea')).not.toBeNull()
+    expect(talk.textContent).toBe('Live')
+    expect(talk.getAttribute('aria-checked')).toBe('false')
+    expect(mute.textContent).toBe('Mute')
+    expect(mute.getAttribute('aria-pressed')).toBe('false')
+    expect(mic.begin).not.toHaveBeenCalled()
+
     await press(talk)
+    expect(talk.getAttribute('aria-checked')).toBe('true')
+    expect(mic.begin).toHaveBeenCalled()
     expect(face.dataset.talk).toBe('listening')
     await hear('Hello Sparky')
     expect(sent).toHaveBeenCalledExactlyOnceWith('Hello Sparky')
@@ -236,8 +236,25 @@ it('speaks a fast reply on Home when the turn starts and finishes between render
     })
     expect(voice.said).toEqual(['Hello back.'])
     expect(face.dataset.talk).toBe('speaking')
-    await act(async () => { voice.end() })
+    await press(mute)
+    expect(mute.getAttribute('aria-pressed')).toBe('true')
+    expect(voice.hushed).toBe(1)
     expect(face.dataset.talk).toBe('listening')
+
+    await hear('Keep going')
+    await act(async () => {
+      start()
+      finish('A silent reply.')
+    })
+    expect(voice.said).toEqual(['Hello back.'])
+    expect(face.dataset.talk).toBe('listening')
+
+    mic.cancel.mockClear()
+    await press(talk)
+    expect(talk.getAttribute('aria-checked')).toBe('false')
+    expect(face.dataset.talk).toBe('off')
+    expect(mic.cancel).toHaveBeenCalled()
+    expect(mic.keep).toHaveBeenLastCalledWith(false)
   } finally { delete window.perkos }
 })
 
