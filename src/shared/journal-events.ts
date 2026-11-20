@@ -112,6 +112,7 @@ export const journalEvents = {
   'review.queued': ['reviewerNode', 'tree'],
   'review.resolution_full': ['outside'],
   'review.resumed': reviewFields,
+  'review.blocked_proof': ['command', 'reason', 'path'],
   'review.round_not_counted': ['reviewId', 'reasons', 'untouchedFiles'],
   'review.started': [...reviewFields, ...runtimeFields],
   'review.stopped': [],

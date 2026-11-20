@@ -247,6 +247,12 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
+export interface BlockedProof {
+  command: string
+  reason: string
+  path: 'app' | 'person'
+}
+
 export interface TaskProof {
   timedOut?: true
   ownFailedFiles?: string[]
@@ -399,6 +405,7 @@ export interface Task {
   acceptance?: string
   /** The checks run on the work, and links that show it. */
   proof?: TaskProof[]
+  blockedProof?: BlockedProof[]
   /** While the owner computer runs it. */
   dispatchState?: DispatchState
   /** The pull request the work went to. */
@@ -1296,6 +1303,7 @@ export interface ToolView {
   name: string
   /** One line: the command, the file or the pattern. */
   title: string
+  command?: string
   state: 'running' | 'done' | 'failed'
   /** The end of what the tool returned, kept short. */
   output?: string

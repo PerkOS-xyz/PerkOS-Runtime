@@ -25,7 +25,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
-import { APPROVE_AFTER_MAIN, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -183,8 +183,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   }, [])
   // Keep the settings draft controller mounted after the first visit to retain confirmed writes.
   const [settingsOpen, setSettingsOpen] = useState<boolean>()
-  const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
-  const openTask = useCallback((task: Task) => setDialog({ task }), [])
+  const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus; terminal?: boolean } | undefined>()
+  const openTask = useCallback((task: Task, terminal = false) => setDialog({ task, terminal }), [])
   const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
     && (task.status === 'Backlog' || task.dispatchState === 'queued'))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
@@ -745,6 +745,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           tasks={tasks}
+          initiallyShowTerminal={dialog.terminal === true}
+          projectFolder={project.folder}
           projectId={project.id}
           sparky={project.selfRepair !== false}
           router={project.router}
@@ -853,8 +855,14 @@ const TaskCard = memo(function TaskCard({
   today: number
   lit: boolean
   approve: (task: Task) => Promise<void>
-  openTask: (task: Task) => void
+  openTask: (task: Task, terminal?: boolean) => void
 }) {
+  const proofHandoff = task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)
+  const proofActions = !readOnly && proofHandoff && <div className="board-card-proof-actions">
+    <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task, true) }}>Run it here</button>
+    <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); void approve(task) }}>Approve without it</button>
+    <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task) }}>Change the task</button>
+  </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
@@ -920,12 +928,13 @@ const TaskCard = memo(function TaskCard({
       : attention && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
       : attention && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false, today)}</span>
       : attention && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
+      : proofHandoff ? <span className="board-card-review" data-long="true" title={reviewText}>{reviewText}</span>
       : attention && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -984,9 +993,10 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
         {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
         {approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}
+        {proofActions}
         <div className="board-card-footer">
           {foot}
-          {!readOnly && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && run === undefined && away === undefined && !wasMerged(task) && (
+          {!proofHandoff && !readOnly && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && run === undefined && away === undefined && !wasMerged(task) && (
             <button type="button"
               className="ghost board-card-approve"
               title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}

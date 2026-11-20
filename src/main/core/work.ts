@@ -37,7 +37,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -46,7 +46,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
@@ -1104,7 +1104,7 @@ export class Work extends Service {
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', commandBlockId: null, waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
     if (defer) {
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, by, msg: 'Starts after the update' })
       return
@@ -2659,6 +2659,8 @@ export class Work extends Service {
           }
         }
         if (task === undefined || !this.ctx.projects.owns(task) || task.reviewAttempt !== record.id) continue
+        const proofNotice = blockedProofNotice(task.blockedProof)
+        const missedDeadline = record.finishedAt === undefined && (Date.now() - (record.startedAt !== undefined && record.startedAt <= Date.now() ? record.startedAt : record.createdAt) > 16 * 60_000 || Date.now() - record.createdAt > 30 * 60_000)
         if (!valid) {
           if (textEdited) {
             if (!settling) recordTask(task.id, { reviewNotice: REVIEW_AGAIN })
@@ -2667,7 +2669,9 @@ export class Work extends Service {
           } else {
             recordTask(task.id, { reviewAttempt: null, reviewNotice: task.status === 'Review' ? `${CANCELLED_REVIEW}. The person needs to review.` : null })
           }
-        } else if (record.finishedAt === undefined && (Date.now() - (record.startedAt !== undefined && record.startedAt <= Date.now() ? record.startedAt : record.createdAt) > 16 * 60_000 || Date.now() - record.createdAt > 30 * 60_000)) {
+        } else if (proofNotice !== undefined && (record.finishedAt !== undefined || missedDeadline)) {
+          recordTask(task.id, { reviewAttempt: null, reviewRetry: null, reviewNotice: proofNotice, reviewRounds: record.round })
+        } else if (missedDeadline) {
           recordTask(task.id, { reviewAttempt: null, reviewNotice: 'Reviewer did not finish before the deadline. The person needs to review this task.' })
         } else if (record.state === 'approved' && record.finishedAt !== undefined) {
           if (this.ctx.nodes.updater?.draining) continue
@@ -2876,6 +2880,7 @@ export class Work extends Service {
   }
 
   private retryableReview(task: Task): boolean {
+    if (task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)) return false
     // A look handed to the person under the old rules, or by a computer not updated yet, is reviewed again under
     // these rules: never approved from the old record, whose note often lost the look to the cut.
     if (task.reviewNotice?.startsWith(ASKS_THE_PERSON) === true || task.reviewNotice === OLD_LOOK_VERDICT) {
@@ -3295,7 +3300,8 @@ export class Work extends Service {
       if (this.disposed) return
       const fresh = this.ctx.projects.task(task.id)
       if (isPullRequestHandoff(fresh?.reviewNotice)) return
-      const notice = error instanceof Error ? error.message : String(error)
+      const failure = error instanceof Error ? error.message : String(error)
+      const notice = (waitingForReviewer(failure) ? blockedProofNotice(fresh?.blockedProof) : undefined) ?? failure
       if (fresh?.reviewNotice !== notice) this.ctx.get('log')?.write('info', 'review.not_started', { ...taskJournal(task), msg: notice, data: { reason: notice, durationMs: Math.round(performance.now() - started) } })
       // An unchanged waiting reason must not trigger another tasks/changed retry.
       if (fresh !== undefined && fresh.reviewNotice !== notice && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice })
@@ -3941,6 +3947,7 @@ export class Work extends Service {
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       let ran = false
       let denied = false
+      const proofIssues = new Map<string, ProofIssue>()
       let answer: string
       try {
         answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
@@ -3957,6 +3964,9 @@ export class Work extends Service {
         }, context, taskId, picked, journalRun, undefined, outcome => {
           if (outcome === 'ran') ran = true
           else denied = true
+        }, (command, reason) => {
+          if (reason === undefined) proofIssues.delete(command)
+          else proofIssues.set(command, { command, reason })
         })
       } catch (error) {
         if (!denied || ran) throw error
@@ -3974,12 +3984,21 @@ export class Work extends Service {
         }
       }
       if (this.gone()) return
+      const neededProof = [...proofIssues.values()].filter(({ command, reason }) => {
+        const oneLine = command.replace(/\s*\n\s*/g, ' ')
+        return answer.includes(command) || answer.includes(oneLine) ||
+          (oneLine.length > 72 && answer.includes('Bash(' + oneLine.slice(0, 72) + '...')) ||
+          (proofIssues.size === 1 && launchFailure(reason) !== undefined &&
+            /\b(?:launcher|launch|startup|process|Electron)\b[^.\n]{0,80}\b(?:aborted|failed|crashed|did not start)\b/i.test(answer)) ||
+          ([promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command)) &&
+            /denied|refused|blocked|abort|could not (?:run|start|launch)/i.test(answer))
+      })
       const noted = this.ctx.projects.task(taskId)
-      if ((!denied || ran) && noted?.notes !== undefined) {
+      if ((!denied || ran || neededProof.length > 0) && noted?.notes !== undefined) {
         this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
         for (const noteId of included) this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId, via: 'prompt' } })
       }
-      if (denied && !ran) {
+      if (denied && !ran && neededProof.length === 0) {
         if (run.controller.signal.aborted) throw new Error('Stopped.')
         const current = this.ctx.projects.task(taskId)
         if (current?.status === 'In progress' && current.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
@@ -4031,7 +4050,9 @@ export class Work extends Service {
         })
       }
       // The project's own checks run on the work before the person sees it.
-      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields)
+      // Match evidence from the normal checks and captures. A builder's report cannot authorize a new command.
+      const checkFolder = worktree ?? (neededProof.length ? folder : undefined)
+      const checked = checkFolder === undefined ? undefined : await this.check(run, checkFolder, project, checkFields)
       if (this.gone()) return
       const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
@@ -4046,12 +4067,21 @@ export class Work extends Service {
       // The agent's own step: it hands the work in.
       const ready = this.ctx.projects.task(taskId)
       if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
+      const blockedProof: BlockedProof[] = neededProof.map(issue => ({
+        ...issue,
+        path: checked?.some(check => suppliesBlockedProof(check, issue.command)) ? 'app' : 'person',
+      }))
+      const personNotice = project.review !== 'reviewer' ? blockedProofNotice(blockedProof) : undefined
+      const notice = sizeNotice ?? personNotice
       const reviewed = this.ctx.projects.record(taskId, {
-        status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null,
+        status: 'Review', result: answer.trim(), blockedProof: blockedProof.length ? blockedProof : null, error: null, dispatchState: null, failures: null,
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
-        ...(sizeNotice === undefined ? {} : { reviewNotice: sizeNotice, reviewRetry: null }),
+        ...(notice === undefined ? {} : { reviewNotice: notice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
       }, { kind: 'agent', agentId: agent.id })
+      for (const issue of blockedProof) {
+        this.ctx.get('log')?.write('info', 'review.blocked_proof', { ...taskJournal(reviewed), data: { ...issue } })
+      }
       if (sizeNotice?.startsWith(BUILD_SIZE_RETRY_STOPPED)) {
         recordSizeRepair(this.ctx, reviewed, sizeNotice)
         const coordinator = this.ctx.get('coordinator')
@@ -4188,14 +4218,14 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string) => void): Promise<string> {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
     if (buildRun === undefined) journalRun.watch(signal)
     let failed = true
     try {
-      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand)
+      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue)
       failed = false
       return answer
     } finally {
@@ -4203,7 +4233,7 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string) => void): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent)
     if (this.gone()) throw new Error('Stopped.')
@@ -4223,6 +4253,13 @@ export class Work extends Service {
     const showTool = (tool: ToolView): void => {
       if (this.gone()) return
       journalRun.tool(tool)
+      if (onProofIssue && tool.name.toLowerCase() === 'bash' && tool.state !== 'running') {
+        const command = tool.command ?? tool.title.match(/^\$ (.{1,159})$/)?.[1]
+        if (command) {
+          const reason = launchFailure(tool.output) ?? tool.output?.split('\n').find(line => /\[sandbox: [^\]]*denied/i.test(line))
+          if (tool.state === 'done' || reason !== undefined) onProofIssue(command, reason)
+        }
+      }
       afterTool = true
       onActivity?.(describeActivity(tool))
     }
@@ -4294,6 +4331,12 @@ export class Work extends Service {
       if (this.gone()) throw new Error('Stopped.')
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'command') {
+        if (chunk.outcome === 'denied' && picked.runtime.reportsCommandDenials) {
+          const command = field(chunk.input, 'command')
+          if (typeof command === 'string' && command.trim()) {
+            onProofIssue?.(command.trim(), 'The builder session denied the command.')
+          }
+        }
         if (chunk.outcome === 'ran' || (picked.runtime.reportsCommandDenials && (working === undefined
           || working.access === 'full' || matchesAllow('Bash', chunk.input, working.folder, allowList(working.allow))))) {
           command(chunk.outcome)
@@ -4565,6 +4608,28 @@ export const DECISIONS_ARE_THE_PERSONS = 'Ask the person only for a decision tha
 const SEND_BACK_REASON_RULE = `For send back, put one line just above the verdict: REASON: ${Object.keys(REVIEW_REASON_LABELS).join(' | ')}. Use comma-separated categories if several apply, main one first. Before the REASON line, add VERDICT JSON: followed by a JSON object with optional reasonKind (${Object.keys(reasonKinds).join(' | ')}) and failedChecks (an array of failing check names).`
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
+type ProofIssue = Pick<BlockedProof, 'command' | 'reason'>
+
+function launchFailure(output: string | undefined): string | undefined {
+  return output?.split('\n').find(line => /Electron terminated by SIG\w+|abort trap|trace\/BPT trap|\bSIGABRT\b|\bspawn .+ (?:ENOENT|EACCES|EPERM)\b|(?:command not found|: (?:not found|permission denied|operation not permitted)\s*$)|failed to (?:launch|start)|could not (?:launch|start)/i.test(line))?.trim()
+}
+
+function suppliesBlockedProof(check: TaskProof, command: string): boolean {
+  const capture = /^Screenshots?$|^Screenshot \d+$/.test(check.label)
+  if (!capture) return check.command === command && (check.status === 'passed' || (check.status === 'failed' && !launchFailure(check.note)))
+  if (check.image === undefined || check.status !== 'passed') return false
+  if (check.command === command) return true
+  // Captures use an app-generated output name. Match the capture options instead of the destination.
+  const captureOptions = (text: string | undefined) => /^(npm run shot -- [\w .-]+) --out [\w./-]+$/.exec(text ?? '')?.[1]
+  const options = captureOptions(command)
+  return options !== undefined && captureOptions(check.command) === options
+}
+
+function blockedProofNotice(issues: BlockedProof[] | undefined): string | undefined {
+  const missing = issues?.filter(issue => issue.path === 'person').map(issue => issue.command)
+  return missing?.length ? BLOCKED_PROOF_NOTICE + missing.join(' · ') + '. Run it here, approve without it, or change the task.' : undefined
+}
+
 function lastUncountedReview(task: Pick<Task, 'reviews' | 'uncountedReviews'>) {
   const lastFinished = task.reviews?.findLast(review => review.finishedAt !== undefined)
   return lastFinished && task.uncountedReviews?.includes(lastFinished.id) ? lastFinished : undefined
@@ -4578,12 +4643,13 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const untouched = typeof task.proof === 'string' ? [] : task.proof?.find(check => check.label === 'Tests')?.untouchedFailedFiles ?? []
   const previousReasons = [uncounted?.reasons?.includes('commit-pr') ? 'a commit or pull request' : '', uncounted?.reasons?.includes('untouched-tests') ? `untouched test files (${untouched.join(', ')})` : ''].filter(Boolean).join(' and ')
   const budget = diffBudget(contextWindow)
+  const proofHandoff = task.blockedProof?.some(issue => issue.path === 'person') === true
   const evidence = {
     ...(uncounted ? { uncountedReviews: [uncounted.id], reviews: [{ id: uncounted.id, finishedAt: uncounted.finishedAt, reasons: uncounted.reasons }] } : {}),
     name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
     ...(task.resolution === undefined ? {} : { resolution: task.resolution }),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
-    result: task.result?.slice(0, 12_000),
+    result: task.result?.slice(0, 12_000), blockedProof: task.blockedProof,
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image, ownFailedFiles, untouchedFailedFiles }) => ({ status, label, command, note, at, ownFailedFiles, untouchedFailedFiles, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
     ...(part === undefined ? {} : { reviewPart: part }),
     diff: diff.slice(0, budget),
@@ -4595,11 +4661,12 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   let proofEntriesOmitted = 0
   const render = (): string => [
     task.resolution === undefined
-      ? (part === undefined ? 'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.' : '')
+      ? (part === undefined ? 'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change.' + (proofHandoff ? '' : ' Missing evidence means send back.') : '')
       : `${task.resolution.reviewer} approved the rest of this change on ${new Date(task.resolution.at).toISOString().slice(0, 10)} and it has not changed. Main changed the same lines, and the builder resolved the conflicts in ${task.resolution.files.join(', ')}. The diff holds only those files: first against main, then against the approved change. Check only whether the approved change and main's change both still work in those files, and send back only for a problem in the resolution.`,
     ...(part === undefined ? [] : [`Review part ${part.index} of ${part.total}. Judge the supplied changes against the task. Check result claims and tests relevant to this part. Other parts will be reviewed separately, so an omission from this part alone is not a defect.`]),
     ...(task.splitFrom === undefined ? [] : [`Part of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`, ...(task.splitFrom.acceptance === undefined ? [] : [`The whole task was done when: ${task.splitFrom.acceptance}`]), 'Judge the current part. Work already in the folder that belongs to the whole task is not a reason to send it back.']),
     PROOF_IS_THE_APPS,
+    ...(proofHandoff ? ['The person will decide about the blocked proof. Review the available evidence and report any other issues.'] : []),
     // The system instructions already carry this rule. Leave more room for evidence on small models.
     ...(third ? [CHECK_PROOF_INSTRUCTIONS] : []),
     APP_OWNS_GIT,
