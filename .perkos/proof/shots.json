@@ -35,5 +35,10 @@
   {"size":"1440x1050","view":"home"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
-  {"size":"1280x800","view":"health"}
+  {"size":"1280x800","view":"health"},
+  {"density":"full","size":"1280x800","team":"minimized","view":"board"},
+  {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
+  {"size":"1280x800","view":"settings"},
+  {"size":"1280x800","view":"voice"},
+  {"size":"1280x800","view":"account"}
 ]

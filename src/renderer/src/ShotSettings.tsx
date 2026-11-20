@@ -1,12 +1,14 @@
 import type { ConnectionView, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
 import { DEFAULT_NOTICE_PREFS } from '../../shared/notice-prefs'
 import type { SpeechApi } from '../../shared/speech'
-import { AppShell } from './AppShell'
 import { SettingsView } from './settings/SettingsView'
 
 const shot = new URLSearchParams(location.search).get('shot')
-export const shotSettingsTab = shot === 'settings-models' ? 'models'
-  : shot === 'settings-voice' ? 'voice'
+export const shotSettingsTab = shot === 'settings' ? 'general'
+  : shot === 'themes' ? 'themes'
+  : shot === 'account' ? 'account'
+  : shot === 'settings-models' ? 'models'
+  : shot === 'voice' || shot === 'settings-voice' ? 'voice'
   : shot === 'settings-profile' ? 'profile'
   : undefined
 
@@ -29,7 +31,7 @@ const connections: ConnectionView[] = [{
 }]
 
 // The screenshot window has no preload. Provide only the fixture APIs used by these sections.
-if (shotSettingsTab !== undefined) {
+if (shotSettingsTab !== undefined && !window.perkos) {
   const api = {
     reports: { dailyHour: async () => 17 },
     notices: { prefs: async () => DEFAULT_NOTICE_PREFS },
@@ -61,11 +63,7 @@ if (shotSettingsTab !== undefined) {
 }
 
 export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
-  return (
-    <AppShell railExpanded onRailExpanded={noop} tab="settings" onNavigate={noop} activeOrg={undefined}
-      agentCount={3} projectCount={1} nodeCount={1} onlineNodeCount={1} shotReady>
-      <SettingsView tab={tab} onTab={noop} runtimes={runtimes} connections={connections} bots={[]}
-        profile={profile} onProfile={noop} onRunSetup={noop} />
-    </AppShell>
-  )
+  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
+    runtimes={runtimes} connections={connections} bots={[]}
+    profile={profile} onProfile={noop} onRunSetup={noop} />
 }

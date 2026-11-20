@@ -114,7 +114,7 @@ it.each([
 
 it('updates both ways when matching the system and stops following when a card is chosen', () => {
   openThemes()
-  const checkbox = document.querySelector('.theme-system input:not([role])')
+  const checkbox = document.querySelector('button[aria-label="Match the system"]')
   act(() => checkbox.click())
   expect(document.documentElement.dataset.theme).toBe('perkos')
   expect(localStorage.getItem('perkos.theme')).toBe('system')
@@ -129,14 +129,14 @@ it('updates both ways when matching the system and stops following when a card i
   setDark(true)
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
-  const [darkPicker, lightPicker] = document.querySelectorAll('.theme-system-pickers select')
-  expect([...darkPicker.options].map(option => option.value)).toEqual(['perkos', 'ember-night', 'matrix', 'high-contrast', 'copper', 'rosewood'])
-  expect([...lightPicker.options].map(option => option.value)).toEqual(['ember-day', 'golden-hour'])
-  for (const [picker, id] of [[darkPicker, 'copper'], [lightPicker, 'golden-hour']]) {
-    act(() => {
-      picker.value = id
-      picker.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+  for (const [label, names, chosen] of [
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood'], 'Copper'],
+    ['Light theme', ['Ember Day', 'Golden Hour'], 'Golden Hour'],
+  ]) {
+    act(() => document.querySelector(`button[aria-label="${label}"]`).click())
+    const options = [...document.querySelectorAll('[role="option"]')]
+    expect(options.map(option => option.textContent.toLowerCase())).toEqual(names.map(name => name.toLowerCase()))
+    act(() => options.find(option => option.textContent.toLowerCase() === chosen.toLowerCase()).click())
   }
   expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
   expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
@@ -147,7 +147,7 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('copper')
 
   act(() => document.querySelector('.theme-preview[data-theme="copper"]').closest('button').click())
-  expect(checkbox.checked).toBe(false)
+  expect(checkbox.getAttribute('aria-checked')).toBe('false')
   setDark(false)
   expect(document.documentElement.dataset.theme).toBe('copper')
 })
@@ -155,7 +155,7 @@ it('updates both ways when matching the system and stops following when a card i
 it('uses the current theme for its scheme when enabling system matching for the first time', () => {
   window.perkosTheme.choose('rosewood')
   openThemes()
-  act(() => document.querySelector('.theme-system input:not([role])').click())
+  act(() => document.querySelector('button[aria-label="Match the system"]').click())
   expect(document.documentElement.dataset.theme).toBe('rosewood')
   expect(localStorage.getItem('perkos.theme.dark')).toBe('rosewood')
 })
@@ -442,12 +442,12 @@ it('uses the Settings switch to disable project palettes and keeps that choice a
   const theme = window.perkosTheme
   const root = document.documentElement
   const custom = { name: 'Project colors', version: 1, scheme: 'light', tokens: { '--text': '#123456' } }
-  expect(toggle.checked).toBe(true)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
   theme.setProjectTheme(custom)
   expect(root.dataset.themeScheme).toBe('light')
   expect(root.style.getPropertyValue('--text')).toBe('#123456')
   act(() => toggle.click())
-  expect(toggle.checked).toBe(false)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
   expect(root.dataset.theme).toBe('perkos')
   expect(root.style.getPropertyValue('--text')).toBe('')
   theme.setProjectTheme('copper')
