@@ -20,7 +20,7 @@ import { needsYou } from '../../shared/needs-you'
 import { noticeLine } from '../../shared/review-exits'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalAcceptance, proposalBrief, splitProposal } from '../../shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
@@ -623,9 +623,8 @@ export class SparkyDesk extends Service {
       const homeActions = home ? parseHomeProposal(json) : undefined
       const actions = homeActions?.map(each => each.action) ?? parseProposal(json)
       const [action] = actions
-      if (actions.length === 1 && action?.kind === 'create') {
-        const criteria = /^[ \t]*(?:done when|acceptance(?: criteria)?):(?:[ \t]|\r?\n)?([\s\S]+)$/im.exec(request)?.[1]
-        if (criteria !== undefined) action.acceptance = proposalAcceptance(criteria)
+      if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
+        action.acceptance = restoreApprovalSentence(request, action.acceptance)
       }
       const plan = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }

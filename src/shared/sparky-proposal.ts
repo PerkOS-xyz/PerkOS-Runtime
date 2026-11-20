@@ -91,9 +91,28 @@ const TEXT_FIELDS = [
 ] as const
 const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'acceptance', 'priority', 'waits']
 
-export function proposalAcceptance(acceptance: unknown): string {
-  if (typeof acceptance !== 'string' || acceptance.length > 4000) throw new Error('Invalid acceptance. Use up to 4,000 characters.')
+const MAX_ACCEPTANCE = 4_000
+const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
+
+function proposalAcceptance(acceptance: unknown): string {
+  if (typeof acceptance !== 'string' || acceptance.length > MAX_ACCEPTANCE) throw new Error('Invalid acceptance. Use up to 4,000 characters.')
   return acceptance
+}
+
+export function restoreApprovalSentence(request: string, acceptance: string): string {
+  const criteria = /^[ \t]*(?:done when|done means|acceptance(?: criteria)?):(?:[ \t]|\r?\n)?/im.exec(request)
+  if (criteria === null || acceptance.trim() === '') return acceptance
+
+  const section = request.slice(criteria.index + criteria[0].length)
+  if (!section.startsWith(acceptance)) return acceptance
+  const rest = section.slice(acceptance.length)
+  const separator = /^\s+/.exec(rest)?.[0]
+  if (separator === undefined || !rest.startsWith(approvalSentence, separator.length)) return acceptance
+
+  const length = acceptance.length + separator.length + approvalSentence.length
+  const following = section.slice(length)
+  if (length > MAX_ACCEPTANCE || (following.trim() !== '' && !/^[ \t]*\r?\n[ \t]*\r?\n/.test(following))) return acceptance
+  return section.slice(0, length)
 }
 
 function fields(value: Record<string, unknown>): Fields {
