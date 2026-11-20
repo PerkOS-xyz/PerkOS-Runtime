@@ -36,6 +36,17 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
     tokens = usageOf(event) ?? tokens
     const error = field(event, 'error')
     if (error !== undefined) throw failure(String(field(error, 'message') ?? 'The provider stopped the answer.'))
+    const choices = field(event, 'choices')
+    const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
+    const content = field(delta, 'content')
+    const hasText = typeof content === 'string' && content !== ''
+    if (!hasText && !thinking) {
+      const reasoning = field(delta, 'reasoning') ?? field(delta, 'reasoning_content')
+      if (typeof reasoning === 'string' && reasoning !== '') {
+        thinking = true
+        yield { type: 'status', text: 'Thinking…' }
+      }
+    }
     const value = field(event, 'model')
     const reported = typeof value === 'string' ? concreteModel(value) : undefined
     const model = reported ?? (identity === undefined ? concreteModel(request.model) : undefined)
@@ -44,18 +55,7 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
       identity = { model, modelSource }
       yield { type: 'identity', identity }
     }
-    const choices = field(event, 'choices')
-    const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
-    const content = field(delta, 'content')
-    if (typeof content === 'string' && content !== '') {
-      yield { type: 'text', delta: content }
-    } else if (!thinking) {
-      const reasoning = field(delta, 'reasoning') ?? field(delta, 'reasoning_content')
-      if (typeof reasoning === 'string' && reasoning !== '') {
-        thinking = true
-        yield { type: 'status', text: 'Thinking…' }
-      }
-    }
+    if (hasText) yield { type: 'text', delta: content }
   }
   if (tokens !== undefined) yield { type: 'usage', ...tokens, route: endpoint.id }
 }
