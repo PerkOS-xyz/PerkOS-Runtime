@@ -4,6 +4,7 @@
  * WebSocket share the same method names.
  */
 import type { CoreEvent, PerkosApi } from './contract'
+import { parseDownloadedDesk } from './desks'
 
 /** Calls a core method by name. */
 export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
@@ -47,7 +48,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     desks: {
       list: () => call('desks.list'),
-      get: id => call('desks.get', id),
+      get: async id => parseDownloadedDesk(JSON.stringify(await call('desks.get', id))),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
