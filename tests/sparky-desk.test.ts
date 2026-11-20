@@ -5,10 +5,11 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
-import type { ChatMessage, ReviewRecord, Task } from '../src/shared/contract'
+import type { ChatMessage, CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
+import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
-import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW } from '../src/main/api'
+import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
@@ -24,6 +25,8 @@ import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
 import { Work } from '../src/main/core/work'
 import { Milestones, watchMilestones } from '../src/main/milestones'
+import { RemoteAccess } from '../src/main/remote'
+import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -594,6 +597,100 @@ describe('Sparky proposals', () => {
       throw new Error('Unavailable in test')
     })
   }
+
+  it('copies agents on a linked computer only after confirmation and can assign a copy in the next turn', async () => {
+    const ctx = await core(true)
+    const studioDir = join(dataDir, 'studio')
+    const studio = await core(true, studioDir)
+    const port = await freePort()
+    const remote = new RemoteAccess(studio, { dataDir: studioDir, webRoot: join(studioDir, 'web'), port })
+    try {
+      const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      studio.effect(() => studio.runtimes.add({ ...echo, id: 'codex', accessLevels: ['ask'] }))
+      const source = studio.bots.create({
+        name: 'Codex 4', role: 'builder', runtime: 'codex', model: 'm', effort: 'high',
+        instructions: 'Use the repository skills.', dailyTokens: 12_000,
+      })
+      studio.bots.create({ ...source, name: 'Codex 6' })
+      await studio.chats.setFolder(source.id, studioDir)
+      await remote.enable()
+      const computer = await ctx.nodes.link('127.0.0.1:' + port, remote.pair().pairing!.code)
+      await until(() => ctx.nodes.list().some(node => node.id === computer.id && node.state === 'online'))
+      await ctx.nodes.call(computer.id, 'bots.list', [], AT_THE_WINDOW)
+      await expect(ctx.nodes.call(computer.id, 'bots.copy', [source.id, ['Background copy']], BY_ITSELF)).rejects.toThrow(NOT_FROM_A_DEVICE)
+      const linked = createApi(studio, { ...host, local: false, device: 'Coordinator', scope: 'coordinate', manageAgents: true }).handlers
+      expect(() => linked['bots.copy']!(source.id, ['Coordinator copy'])).toThrow(NOT_FROM_A_DEVICE)
+      expect(() => parseProposal(JSON.stringify([{ kind: 'copy-agent', computer: computer.id, source: source.id, count: 2, access: 'full' }]))).toThrow('unsupported field')
+
+      // Delay announcements so the RPC reply itself must make the copies available.
+      const receiver = ctx.nodes as unknown as { receive: (nodeId: string, event: CoreEvent) => void }
+      const receive = receiver.receive.bind(receiver)
+      vi.spyOn(receiver, 'receive').mockImplementation((nodeId, event) => {
+        if (event.type !== 'bots') receive(nodeId, event)
+      })
+      const announcement = { nodeId: computer.id, name: computer.name, busy: 0, agents: [
+        { id: source.id, name: source.name, role: source.role, runtime: source.runtime, accessLevels: ['ask' as const], business: ctx.orgs.list()[0]!.name },
+      ] }
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([announcement])
+      const before = studio.bots.list()
+      const action = { kind: 'copy-agent', computer: computer.id, source: source.id, count: 2, addToTeam: true }
+      const canceled = await offer(ctx, project.id, [action])
+      expect(studio.bots.list()).toEqual(before)
+      await canceled.decide(false)
+      expect(studio.bots.list()).toEqual(before)
+
+      const approved = await offer(ctx, project.id, [action, { ...action, count: undefined, names: ['Evening builder'] }])
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === approved.id)?.content).toContain('Codex 5, Codex 7')
+      expect(studio.bots.list()).toEqual(before)
+      await approved.decide(true)
+      const copies = studio.bots.list().slice(before.length)
+      expect(copies.map(bot => bot.name)).toEqual(['Codex 5', 'Codex 7', 'Evening builder'])
+      expect(ctx.nodes.knownBots(computer.id)).toEqual(expect.arrayContaining(copies))
+      for (const copy of copies) {
+        expect(copy).toMatchObject({
+          runtime: source.runtime, model: source.model, role: source.role, orgId: source.orgId,
+          instructions: source.instructions, dailyTokens: source.dailyTokens, effort: source.effort,
+        })
+        expect(studio.chats.access(copy.id)).toBe(studio.chats.access(source.id))
+        expect(studio.chats.folder(copy.id)).toBeUndefined()
+      }
+      expect(studio.chats.folder(source.id)).toBe(studioDir)
+      expect(ctx.projects.project(project.id)?.team?.map(seat => seat.agentId)).toEqual(copies.map(bot => bot.id))
+      const candidates = assignments(ctx, project).find(node => node.id === computer.id)?.candidates
+      expect(candidates).toEqual(expect.arrayContaining(copies.map(bot => expect.objectContaining({ id: bot.id, accessLevels: ['ask'] }))))
+      expect(assignments(ctx, { ...project, access: 'full' }).find(node => node.id === computer.id)?.candidates).toEqual([])
+
+      const assignment = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: computer.id, agent: copies[0]!.id }])
+      expect(requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]).toContain('Codex 5 [' + copies[0]!.id + ']')
+      await assignment.decide(true)
+      expect(ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'Menu', agentId: copies[0]!.id, ownerNode: computer.id }),
+      ]))
+    } finally {
+      await remote.dispose()
+      await ctx.fiber.dispose()
+      await studio.fiber.dispose()
+    }
+  })
+
+  it('rechecks local copy names at confirmation and creates the batch only when all names are free', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const source = ctx.bots.create({ name: 'Codex 4', role: 'builder', runtime: 'echo', model: 'm', instructions: '' })
+      const action = { kind: 'copy-agent', computer: ctx.nodes.self().id, source: source.id, names: ['Codex 5', 'Codex 6'] }
+      const stale = await offer(ctx, project.id, [action])
+      ctx.bots.create({ ...source, name: 'Codex 6' })
+      await stale.decide(true)
+      expect(ctx.bots.list().some(bot => bot.name === 'Codex 5')).toBe(false)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('already exists')
+
+      const current = await offer(ctx, project.id, [{ ...action, names: ['Codex 5'] }])
+      await current.decide(true)
+      expect(ctx.bots.list().find(bot => bot.name === 'Codex 5')).toMatchObject({ model: source.model, runtime: source.runtime })
+      expect(ctx.projects.project(project.id)?.team).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('moves an unstarted task to a linked builder missing from its roster announcement after confirmation', async () => {
     const ctx = await core(true)

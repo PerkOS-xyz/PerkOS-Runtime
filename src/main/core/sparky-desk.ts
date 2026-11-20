@@ -372,7 +372,8 @@ export class SparkyDesk extends Service {
       const checked = this.check(project, actions, remoteWork)
       const rows = proposalRows(checked)
       this.saveProposal(projectId, { id, actions, checked, ...(project.currentCycleId === undefined ? {} : { cycleId: project.currentCycleId }) })
-      const summary = rows.flatMap(row => row.setting ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
+      const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
+      const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. Say yes or choose Do it to confirm.'
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
       const intro = reasons.length === 0 ? text : [...new Set(reasons)].join('\n\n')
       return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true } }
@@ -393,7 +394,8 @@ export class SparkyDesk extends Service {
     try {
       const placesWork = proposal.actions.some(action => (action.kind === 'create' || action.kind === 'update')
         && (action.agent !== undefined || action.computer !== undefined))
-      const remoteWork = accept && placesWork ? this.peerWork(await this.peerStatus(AT_THE_WINDOW)) : new Map<string, WorkState[]>()
+      const readsPeers = placesWork || proposal.actions.some(action => action.kind === 'copy-agent')
+      const remoteWork = accept && readsPeers ? this.peerWork(await this.peerStatus(AT_THE_WINDOW)) : new Map<string, WorkState[]>()
       const same = (now: CheckedAction[], shown: CheckedAction[]): void => {
         if (JSON.stringify(now) !== JSON.stringify(shown)) throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
       }

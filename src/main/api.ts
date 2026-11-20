@@ -88,7 +88,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile', 'tasks.finishEditing',
+  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -443,6 +443,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.copy': (id, names) => {
+      if (!host.local && behind?.for.kind !== 'person') throw new Error(NOT_FROM_A_DEVICE)
+      const copies = ctx.bots.copy(text(id, 'source agent'), names)
+      for (const bot of copies) journalAgent('agent.created', bot, ['name', 'role', 'runtime', 'model', 'instructions', 'dailyTokens'], thisComputer())
+      return copies
+    },
     'bots.creationOptions': () => ({ avatar: true, effort: true }),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
     'bots.remove': id => ctx.bots.remove(text(id, 'id')),
