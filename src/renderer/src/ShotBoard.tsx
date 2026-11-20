@@ -10,7 +10,7 @@ import { TopBar } from './nav/TopBar'
 import type { WorkloadCharts } from '../../shared/sparky-workload'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
-import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
+import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -20,6 +20,7 @@ const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers'
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const density = shotOptions.get('density')
+const notificationsShot = shotOptions.has('notifications')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
@@ -55,10 +56,25 @@ if (density && !waitShot) {
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
-const messages = [2, 4, 5].map(i => ({
+const messages: CoordinationMessage[] = [2, 4, 5].map(i => ({
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
+if (notificationsShot) {
+  Object.assign(messages[0]!, {
+    text: 'Stopped after 3 reviewer rounds',
+    detail: 'The reviewer asked for a capture of the full project board.',
+  })
+  for (let i = 0; i < 34; i++) {
+    const id = `notice-task-${i}`
+    tasks.push({ ...tasks[0]!, id, code: `TASK-${101 + i}`, name: `Release follow-up ${i + 1}` })
+    messages.push({ ...messages[1]!, id: `suggestion-${i}`, taskId: id,
+      text: 'Sparky suggests a project rule for this task.',
+      action: { kind: 'accept-rule', label: 'Accept', rule: 'Record the test result with the task.' },
+    })
+  }
+  messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
+}
 const attention = needsYou(project, tasks, messages)
 const work: WorkState[] = []
 if (waitShot) {
@@ -109,7 +125,7 @@ const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
+const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || shot === 'desk-sparky'
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'

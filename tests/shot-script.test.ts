@@ -14,6 +14,8 @@ it.each([
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
+  { view: 'board-notifications-closed', density: undefined, chat: 'open' },
+  { view: 'board-notifications-open', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
   { view: 'nodes-map', density: undefined, chat: 'open' },
@@ -88,11 +90,16 @@ it.each([
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
+  const notifications = view.startsWith('board-notifications-')
   const painted = settings || view === 'nodes-map'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || notifications ? 'board' : homeKnowledge ? 'home' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(notifications))
+  if (notifications) {
+    expect(executeJavaScript.mock.calls[0]?.[0]).toContain('37 items need you')
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`if (${view.endsWith('-open')}) button.click()`)
+  }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')

@@ -8,12 +8,13 @@ const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
+const notifications = view === 'board-notifications-closed' || view === 'board-notifications-open'
 const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
 const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
+const views = 'board|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -39,8 +40,9 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings || notifications ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
+      const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
+        : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
         : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
         : view === 'settings-computer-held' ? '[data-shot-ready] .computer-pressure-notice'
@@ -51,6 +53,29 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (notifications) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const button = document.querySelector('.project-notifications-button')
+          const tabs = document.querySelector('.desk-center-tabs')
+          const columns = document.querySelector('.board-columns')
+          if (!button || button.textContent !== '37' || tabs?.nextElementSibling !== columns || !columns) {
+            throw new Error('Notifications fixture must show 37 items and the columns directly after the tabs')
+          }
+          if (${view === 'board-notifications-open'}) button.click()
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const panel = document.querySelector('.project-notifications-panel:popover-open')
+          if (${view === 'board-notifications-open'}) {
+            if (!panel || panel.querySelectorAll('.sparky-note').length !== 37 || panel.scrollHeight <= panel.clientHeight) {
+              throw new Error('Notifications panel must open with a scrollable list of 37 notices')
+            }
+            const bounds = panel.getBoundingClientRect()
+            if (bounds.top < button.getBoundingClientRect().bottom || bounds.left < 0 || bounds.right > innerWidth || bounds.bottom > innerHeight) {
+              throw new Error('Notifications panel must fit below the bell')
+            }
+            await Promise.all([...panel.querySelectorAll('.sparky-note')].flatMap(row => row.getAnimations().map(animation => animation.finished)))
+          } else if (panel) throw new Error('Notifications panel must start closed')
+        })()`)
+      }
       if (homeKnowledge) {
         await window.webContents.executeJavaScript(`(async () => {
           const waitFor = async selector => {
