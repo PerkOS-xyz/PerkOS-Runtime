@@ -49,6 +49,7 @@ it('uses short labels for waiting, working, queued, reviewing, merging, attentio
   expect(state({ status: 'Review', mergeRequest: { state: 'ready' } }).label).toBe('needs you')
   expect(state({}, undefined, [], true).kind).toBe('attention')
   expect(state({ status: 'Done', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
+  expect(state({ status: 'Done', reviewClosed: true, pr: 'https://github.com/a/b/pull/288' }).label).toBe('done')
   expect(state({ status: 'Review', reviewNotice: 'Merged by Sparky', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
 })
 

@@ -90,6 +90,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
+  if (status === 'Done' && typeof fields.reviewClosedAt === 'number' && fields.reviewClosedAt === fields.statusAt) optional.reviewClosed = true
   const attempt = readTaskAttempt(id, fields.attempt)
   if (attempt !== undefined) optional.attempt = attempt
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
@@ -122,7 +123,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note === 'object' && note !== null &&
       typeof note.id === 'string' && typeof note.text === 'string' &&
       typeof note.author === 'string' && typeof note.at === 'number' &&
-      ['queued', 'delivered'].includes(note.state))
+      ['queued', 'delivered', 'recorded'].includes(note.state))
   }
   if (Array.isArray(fields['conflictFiles'])) optional.conflictFiles = fields['conflictFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')

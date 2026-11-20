@@ -40,7 +40,7 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES } from '../../shared/review-exits'
@@ -1939,6 +1939,52 @@ export class Work extends Service {
     retry.unref()
   }
 
+  /** A confirmed proposal can finish replaced work on the computer that owns it. */
+  async finishReplacedReview(taskId: string, reason: string, by: Initiator): Promise<void> {
+    const personReason = reason.trim()
+    if (personReason === '' || personReason.length > 4000) throw new Error('Give a reason for moving the task to Done.')
+    const currentReview = () => {
+      const task = this.ctx.projects.task(taskId)
+      if (this.gone() || !task || !this.ctx.projects.owns(task)) throw new Error('The task is unavailable on its owner computer.')
+      if (task.status !== 'Review') throw new Error('The task is not in Review.')
+      return task
+    }
+    const task = currentReview()
+    const prUrl = task.pr ?? task.mergeRequest?.pr
+    const folder = this.pullRequestFolder(task)
+    let evidence: string | undefined
+    if (prUrl !== undefined || (task.pushRepo !== undefined && task.branch !== undefined)) {
+      const unreadable = 'Could not read the pull request on the task’s computer.'
+      if (folder === undefined) throw new Error(unreadable)
+      const pr = await (prUrl !== undefined
+        ? this.pullRequests.view(folder, prUrl)
+        : this.pullRequests.find(folder, { github: task.pushRepo!, branch: task.branch! }))
+        .catch(error => {
+          this.caught('work.pull_request', 'work.ts finishReplacedReview view', undefined, { taskId })(error)
+          throw new Error(unreadable)
+        })
+      if (pr?.state === 'OPEN') throw new Error('The pull request is still open.')
+      if (pr?.state === 'CLOSED') evidence = 'The pull request was closed.'
+      else if (pr?.state !== 'MERGED' && (prUrl !== undefined || pr !== undefined)) throw new Error(unreadable)
+    }
+    if (evidence === undefined) {
+      if (folder === undefined || task.branch === undefined) throw new Error('Could not verify the task branch against main.')
+      if (!await gitBranchInMain(folder, task.branch)) throw new Error('The task branch’s commits are not all in main.')
+      evidence = 'The task branch’s commits are already in main.'
+    }
+    const latest = currentReview()
+    if (latest.ownerNode !== task.ownerNode || latest.pr !== task.pr || latest.mergeRequest?.pr !== task.mergeRequest?.pr
+      || latest.branch !== task.branch || latest.pushRepo !== task.pushRepo || latest.worktree !== task.worktree
+      || latest.editedAt !== task.editedAt || latest.attempt?.attemptId !== task.attempt?.attemptId
+      || this.pullRequestFolder(latest) !== folder) throw new Error('The task changed while it was being checked.')
+    this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by)
+  }
+
+  private pullRequestFolder(task: Task): string | undefined {
+    const folder = this.ctx.projects.project(task.projectId)?.folder
+    return [folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
+  }
+
   /** Read a PR and finish merged work before any repair or merge preparation. */
   async reconcilePullRequest(task: Task): Promise<PullRequestState> {
     if (this.gone()) return undefined
@@ -1955,7 +2001,7 @@ export class Work extends Service {
   private async readPullRequest(task: Task, url: string): Promise<PullRequestState> {
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) return undefined
-    const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
+    const folder = this.pullRequestFolder(task)
     if (folder === undefined) return undefined
     const pr = await this.pullRequests.view(folder, url).catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest view'))
     if (this.gone()) return undefined

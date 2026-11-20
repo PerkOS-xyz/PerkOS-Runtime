@@ -5,6 +5,7 @@ import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
+import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
@@ -358,6 +359,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }
     return ctx.nodes.call(node.id, method, [taskId, ...args], through())
   }
+  const finishReview = (id: string, reason: string) =>
+    onOwner(id, FINISH_REVIEW, [reason], taskId => ctx.work.finishReplacedReview(taskId, reason, by))
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
     const project = ctx.projects.project(text(id, 'project'))
@@ -679,6 +682,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
         (...call) => {
           const [method, ...args] = call
+          if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
           if (method !== PR_RETRY) return handlers[method]!(...args)
           const [, taskId, owner, token] = call
           const task = ctx.projects.task(taskId)
@@ -864,6 +868,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.work.retryPullRequest(text(taskId, 'task'), text(token, 'pull request failure'), by)
     },
+    [FINISH_REVIEW]: (taskId, reason) => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.finishReplacedReview(text(taskId, 'task'), text(reason, 'reason'), by)
+    },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -922,7 +930,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
-        (method, ...args) => handlers[method]!(...args))
+        (...call) => call[0] === FINISH_REVIEW ? finishReview(call[1], call[2]) : handlers[call[0]]!(...call.slice(1)))
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
@@ -1233,6 +1241,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
