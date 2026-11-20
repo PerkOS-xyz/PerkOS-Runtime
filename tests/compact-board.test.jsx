@@ -107,6 +107,14 @@ it('animates only transform and opacity on the collapsed board rail orb', () => 
   }
 })
 
+it('pauses both layers of the collapsed board rail orb when decorative motion pauses', () => {
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const pause = css.split(/\n\n/).find(block => block.includes('animation-play-state: paused !important'))
+  for (const layer of ['before', 'after']) {
+    expect(pause).toMatch(new RegExp(`:root\\.decorative-motion-paused :is\\([^\\n]*\\.desk-rail-orb\\)::${layer}\\b`))
+  }
+})
+
 it('shows that a fresh review follows an edit even when checks passed and self-repair is off', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }

@@ -4108,7 +4108,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .gate-dot, .netmap-tether, .netmap-halo, .netmap-beads, .netmap-pulse,
   .desk-rail-orb, .sparky-orb-halo, .sparky-orb-marks, .sparky-orb-job, .sparky-orb-ripple, .sparky-pulse
 ),
-:root.decorative-motion-paused :is(.home-graph, .home .composer-box, .computer, .queue-meta span, .sparky-chip)::before,
-:root.decorative-motion-paused .board-card::after {
+:root.decorative-motion-paused :is(.home-graph, .home .composer-box, .computer, .queue-meta span, .sparky-chip, .desk-rail-orb)::before,
+:root.decorative-motion-paused :is(.board-card, .desk-rail-orb)::after {
   animation-play-state: paused !important;
 }
