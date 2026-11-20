@@ -235,3 +235,16 @@ it('prefers no pending update, then fresh lower CPU load, then computer id', () 
   expect(pick(a, b)).toMatchObject({ to: { nodeId: 'b' }, rule: 'cpu' })
   expect(pick(a, { ...b, load: { cpuBusy: 20, at: now - 60_000 } })).toMatchObject({ to: { nodeId: 'a' }, rule: 'id' })
 })
+
+it('moves work away from zero slots and prefers a free builder to a reviewer-named runtime match', () => {
+  const owner = status('owner', { limit: 0 })
+  const local = { id: 'local', name: 'Local builder', runtime: 'ollama', role: 'builder', free: true }
+  const reviewer = { id: 'named', name: 'Cloud Reviewer', runtime: 'local', role: 'builder', free: true }
+  const cloud = { id: 'cloud', name: 'Cloud builder', runtime: 'remote', role: 'builder', free: true }
+  const studio = status('studio', { limit: 0, builders: [local], projects: { p: { folder: true, held: false, builders: [local.id] } } })
+  const dest = status('dest', { builders: [reviewer, cloud], projects: { p: { folder: true, held: false, builders: [reviewer.id, cloud.id] } } })
+  const plan = input({ statuses: { owner, studio, dest } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: cloud.id } }])
+  expect(routeMoves({ ...plan, statuses: { owner, studio: { ...studio, limit: 1 } } }).moves)
+    .toMatchObject([{ to: { nodeId: 'studio', agentId: local.id } }])
+})

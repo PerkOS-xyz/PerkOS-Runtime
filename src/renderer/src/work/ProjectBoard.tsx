@@ -31,7 +31,7 @@ import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
-import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -182,6 +182,29 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   }, [])
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const openTask = useCallback((task: Task) => setDialog({ task }), [])
+  const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
+    && (task.status === 'Backlog' || task.dispatchState === 'queued'))
+  const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
+  useEffect(() => {
+    const read = window.perkos?.tasks?.buildWaits
+    if (!hasWaitingBuilds || read === undefined) return
+    let active = true
+    let reading = false
+    const refresh = async () => {
+      if (reading) return
+      reading = true
+      try {
+        const waits = await read(project.id)
+        if (active) setBuildWaits(current => current?.projectId === project.id && sameSnapshot(current.waits, waits)
+          ? current : { projectId: project.id, waits })
+      } catch {
+        if (active) setBuildWaits(undefined)
+      } finally { reading = false }
+    }
+    void refresh()
+    const timer = setInterval(() => void refresh(), 5_000)
+    return () => { active = false; clearInterval(timer) }
+  }, [hasWaitingBuilds, project.id])
   const runs = new Map(work.map(run => [run.taskId, run]))
   const suppliedRun = (taskId: string): WorkState | undefined => {
     const run = runs.get(taskId)
@@ -633,6 +656,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork} today={today}
+                        buildWait={buildWaits?.projectId === project.id ? buildWaits.waits[task.id] : undefined}
                         run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)} lit={!readOnly && pointed === task.id}
                         blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
@@ -753,9 +777,31 @@ const CARD_TASK_FIELDS = [
   'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
 ] as const satisfies readonly (keyof Task)[]
 
+function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: BuildWait; readOnly: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const move = wait.move
+  const accept = async () => {
+    if (move === undefined) return
+    setBusy(true)
+    setError(undefined)
+    try { await window.perkos.tasks.moveWaitingBuild(taskId, move.ownerNode, move.agentId) }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
+    finally { setBusy(false) }
+  }
+  return <span className="board-card-waits">
+    {wait.notice}
+    {!readOnly && move !== undefined && <button type="button" className="ghost" disabled={busy}
+      onClick={event => { event.stopPropagation(); void accept() }}>
+      Move to {move.agentName} on {move.ownerName}
+    </button>}
+    {error !== undefined && <span role="alert">{error}</span>}
+  </span>
+}
+
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked,
-  approvalBusy, approvalError, approve, openTask, slowLine, today, lit,
+  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait,
 }: {
   task: Task
   index: number
@@ -772,6 +818,7 @@ const TaskCard = memo(function TaskCard({
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
+  buildWait?: BuildWait | undefined
   today: number
   lit: boolean
   approve: (task: Task) => Promise<void>
@@ -799,6 +846,9 @@ const TaskCard = memo(function TaskCard({
   const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
+  const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
+    && (task.status === 'Backlog' || task.dispatchState === 'queued') && task.dispatchState !== 'working'
+    && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly} />
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
   const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
   const foot = (
@@ -845,7 +895,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{buildWaitLine}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -863,6 +913,7 @@ const TaskCard = memo(function TaskCard({
         <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
         {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
         {slowStatus}
+        {buildWaitLine}
         {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}

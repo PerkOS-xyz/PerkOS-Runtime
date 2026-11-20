@@ -1,1 +1,12 @@
-[{"size":"1280x800","view":"home"},{"size":"1024x768","view":"home"},{"size":"420x900","view":"home"},{"size":"1280x800","view":"devices"},{"size":"760x760","view":"devices"},{"size":"1280x800","view":"welcome"},{"size":"1280x800","view":"themes"},{"size":"760x760","view":"themes"}]
+[
+  {"size":"1280x800","view":"home"},
+  {"size":"420x900","view":"home"},
+  {"size":"1280x800","view":"devices"},
+  {"size":"1280x800","view":"welcome"},
+  {"size":"1280x800","view":"board","density":"full","chat":"closed"},
+  {"size":"1280x800","view":"board","density":"compact","chat":"closed"},
+  {"size":"1280x800","view":"themes"},
+  {"size":"760x760","view":"themes"},
+  {"size":"1024x768","view":"home"},
+  {"size":"760x760","view":"devices"}
+]
