@@ -41,7 +41,7 @@ it('journals one load sample each minute and attaches indexed database counts on
     ctx.provide('log')
     ctx.set('log', { write })
     ctx.provide('work')
-    ctx.set('work', { builderSlots: () => 2, load: () => ({ agents: 2, reviews: 1, checks: 0, merges: 0, queued: 1 }) })
+    ctx.set('work', { builderSlots: () => 2, getBuilderLimit: () => 'auto', load: () => ({ agents: 2, reviews: 1, checks: 0, merges: 0, queued: 1 }) })
     ctx.provide('projects')
     ctx.set('projects', {
       list: () => [{ id: 'project' }],

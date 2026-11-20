@@ -3,7 +3,7 @@ import { shotActivity } from './shotActivity'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
-import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
+import type { Bot, NodeLoad, NodeLoadSample, NodeView, PerkosApi } from '../../shared/contract'
 import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../shared/routing'
 
 const noop = () => {}
@@ -22,7 +22,7 @@ const activity: AgentActivity = { loads: [agentLoad], work: [
 ], live: new Set() }
 
 function history(at: number, cpu: number, memory: number, agents: number, temperature?: { tempC: number; tempCriticalC: number }): NodeLoad {
-  const series = Array.from({ length: 301 }, (_, i) => ({
+  const series = Array.from({ length: 301 }, (_, i): NodeLoadSample => ({
     at: at - (300 - i) * 2_000,
     cpuBusy: cpu - 6 * Math.sin(i / 13) ** 2 - 8 * Math.sin(i / 31) ** 2,
     memoryFreePercent: 100 - memory + 4 * Math.sin(i / 50) ** 2,
@@ -31,7 +31,7 @@ function history(at: number, cpu: number, memory: number, agents: number, temper
     cores: 12,
     ...temperature,
     work: { agents, checks: agents > 1 ? 1 : 0, reviews: agents > 0 ? 1 : 0, merges: 0, queued: agents },
-    limits: { builders: 3, checks: agents > 1 ? 1 : 2 },
+    limits: { builders: 3, builderSetting: agents > 1 ? 3 : 'auto', checks: agents > 1 ? 1 : 2 },
   }))
   return { series, latest: series.at(-1)! }
 }
@@ -40,17 +40,19 @@ function routerOverview(): RouterOverview {
   const computer = { id: 'here', name: 'MacBook Pro' }
   const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
     nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
-    takes: true, limit: held ? 0 : 3, working: 0, queued: 0,
-    ...(held ? { hold: { kind: 'pressure', memoryFreePercent: 7, swapUsedPercent: 89 } } : {}),
+    takes: true, limit: held ? 0 : 3, builderSetting: nodeId === 'here' ? 3 : 'auto', working: 0, queued: 0,
+    ...(held ? { hold: nodeId === 'studio'
+      ? { kind: 'pressure', reason: 'temperature' }
+      : { kind: 'pressure', memoryFreePercent: 7, swapUsedPercent: 89 } } : {}),
     builders: [{ id: agent.id, name: agent.name, runtime: agent.runtime, free: true }],
     projects: { runtime: { held, folder: true, builders: [agent.id] } },
   })
   return {
     computer,
-    statuses: { here: status('here', computer.name, true), studio: status('studio', 'Linux workstation', false) },
+    statuses: { here: status('here', computer.name, true), studio: status('studio', 'Linux workstation', true) },
     projects: [{
       id: 'runtime', name: 'Runtime changes', moves: true,
-      whyNot: { here: 'held there', studio: null, mini: 'not answering' },
+      whyNot: { here: 'held there', studio: 'held there', mini: 'not answering' },
       reviewHold: { held: ['here'], open: ['studio'] },
     }],
     lastLook: { at: now - 12_000, durationMs: 40, ready: 6, unanswered: [] },
@@ -87,7 +89,7 @@ export function ShotNodes() {
       activity={{ studio: { ...activity, work: [], loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
         local: history(now, 99, 88, 3),
-        linked: { studio: history(now, 24, 49, 0, { tempC: 72.5, tempCriticalC: 100 }), mini: history(now - 90_000, 72, 69, 1) },
+        linked: { studio: history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 }), mini: history(now - 90_000, 72, 69, 1) },
       }}
       onChat={noop}
     />

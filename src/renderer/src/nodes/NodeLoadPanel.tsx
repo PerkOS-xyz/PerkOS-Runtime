@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { NODE_LOAD_HISTORY_MS, type NodeLoadSample } from '../../../shared/contract'
+import { builderAllowance } from '../builder-allowance'
 import type { NodeLoads, NodeLoadStore } from './useNodeLoad'
 
 const percent = (value: number) => `${Number(value.toFixed(1))}%`
@@ -20,8 +21,8 @@ function Gauge({ label, value, max, detail }: { label: string; value: number; ma
   </div>
 }
 
-function Counter({ label, count, limit }: { label: string; count: number; limit?: number | undefined }) {
-  return <div><dt>{label}</dt><dd>{limit === undefined ? count : `${count} / ${limit}`}</dd></div>
+function Counter({ label, count, limit, detail }: { label: string; count: number; limit?: number | undefined; detail?: string }) {
+  return <div><dt>{label}</dt><dd>{limit === undefined ? count : `${count} / ${limit}`}{detail && <small> · {detail}</small>}</dd></div>
 }
 
 export function NodeLoadPanel({ store, id, offline, fixture }: {
@@ -56,7 +57,8 @@ export function NodeLoadPanel({ store, id, offline, fixture }: {
         <dt>CPU package</dt>
         <dd>{Number(sample.tempC.toFixed(1))} °C{sample.tempCriticalC === undefined ? '' : ` / ${Number(sample.tempCriticalC.toFixed(1))} °C critical`}</dd>
       </div>}
-      <Counter label="Builders" count={sample.work.agents} limit={sample.limits?.builders} />
+      <Counter label="Builders" count={sample.work.agents} limit={sample.limits?.builders}
+        detail={builderAllowance(sample.limits?.builders, sample.limits?.builderSetting)} />
       <Counter label="Checks" count={sample.work.checks} limit={sample.limits?.checks} />
       <Counter label="Reviews" count={sample.work.reviews} />
       <Counter label="Merges" count={sample.work.merges} />

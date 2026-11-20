@@ -223,7 +223,7 @@ export class NodeLoadSampler extends Service {
       this.trim(at)
       this.updatePressure(at)
       sample.limits = {
-        ...(work === undefined ? {} : { builders: work.builderSlots(current.length, one) }),
+        ...(work === undefined ? {} : { builders: work.builderSlots(current.length, one), builderSetting: work.getBuilderLimit() }),
         checks: checkLine.slots(),
       }
     }, NODE_LOAD_INTERVAL_MS).unref()
