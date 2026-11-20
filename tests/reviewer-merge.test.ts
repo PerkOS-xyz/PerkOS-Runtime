@@ -11,7 +11,7 @@ import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-import { reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, noticeLine, reviewExit } from '../src/shared/review-exits'
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
 
@@ -285,6 +285,65 @@ it('tries again by itself when another merge moved the default branch during the
   expect(merged).toBe(true)
   expect(retries).toEqual(['default branch changed during checks'])
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
+})
+
+it.each([
+  ['Base branch was modified. Review and try the merge again.', false],
+  ['The head branch is out of date.', true],
+  ['Head branch is not up to date with the base branch.', false],
+] as const)('fetches main and reruns checks after the merge host says "%s"', async (message, inResponse) => {
+  const write = vi.fn(), waitingToRetry = vi.fn()
+  const checkedMain: string[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    checkedMain.push(sh(cwd, 'rev-parse', 'HEAD'))
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  let puts = 0
+  const api = (args: string[]) => hostGithub(args, async command => {
+    if (command.includes('PUT') && ++puts === 1) {
+      advance('other.txt', 'Another PR landed\n')
+      return inResponse
+        ? { code: 0, stdout: JSON.stringify({ merged: false, message }), stderr: '' }
+        : { code: 1, stdout: JSON.stringify({ message }), stderr: `gh: ${message} (HTTP 405)` }
+    }
+    return { code: 0, stdout: await github(command), stderr: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+    ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
+  })
+  expect(notice).toContain('Merged by PerkOS Runtime')
+  expect(puts).toBe(2)
+  expect(checkedMain).toEqual([seedBase, base])
+  expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(MERGE_BASE_MOVED)
+  expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved')).toEqual([
+    ['info', 'merge.base_moved', expect.objectContaining({ data: { attempt: 1 } })],
+  ])
+})
+
+it.each([
+  ['Base branch was modified. Review and try the merge again.', 5],
+  ['Resource not accessible by integration (HTTP 403)', 1],
+  ['Required pull request review has not been approved', 1],
+  ['Required status check is failing', 1],
+] as const)('handles "%s" after %i merge calls', async (reason, limit) => {
+  const write = vi.fn(), waitingToRetry = vi.fn()
+  const refusal = 'GitHub could not merge pull request: ' + reason
+  const api = vi.fn(async (args: string[]) => {
+    if (args.includes('PUT')) throw new Error(refusal)
+    return github(args)
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+    ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
+  })
+  expect(api.mock.calls.filter(([args]) => args.includes('PUT'))).toHaveLength(limit)
+  expect(waitingToRetry).toHaveBeenCalledTimes(limit - 1)
+  expect(notice).toBe(limit === 5 ? MERGE_BASE_MOVED_BLOCK : 'Waiting for you: ' + refusal)
+  expect(reviewExit(notice).kind).toBe('person')
+  if (limit === 5) expect(noticeLine(notice)).toBe('Main moved during five merge attempts. Try the merge again.')
+  expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved').map(([, , fields]) => fields.data.attempt))
+    .toEqual(limit === 5 ? [1, 2, 3, 4, 5] : [])
 })
 it('runs a check that failed once more, and reports what it printed', async () => {
   // A check that fails the first time it runs and passes after, like a test that fails now and then.

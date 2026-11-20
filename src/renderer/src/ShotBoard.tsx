@@ -11,6 +11,8 @@ import type { WorkloadCharts } from '../../shared/sparky-workload'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
 import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
+import type { SpeechApi } from '../../shared/speech'
+import { projectChatId } from '../../shared/chats'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -19,6 +21,7 @@ const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local:
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
+const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
@@ -119,8 +122,13 @@ if (shot === 'board' || deskShot) {
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
     files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
     center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
-    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: shot === 'sparky-workload-light' ? 320 : 360,
+    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? (shot === 'sparky-workload-light' ? 320 : 360) : Number(composerWidth),
   }))
+  if (composerWidth !== null) {
+    window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
+    localStorage.removeItem('perkos.sparky-draft.project:' + project.id)
+    localStorage.removeItem('perkos.sparky-draft.team:' + projectChatId(project.id))
+  }
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
     folders: { info: async () => ({ home: '/demo', picker: false }) },

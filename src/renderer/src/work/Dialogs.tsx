@@ -2,7 +2,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
-import { mergeBlockedOnBase, mergeFailureOutput } from '../../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -368,7 +368,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
-  const baseBlock = mergeBlockedOnBase(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const baseBlock = canRetryMergeCard(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const retryMerge = task && (canRetryOwnerMerge(task) ? task.id : baseBlock?.id)
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
@@ -481,8 +482,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {merging !== undefined && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
               )}
-              {merging !== undefined && note === undefined && baseBlock && !onDevice && (
-                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, baseBlock.id, true))}>Try the merge again</button>
+              {merging !== undefined && note === undefined && retryMerge && !onDevice && (
+                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, retryMerge, true))}>Try the merge again</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (
