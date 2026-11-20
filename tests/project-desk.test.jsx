@@ -67,14 +67,20 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it('lays the project out as a desk: its files, the board in the middle, Sparky on the right', async () => {
+it('renders Files only on Editor and keeps chat open across all three tabs', async () => {
   await render()
+  const chat = right()
+  expect(chat.textContent).toContain('Sparky here')
+  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
+  expect(host.querySelector('.board-columns')).not.toBeNull()
+  expect(left()).toBeNull()
+  expect(api.projects.folder).not.toHaveBeenCalled()
+
+  await click(tab('Editor'))
   expect(left().querySelector('.desk-side-title').textContent).toBe('Files')
   expect([...left().querySelectorAll('.desk-file')].map(node => node.textContent)).toEqual(['src', 'README.md'])
   expect(api.projects.folder).toHaveBeenCalledWith('shop', '')
-  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
-  expect(host.querySelector('.board-columns')).not.toBeNull()
-  expect(right().textContent).toContain('Sparky here')
+  expect(right()).toBe(chat)
   // The header has no second way to the knowledge: the middle's switch is the one.
   expect([...host.querySelectorAll('.project-head button')].some(node => node.textContent === 'Knowledge')).toBe(false)
 
@@ -88,9 +94,14 @@ it('lays the project out as a desk: its files, the board in the middle, Sparky o
   expect(host.querySelector('.board-columns')).toBeNull()
 
   await click(tab('Knowledge'))
+  expect(tab('Knowledge').getAttribute('aria-selected')).toBe('true')
   expect(host.textContent).toContain('Knowledge content')
+  expect(left()).toBeNull()
+  expect(right()).toBe(chat)
   await click(tab('Board'))
   expect(host.querySelector('.board-columns')).not.toBeNull()
+  expect(left()).toBeNull()
+  expect(right()).toBe(chat)
 })
 
 it('folds each side away and remembers it per project; Sparky folded shows what is new', async () => {
@@ -98,19 +109,30 @@ it('folds each side away and remembers it per project; Sparky folded shows what 
   await click(button('Hide the chat panel'))
   expect(host.querySelector('.sparky-panel')).toBeNull()
   expect(button('Show chat, 3 new').textContent).toBe('3')
+  await click(tab('Editor'))
   await click(button('Hide the left panel'))
-  expect(host.querySelector('.desk-files')).toBeNull()
+  expect(button("Show the project's files")).toBeTruthy()
+  for (const label of ['Board', 'Knowledge']) {
+    await click(tab(label))
+    expect(left()).toBeNull()
+    await click(tab('Editor'))
+    expect(button("Show the project's files")).toBeTruthy()
+  }
 
   await act(async () => root.unmount())
   root = createRoot(host)
   await render({ unread: 3 })
   expect(host.querySelector('.sparky-panel')).toBeNull()
-  expect(host.querySelector('.desk-files')).toBeNull()
+  expect(button("Show the project's files")).toBeTruthy()
   // Another project opens as it was left there: with everything shown.
   await render({ shown: { ...project, id: 'bakery', name: 'Bakery' } })
   expect(host.querySelector('.sparky-panel')).not.toBeNull()
+  await click(tab('Editor'))
   expect(host.querySelector('.desk-files')).not.toBeNull()
   await render({ unread: 3 })
+  expect(button("Show the project's files")).toBeTruthy()
+  await click(button("Show the project's files"))
+  expect(host.querySelector('.desk-files')).not.toBeNull()
   await click(button('Show chat, 3 new'))
   expect(host.querySelector('.sparky-panel')).not.toBeNull()
 })
@@ -194,6 +216,9 @@ it('opens with both side panels folded on a narrow window, where they would cove
   expect(host.querySelector('.desk-files')).toBeNull()
   expect(host.querySelector('.sparky-panel')).toBeNull()
   expect(host.querySelector('.board-columns')).not.toBeNull()
+  expect(left()).toBeNull()
+  await click(tab('Editor'))
+  expect(button("Show the project's files")).toBeTruthy()
   await click(button("Show the project's files"))
   expect(host.querySelector('.desk-files')).not.toBeNull()
   // On a phone the desk's board swipes one column at a time, as every board does there.
@@ -216,19 +241,17 @@ it('shows the board, not the editor kept for the project, while the board is max
 
 it('says so when the project has no folder on this computer', async () => {
   await render({ shown: { ...project, folder: undefined } })
+  await click(tab('Editor'))
   expect(left().textContent).toContain('This project has no folder on this computer yet.')
   expect(api.projects.folder).not.toHaveBeenCalled()
-  await click(tab('Editor'))
   expect(host.textContent).toContain('Pick a file on the left to read it here.')
 })
 
-it('shows no files on a paired phone or browser: one line says where they show, and nothing is asked', async () => {
+it('renders neither Files nor Editor on a paired phone or browser', async () => {
   // Even when the desk was left on the editor with a file picked.
   localStorage.setItem('perkos.desk.shop', JSON.stringify({ center: 'editor', picked: 'README.md' }))
   await render({ onDevice: true })
-  expect(left().querySelector('.desk-side-title').textContent).toBe('Files')
-  expect(left().querySelector('.desk-side-body').textContent).toBe('Files show only on the computer itself.')
-  expect(left().querySelector('.desk-file')).toBeNull()
+  expect(left()).toBeNull()
   expect(tab('Editor')).toBeUndefined()
   expect(tab('Board').getAttribute('aria-selected')).toBe('true')
   expect(host.querySelector('.board-columns')).not.toBeNull()

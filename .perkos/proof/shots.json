@@ -27,5 +27,8 @@
   {"chat":"open","size":"1280x1400","view":"sparky-workload"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
   {"chat":"open","size":"1280x800","view":"board"},
-  {"chat":"open","size":"1280x800","view":"sparky-task-stop"}
+  {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
+  {"chat":"open","size":"1440x960","view":"desk-sparky"},
+  {"chat":"open","size":"1440x960","view":"editor"},
+  {"chat":"open","size":"1440x960","view":"knowledge"}
 ]

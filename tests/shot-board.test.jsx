@@ -6,9 +6,10 @@ import { expect, it, vi } from 'vitest'
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
+  ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false) => {
-  history.replaceState({}, '', `/?shot=${view}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
+  history.replaceState({}, '', `/?shot=${view}&chat=open${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -31,6 +32,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     vi.resetModules()
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
@@ -42,9 +44,20 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky')
       expect(panel.querySelector('.room') !== null).toBe(projectChat)
       expect(panel.querySelector('.sparky-panel') !== null).toBe(!projectChat)
-      const files = host.querySelector('.desk-left .desk-files')
-      if (narrow) expect(files).toBeNull()
-      else expect(files.textContent).toContain('README.md')
+      expect(host.querySelector('.desk-left')).toBeNull()
+      expect(host.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('Board')
+      return
+    }
+    if (view === 'editor' || view === 'knowledge') {
+      expect(host.querySelector('.desk-right[data-open="true"] .sparky-panel')).toBeTruthy()
+      expect(host.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe(view === 'editor' ? 'Editor' : 'Knowledge')
+      if (view === 'editor') {
+        expect(host.querySelector('.desk-left .desk-files').textContent).toContain('README.md')
+        expect(host.querySelector('.desk-editor .cm-scroller')).toBeTruthy()
+      } else {
+        expect(host.querySelector('.desk-left')).toBeNull()
+        expect(host.querySelector('.brain canvas')).toBeTruthy()
+      }
       return
     }
     if (view === 'sparky-task-stop') {

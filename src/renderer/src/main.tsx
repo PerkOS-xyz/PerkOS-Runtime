@@ -26,7 +26,8 @@ import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashB
 
 const root = document.getElementById('root')
 if (root !== null) {
-  const shot = new URLSearchParams(location.search).get('shot')
+  const params = new URLSearchParams(location.search)
+  const shot = params.get('shot')
   const start = windowStart()
   // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
   listenToWindowErrors()
@@ -48,7 +49,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : (shot === 'settings' || shot === 'voice' || shot === 'themes' || shot === 'account') ? <ShotSettings view={shot} /> : shot === 'theme-proposal' ? (
+            ) : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && params.get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : (shot === 'settings' || shot === 'voice' || shot === 'themes' || shot === 'account') ? <ShotSettings view={shot} /> : shot === 'theme-proposal' ? (
               <main className="shot-chat" data-shot-ready>
                 <ProposalCard active blockedReason={undefined} onDecision={() => {}} proposal={{
                   kind: 'proposal', available: true, intro: 'I suggest Matrix for this project.',
