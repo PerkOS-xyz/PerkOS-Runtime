@@ -17,6 +17,7 @@ import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
 import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
+import { lastRunModel } from '../../shared/model'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -445,7 +446,8 @@ export class Chats extends Service {
     }
     const { runtime, status, model } = picked
     journalRun.runtime = runtime.id
-    journalRun.identity = resolveRuntimeIdentity({ model, status, effort: bot.effort })
+    const selection = { model, status, effort: bot.effort, useDefault: !bot.model, lastModel: runtime.id === bot.runtime ? lastRunModel(bot) : undefined }
+    journalRun.identity = resolveRuntimeIdentity(selection)
     const limit = this.ctx.get('usage')?.check(bot) ?? {}
     if (limit.stop !== undefined) {
       journalRun.finish(controller.signal, true)
@@ -519,9 +521,8 @@ export class Chats extends Service {
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
-      const selection = { model, status, effort: bot.effort }
       let identity = journalRun.identity
-      this.ctx.bots.observe(botId, identity)
+      if (runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
       const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
@@ -531,7 +532,7 @@ export class Chats extends Service {
           if (chunk.type === 'identity') {
             identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
             journalRun.identity = identity
-            this.ctx.bots.observe(botId, identity)
+            if (runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
             continue
           }
           if (chunk.type === 'text') {
@@ -682,7 +683,7 @@ export class Chats extends Service {
         },
         onIdentity: (model, effort) => {
           journalRun.identity = resolveRuntimeIdentity({ model: turn.model }, journalRun.identity, { model, effort, effortUnavailable: Boolean(bot.effort && !effort) })
-          if (!this.disposed) this.ctx.bots.observe(botId, journalRun.identity)
+          if (!this.disposed && turn.runtime.id === bot.runtime) this.ctx.bots.observe(bot, journalRun.identity)
         },
         onUsage: (route, prompt, output, cached) => {
           journalRun.count({ type: 'usage', route: route.id, prompt, output, cached, turns: 1 }, route.model)

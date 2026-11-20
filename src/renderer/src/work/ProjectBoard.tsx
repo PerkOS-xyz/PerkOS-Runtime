@@ -10,7 +10,7 @@ import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState, TaskStatePill } from './CompactTask'
-import { identityLabel } from '../../../shared/model'
+import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
@@ -875,7 +875,7 @@ const TaskCard = memo(function TaskCard({
   const agentName = agent?.name ?? task.agentName
   const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
   const working = (run?.state ?? task.dispatchState) === 'working'
-  const model = working && task.observedRuntime !== undefined ? identityLabel(task.observedRuntime) : agent?.model
+  const model = taskModelLabel(agent, working ? task.observedRuntime : undefined)
   const afterUpdate = task.dispatchState === 'after_update'
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined

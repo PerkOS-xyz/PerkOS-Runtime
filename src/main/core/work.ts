@@ -1,7 +1,8 @@
 import type { WorkRecord } from './projects'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
-import { journalModel, RunJournal } from './run-journal'
+import { journalIdentity, RunJournal } from './run-journal'
+import { lastRunModel } from '../../shared/model'
 import { mergeJournal, mergeSummary, reviewJournal, taskJournal, type MergeSummary } from './attempt-journal'
 import type { LogFields } from '../../shared/logs'
 import { attemptReviews, countedSendBack, countsAsRound, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
@@ -2448,12 +2449,12 @@ export class Work extends Service {
       const project = summaryOnly || typeof subject?.projectId !== "string" ? undefined : this.ctx.projects.project(subject.projectId)
       if (project !== undefined && !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       journalRun.runtime = picked.runtime.id
-      const selection = { model: picked.model, status: picked.status, effort: agent.effort }
+      const selection = { model: picked.model, status: picked.status, effort: agent.effort, useDefault: !agent.model, lastModel: picked.runtime.id === agent.runtime ? lastRunModel(agent) : undefined }
       let identity = resolveRuntimeIdentity(selection)
       const observe = (update?: RuntimeIdentity): void => {
         identity = resolveRuntimeIdentity(selection, identity, update)
         journalRun.identity = identity
-        this.ctx.bots.observe(agent.id, identity)
+        if (picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
         onIdentity?.(identity)
       }
       if (signal.aborted) throw new Error('Review stopped.')
@@ -3373,9 +3374,11 @@ export class Work extends Service {
     let began: number | undefined
     const start = (runtime: string, observedRuntime: RuntimeIdentity): void => {
       began = Date.now()
-      this.ctx.projects.recordReview({ ...record, runtime }, { state: 'reviewing', startedAt: began, observedRuntime }, REVIEWER)
+      record = { ...record, runtime }
+      this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: began, observedRuntime }, REVIEWER)
     }
     let firstLine = false
+    let observedRuntime: RuntimeIdentity | undefined
     let read: ReviewRecord['read']
     try {
       const project = this.ctx.projects.project(record.projectId)
@@ -3388,10 +3391,13 @@ export class Work extends Service {
           firstLine = true
           const firstLineMs = Date.now() - began
           this.ctx.projects.recordReview(record, { firstLineMs })
-          this.ctx.get('log')?.write('info', 'review.first_line', { ...reviewJournal(record), data: { reviewerNode: record.nodeId, firstLineMs } })
+          this.ctx.get('log')?.write('info', 'review.first_line', { ...reviewJournal(record), data: { reviewerNode: record.nodeId, firstLineMs, runtime: record.runtime, ...(observedRuntime && journalIdentity(observedRuntime, record.runtime)) } })
         }
         run.state.text += text; this.push(false)
-      }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder)
+      }, false, record.diff, identity => {
+        observedRuntime = identity
+        this.ctx.projects.recordReview(record, { observedRuntime: identity })
+      }, record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder)
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -3872,11 +3878,11 @@ export class Work extends Service {
       runtime = ready?.runtime.id ?? agent?.runtime
       if (runtime !== undefined) {
         const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
-        identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: agent?.effort })
+        identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: agent?.effort, useDefault: !agent?.model, lastModel: runtime === agent?.runtime ? lastRunModel(agent) : undefined })
       }
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
-      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...identity, model: journalModel(identity, runtime), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
+      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined) {
         await this.work(run, attempt, agent, picked, journalRun, update => { identity = update }, () => { failed = true })
       } else { failed = true }
@@ -3903,7 +3909,7 @@ export class Work extends Service {
         }
       }
       this.next()
-      if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
+      if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
       const current = this.ctx.projects.task(run.state.taskId)
       if (review === undefined && current?.dispatchState === 'command_retry' && this.ctx.projects.owns(current)) {
@@ -4339,13 +4345,13 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const selection = { model: picked.model, status: picked.status, effort: agent.effort }
+    const selection = { model: picked.model, status: picked.status, effort: agent.effort, useDefault: !agent.model, lastModel: picked.runtime.id === agent.runtime ? lastRunModel(agent) : undefined }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
       if (this.gone()) return
       identity = resolveRuntimeIdentity(selection, identity, update)
       journalRun.identity = identity
-      this.ctx.bots.observe(agent.id, identity)
+      if (picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
       onIdentity?.(identity)
     }
     observe()

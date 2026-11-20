@@ -7,7 +7,7 @@ import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Projec
 import type { Context } from '@deepseek-ai/cordis'
 import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
-import { modelEffort, readRuntimeIdentity } from '../../shared/model'
+import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
@@ -129,11 +129,11 @@ export function projectBuilders(ctx: Context, project: Project) {
   return { sparky, candidates, waitNotice }
 }
 
-const sourcePriority = { default: 0, flag: 1, reported: 2 }
+const sourcePriority = { default: 0, expected: 1, flag: 2, reported: 3 }
 
 /** Resolve identity from the explicit model argument, runtime default, and stream updates. */
 export function resolveRuntimeIdentity(
-  selection: { model: string; status?: RuntimeStatus; effort?: string },
+  selection: { model: string; status?: RuntimeStatus; effort?: string; lastModel?: string; useDefault?: boolean },
   current?: RuntimeIdentity,
   update?: RuntimeIdentity,
 ): RuntimeIdentity {
@@ -141,13 +141,14 @@ export function resolveRuntimeIdentity(
   const advertised = status?.defaultModel ?? ''
   const aliases = status?.aliasModels
   const fallback = aliases && Object.hasOwn(aliases, advertised) ? aliases[advertised] || advertised : advertised
-  const initial = readRuntimeIdentity(flag
-    ? { model: flag, modelSource: 'flag' }
-    : fallback ? { model: fallback, modelSource: 'default' } : { model: '' })!
+  const usingDefault = selection.useDefault ?? !flag
+  const expected = concreteModel(flag, status?.id) ?? selection.lastModel ?? concreteModel(fallback, status?.id)
+  const initial: RuntimeIdentity = !usingDefault && flag ? { model: flag, modelSource: 'flag' }
+    : expected ? { model: expected, modelSource: 'expected' } : { model: '', modelSource: 'default' }
   const observed = readRuntimeIdentity(update)
   const prior = current ?? initial
   const source = observed?.modelSource ?? 'reported'
-  const resolved = observed?.model && (!prior.modelSource || sourcePriority[source] >= sourcePriority[prior.modelSource])
+  const resolved = observed && concreteModel(observed.model, status?.id) && (!prior.modelSource || sourcePriority[source] >= sourcePriority[prior.modelSource])
     ? { model: observed.model, modelSource: source }
     : { model: prior.model, ...(prior.modelSource ? { modelSource: prior.modelSource } : {}) }
   const cliVersion = observed?.cliVersion ?? current?.cliVersion ?? status?.cliVersion

@@ -1,6 +1,6 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type MergePath } from './task-journal'
-import { journalModel } from './run-journal'
+import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -1037,7 +1037,10 @@ export class Projects extends Service {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
         verdict: patch.state, reason: patch.note,
-        ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
+        ...(patch.state === 'reviewing' && { runtime: record.runtime, ...journalIdentity(patch.observedRuntime ?? { model: '' }, record.runtime, true) }),
+        ...(patch.finishedAt !== undefined && progress.state === 'reviewing' && {
+          runtime: record.runtime, ...journalIdentity(readRuntimeIdentity(progress.observedRuntime) ?? { model: '' }, record.runtime),
+        }),
         ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
         ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
           reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? this.reviewRoundLimit(record.projectId), metadata)),
@@ -1361,6 +1364,7 @@ export class Projects extends Service {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
+      else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)
       else if (event) this.step(after, event, by)
     }
   }

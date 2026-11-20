@@ -1,5 +1,6 @@
 import type { RuntimeChatRequest, RuntimeChunk } from './runtime'
 import { field, usageOf } from './json'
+import { concreteModel } from '../../shared/model'
 import { sse } from './sse'
 
 /** Shared text-only transport. No tool definitions, execution, workspace or local process. */
@@ -29,11 +30,20 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
   }
   if (!response.ok || response.body === null) throw await responseFailure(response)
   let thinking = false
+  let identity: Extract<RuntimeChunk, { type: 'identity' }>['identity'] | undefined
   let tokens: ReturnType<typeof usageOf> | undefined
   for await (const event of sse(response.body)) {
     tokens = usageOf(event) ?? tokens
     const error = field(event, 'error')
     if (error !== undefined) throw failure(String(field(error, 'message') ?? 'The provider stopped the answer.'))
+    const value = field(event, 'model')
+    const reported = typeof value === 'string' ? concreteModel(value) : undefined
+    const model = reported ?? (identity === undefined ? concreteModel(request.model) : undefined)
+    const modelSource = reported ? 'reported' : 'flag'
+    if (model !== undefined && (model !== identity?.model || modelSource !== identity.modelSource)) {
+      identity = { model, modelSource }
+      yield { type: 'identity', identity }
+    }
     const choices = field(event, 'choices')
     const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
     const content = field(delta, 'content')
