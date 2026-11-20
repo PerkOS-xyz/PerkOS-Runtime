@@ -19,6 +19,12 @@ export class PerfJournal {
     this.log.write('warn', 'network.retry', { ...fields, data })
   }
 
+  tempNotRemoved(path: string, error: unknown, fields: LogFields): void {
+    this.log.write('warn', 'run.temp_not_removed', {
+      ...fields, data: { path, code: (error as NodeJS.ErrnoException | null)?.code ?? 'unknown' },
+    })
+  }
+
   windowEvent(event: { type: string }): void {
     let bytes: number
     try { bytes = Buffer.byteLength(JSON.stringify(event)) } catch {
@@ -82,6 +88,10 @@ export function journalPerformance(log: Pick<Log, 'write'>): () => void {
 
 export function journalNetworkRetry(fields: LogFields, data: Parameters<PerfJournal['networkRetry']>[1]): void {
   journals.at(-1)?.networkRetry(fields, data)
+}
+
+export function journalTempNotRemoved(path: string, error: unknown, fields: LogFields): void {
+  journals.at(-1)?.tempNotRemoved(path, error, fields)
 }
 
 export function countWindowEvent(event: { type: string }): void {
