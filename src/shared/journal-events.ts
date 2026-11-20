@@ -75,6 +75,8 @@ export const journalEvents = {
   'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'main', 'processCpuUnit', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
   'node.load_db_failed': [],
   'node.offline': ['peerNodeId', 'direction', 'reason', 'durationMs'],
+  'link.refused': ['peerNodeId', 'action'],
+  'link.permission_migrated': ['peerNodeId'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
   'perf.counters': [],
   'perf.main_thread_busy': ['op', 'callsPerMinute', 'secondsPerMinute'],
