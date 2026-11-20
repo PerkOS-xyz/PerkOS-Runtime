@@ -5,6 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { Op } from './oplog'
+import { linkGrants, sharesLog } from '../link-permission'
 import { pullOps } from './oplog-sync'
 import { readJson } from './store'
 import { restoreMarker } from './update-backup'
@@ -46,7 +47,10 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
       peers = ctx.nodes.list()
     }
     await Promise.all(peers.filter(peer => peer.state === 'online').map(async peer => {
-      const call = (method: string, args: unknown[]): Promise<unknown> => ctx.nodes.call(peer.id, method, args, BY_ITSELF)
+      const call = (method: string, args: unknown[]): Promise<unknown> => {
+        const grant = linkGrants.get(ctx.root)?.(peer.id)
+        return grant !== undefined && !sharesLog(grant, args[0]) ? Promise.resolve([]) : ctx.nodes.call(peer.id, method, args, BY_ITSELF)
+      }
       for (const [scope, rows] of pending) {
         if (signal.aborted) break
         const own = new Map(rows.map(row => [row.id, row.seq]))

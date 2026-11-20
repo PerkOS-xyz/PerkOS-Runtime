@@ -39,6 +39,83 @@ afterEach(() => {
 })
 
 describe('reading git', () => {
+  it('shares concurrent resolutions, counts memory hits, and expires externally movable refs', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const write = vi.fn()
+    const stop = journalPerformance({ write })
+    const read = () => git(repo, ['rev-parse', 'HEAD'])
+    try {
+      const head = sh(repo, 'rev-parse', 'HEAD')
+      expect((await Promise.all([read(), read(), read()])).map(result => result.stdout)).toEqual([head, head, head])
+      expect((await read()).stdout).toBe(head)
+      sh(repo, 'commit', '--allow-empty', '-qm', 'External commit')
+      vi.advanceTimersByTime(MINUTE_MS)
+      const counters = write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data
+      expect(counters?.['git.rev-parse']?.count).toBe(1)
+      expect(counters?.['git.rev-parse.cache-hit']?.count).toBe(1)
+      expect((await read()).stdout).toBe(sh(repo, 'rev-parse', 'HEAD'))
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates shared refs after app commits, fetches, merges, checkouts and worktree changes, and keeps full IDs', async () => {
+    const worktree = join(dir, 'linked')
+    sh(repo, 'worktree', 'add', '-qb', 'task', worktree)
+    const start = sh(repo, 'rev-parse', 'HEAD').trim()
+    const read = async (folder: string, ref: string) => (await git(folder, ['rev-parse', '--verify', ref])).stdout.trim()
+    const move = async (folder: string, ...args: string[]) => {
+      expect(await git(folder, args)).toMatchObject({ code: 0 })
+    }
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const write = vi.fn()
+    const stop = journalPerformance({ write })
+    try {
+      expect(await read(worktree, start)).toBe(start)
+      expect(await read(repo, 'refs/heads/task')).toBe(start)
+      await move(worktree, 'commit', '--allow-empty', '-m', 'Task commit')
+      const task = sh(worktree, 'rev-parse', 'HEAD').trim()
+      expect(await read(repo, 'refs/heads/task')).toBe(task)
+
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(start)
+      const other = join(dir, 'other')
+      sh(dir, 'clone', '-q', origin, other)
+      sh(other, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Remote commit')
+      sh(other, 'push', '-q', 'origin', 'main')
+      await move(repo, 'fetch', 'origin')
+      const remote = sh(other, 'rev-parse', 'HEAD').trim()
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(remote)
+
+      expect(await read(repo, 'HEAD')).toBe(start)
+      await move(repo, 'merge', '--ff-only', 'refs/remotes/origin/main')
+      expect(await read(repo, 'HEAD')).toBe(remote)
+      await move(repo, 'checkout', '--detach', start)
+      expect(await read(repo, 'HEAD')).toBe(start)
+
+      const extra = join(dir, 'extra')
+      expect(await read(worktree, 'refs/heads/main')).toBe(remote)
+      sh(repo, 'update-ref', 'refs/heads/main', start, remote)
+      await move(repo, 'worktree', 'add', '--detach', extra, 'main')
+      expect(await read(worktree, 'refs/heads/main')).toBe(start)
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(remote)
+      sh(repo, 'update-ref', 'refs/remotes/origin/main', start, remote)
+      await move(repo, 'worktree', 'remove', extra)
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(start)
+
+      vi.advanceTimersByTime(MINUTE_MS)
+      write.mockClear()
+      expect(await read(worktree, start)).toBe(start)
+      vi.advanceTimersByTime(MINUTE_MS)
+      const counters = write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data
+      expect(counters?.['git.rev-parse']).toBeUndefined()
+      expect(counters?.['git.rev-parse.cache-hit']?.count).toBe(1)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
   it('reuses config lookups until the shared config changes or 60 seconds pass', async () => {
     const other = join(dir, 'linked')
     sh(repo, 'worktree', 'add', '-qb', 'other', other)
