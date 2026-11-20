@@ -27,7 +27,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  */
 import { coverage } from '../../shared/review-coverage'
 import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
-import { ActivityThrottle, AGENT_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
+import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -37,7 +37,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -464,6 +464,7 @@ export class Work extends Service {
     const builderSettings = readJson(this.builderSettings, {})
     const setting = field(builderSettings, 'limit')
     this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= 8 ? setting : 'auto'
+    ctx.get('log')?.write('info', 'work.builder_limit_loaded', { data: { setting: this.builderLimit } })
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart
     this.github = config.github ?? hostGithub
@@ -1020,7 +1021,7 @@ export class Work extends Service {
     } else if (limit === 0 && this.builderLimit === 0) {
       hold = { kind: 'limit', limit: this.builderLimit }
     }
-    return { cores, limit, running, queued, ...(hold === undefined ? {} : { hold }) }
+    return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
@@ -1469,7 +1470,7 @@ export class Work extends Service {
       const fields = { ...mergeJournal(local), by }
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
-      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
+      log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
@@ -3770,8 +3771,10 @@ export class Work extends Service {
   }
 
   setBuilderLimit(limit: BuilderLimit): BuilderLimit {
+    const before = this.builderLimit
     writeJson(this.builderSettings, { limit, lastStart: this.lastBuilderStart })
     this.builderLimit = limit
+    this.ctx.get('log')?.write('info', 'work.builder_limit_changed', { data: { before, after: limit } })
     this.next()
     return limit
   }
@@ -3888,7 +3891,9 @@ export class Work extends Service {
     const full = working >= limit
       ? `${FULL_BUILDER_WAIT} (${working} of ${limit} slots in use)${slots === '' ? '' : ` · ${slots}`}`
       : undefined
-    const slotWait = working >= limit || spacing > 0
+    const slotNotice = full ?? (spacing > 0
+      ? `${BUILDER_SPACING_WAIT}${Math.ceil(spacing / 1_000)} seconds: builders start one at a time`
+      : undefined)
     let changed = false
     let logged = false
     let refreshWait = false
@@ -3897,13 +3902,11 @@ export class Work extends Service {
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
       const text = blocker === undefined
-        ? full ?? (slotWait ? `Waits for a free slot on this computer (${working} of ${limit} working)` : undefined)
+        ? slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
-      if (run.moved) this.moveWait(task, full ?? (slotWait
-        ? 'Waits for a free builder slot on this computer.'
-        : 'Waits for its builder to become free.'))
+      if (run.moved) this.moveWait(task, text ?? 'Waits for its builder to become free.')
       if (run.wait && !run.wait.heldBy && (text !== undefined || active.has(run.state.agentId) || behindReview)) run.wait.heldBy = 'no-free-agent'
-      if (slotWait && !this.slotWaits.has(task.id)) {
+      if (slotNotice !== undefined && !this.slotWaits.has(task.id)) {
         this.slotWaits.add(task.id)
         logged = true
         this.ctx.get('log')?.write('info', 'work.slot_wait', { taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: run.state.agentId, data: { working, limit, loadPerCore } })
@@ -3960,7 +3963,12 @@ export class Work extends Service {
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, THINKING)
       // Linked computers that show this board see the task being worked here.
-      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { dispatchState: 'working', attempt, ...(run.moved ? { waitNotice: null } : {}) })
+      if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) {
+        this.ctx.projects.record(task.id, {
+          dispatchState: 'working', attempt, observedRuntime: null,
+          ...(run.moved ? { waitNotice: null } : {}),
+        })
+      }
       this.push(true)
       if (review !== undefined) {
         await this.runReview(run, review)
@@ -4202,7 +4210,10 @@ export class Work extends Service {
         })
       }
       // The project's own checks run on the work before the person sees it.
-      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields)
+      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project, checkFields, {
+        taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
+        attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
+      })
       if (this.gone()) return
       const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
@@ -4308,7 +4319,7 @@ export class Work extends Service {
    * Run the project's checks on a task's worktree, showing each on its card.
    * A check list that cannot be read is a failed check, not lost work.
    */
-  private async check(run: Run, worktree: string, project: Project, fields: LogFields): Promise<TaskProof[]> {
+  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun): Promise<TaskProof[]> {
     const onFinished = checkJournal(this.ctx.get('log'), fields)
     try {
       return await checkLine.run({
@@ -4346,7 +4357,7 @@ export class Work extends Service {
         // Silent: a tree that cannot be read again counts as changed, so the proof stays unpinned.
         const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
           && await reviewedTree(worktree).catch(() => undefined) === tree
-        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(this.ctx.get('log'), fields, { phase: 'proof' }))]
       })
     } finally {
       if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)
