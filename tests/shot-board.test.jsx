@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
-  ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
+  ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
 ])('renders the board fixture with team %s, density %s and view %s', async (team, density, view = 'board') => {
   history.replaceState({}, '', `/?shot=${view}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
@@ -34,6 +34,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (view === 'sparky-task-stop') {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
+      expect(panel.querySelector('.sparky-proposal-buttons .primary').textContent).toBe('Do it')
+      return
+    }
     if (view.startsWith('sparky-workload')) {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       expect(panel.querySelectorAll('.sparky-workload .workload-chart')).toHaveLength(6)

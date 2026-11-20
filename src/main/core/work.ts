@@ -1,3 +1,4 @@
+import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
 import { journalModel, RunJournal } from './run-journal'
 import { mergeJournal, mergeSummary, reviewJournal, taskJournal, type MergeSummary } from './attempt-journal'
@@ -306,11 +307,9 @@ export interface WorkConfig {
 export const REVIEW_RESUMED = 'Resumed after a restart.'
 /** A review older than this is not resumed: its owner gives up on it at 30 minutes anyway. */
 const REVIEW_RESUME_MS = 20 * 60_000
-const MAX_REVIEW_ATTEMPTS = 3
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
 const CANCELLED_REVIEW = 'Review cancelled because the task or project changed'
-const REVIEW_ATTEMPTS_EXHAUSTED = 'Stopped after 3 review attempts. The person needs to review this task.'
 /** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
 export const REVIEWER_WAIT_MS = 15_000
 export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
@@ -4335,10 +4334,6 @@ export function readVerdict(answer: string): Verdict | undefined {
     return question.length === 0 ? undefined : { ...metadata, kind: 'ask the person', note: short(question), decision }
   }
   return undefined
-}
-
-function retrySource(task: Task): string {
-  return createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
 }
 
 const DIFF_CUT_NOTICE = 'The diff was cut to fit the review limit; missing changes are not evidence.'

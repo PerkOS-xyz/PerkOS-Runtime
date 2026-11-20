@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
+import { isTaskStopProposal } from '../../../shared/chats'
 import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
@@ -89,12 +90,19 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
   const [job, setJob] = useState<{ line: string; progress: number } | undefined>()
   const [ripple, setRipple] = useState(0)
   const submitting = useRef<string | undefined>(undefined)
-  const latestProposal = history.findLast(message => message.card?.kind === 'proposal')
-  const proposalId = atTheWindow() && latestProposal?.card?.kind === 'proposal' && latestProposal.card.available
-    && !history.some(message => message.id === 'result-' + latestProposal.id) ? latestProposal.id : undefined
-  const blockedReason = proposalId === undefined ? undefined
+  const activeProposals = useMemo(() => {
+    const ids = new Set<string>()
+    if (!atTheWindow()) return ids
+    const latest = history.findLast(message => message.card?.kind === 'proposal' && !isTaskStopProposal(message.id))
+    const resolved = new Set(history.map(message => message.id))
+    for (const { id, card } of history) {
+      if (id !== undefined && card?.kind === 'proposal' && card.available && !resolved.has('result-' + id)
+        && (id === latest?.id || isTaskStopProposal(id))) ids.add(id)
+    }
+    return ids
+  }, [history])
+  const blockedReason = activeProposals.size === 0 ? undefined
     : job?.line ?? (live === undefined ? undefined : 'Wait for Sparky to finish answering.')
-  const proposalBlocked = blockedReason !== undefined
   useEffect(() => {
     window.perkos.coordination.get(project.id).then(result => setMessages(result.messages), () => undefined)
     return window.perkos.onEvent((event: CoreEvent) => {
@@ -133,7 +141,8 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
     }
   }, [history])
   const decide = useCallback((id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
-    if (proposalBlocked || id !== proposalId || submitting.current !== undefined) return false
+    if (blockedReason !== undefined || !activeProposals.has(id) || submitting.current !== undefined
+      || (via === 'voice' && isTaskStopProposal(id))) return false
     submitting.current = id
     onNotice(undefined)
     setJob({ line: accept ? 'Carrying out your request…' : 'Canceling the proposal…', progress: 0 })
@@ -145,14 +154,14 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
       })
       .finally(() => { submitting.current = undefined; setJob(undefined) })
     return true
-  }, [onNotice, project.id, proposalBlocked, proposalId, setHistory])
+  }, [onNotice, project.id, blockedReason, activeProposals, setHistory])
   const drawCard = useCallback((message: ChatMessage) => {
     if (message.card?.kind === 'workload') return <SparkyWorkloadCard projectId={project.id} initialCharts={message.card.charts} summary={message.content} />
     if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })
     const id = message.id
-    return <ProposalCard proposal={message.card} active={id !== undefined && id === proposalId}
+    return <ProposalCard proposal={message.card} active={id !== undefined && activeProposals.has(id)}
       blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
-  }, [project.id, tasks, desk.groups, proposalId, blockedReason, decide])
+  }, [project.id, tasks, desk.groups, activeProposals, blockedReason, decide])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }
