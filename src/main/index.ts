@@ -215,7 +215,7 @@ async function main(): Promise<void> {
           backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,
           version: __PERKOS_VERSION__,
-          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched' || event === 'update.waiting') ctx.log.flush() },
+          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.starts_allowed' || event === 'update.waiting') ctx.log.flush() },
           enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,
@@ -223,6 +223,11 @@ async function main(): Promise<void> {
           saveWaitingSince: waitingSince => ctx.nodes.saveUpdateSettings({ waitingSince }),
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
+          runningBuilders: () => ctx.work.load().agents > 0,
+          freeBuilders: () => {
+            const { limit, running, queued } = ctx.work.builderStatus()
+            return Math.max(0, limit - running - queued)
+          },
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
           blockingRuns: () => [
             ...ctx.work.updateBlockers(),
@@ -230,7 +235,7 @@ async function main(): Promise<void> {
           ],
           checkingMerges: () => ctx.work.checkingMerges(),
           canTakeGap: () => ctx.work.canTakeUpdateGap() && !ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
-          busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
+          busy: () => ctx.work.computerBusy(true) || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
           confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {
             type: 'question',
@@ -241,9 +246,15 @@ async function main(): Promise<void> {
             cancelId: 0,
           })).response === 1,
           changed: () => ctx.nodes.publishVersion(),
-          relaunch: () => {
-            writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
+          relaunch: async report => {
+            try {
+              ctx.work.saveUpdateRelaunch(report)
+              writeJson(restartFile, { hidden: !window.isVisible() })
+              await restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
+            } catch (error) {
+              ctx.work.saveUpdateRelaunch()
+              throw error
+            }
           },
         })
         ctx.nodes.updater = updater

@@ -16,7 +16,7 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { computerUpdateLine, nodeLine } from './nodeLine'
+import { computerUpdateLine, forcedStartLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
@@ -45,7 +45,8 @@ function UpdateWait({ computer }: { computer: ComputerVersion }) {
   if (!computer.updatingTo) return null
   const minutes = since === undefined ? undefined : Math.max(0, Math.floor((now - since) / 60_000))
   const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
+    : forcedStartLine(computer.updateForcedUntil, now)
+      ?? (computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer))
   return <p>{minutes === undefined ? '' : `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · `}{waiting}</p>
 }
 

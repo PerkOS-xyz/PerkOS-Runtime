@@ -1,3 +1,4 @@
+import type { UpdateRelaunch } from './auto-update'
 import type { WorkRecord } from './projects'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
@@ -127,11 +128,14 @@ interface Run {
   review?: true
   started?: { name: string; at: number }
   pausedForUpdate?: boolean
+  resumedAfterUpdate?: boolean
   manual?: boolean
   moved?: boolean
   retrySize?: true
   wait?: ReadyWait
 }
+
+type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
 
@@ -475,6 +479,8 @@ export class Work extends Service {
     this.github = config.github ?? hostGithub
     this.pullRequests = config.pullRequests ?? githubPullRequests
     const noted = readJson(this.journal, [])
+    const restarts = field(noted, 'updateRestarts')
+    if (Array.isArray(restarts)) this.updateRestarts = restarts as UpdateRestart[]
     const tasks = Array.isArray(noted) ? noted : field(noted, 'tasks')
     this.unfinished = Array.isArray(tasks) ? tasks.filter((id): id is string => typeof id === 'string') : []
     const readyWaits = field(noted, 'readyWaits')
@@ -582,7 +588,7 @@ export class Work extends Service {
       const taskId = this.unfinished.shift()!
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
-      if ((task.dispatchState === 'queued' || task.dispatchState === 'after_update') && this.movingBuild(task)) continue
+      if (task.dispatchState === 'queued' && this.movingBuild(task)) continue
       if (task.dispatchState === 'after_update') {
         this.deferred.add(taskId)
         continue
@@ -632,7 +638,7 @@ export class Work extends Service {
     checkLine.holdForUpdate(true)
     this.deferQueued()
     for (const [id, run] of this.runs) {
-      if (!run.review || run.state.state !== 'queued') continue
+      if (!run.review || run.state.state !== 'queued' || this.ctx.nodes.updater?.takingGap) continue
       const review = this.ctx.projects.reviewRecord(run.state.projectId, id)
       if (review) {
         this.ctx.nodes.updater?.noteHeld?.('reviews', review.taskId)
@@ -649,6 +655,7 @@ export class Work extends Service {
       this.deferred.add(id)
       this.noteReady(task, 'updating')
       this.ctx.projects.record(id, { dispatchState: 'after_update', error: 'Paused for an app update' })
+      this.note()
       run.controller.abort()
       const code = task.code ?? task.id
       codes.push(code)
@@ -784,9 +791,9 @@ export class Work extends Service {
     return this.checking !== undefined || this.mergeCheckStops.size > 0 || this.baseChecking.size > 0
   }
 
-  private busyOutsideMergeAndReview(): boolean {
+  private busyOutsideMergeAndReview(ignoreQueued = false): boolean {
     return this.editOperations.size > 0 || this.shipping.size > 0 || this.retryingPullRequests.size > 0
-      || [...this.runs.values()].some(run => !run.review)
+      || [...this.runs.values()].some(run => !run.review && (!ignoreQueued || run.state.state !== 'queued'))
   }
 
   private mergeOrReviewBusy(ignoreQueuedReviews = false): boolean {
@@ -799,9 +806,9 @@ export class Work extends Service {
     return !this.busyOutsideMergeAndReview() && this.mergeOrReviewBusy()
   }
 
-  computerBusy(): boolean {
+  computerBusy(ignoreQueuedBuilders = false): boolean {
     const gap = this.ctx.nodes.updater?.takingGap === true
-    return this.busyOutsideMergeAndReview() || this.mergeOrReviewBusy(gap) || checkLine.running > 0
+    return this.busyOutsideMergeAndReview(ignoreQueuedBuilders) || this.mergeOrReviewBusy(gap) || checkLine.running > 0
   }
 
   updateBlockers(): string[] {
@@ -1178,8 +1185,8 @@ export class Work extends Service {
 
   private deferBuild(task: Task): void {
     this.deferred.add(task.id)
-    this.noteReady(task, 'updating')
     this.ctx.projects.record(task.id, { dispatchState: 'after_update', waitNotice: null })
+    this.noteReady(task, 'updating')
     this.ctx.get('log')?.write('info', 'task.start_deferred', {
       taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, msg: 'Starts after the update',
     })
@@ -1187,7 +1194,7 @@ export class Work extends Service {
   }
 
   private deferQueued(): void {
-    if (!this.ctx.nodes.updater?.updating) return
+    if (!this.ctx.nodes.updater?.holdingStarts) return
     for (const [id, run] of this.runs) {
       if (run.state.state !== 'queued' || run.review) continue
       const task = this.ctx.projects.task(id)
@@ -1199,7 +1206,7 @@ export class Work extends Service {
   }
 
   private resumeDeferred(): void {
-    if (this.deferred.size === 0 || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.applying || this.braked()) return
+    if (this.deferred.size === 0 || this.ctx.nodes.updater?.holdingStarts || this.braked()) return
     for (const taskId of this.deferred) {
       this.deferred.delete(taskId)
       const task = this.ctx.projects.task(taskId)
@@ -1225,7 +1232,6 @@ export class Work extends Service {
       }
       return
     }
-    this.available()
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.agentId === undefined) throw new Error('Give the task to an agent first.')
@@ -1255,22 +1261,22 @@ export class Work extends Service {
     }
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
-    const defer = this.ctx.nodes.updater?.updating === true
+    const defer = this.ctx.nodes.updater?.holdingStarts === true
     if (defer) {
       this.deferred.add(taskId)
-      this.noteReady(task, 'updating')
-      this.note()
     } else {
       this.deferred.delete(taskId)
     }
     this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
     if (defer) {
+      this.noteReady(task, 'updating')
+      this.note()
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, by, msg: 'Starts after the update' })
       return
     }
     if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, this.ctx.projects.board(task.projectId))
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
-    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
+    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
     this.next()
@@ -3870,7 +3876,7 @@ export class Work extends Service {
         if (!reviews.has(agentId)) reviews.set(agentId, run)
         continue
       }
-      if (updating || this.ctx.nodes.updater?.takingGap) continue
+      if (updating || this.ctx.nodes.updater?.holdingStarts) continue
       const task = this.ctx.projects.task(id)
       const agent = this.ctx.bots.get(agentId)
       // Let the handoff replace this run if dispatch woke before its move handler.
@@ -3901,11 +3907,14 @@ export class Work extends Service {
     const nodeLoad = this.ctx.get('nodeLoad')
     const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, nodeLoad?.pressure)
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
-    builders.sort((a, b) => Number(b.run.manual === true) - Number(a.run.manual === true)
+    const nextHeld = builders.find(({ run }) => run.resumedAfterUpdate)
+    builders.sort((a, b) => Number(b === nextHeld) - Number(a === nextHeld)
+      || Number(b.run.manual === true) - Number(a.run.manual === true)
       || PRIORITIES.indexOf(a.task.priority) - PRIORITIES.indexOf(b.task.priority)
       || a.task.createdAt - b.task.createdAt)
     const first = working < limit && delay <= 0
-      ? builders.find(({ run, behindReview }) => !active.has(run.state.agentId) && !behindReview)
+      ? builders.find(entry => (!entry.run.resumedAfterUpdate || entry === nextHeld)
+        && !active.has(entry.run.state.agentId) && !entry.behindReview)
       : undefined
     if (first !== undefined) {
       this.lastBuilderStart = Date.now()
@@ -3980,7 +3989,8 @@ export class Work extends Service {
     if (logged) this.note()
     if (changed) this.push(true)
     let retry = refreshWait ? 30_000 : Infinity
-    if (builders.some(({ run }) => run.state.state === 'queued' && !active.has(run.state.agentId))) {
+    if (builders.some(entry => (!entry.run.resumedAfterUpdate || entry === nextHeld)
+      && entry.run.state.state === 'queued' && !active.has(entry.run.state.agentId))) {
       const autoCanFreeSlot = this.builderLimit === 'auto' && working < builderCapacity('auto', cores, 0).limit
       retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : autoCanFreeSlot ? BUILDER_SPACING_MS : Infinity)
     }
@@ -4025,6 +4035,14 @@ export class Work extends Service {
           dispatchState: 'working', attempt, observedRuntime: null,
           ...(run.moved ? { waitNotice: null } : {}),
         })
+      }
+      if (review === undefined && this.updateRestarts.length > 0) {
+        for (const restart of this.updateRestarts) {
+          if (!restart.pending.includes(run.state.taskId)) continue
+          restart.pending = restart.pending.filter(id => id !== run.state.taskId)
+          restart.report.beganStarts += 1
+        }
+        this.note()
       }
       this.push(true)
       if (review !== undefined) {
@@ -4601,9 +4619,37 @@ export class Work extends Service {
     this.activity.update(run.state.taskId, { text, at: run.state.activityAt })
   }
 
+  private updateRestarts: UpdateRestart[] = []
+  private stagedUpdate?: UpdateRestart
+
+  saveUpdateRelaunch(report?: UpdateRelaunch): void {
+    this.updateRestarts = this.updateRestarts.filter(restart => restart !== this.stagedUpdate)
+    this.stagedUpdate = report === undefined ? undefined : { report: { ...report }, pending: [] }
+    if (this.stagedUpdate) this.updateRestarts.push(this.stagedUpdate)
+    this.note()
+  }
+
   /** Preserve work to recover when this session closes. */
   private note(): void {
-    writeJson(this.journal, { tasks: [...this.runs.keys(), ...this.deferred, ...this.unfinished], slotWaits: [...this.slotWaits], readyWaits: [...this.readyWaits].filter(([, wait]) => wait.heldBy === 'updating') })
+    const tasks = new Set([...this.deferred, ...this.runs.keys(), ...this.unfinished])
+    this.updateRestarts = this.updateRestarts.filter(restart => {
+      if (restart === this.stagedUpdate) {
+        // New requests can still arrive while the old process is shutting down.
+        restart.pending = [...this.deferred]
+        restart.report.heldStarts = restart.pending.length
+        return true
+      }
+      restart.pending = restart.pending.filter(id => tasks.has(id))
+      if (restart.pending.length > 0) return true
+      this.ctx.get('log')?.write('info', 'update.relaunched', { data: restart.report })
+      this.ctx.get('log')?.flush()
+      return false
+    })
+    writeJson(this.journal, {
+      tasks: [...tasks], slotWaits: [...this.slotWaits],
+      readyWaits: [...this.readyWaits].filter(([, wait]) => wait.heldBy === 'updating'),
+      updateRestarts: this.updateRestarts,
+    })
   }
 
   /** Tell the window; streamed text at most every PROGRESS_MS, state changes at once. */

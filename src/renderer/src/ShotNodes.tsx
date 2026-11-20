@@ -69,7 +69,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
     nodes: {
       self: async () => ({
         name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
-        keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'merge gap',
+        keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
       }),
       updateNow: async () => {},
       call: async () => shotActivity(13, true),

@@ -28,9 +28,15 @@ export function computerUpdateLine(computer: ComputerVersion): string | undefine
 export function nodeLine(node: NodeView): string {
   const waiting = node.queued.filter(item => item.state === 'waiting').length
   const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
-  const update = computerUpdateLine(node)
+  const update = (node.state === 'online' ? forcedStartLine(node.updateForcedUntil) : undefined) ?? computerUpdateLine(node)
   if (update !== undefined) return update
   if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem
   return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
+}
+
+export function forcedStartLine(until: number | undefined, now = Date.now()): string | undefined {
+  if (until === undefined) return undefined
+  const minutes = Math.max(1, Math.ceil((until - now) / 60_000))
+  return `Starts after this computer updates (forced, about ${minutes} min)`
 }

@@ -75,7 +75,7 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt'>
+type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
 
 async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
@@ -233,7 +233,10 @@ it('relaunches when the last blocking check finishes without a periodic look', a
 it('reports starts and reviews held before the drain target changes', async () => {
   const f = await setup()
   f.busy()
-  await f.updater.updateNow()
+  await f.updater.check(true)
+  advanceClock(40 * 60_000)
+  await f.updater.check(true)
+  expect(await f.updater.beforeWork()).toBe(true)
   f.updater.noteHeld('starts', 'TASK-1')
   f.updater.noteHeld('reviews', 'TASK-2')
   // Give this test its own origin so advancing it cannot affect other fixtures.
@@ -249,8 +252,8 @@ it('reports starts and reviews held before the drain target changes', async () =
   f.updater.noteHeld('starts', 'TASK-3')
   f.idle()
   await f.updater.workFinished()
-  expect(f.log).toHaveBeenCalledWith('update.relaunched', {
-    target: newer, waitedMs: expect.any(Number), heldStarts: 2, heldReviews: 1,
+  expect(f.relaunch).toHaveBeenCalledWith({
+    target: newer, waitedMs: expect.any(Number), heldStarts: 2, heldReviews: 1, beganStarts: 0,
   })
 })
 
@@ -381,21 +384,24 @@ describe('idle source updates', () => {
     ])
     expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
   })
-  it('reserves the next dispatch while busy, then updates before work even during startup', async () => {
-    const f = await setup()
+  it('allows dispatch while busy, then updates before work even during startup', async () => {
+    const f = await setup(false, undefined, { settleMs: 0, freeBuilders: () => 4 })
     vi.mocked(Date.now).mockRestore()
     f.busy()
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status.updatingTo).toBe(f.target.slice(0, 7))
     expect(f.updater.applying).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
-    f.updater.noteHeld('starts', 'TASK-2')
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.starts_allowed')).toEqual([
+      ['update.starts_allowed', { target: f.target, freeBuilders: 4 }],
+    ])
     f.updater.noteHeld('starts', 'TASK-2')
     f.updater.noteHeld('reviews', 'TASK-3')
     f.idle()
     expect(await f.updater.beforeWork()).toBe(true)
-    expect(f.log).toHaveBeenCalledWith('update.relaunched', {
-      target: f.target, waitedMs: expect.any(Number), heldStarts: 1, heldReviews: 1,
+    expect(f.relaunch).toHaveBeenCalledWith({
+      target: f.target, waitedMs: expect.any(Number), heldStarts: 0, heldReviews: 1, beganStarts: 0,
     })
     expect(f.relaunch).toHaveBeenCalledOnce()
     expect(f.updater.applying).toBe(true)
@@ -646,7 +652,7 @@ it('restores the old build after a failed manual relaunch and limits the retry d
   advanceClock(29 * 60_000)
   expect(await f.updater.beforeWork()).toBe(false)
   advanceClock(60_000)
-  expect(await f.updater.beforeWork()).toBe(true)
+  expect(await f.updater.beforeWork()).toBe(false)
   advanceClock(900_000)
   expect(await f.updater.beforeWork()).toBe(false)
   expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 900_000 })
@@ -685,7 +691,7 @@ describe('settling and bounded draining', () => {
     f.newer('latest-commit')
     await f.updater.check(true, true)
     advanceClock((18 - minute) * 60_000)
-    expect(await f.updater.beforeWork()).toBe(minute === 15)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status).toMatchObject({
       updatingTo: 'latest-',
       updatePendingSince: pendingSince,
@@ -708,7 +714,7 @@ describe('settling and bounded draining', () => {
       advanceClock(5 * 60_000)
       latest = f.newer(`merge-at-minute-${minute}`)
       await f.updater.check(true, true)
-      if (minute === 20) expect(await f.updater.beforeWork()).toBe(true)
+      if (minute === 20) expect(await f.updater.beforeWork()).toBe(false)
     }
     expect(f.updater.status).toMatchObject({ updatePendingSince: pendingSince, updateWaitReason: 'merge check' })
     expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
@@ -724,7 +730,7 @@ describe('settling and bounded draining', () => {
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status.updatePending).toBe(true)
     advanceClock(100)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(200)
     await f.updater.check(true)
     expect(f.updater.updating).toBe(false)
@@ -732,7 +738,7 @@ describe('settling and bounded draining', () => {
     advanceClock(299)
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(1)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
   })
 
@@ -775,7 +781,7 @@ describe('settling and bounded draining', () => {
     advanceClock(599_999)
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(1)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(900_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
@@ -972,6 +978,23 @@ describe('busy update turns', () => {
       expect(drain).toHaveBeenLastCalledWith(true)
       expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toHaveLength(0)
     }
+  })
+
+  it('holds builders at the forced turn if new work overlaps a reserved merge gap', async () => {
+    let building = false
+    const f = await policySetup('old', false, undefined, () => true, {
+      checkingMerges: () => true,
+      canTakeGap: () => !building,
+      runningBuilders: () => building,
+    })
+    await f.updater.check(true)
+    expect(f.updater.takingGap).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
+    building = true
+    advanceClock(40 * 60_000)
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.updater.takingGap).toBe(true)
+    expect(f.updater.status.updateForcedUntil).toBe(Date.now() + 10 * 60_000)
   })
 
   it('honors the persisted two-hour cooldown', async () => {

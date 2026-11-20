@@ -156,10 +156,10 @@ it('reports update and emergency stop state', async () => {
   expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: true, stopped: false })
   ctx.nodes.version = updater.status
   await updater.beforeWork()
-  expect(ctx.router.status()).toMatchObject({ updating: true, updatePending: false, stopped: false })
+  expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: false, stopped: false })
   expect(ctx.router.status()).not.toHaveProperty('hold')
   vi.spyOn(updater, 'applying', 'get').mockReturnValue(true)
-  expect(ctx.router.status().hold).toEqual({ kind: 'installing' })
+  expect(ctx.router.status()).toMatchObject({ updating: true, hold: { kind: 'installing' } })
   ctx.brakes.stop()
   expect(ctx.router.status().stopped).toBe(true)
 })
