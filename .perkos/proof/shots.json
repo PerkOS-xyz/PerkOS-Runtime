@@ -32,5 +32,7 @@
   {"size":"420x900","view":"home"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
   {"chat":"open","size":"1280x800","view":"board"},
-  {"chat":"open","size":"1280x800","view":"sparky-task-stop"}
+  {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"}
 ]

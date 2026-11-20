@@ -16,6 +16,7 @@ import type {} from '../../core/work'
 import type {} from '../../core/health'
 import type { Handler } from '../../api'
 import { nodeLoadEvents } from './events'
+import { NODE_LOAD_CPU_UNIT } from '../../../shared/logs'
 
 export { pressureOf, swapUsedPercent } from './pressure'
 
@@ -24,9 +25,10 @@ const SWAP_MAX_AGE = SWAP_READ_INTERVAL + 10_000
 const SWAP_GROWTH_BYTES_PER_MINUTE = 128 * 1024 ** 2
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
+/** Electron process metrics, with CPU expressed as a percentage of one core. */
 export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
 export interface SamplerOptions {
-  appLoad: (() => AppLoad) | undefined
+  appLoad: ((cores: number) => AppLoad) | undefined
   electronMetrics?: (() => ElectronMetrics) | undefined
 }
 
@@ -175,7 +177,7 @@ export class NodeLoadSampler extends Service {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
-        ...(options.appLoad === undefined ? {} : { app: options.appLoad() }),
+        ...(options.appLoad === undefined ? {} : { app: options.appLoad(current.length) }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
       }
       if (swap?.growing && at - swap.at <= SWAP_MAX_AGE) this.growingSwap.add(sample)
@@ -183,7 +185,7 @@ export class NodeLoadSampler extends Service {
       this.trim(at)
       this.updatePressure(at)
       sample.limits = {
-        ...(work === undefined ? {} : { builders: work.builderSlots(current.length, one) }),
+        ...(work === undefined ? {} : { builders: work.builderSlots(current.length, one), builderSetting: work.getBuilderLimit() }),
         checks: checkLine.slots(),
       }
     }, NODE_LOAD_INTERVAL_MS).unref()
@@ -212,6 +214,7 @@ export class NodeLoadSampler extends Service {
       }
       loop.reset()
       const sample = this.series.at(-1)
+      const cores = sample?.cores ?? cpus().length
       const work = this.ctx.get('work')?.load()
       const metrics = electronMetrics?.()
       let db: ReturnType<Context['db']['loadMetrics']> | undefined
@@ -222,11 +225,14 @@ export class NodeLoadSampler extends Service {
       }
       log.write('info', 'node.load', { data: {
         load1: sample?.loadAverage[0] ?? loadavg()[0] ?? 0,
-        cores: sample?.cores ?? cpus().length,
+        cores,
         cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
         memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
-        window: metrics?.window ?? null, gpu: metrics?.gpu ?? null, eventLoopLagMs,
+        processCpuUnit: NODE_LOAD_CPU_UNIT,
+        window: metrics?.window ?? null,
+        gpu: metrics?.gpu ?? null,
+        eventLoopLagMs,
         runningAgents: (work?.agents ?? 0) + (work?.reviews ?? 0),
         cliProcs: cliProcessCounts(), checkLineDepth: checkLine.depth,
         ...this.queueMetrics(),
