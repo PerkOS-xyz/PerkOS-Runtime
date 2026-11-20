@@ -347,16 +347,13 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
   try {
     const development = ctx.desks.get('development')
     const research = readDesk({ ...development, id: 'research', name: 'Research', home: ['flow', 'open-tasks'] })
-    vi.spyOn(ctx.desks, 'get').mockImplementation(id => id === research.id ? research : development)
-    const listed = ctx.desks.list()
-    vi.spyOn(ctx.desks, 'list').mockReturnValue([...listed, { ...listed[0]!, id: research.id, name: research.name }])
     const repository = join(dataDir, 'repo')
     mkdirSync(repository)
     execFileSync('git', ['init', '--quiet', repository])
 
     const add = (name: string, desk: typeof development, path?: string) => {
       const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
-      ctx.projects.setDesk(project.id, desk, [])
+      ctx.projects.setDesk(project.id, { ...desk, descriptor: desk }, [])
       if (path !== undefined) ctx.projects.setFolder(project.id, path)
       return project.id
     }
