@@ -167,7 +167,7 @@ function cleanName(name: string, what: string): string {
 function plan(draft: Partial<Pick<TaskDraft, 'parents' | 'acceptance'>>): Record<string, unknown> {
   return {
     ...(draft.parents === undefined ? {} : { parents: [...new Set(draft.parents)].slice(0, 50) }),
-    ...(draft.acceptance === undefined ? {} : { acceptance: draft.acceptance }),
+    ...(draft.acceptance === undefined ? {} : { acceptance: draft.acceptance.slice(0, 4000) }),
   }
 }
 

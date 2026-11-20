@@ -348,6 +348,18 @@ it('waiting label lists each code with its status', () => {
   expect(waitingLabel([{ name: 'First', code: 'PRT-31', status: 'Review' }, { name: 'Second', code: 'PRT-4', status: 'In progress' }])).toBe('Waiting: PRT-31 (Review), PRT-4 (In progress)')
 })
 
+it('bounds stored acceptance when creating or updating a task', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const acceptance = 'A'.repeat(4000)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'First', acceptance: acceptance + 'B' })
+    expect(task.acceptance).toBe(acceptance)
+    const edited = ' ' + 'C'.repeat(3999)
+    expect(ctx.projects.updateTask(task.id, { acceptance: edited + 'D' }).acceptance).toBe(edited)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('includes codes in Sparky planning and project chat context', async () => {
   const ctx = await core()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })

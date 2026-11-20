@@ -91,16 +91,17 @@ const TEXT_FIELDS = [
 ] as const
 const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'acceptance', 'priority', 'waits']
 
+export function proposalAcceptance(acceptance: unknown): string {
+  if (typeof acceptance !== 'string' || acceptance.length > 4000) throw new Error('Invalid acceptance. Use up to 4,000 characters.')
+  return acceptance
+}
+
 function fields(value: Record<string, unknown>): Fields {
   const result: Fields = {}
   for (const [key, max, empty] of TEXT_FIELDS) {
     if (Object.hasOwn(value, key)) result[key] = string(value[key], key, max, empty)
   }
-  if (Object.hasOwn(value, 'acceptance')) {
-    const acceptance = value.acceptance
-    if (typeof acceptance !== 'string' || acceptance.trim().length > 4000) throw new Error('Invalid acceptance.')
-    result.acceptance = acceptance
-  }
+  if (Object.hasOwn(value, 'acceptance')) result.acceptance = proposalAcceptance(value.acceptance)
   if (Object.hasOwn(value, 'priority')) {
     const priority = value.priority
     if (priority !== 'High' && priority !== 'Medium' && priority !== 'Low') throw new Error('Invalid priority.')

@@ -833,10 +833,10 @@ describe('Sparky proposals', () => {
       await ctx.fiber.dispose()
     }
   })
-  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.') => {
+  const offer = async (ctx: Context, projectId: string, actions: unknown[], intro = 'Here is what I suggest.', request = 'Please make these changes.') => {
     answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
-    const { turnId } = api['projects.sparky.send']!(projectId, 'Please make these changes.') as { turnId: string }
+    const { turnId } = api['projects.sparky.send']!(projectId, request) as { turnId: string }
     await until(() => ctx.sparkyDesk.history(projectId).some(message => message.id === turnId))
     expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
@@ -1880,14 +1880,23 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('stores the full acceptance and prompt from a confirmed create proposal', async () => {
+  it('checks the length of verbatim proposal acceptance, including whitespace', () => {
+    const acceptance = ' ' + 'A'.repeat(3999)
+    const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
+    expect(parseProposal(proposal(acceptance))).toMatchObject([{ acceptance }])
+    expect(() => parseProposal(proposal(acceptance + ' '))).toThrow('Invalid acceptance')
+  })
+
+  it.each([false, true])('stores the full acceptance from a confirmed create proposal (model omits final sentence: %s)', async omitted => {
     const ctx = await core()
     try {
       const { project } = stuck(ctx)
       const lastSentence = 'Do not open a pull request: the app opens it when the person approves.'
       const prompt = 'Show menu prices. ' + lastSentence
-      const acceptance = '  All prices are shown.\n\n' + lastSentence
-      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', prompt, acceptance }])
+      const criteria = 'All prices are shown.'
+      const acceptance = criteria + '\n\n' + lastSentence
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', prompt, acceptance: omitted ? criteria : acceptance }],
+        undefined, 'Create a task to show menu prices.\n\nDone when: ' + acceptance)
       await proposal.decide(true)
       const task = ctx.projects.board(project.id).find(each => each.name === 'Menu')
       expect(task?.acceptance).toBe(acceptance)
