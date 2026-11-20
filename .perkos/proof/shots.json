@@ -1,4 +1,5 @@
 [
+  {"size":"1280x800","view":"devices"},
   {"density":"full","size":"1280x800","team":"minimized","view":"board"},
   {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
   {"size":"1280x800","view":"nodes"},
@@ -24,7 +25,6 @@
   {"size":"760x760","view":"project-settings-bottom"},
   {"size":"1280x800","view":"project-settings-limits"},
   {"chat":"open","size":"1280x800","view":"home"},
-  {"size":"1280x800","view":"devices"},
   {"size":"520x760","view":"home"},
   {"size":"520x760","view":"theme-proposal"},
   {"size":"420x900","view":"home"},
