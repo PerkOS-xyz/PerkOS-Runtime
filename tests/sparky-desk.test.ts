@@ -397,7 +397,7 @@ describe("a project's own chat with Sparky", () => {
   it('says each question about a computer once, under Computer health as its card does', async () => {
     const ctx = await core(true)
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
-    ctx.coordinator.notify(project.id, 'Studio has been offline for an hour')
+    ctx.coordinator.notify(project.id, 'Studio has not answered for 60 minutes. Tasks: TASK-250.')
     ctx.coordinator.notify(project.id, 'Mini is almost out of disk space')
     const messages = ctx.coordinator.messages(project.id)
     const detector = new Milestones(join(dataDir, 'milestones.json'), messages[0]!.from, event => ctx.emit('task/milestone', event))
@@ -407,8 +407,58 @@ describe("a project's own chat with Sparky", () => {
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
     expect(news.card.items.map(item => [item.what, item.taskId, item.name])).toEqual([['needs-you', undefined, 'Computer health'], ['needs-you', undefined, 'Computer health']])
-    expect(news.content.split('\n').sort()).toEqual(['Computer health: Mini is almost out of disk space', 'Computer health: Studio has been offline for an hour'])
+    expect(news.content.split('\n').sort()).toEqual(['Computer health: I could not check whether Studio is answering', 'Computer health: Mini is almost out of disk space'])
     await ctx.fiber.dispose()
+  })
+
+  it('checks queued task and computer notices again before posting news or briefing the model', async () => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      const local = ctx.nodes.self()
+      const now = Date.now()
+      const linked = (name: string, lastSeenAt: number, state: 'offline' | 'online' = 'offline') =>
+        ({ id: name.replaceAll(' ', '-'), name, state, lastSeenAt, url: 'http://peer', linkedAt: lastSeenAt, queued: [] })
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        linked('Mac Studio', now - 60_000),
+        linked('Online Mini', now - 3_600_000, 'online'),
+        linked('Recovered Mini', now - 1_200_000),
+        linked('Build Mini', now - 3_600_000),
+      ])
+      vi.spyOn(ctx.nodes, 'call').mockResolvedValue([])
+      ctx.coordinator.ask(ctx.projects.task(task.id)!, 'Checkout is blocked by an old check')
+      const currentTask = ctx.projects.createTask({ projectId: project.id, name: 'Price list' })
+      ctx.coordinator.ask(currentTask, 'Price list is blocked until you choose a currency')
+      for (const name of ['Mac Studio', 'Online Mini', 'Recovered Mini', 'Build Mini', 'Unknown Mini']) {
+        ctx.coordinator.notify(project.id, `${name} has not answered for 60 minutes.`)
+      }
+      const messages = ctx.coordinator.messages.bind(ctx.coordinator)
+      vi.spyOn(ctx.coordinator, 'messages').mockImplementation(id => messages(id).map(message => ({
+        ...message, ts: message.text.startsWith('Recovered Mini') ? now - 3_600_000
+          : message.taskId === task.id ? now - 1 : message.ts,
+      })))
+      const detector = new Milestones(join(dataDir, 'milestones.json'), local.id, event => ctx.emit('task/milestone', event))
+      const board = ctx.projects.board(project.id)
+      detector.questions(project.id, ctx.coordinator.messages(project.id), board.map(each => ({ ...each, ownerNode: local.id })))
+      ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'needs-you', at: now - 2 })
+      // The block clears before the batch is posted, even though the task stays in Review.
+      ctx.projects.record(task.id, { reviewNotice: null, dispatchState: 'working' })
+
+      await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+      ctx.sparkyDesk.send(project.id, 'What is still blocked?', false)
+      await until(() => requests.length === 1)
+      for (const report of [cards(ctx.sparkyDesk.history(project.id), 'news')[0]!.content, requests[0]!.bot.instructions]) {
+        expect(report).not.toContain('old check')
+        expect(report).toContain('you choose a currency')
+        expect(report).not.toContain('Checkout page: Needs you')
+        expect(report).not.toContain('Mac Studio has not answered')
+        expect(report).not.toContain('Online Mini has not answered')
+        expect(report).not.toContain('Recovered Mini has not answered')
+        expect(report).not.toContain('Unknown Mini has not answered')
+        expect(report).toContain('I could not check whether Unknown Mini is answering')
+        expect(report).toContain('Build Mini has not answered')
+      }
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('says what Sparky did about the work in the team chat, and goes with its project', async () => {
