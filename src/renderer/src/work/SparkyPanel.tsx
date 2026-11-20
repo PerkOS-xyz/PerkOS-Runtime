@@ -9,7 +9,7 @@ import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, Runtime
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
-import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal'
+import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { taskLabel } from '../../../shared/tasks'
 import sparkyHead from '../avatars/sparky-head.webp'

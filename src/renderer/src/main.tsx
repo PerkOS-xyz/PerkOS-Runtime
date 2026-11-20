@@ -14,6 +14,7 @@ import { ShotLogs } from './ShotLogs'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ThemesSection } from './settings/ThemesSection'
+import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
 import { QuitConfirm } from './QuitConfirm'
@@ -50,6 +51,14 @@ if (root !== null) {
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>
+              </main>
+            ) : shot === 'theme-proposal' ? (
+              <main className="shot-chat" data-shot-ready>
+                <ProposalCard active blockedReason={undefined} onDecision={() => {}} proposal={{
+                  kind: 'proposal', available: true, intro: 'I suggest Matrix for this project.',
+                  rows: [{ label: 'Change the project theme', setting: true,
+                    details: ['Current: Ember', 'Proposed: Matrix'], theme: { current: 'ember-night', proposed: 'matrix' } }],
+                }} />
               </main>
             ) : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
           </CrashBoundary>

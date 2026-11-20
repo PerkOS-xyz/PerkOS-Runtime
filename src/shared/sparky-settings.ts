@@ -1,5 +1,7 @@
 import { REVIEW_LIMIT_MAX } from './review-limit'
 import { MAX_MERGE_MAX_LINES, isMergeMaxDiff, isCheckMinutes, isReviewRoundLimit } from './review'
+import { builtInThemes, validateProjectTheme } from '../renderer/public/theme-palette.js'
+import type { ProjectTheme } from './themes'
 
 export const personOnlySettings = 'Only you can change access, allowed commands, or other settings that grant agents more permissions, in Project settings.'
 
@@ -11,6 +13,7 @@ export const settingFields = [
 export const settingsBrief = [
   'For a project setting, use {"kind":"setting","field":"...","value":...}. Use one action per field.',
   'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair and rebalanceWaiting (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
+  'For theme, use a built-in ID (' + Object.keys(builtInThemes).join(', ') + '), null to clear, or {"name":"...","scheme":"dark","version":1,"tokens":{"--bg-rgb":"#141022","--surface-rgb":"#251E37","--bg-raised-rgb":"#302644","--text":"#FAF4FF","--ember-rgb":"#D99CFF"}} for a custom palette. Scheme can be dark or light. Use supported theme tokens and CSS hex colors.',
   'The card shows current and proposed values. Ask for clarification if the requested value or assignment is unclear. When proposing to enable automation, propose related assignments and limits first.',
 ].join('\n')
 
@@ -24,11 +27,17 @@ export type SettingAction = { kind: 'setting' } & (
   | { field: 'review'; value: 'person' | 'reviewer' }
   | { field: 'router'; value: 'here' | 'nobody' }
   | { field: 'merger'; value: Merger | null }
+  | { field: 'theme'; value: ProjectTheme | null }
 )
 
 export function parseSetting(field: unknown, value: unknown): SettingAction {
   const kind = 'setting'
   switch (field) {
+    case 'theme': {
+      const theme = validateProjectTheme(value)
+      if (theme !== undefined) return { kind, field, value: theme }
+      break
+    }
     case 'review':
       if (value === 'person' || value === 'reviewer') return { kind, field, value }
       break
