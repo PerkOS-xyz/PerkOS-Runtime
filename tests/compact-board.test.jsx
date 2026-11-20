@@ -18,9 +18,9 @@ vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: ({ taskI
 } }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({
   STATUSES: ['Backlog', 'In progress', 'Review', 'Done'],
-  TaskDialog: ({ task, run }) => {
+  TaskDialog: ({ task, run, initiallyShowTerminal, onClose }) => {
     renderDialog(task.id)
-    return <div role="dialog">{task.name}{run?.activity}</div>
+    return <div role="dialog">{task.name}{run?.activity}{initiallyShowTerminal && 'Terminal opened'}{task.reviewNotice?.startsWith('The builder could not run:') && <button onClick={onClose}>Close test dialog</button>}</div>
   },
 }))
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
@@ -116,6 +116,30 @@ it('shows the merge checks on a Done card and labels earlier checks when merge p
   await render({ status: 'Review' })
   expect(line().textContent).toBe('1 of 1 check failed')
   expect(line().dataset.failed).toBe('true')
+})
+
+it('offers all three blocked-proof actions on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const approve = vi.fn(async () => {})
+  window.perkos = { tasks: { approve }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const notice = 'The builder could not run: npm run desktop-proof. Run it here, approve without it, or change the task.'
+  const tasks = [{ ...task, status: 'Review', result: 'Handed in', reviewNotice: notice }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  for (const selector of ['.board-card', '.board-compact-task']) {
+    if (selector === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+    const card = host.querySelector(selector)
+    const action = label => [...card.querySelectorAll('button')].find(button => button.textContent === label)
+    expect(card.textContent).toContain(notice)
+    await act(async () => action('Run it here').click())
+    expect(host.querySelector('[role="dialog"]').textContent).toContain('Terminal opened')
+    await act(async () => host.querySelector('[role="dialog"] button').click())
+    await act(async () => action('Change the task').click())
+    expect(host.querySelector('[role="dialog"]').textContent).not.toContain('Terminal opened')
+    await act(async () => host.querySelector('[role="dialog"] button').click())
+    await act(async () => action('Approve without it').click())
+  }
+  expect(approve.mock.calls).toEqual([[task.id], [task.id]])
 })
 
 it('pulses only moving pills and only when reduced motion is off', () => {
