@@ -907,6 +907,28 @@ function ghBinary(): string {
   return binary
 }
 
+/** Check sign-in and trusted HTTPS access outside any task folder. */
+export async function githubPullRequestAccess(): Promise<{ signIn: string; certificate: string }> {
+  let binary: string
+  try {
+    binary = ghBinary()
+  } catch {
+    return { signIn: 'I could not check sign-in because the GitHub CLI is missing.', certificate: 'I could not verify certificate access through the CLI.' }
+  }
+  const probeTimeoutMs = 15_000
+  const [auth, api] = await Promise.all([
+    run(binary, ['auth', 'status', '--hostname', 'github.com'], tmpdir(), probeTimeoutMs),
+    run(binary, ['api', '--hostname', 'github.com', 'graphql', '-f', 'query={ viewer { login } }'], tmpdir(), probeTimeoutMs),
+  ])
+  const reachable = api.code === 0 || /HTTP [1-5]\d\d/.test(api.stderr)
+  const rejected = /x509|certificate|OSStatus -26276/i.test(api.stderr + auth.stderr + auth.stdout)
+  return {
+    signIn: api.code === 0 || auth.code === 0 ? 'GitHub CLI sign-in works.' : 'I could not verify GitHub CLI sign-in.',
+    certificate: reachable ? 'The CLI reached GitHub over trusted HTTPS.'
+      : rejected ? 'The CLI failed to verify GitHub’s certificate.' : 'I could not verify certificate access through the CLI.',
+  }
+}
+
 function readPullRequest(output: string): GitPullRequest | undefined {
   try {
     const value = JSON.parse(output) as Record<string, unknown>

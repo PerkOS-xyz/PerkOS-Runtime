@@ -500,6 +500,33 @@ describe('approving work done in a repository', () => {
       const before = opened.length
       expect((await ctx.work.approve(chairs)).status).toBe('Done')
       expect(opened.length).toBe(before)
+
+      // A confirmed retry can finish shipping after GitHub failed before the push.
+      write = 'Hot coffee'
+      const drinks = await run('Add drinks')
+      const lookup = vi.spyOn(pullRequests, 'find').mockRejectedValueOnce(new Error('HTTP 401: Bad credentials'))
+      const access = vi.spyOn(gitCore, 'githubPullRequestAccess').mockResolvedValue({
+        signIn: 'GitHub CLI sign-in works.', certificate: 'The CLI reached GitHub over trusted HTTPS.',
+      })
+      try {
+        await expect(ctx.work.approve(drinks)).rejects.toThrow('Bad credentials')
+        const diagnosis = await ctx.work.pullRequestDiagnosis(project.id, drinks)
+        expect(diagnosis?.token).toEqual(expect.any(String))
+        const by = { kind: 'person' } as const
+        await ctx.work.retryPullRequest(drinks, diagnosis!.token!, by)
+        const retried = ctx.projects.task(drinks)
+        expect(retried).toMatchObject({ status: 'Review', pr: expect.stringContaining('/pull/'), reviewNotice: 'Pull request opened. Review it on GitHub.' })
+        expect(retried?.dispatchState).toBeUndefined()
+        expect(retried?.approvalBy).toBeUndefined()
+        expect(retried?.approvedHead).toBeUndefined()
+        expect(retried?.mergeApproval).toBeUndefined()
+        expect(opened).toHaveLength(before + 1)
+        expect(await ctx.work.checkMerges()).toBe(0)
+        await expect(ctx.work.retryPullRequest(drinks, diagnosis!.token!, by)).rejects.toThrow('changed')
+      } finally {
+        access.mockRestore()
+        lookup.mockRestore()
+      }
     } finally {
       await ctx.fiber.dispose()
     }
