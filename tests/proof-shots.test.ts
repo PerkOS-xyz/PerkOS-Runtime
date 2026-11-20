@@ -20,9 +20,11 @@ png.write('89504e470d0a1a0a', 'hex'); png.write('IHDR', 12); png.writeUInt32BE(1
 const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:2', runNumber: 2, computer: 'studio' }
 it('builds before capture, retains failures, and stores deduplicated bytes outside proof', async () => {
   const dir = await fixture(), data = await fixture()
+  await mkdir(join(dir, 'out/renderer'), { recursive: true })
+  await writeFile(join(dir, 'out/renderer/index.html'), 'stale')
   await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { build: 'node build.cjs', shot: 'node shot.cjs' } }))
-  await writeFile(join(dir, 'build.cjs'), "require('fs').writeFileSync('built', 'yes')")
-  await writeFile(join(dir, 'shot.cjs'), `const fs=require('fs'); if(!fs.existsSync('built')) process.exit(2); const args=process.argv; fs.writeFileSync(args[args.indexOf('--out')+1], Buffer.from('${png.toString('hex')}', 'hex'))`)
+  await writeFile(join(dir, 'build.cjs'), "require('fs').appendFileSync('out/renderer/index.html', '+rebuilt')")
+  await writeFile(join(dir, 'shot.cjs'), `const fs=require('fs'); if(fs.readFileSync('out/renderer/index.html', 'utf8') !== 'stale+rebuilt') process.exit(2); const args=process.argv; fs.writeFileSync(args[args.indexOf('--out')+1], Buffer.from('${png.toString('hex')}', 'hex'))`)
   await writeFile(join(dir, '.perkos/proof/shots.json'), JSON.stringify([{ size: '1280x800', view: 'board', density: 'full' }, { size: 'bad', view: 'board' }, { size: '1280x800', view: 'board', chat: 'open', team: 'minimized', density: 'compact' }]))
   const proof = await runShots(dir, data, captureRun)
   expect(proof[2]?.command).toContain('--team minimized')
