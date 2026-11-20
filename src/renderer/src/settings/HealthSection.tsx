@@ -33,7 +33,7 @@ export function dayLines(day: HealthDay): string[] {
 }
 
 /**
- * Settings, Health, as it reads: each computer of the person, then what kept failing on them, what still happens
+ * Activity, Health, as it reads: each computer of the person, then what kept failing on them, what still happens
  * first with what to do about it.
  */
 export function HealthView({ report, onSave, onWatchdog }: { report: HealthReport; onSave?: () => Promise<boolean>; onWatchdog?: (enabled: boolean) => Promise<void> }) {
@@ -199,7 +199,7 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
   )
 }
 
-/** Settings, Health: loads the report and keeps it fresh while the tab shows. */
+/** Activity, Health: loads the report and keeps it fresh while the tab shows. */
 export function HealthSection() {
   const [report, setReport] = useState<HealthReport | undefined>()
   const [error, setError] = useState<string | undefined>()

@@ -1066,7 +1066,7 @@ export interface UsageRow {
   turns: number
 }
 
-/** How one of the person's computers is doing, as Settings shows it under Health. */
+/** How one of the person's computers is doing, as Activity shows it under Health. */
 export interface HealthComputer {
   nodeId: string
   name: string
@@ -1173,7 +1173,7 @@ export interface WindowErrorReport {
   components: string[]
 }
 
-/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]

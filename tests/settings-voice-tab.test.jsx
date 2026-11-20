@@ -8,8 +8,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
 vi.mock('../src/renderer/src/settings/RuntimeSection', () => ({ RuntimeSection: ({ title }) => <section><h3>{title}</h3></section> }))
 vi.mock('../src/renderer/src/settings/FreeProviders', () => ({ FreeProviders: () => null }))
-vi.mock('../src/renderer/src/settings/UsageSection', () => ({ UsageSection: () => null }))
-vi.mock('../src/renderer/src/settings/HealthSection', () => ({ HealthSection: () => null }))
 vi.mock('../src/renderer/src/settings/DevicesSection', () => ({ DevicesSection: () => null }))
 const { SettingsView } = await import('../src/renderer/src/settings/SettingsView')
 const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
@@ -38,7 +36,7 @@ const reopenGeneral = async () => {
 }
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
-  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
+  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
   await settle()
 }
 const tabs = () => [...container.querySelectorAll('.settings-tab')].map(tab => tab.textContent)
@@ -126,7 +124,7 @@ it('sends a test notification from General', async () => {
 it('gives Voice its own section beside Models', async () => {
   await settings('models')
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
-  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs'])
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Voice', 'Devices', 'Themes', 'Account'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
@@ -239,7 +237,7 @@ it('handles a failed model refresh when Settings opens', async () => {
 it('has no Voice section where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Devices', 'Themes', 'Account', 'Usage', 'Health', 'Logs'])
+  expect(tabs()).toEqual(['General', 'This computer', 'Models', 'Devices', 'Themes', 'Account'])
   // Were it ever opened on that section, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')
@@ -254,12 +252,15 @@ it('opens Settings on Voice from the menu under the person\'s name, at the compu
     return [...container.querySelectorAll('[role="menuitem"]')]
   }
   const items = await menu()
-  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Health', 'Devices', 'Account', 'Run setup again'])
+  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Devices', 'Account', 'Run setup again', 'Health'])
   await act(async () => { items[2].click() })
   expect(onSettings).toHaveBeenCalledExactlyOnceWith('voice')
+  await click(container.querySelector('.user-row'))
+  await click([...container.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Health'))
+  expect(onSettings).toHaveBeenLastCalledWith('health')
   act(() => root.unmount()); root = createRoot(container)
   delete window.runtimeSpeech
-  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Health', 'Devices', 'Account', 'Run setup again'])
+  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Devices', 'Account', 'Run setup again', 'Health'])
 })
 
 it('shows the saved daily hour and lets the person turn the summary off', async () => {
@@ -297,8 +298,10 @@ it('filters by setting name across sections and clears search when navigating', 
   expect(control('Daily summary').textContent).toBe('18:00')
   await search('Light theme')
   expect(results()).toEqual(['Light theme'])
-  await search('no matching setting')
-  expect(container.querySelector('[role="status"]').textContent).toBe('No settings found.')
+  for (const formerSection of ['Usage', 'Health', 'Logs']) {
+    await search(formerSection)
+    expect(container.querySelector('[role="status"]').textContent).toBe('No settings found.')
+  }
   await click([...container.querySelectorAll('.settings-tab')].find(button => button.textContent === 'Models'))
   expect(input.value).toBe('')
   expect(onTab).toHaveBeenLastCalledWith('models')

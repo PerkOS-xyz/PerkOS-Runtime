@@ -408,7 +408,7 @@ export class Health extends Service {
   }
 
   /**
-   * Settings, Health: every computer of the person with its version, whether
+   * Activity, Health: every computer of the person with its version, whether
    * it is reachable and who reviews on it, and what kept failing on them in
    * the projects this computer has, the latest first.
    */

@@ -10,12 +10,12 @@ import { ShotBoard } from './ShotBoard'
 import { ShotNodes } from './ShotNodes'
 import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
-import { ShotLogs } from './ShotLogs'
+import { ShotActivity } from './ShotActivityPage'
+import { isActivityTab } from './activity/ActivityView'
 import { ShotSettings, shotSettingsTab } from './ShotSettings'
 import { ShotDevices } from './ShotDevices'
 import { ShotEditor } from './ShotEditor'
 import { ShotDeskWizard } from './ShotDeskWizard'
-import { HealthView } from './settings/HealthSection'
 import { ProposalCard } from './chat/ProposalCard'
 import { App } from './App'
 import { Welcome } from './welcome/Welcome'
@@ -52,18 +52,7 @@ if (root !== null) {
               <div className="first-run" data-shot-ready>
                 <Welcome phase="checking" duration={10000} running checks={[]} version="0.0.2" />
               </div>
-            ) : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && params.get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'health' ? (
-              <main className="stage settings" data-shot-ready>
-                <header className="stage-head"><h1>Settings</h1></header>
-                <div className="settings-body">
-                  <HealthView report={{
-                    computers: [{ nodeId: 'local', name: 'PerkOS', local: true, online: true, agents: 3, reviewers: ['Reviewer'] }],
-                    problems: [],
-                    mainThreadWarnings: [{ at: Date.UTC(2026, 10, 20, 15), op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 }],
-                  }} />
-                </div>
-              </main>
-            ) : shot === 'theme-proposal' ? (
+            ) : shot !== null && isActivityTab(shot) ? <ShotActivity initialTab={shot} /> : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : shot === 'home' ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && params.get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'theme-proposal' ? (
               <main className="shot-chat" data-shot-ready>
                 <ProposalCard active blockedReason={undefined} onDecision={() => {}} proposal={{
                   kind: 'proposal', available: true, intro: 'I suggest Matrix for this project.',
