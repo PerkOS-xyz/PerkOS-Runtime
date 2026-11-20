@@ -2,8 +2,53 @@ import { EventEmitter } from 'node:events'
 import type { ChildProcess } from 'node:child_process'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cliProcessCounts, journalPerformance, launchCli, MINUTE_MS, timed } from '../src/main/core/perf'
+import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 afterEach(() => vi.useRealTimers())
+
+function busyMinute(ms = 6500): void {
+  for (let call = 0; call < 2; call++) timed('task.read', () => vi.advanceTimersByTime(ms))
+  vi.advanceTimersByTime(MINUTE_MS - 2 * ms)
+}
+
+it('warns once after five busy minutes and rearms after a quiet minute', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  const warnings = () => write.mock.calls.filter(([, event]) => event === MAIN_THREAD_BUSY)
+  try {
+    for (let minute = 0; minute < 4; minute++) busyMinute()
+    expect(warnings()).toEqual([])
+    busyMinute(7500)
+    const expected = ['warn', MAIN_THREAD_BUSY, { data: { op: 'task.read', callsPerMinute: 2, secondsPerMinute: 13.4 } }]
+    expect(warnings()).toEqual([expected])
+    for (let minute = 0; minute < 6; minute++) busyMinute()
+    expect(warnings()).toEqual([expected])
+    vi.advanceTimersByTime(MINUTE_MS)
+    for (let minute = 0; minute < 5; minute++) busyMinute()
+    expect(warnings()).toHaveLength(2)
+  } finally { stop() }
+})
+
+it('ignores short bursts, the exact threshold, and wall time waiting for promises', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'performance'] })
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  try {
+    for (let minute = 0; minute < 4; minute++) busyMinute()
+    busyMinute(6000)
+    for (let minute = 0; minute < 4; minute++) busyMinute()
+    for (let minute = 0; minute < 5; minute++) {
+      const pending = timed('task.read', () => new Promise<void>(resolve => {
+        setTimeout(resolve, 20_000)
+      }))
+      await vi.advanceTimersByTimeAsync(20_000)
+      await pending
+      vi.advanceTimersByTime(40_000)
+    }
+    expect(write.mock.calls.filter(([, event]) => event === MAIN_THREAD_BUSY)).toEqual([])
+  } finally { stop() }
+})
 
 it('flushes per-minute percentiles for operations that ran, with immediate slow and timeout warnings', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })

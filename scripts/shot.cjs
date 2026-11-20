@@ -13,15 +13,16 @@ const pausing = args.includes('--pause-animation')
 const pausedAnimation = option('--pause-animation')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const maximized = view === 'board-maximized'
+const offscreen = !measuring || args.includes('--offscreen')
 const activeBoard = measuring && (view === 'board' || maximized)
 const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
 const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
+const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|themes|health|theme-proposal|logs|devices|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
 if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name])`); app.exit(1)
+  console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen])`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -30,7 +31,7 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: measuring, webPreferences: { offscreen: !measuring, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: !offscreen, webPreferences: { offscreen, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
     const rendererErrors = []
     window.webContents.on('console-message', details => {
       if (details.level === 'error') rendererErrors.push(details.message)
@@ -38,13 +39,18 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Shot timed out'); finish(1) }, 30000 + (measuring ? seconds * 1000 : 0))
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(activeBoard ? { active: 'true' } : {}) } })
       if (measuring) {
         const { debugger: devtools } = window.webContents
         devtools.attach()
         await devtools.sendCommand('Emulation.setEmulatedMedia', {
           features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
         })
+        if (offscreen) {
+          await devtools.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true })
+        }
+      }
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(activeBoard ? { active: 'true' } : {}) } })
+      if (measuring && !offscreen) {
         if (process.platform === 'darwin') app.focus({ steal: true })
         window.focus()
       }
@@ -234,9 +240,9 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
               }),
           })`)
           if (activeBoard && animations.length === 0) {
-            throw new Error('Running animations: []; the active board must animate during CPU measurement. Keep the shot window visible and focused.')
+            throw new Error('Running animations: []; the active board must animate during CPU measurement. Check the shot document focus and motion settings.')
           }
-          if (!foreground) throw new Error('Keep the shot window visible and focused for CPU measurement.')
+          if (!foreground) throw new Error('The shot document must be visible and focused for CPU measurement.')
           return animations
         }
         await runningAnimations()
