@@ -70,5 +70,7 @@
   {"chat":"closed","density":"full","size":"1280x800","view":"board-solana"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-robinhood-chain"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-stellar"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board-stacks"}
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-stacks"},
+  {"chat":"closed","density":"full","size":"1280x800","team":"minimized","view":"board"},
+  {"chat":"closed","density":"compact","size":"1280x800","team":"minimized","view":"board"}
 ]
