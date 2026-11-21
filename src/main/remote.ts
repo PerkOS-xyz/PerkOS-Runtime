@@ -891,7 +891,15 @@ export class RemoteAccess {
     }
     const hosts = this.reach() === 'local' ? ['127.0.0.1', '::1'] : ['0.0.0.0']
     try {
-      const certificate = this.ctx.get('nodes')?.key?.certificate()
+      // The plain port still serves this computer's windows, its devices and older computers when the encrypted one
+      // cannot start: say so in the journal and go on.
+      const encryptedFailed = (error: unknown): undefined => {
+        this.ctx.get('log')?.error('remote.start', 'remote.ts start encrypted port', error)
+        return undefined
+      }
+      const certificate = (() => {
+        try { return this.ctx.get('nodes')?.key?.certificate() } catch (error: unknown) { return encryptedFailed(error) }
+      })()
       const start = async (server: Server, host: string, port: number, tls: boolean): Promise<void> => {
         server.on('upgrade', (request, socket, head) => {
           const params = new URL(request.url ?? '/', 'http://local').searchParams
@@ -933,14 +941,18 @@ export class RemoteAccess {
       for (const host of hosts) {
         const handle = (request: IncomingMessage, response: ServerResponse): void => { void this.handle(request, response) }
         if (certificate !== undefined) {
-          const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.2' }, handle)
-          secure.on('connection', socket => {
-            this.tlsConnections.add(socket)
-            socket.once('close', () => this.tlsConnections.delete(socket))
-          })
-          await start(secure, host, this.tlsPort ?? (this.port === REMOTE_PORT ? REMOTE_PORT + 1 : 0), true)
-          const address = secure.address()
-          if (address !== null && typeof address === 'object') this.tlsPort = address.port
+          try {
+            const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.2' }, handle)
+            secure.on('connection', socket => {
+              this.tlsConnections.add(socket)
+              socket.once('close', () => this.tlsConnections.delete(socket))
+            })
+            await start(secure, host, this.tlsPort ?? (this.port === REMOTE_PORT ? REMOTE_PORT + 1 : 0), true)
+            const address = secure.address()
+            if (address !== null && typeof address === 'object') this.tlsPort = address.port
+          } catch (error: unknown) {
+            encryptedFailed(error)
+          }
         }
         const plain = createServer(handle)
         await start(plain, host, this.port, false)

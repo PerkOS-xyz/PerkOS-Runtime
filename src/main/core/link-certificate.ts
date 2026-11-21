@@ -10,7 +10,9 @@ function der(tag: number, ...parts: Buffer[]): Buffer {
 export function linkCertificate(key: KeyObject) {
   const algorithm = Buffer.from('300a06082a8648ce3d040302', 'hex') // ecdsa-with-SHA256
   const name = Buffer.from('3011310f300d06035504030c065065726b4f53', 'hex') // CN=PerkOS
-  const time = (date: Date): Buffer => der(0x18, Buffer.from(date.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')))
+  // UTCTime, YYMMDDHHMMSSZ: what X.509 asks for dates before 2050. The ISO form's "T" left in a time is refused by
+  // Electron's TLS, though Node's accepts it, and then no link server starts.
+  const time = (date: Date): Buffer => der(0x17, Buffer.from(date.toISOString().replace(/[-:T]/g, '').replace(/\.\d+Z$/, 'Z').slice(2)))
   const now = Date.now()
   const serial = randomBytes(16)
   serial[0] = (serial[0]! & 127) || 1
