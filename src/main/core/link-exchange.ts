@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
 import { KEY_CHANGED, publicJwk, signedBy, thumbprintOf, type NodeKey } from './node-key'
 import { nodeFingerprint } from '../../shared/key'
+import { validTlsPort } from './link-tls'
 
 const PROOF = 'perkos-computer-link-v1+jwt'
 const bytes = (value: unknown): Buffer => Buffer.from(JSON.stringify(value))
@@ -63,18 +64,19 @@ export function startExchange(key: NodeKey) {
       if (fingerprint !== undefined && nodeFingerprint(peer) !== fingerprint) throw new Error(KEY_CHANGED)
       const transcript = [commitment, key.thumbprint, thumbprintOf(peer), answer.id, answer.share]
       const hash = digest(transcript)
-      if (typeof answer.id !== 'string' || signedBy(answer.proof, peer, PROOF)?.answer !== hash) throw new Error(invalid)
+      const claims = signedBy(answer.proof, peer, PROOF)
+      if (typeof answer.id !== 'string' || claims?.answer !== hash) throw new Error(invalid)
       const channel = new LinkChannel(own, answer.share, transcript)
       const encrypted = channel.seal('request', payload)
       return {
-        channel, peer,
+        channel, peer, tlsPort: validTlsPort(claims.tlsPort) ? claims.tlsPort : undefined,
         reveal: { id: answer.id, share: own.share, opening, encrypted, proof: key.sign(PROOF, { reveal: digest([hash, own.share, opening, encrypted]) }) },
       }
     },
   }
 }
 
-export function answerExchange(key: NodeKey, id: string, hello: Record<string, unknown>) {
+export function answerExchange(key: NodeKey, id: string, hello: Record<string, unknown>, tlsPort?: number) {
   const peer = publicJwk(hello.key)
   const commitment = hello.commitment
   if (peer === undefined || typeof commitment !== 'string' || !/^[\w-]{43}$/.test(commitment)
@@ -84,7 +86,7 @@ export function answerExchange(key: NodeKey, id: string, hello: Record<string, u
   const hash = digest(transcript)
   return {
     peer,
-    answer: { id, key: key.jwk, share: own.share, proof: key.sign(PROOF, { answer: hash }) },
+    answer: { id, key: key.jwk, share: own.share, proof: key.sign(PROOF, { answer: hash, tlsPort }) },
     finish(reveal: Record<string, unknown>) {
       const { share, opening, encrypted, proof } = reveal
       if (reveal.id !== id || digest([share, opening]) !== commitment || signedBy(proof, peer, PROOF)?.reveal !== digest([hash, share, opening, encrypted])) throw new Error(invalid)

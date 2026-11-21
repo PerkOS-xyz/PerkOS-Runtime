@@ -1,17 +1,19 @@
 import { approvePending, linkComputers } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { WebSocket } from 'ws'
+import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
-import { KEY_CHANGED, NodeKey, type PublicJwk } from '../src/main/core/node-key'
+import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, type PublicJwk } from '../src/main/core/node-key'
+import { WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { grantId, LINK_ENDED, LINK_END_MS, LINK_END_PATH, LINK_GRANT, tokenHash } from '../src/main/core/link-ended'
 import { NodeLink } from '../src/main/core/node-link'
@@ -102,12 +104,12 @@ afterEach(async () => {
   }
 })
 
-function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown }[] {
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown; tlsRequired?: true; tlsPort?: number; encrypted?: boolean }[] {
   return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
 }
 
 function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
-  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, ...rest }) => rest)
+  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, tlsRequired: _tls, tlsPort: _port, encrypted: _encrypted, ...rest }) => rest)
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
@@ -136,6 +138,8 @@ it('exchanges an invitation without sending its code, waits without access, then
   const laptop = await computer()
   const remote = home.remote!
   const url = 'http://127.0.0.1:' + home.port
+  await remote.setReach('local')
+  expect((await fetch(`http://[::1]:${home.port}/auth`)).status).toBe(401)
   const draft = { agents: [], projects: [], may: ['see state'], until: Date.now() + 60_000, taskLimit: 2 }
   const invite = remote.invite(url, draft)
   const journal = vi.spyOn(home.ctx.log, 'write')
@@ -144,7 +148,7 @@ it('exchanges an invitation without sending its code, waits without access, then
 
   const pending = await laptop.ctx.nodes.link(invite.text, '')
   expect(pending.check).toMatch(/^\d{6}$/)
-  expect(send.mock.calls.map(([address]) => address)).toEqual([url + '/pair/computer', url + '/pair/computer/finish'])
+  expect(send.mock.calls.map(([address]) => address)).toEqual([url + '/pair/computer'])
   for (const [, options] of send.mock.calls) expect(JSON.parse(String(options?.body))).not.toHaveProperty('code')
   expect(remote.linkRequests()).toMatchObject([{ id: pending.id, expiresAt: expect.any(Number), network: 'Same network',
     address: expect.stringContaining('127.0.0.1'), requestedAt: expect.any(Number), version: 'test-version', system: process.platform,
@@ -165,6 +169,11 @@ it('exchanges an invitation without sending its code, waits without access, then
   const linked = await approvePending(laptop.ctx.nodes, remote, pending)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   expect(linked.id).toBe(home.ctx.nodes.self().id)
+  expect(send.mock.calls.map(([address]) => address)).toEqual([
+    url + '/pair/computer', url + '/ticket', url + '/pair/computer',
+  ])
+  expect(laptop.ctx.nodes.list()[0]?.encrypted).toBe(true)
+  expect(remote.status().devices[0]?.encrypted).toBe(true)
   expect(records(laptop, 'nodes.json')[0]).toMatchObject({ key: home.ctx.nodes.key!.jwk, permission: invite.permission })
   expect(records(home, 'devices.json')[0]).toMatchObject({ key: laptop.ctx.nodes.key!.jwk, permission: invite.permission })
   await expect(laptop.ctx.nodes.call(linked.id, 'bots.create', [], AT_THE_WINDOW)).rejects.toThrow(/not allowed/)
@@ -356,6 +365,8 @@ it('pins each public key at pairing and learns each missing key on a legacy link
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
+  expect(laptop.ctx.nodes.list()[0]?.encrypted).toBe(true)
+  expect(home.remote?.status().devices[0]?.encrypted).toBe(true)
   const expected = ['info', 'node.key_learned', { data: { fingerprint: laptop.ctx.nodes.self().fingerprint } }]
   expect(learned()).toEqual([expected])
 
@@ -385,7 +396,7 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   from.ctx.nodes.key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
   await home.remote?.enable()
 
-  await until(() => laptop.ctx.nodes.list()[0]?.problem === KEY_CHANGED)
+  await until(() => laptop.ctx.nodes.list()[0]?.problem === (changed === 'home' ? WRONG_COMPUTER : KEY_CHANGED))
   expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline')
   if (changed === 'laptop') expect(home.remote?.status().devices[0]).toMatchObject({ online: false, problem: KEY_CHANGED })
   expect(records(to, changed === 'home' ? 'nodes.json' : 'devices.json')[0]?.key).toEqual(expectedKey)
@@ -395,6 +406,83 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   ])
   const { entries } = await to.ctx.log.query({ eventPrefix: 'node.key_mismatch' })
   expect(entries.map(entry => entry.data)).toEqual([data])
+})
+
+it('reconnects after the certificate changes and refuses a certificate with another key', async () => {
+  const issued = vi.spyOn(NodeKey.prototype, 'certificate')
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const key = home.ctx.nodes.key!
+  const nodeId = await linkTo(laptop, home)
+  const first = issued.mock.results[0]?.value
+  const replacement = key.certificate()
+  expect(replacement.cert).not.toEqual(first.cert)
+  const stranger = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey).certificate()
+  issued.mockReturnValue(replacement)
+
+  await remote.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  await remote.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  await expect(laptop.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(home.ctx.bots.list())
+  const { entries } = await laptop.ctx.log.query({ eventPrefix: 'link.encrypted' })
+  expect(entries.map(entry => entry.data)).toEqual([{ nodeId, direction: 'outgoing' }])
+
+  await remote.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  issued.mockReturnValue(stranger)
+  const signed = vi.spyOn(key, 'sign')
+  const devices = readFileSync(join(home.dataDir, 'devices.json'), 'utf8')
+  await remote.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.problem === WRONG_COMPUTER)
+  expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline')
+  expect(signed.mock.calls.some(([type]) => type === TICKET_PROOF)).toBe(false)
+  expect(readFileSync(join(home.dataDir, 'devices.json'), 'utf8')).toBe(devices)
+  expect(records(laptop, 'nodes.json')[0]?.key).toEqual(key.jwk)
+})
+
+it('keeps a saved link to an older computer on HTTP and WebSocket', async () => {
+  const oldKey = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const requests: Array<string | undefined> = []
+  const old = createServer((request, response) => {
+    requests.push(request.url)
+    if (request.url !== '/ticket') return response.writeHead(405).end()
+    if (request.headers.authorization !== 'Bearer saved-token') return response.writeHead(401).end()
+    response.writeHead(200).end(JSON.stringify({
+      ticket: 'old-ticket', key: oldKey.jwk, keyProof: oldKey.sign(TICKET_PROOF, { nonce: request.headers[TICKET_NONCE], ticket: 'old-ticket' }),
+    }))
+  })
+  const sockets = new WebSocketServer({ server: old })
+  sockets.on('connection', (socket, request) => {
+    requests.push(request.url)
+    socket.send(JSON.stringify({ hello: { seq: 0 } }))
+    socket.on('message', raw => {
+      const { id, method } = JSON.parse(String(raw))
+      if (id !== undefined) socket.send(JSON.stringify({ id, result: method === 'nodes.self' ? { id: 'old', name: 'Old Mac' } : [] }))
+    })
+  })
+  const port = await freePort()
+  await new Promise<void>((resolve, reject) => { old.once('error', reject); old.listen(port, '127.0.0.1', resolve) })
+  try {
+    const first = await computer()
+    await first.ctx.secrets.set('node/old', 'saved-token')
+    writeFileSync(join(first.dataDir, 'nodes.json'), JSON.stringify([{
+      id: 'old', name: 'Old Mac', url: `http://127.0.0.1:${port}`, linkedAt: Date.now(), key: oldKey.jwk,
+    }]))
+    await first.ctx.fiber.dispose()
+    const laptop = await computer({ dataDir: first.dataDir })
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+    expect(laptop.ctx.nodes.list()[0]).toMatchObject({ encrypted: false, name: 'Old Mac' })
+    await expect(laptop.ctx.nodes.call('old', 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([])
+    expect(requests).toEqual([expect.stringMatching(/^\/link\/tls\?nonce=/), '/ticket', expect.stringContaining('ticket=old-ticket')])
+    await laptop.ctx.fiber.dispose()
+  } finally {
+    for (const socket of sockets.clients) socket.terminate()
+    sockets.close()
+    old.closeAllConnections()
+    await new Promise<void>(resolve => old.close(() => resolve()))
+  }
 })
 
 it('shows the sharing computer’s ended permission and clears it when renewed', async () => {

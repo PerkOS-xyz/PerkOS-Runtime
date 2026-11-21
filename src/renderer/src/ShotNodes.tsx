@@ -12,8 +12,8 @@ const shot = new URLSearchParams(location.search)
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const older: NodeView = { id: 'older', name: 'Office Mac', version: '0.1.1180', state: 'online', url: 'http://office:3170', queued: [], linkedAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Linux workstation', builderLimitEditable: true, fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
-  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
+  { id: 'studio', name: 'Linux workstation', builderLimitEditable: true, fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0, encrypted: true },
+  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000, encrypted: false },
   ...(shot.has('updateReport') ? [older] : []),
 ]
 const now = Date.now()
