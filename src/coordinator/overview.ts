@@ -3,7 +3,7 @@ import type { SparkyStatus } from '../shared/sparky-status'
 import type { Coordinator } from './client'
 import { readComputers } from './workload'
 
-export async function overview(client: Coordinator) {
+export async function overview(client: Pick<Coordinator, 'call'>) {
   const [{ readings }, projectResults] = await Promise.all([
     readComputers(client, false),
     client.call<Array<Pick<Project, 'id' | 'name'>>>('projects.list').then(projects =>

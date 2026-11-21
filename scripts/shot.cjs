@@ -140,22 +140,26 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
         clearTimeout(timeout); finish(0)
         return
       }
-      await capture.check?.(context)
+      const themeId = capture.projectTheme ?? capture.globalTheme
       let unthemed
-      if (capture.projectTheme) {
-        // Keep the same board, scroll position and viewport for both frames.
+      if (themeId) {
+        // Keep the same view, scroll position and viewport for both frames.
         const baseline = await contents.capturePage()
         if (baseline.isEmpty()) return toolFailure('Unthemed capture returned an empty image')
         unthemed = baseline.toBitmap()
-        const theme = JSON.stringify(capture.projectTheme)
+        const theme = JSON.stringify(themeId)
+        const applyTheme = capture.projectTheme
+          ? `window.perkosTheme.setProjectTheme(${theme}, false)`
+          : `window.perkosTheme.choose(${theme})`
         await contents.executeJavaScript(`(() => {
-          window.perkosTheme.setProjectTheme(${theme}, false)
+          ${applyTheme}
           if (document.documentElement.dataset.theme !== ${theme}) {
-            throw new Error(${JSON.stringify(`Theme "${capture.projectTheme}" did not apply to view "${view}"`)})
+            throw new Error(${JSON.stringify(`Theme "${themeId}" did not apply to view "${view}"`)})
           }
           return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
         })()`)
       }
+      await capture.check?.(context)
       const changedLayout = capture.paint
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
@@ -168,7 +172,7 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
       if (image.isEmpty()) return toolFailure('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)
-      if (unthemed?.equals(image.toBitmap())) throw new Error(`Theme "${capture.projectTheme}" matches the unthemed capture for view "${view}"`)
+      if (unthemed?.equals(image.toBitmap())) throw new Error(`Theme "${themeId}" matches the unthemed capture for view "${view}"`)
       await writeArtifact(out, image.toPNG())
       console.log(`${out} (${size[1]}x${size[2]})`)
       clearTimeout(timeout); finish(0)

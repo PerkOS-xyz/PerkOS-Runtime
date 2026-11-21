@@ -213,7 +213,10 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: 'The last attempt could not run commands, so nothing in the folder was ever run. Run the checks before trusting it.',
   })
-  return notes.concat(buildLimits(project).lines === 0 ? [] : [
+  return notes.concat({
+    name: 'Task scope', priority: 1, required: true,
+    text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+  }, buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
       text: [limitSummary(buildLimits(project, input.reviewBudget)),
@@ -2702,12 +2705,31 @@ export class Work extends Service {
   /** Read a PR and finish merged work before any repair or merge preparation. */
   async reconcilePullRequest(task: Task): Promise<PullRequestState> {
     if (this.gone()) return undefined
-    if (task.pr === undefined) return 'OPEN'
+    let url = task.pr
+    if (url === undefined) {
+      const current = this.ctx.projects.task(task.id)
+      if (current?.status !== 'Review' || current.pr !== undefined || !this.ctx.projects.owns(current)
+        || current.branch === undefined || current.pushRepo === undefined) return 'OPEN'
+      const folder = this.pullRequestFolder(current)
+      if (folder === undefined) return 'OPEN'
+      const last = this.mergeLookedAt.get(task.id)
+      if (last !== undefined && Date.now() - last < MERGE_MS) return 'OPEN'
+      this.mergeLookedAt.set(task.id, Date.now())
+      const pr = await this.pullRequests.find(folder, { github: current.pushRepo, branch: current.branch }, 'merged')
+        .catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest find', undefined, { taskId: task.id }))
+      if (this.gone() || this.ctx.nodes.updater?.applying) return undefined
+      if (pr?.state !== 'MERGED') return 'OPEN'
+      const latest = this.ctx.projects.task(task.id)
+      if (latest?.status !== 'Review' || latest.pr !== undefined || !this.ctx.projects.owns(latest)
+        || latest.branch !== current.branch || latest.pushRepo !== current.pushRepo) return undefined
+      url = pr.url
+      task = this.ctx.projects.record(task.id, { pr: url })
+    }
     if (!this.ctx.projects.owns(task)) return undefined
-    const key = JSON.stringify([task.id, task.pr])
+    const key = JSON.stringify([task.id, url])
     const pending = this.reconciling.get(key)
     if (pending !== undefined) return pending
-    const check = this.readPullRequest(task, task.pr).finally(() => { this.reconciling.delete(key) })
+    const check = this.readPullRequest(task, url).finally(() => { this.reconciling.delete(key) })
     this.reconciling.set(key, check)
     return check
   }
@@ -2814,7 +2836,12 @@ export class Work extends Service {
           if (current === undefined) continue
           task = current
         }
-        if (task.status === 'Done' || task.pr === undefined) continue
+        if (task.status === 'Done') continue
+        if (task.pr === undefined) {
+          if (task.status === 'Review' && await this.reconcilePullRequest(task) === 'MERGED') merged += 1
+          if (this.gone() || updater?.applying) return merged
+          continue
+        }
         if (task.dispatchState !== 'awaiting_merge') {
           // Extra reconciliation never prepares a merge or changes unmerged work.
           // Keep approved work's existing polling cadence, including explicit checks.
@@ -4687,6 +4714,7 @@ export class Work extends Service {
       const canSplit = task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
       const context = workContext({ canSplit, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
+      const taskNamesCommand = (command: string) => [promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command))
       let ran = false
       let denied = false
       const proofIssues = new Map<string, ProofIssue>()
@@ -4708,13 +4736,15 @@ export class Work extends Service {
           if (outcome === 'ran') ran = true
           else denied = true
         }, (command, reason, refused) => {
-          if (refused && editsFiles(command)) {
+          if (refused && (/[\r\n]/.test(command) || editsFiles(command))) {
             refusedEdit = true
             run.state.text = ''
             proofIssues.delete(command)
             return true
           }
-          if (reason === undefined) proofIssues.delete(command)
+          if (reason === undefined || (refused && !checks.some(check => check.command === command) && !taskNamesCommand(command))) {
+            proofIssues.delete(command)
+          }
           else proofIssues.set(command, { command, reason })
           return false
         })
@@ -4762,7 +4792,7 @@ export class Work extends Service {
           (oneLine.length > 72 && answer.includes('Bash(' + oneLine.slice(0, 72) + '...')) ||
           (proofIssues.size === 1 && launchFailure(reason) !== undefined &&
             /\b(?:launcher|launch|startup|process|Electron)\b[^.\n]{0,80}\b(?:aborted|failed|crashed|did not start)\b/i.test(answer)) ||
-          ([promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command)) &&
+          (taskNamesCommand(command) &&
             /denied|refused|blocked|abort|could not (?:run|start|launch)/i.test(answer))
       })
       const noted = this.ctx.projects.task(taskId)

@@ -15,6 +15,8 @@ import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import type { WorkloadCharts } from '../src/shared/sparky-workload'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { activeMergeStalls } from '../src/main/merge-stall'
+import { overview } from '../src/coordinator/overview'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
@@ -2225,6 +2227,26 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('returns the active window merge stall to a connected coordinator', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const alert = { since: Date.now() - 31 * 60_000, at: Date.now(), text: 'The merge turn cannot be read.' }
+      activeMergeStalls(ctx).set(project.id, alert)
+      const host: ApiHost = { openExternal: async () => {}, pickFolder: async () => undefined, scope: 'coordinate', local: false }
+      const api = createApi(ctx, host).handlers
+      const readOverview = () => overview({
+        call: async <T>(method: string, args: unknown[] = []) => await api[method]!(...args) as T,
+      })
+      expect((await readOverview()).needsPerson).toContainEqual({
+        project: { id: project.id, name: project.name },
+        name: 'Merge turn stalled', reason: alert.text, since: alert.since, action: 'Check the project merge turn.',
+      })
+      activeMergeStalls(ctx).delete(project.id)
+      expect((await readOverview()).needsPerson.some(item => item.reason === alert.text)).toBe(false)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
     const ctx = await core()
     let projectId: string
@@ -2383,6 +2405,7 @@ describe('Sparky proposals', () => {
         ['reviewRoundLimit', 4, '3', '4'],
         ['router', 'here', 'Nobody', name + ' (task moves off)'],
         ['routerMoves', true, name + ' (task moves off)', name + ' (task moves on)'],
+        ['excludedBuildAgents', [nodeId + ':' + agent.id], 'None', nodeId + ':' + agent.id],
         ['merger', { nodeId, agentId: agent.id }, 'You, on GitHub', agent.name + ' on ' + name.split(' · ')[0]],
         ['mergeAfterApproval', true, 'Ask me to merge', 'Merge on its own'],
         ['mergeMaxLines', 900, '700 lines', '900 lines'],
@@ -2404,6 +2427,7 @@ describe('Sparky proposals', () => {
         merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
         checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
         mergeSensitivePaths: ['private/**'],
+        excludedBuildAgents: [nodeId + ':' + agent.id],
       })
       expect(ctx.projects.project(project.id)?.access).toBe(before.access)
       const person = await offer(ctx, project.id, [

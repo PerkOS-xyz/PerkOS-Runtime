@@ -29,6 +29,7 @@ import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
+import { activeMergeStalls } from '../merge-stall'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
@@ -1329,6 +1330,7 @@ export class SparkyDesk extends Service {
         : this.ctx.nodes.knownBots(nodeId)?.find(bot => bot.id === id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now,
+      mergeStall: activeMergeStalls(this.ctx).get(project.id),
       ...(details?.since === undefined ? {} : { since: details.since }),
       ...(details?.freeComputers === undefined ? {} : { freeComputers: details.freeComputers }),
       ...(details?.complete || groups === undefined ? {} : { groups }),

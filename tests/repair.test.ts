@@ -15,8 +15,8 @@ import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUC
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
-import type { GitPullRequest, Project, Task } from '../src/shared/contract'
-import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
+import type { GitPullRequest, Project, Task, TaskReview } from '../src/shared/contract'
+import { OLD_LOOK_VERDICT, reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -950,7 +950,11 @@ it.each(['conflicts', 'retry', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabl
   },
 )
 
-it.each(['unchanged', 'changed'] as const)('handles a clean update of a person-approved change: %s', async outcome => {
+it.each([
+  ['person', 'unchanged'],
+  ['person', 'changed'],
+  ['reviewer', 'unchanged'],
+] as const)('handles a clean update of a %s-approved change: %s', async (approvalBy, outcome) => {
   const pr = 'https://github.com/a/b/pull/1'
   const view = async () => ({ number: 1, url: pr, title: 'Change', state: 'OPEN' as const })
   let pushed = ''
@@ -967,7 +971,7 @@ it.each(['unchanged', 'changed'] as const)('handles a clean update of a person-a
     throw new Error(`Unexpected GitHub route: ${route}`)
   })
   const ctx = await machine(view, github)
-  const { project, task } = board(ctx)
+  const { project, task, reviewer } = board(ctx)
   const folder = join(machines.at(-1)!.dir, 'worktree')
   mkdirSync(folder)
   const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
@@ -984,7 +988,12 @@ it.each(['unchanged', 'changed'] as const)('handles a clean update of a person-a
   sh('commit', '-qam', 'Task change')
   const head = sh('rev-parse', 'HEAD')
   sh('checkout', '-q', 'main')
-  write(`new first line\nfirst\nsecond\nthird\n${outcome === 'changed' ? 'after' : 'before'}\n`)
+  if (approvalBy === 'reviewer') {
+    writeFileSync(join(folder, 'unrelated.txt'), 'Main only\n')
+    sh('add', 'unrelated.txt')
+  } else {
+    write(`new first line\nfirst\nsecond\nthird\n${outcome === 'changed' ? 'after' : 'before'}\n`)
+  }
   sh('commit', '-qam', 'Main change')
   const main = sh('rev-parse', 'HEAD')
   sh('update-ref', 'refs/remotes/origin/main', main)
@@ -999,10 +1008,36 @@ it.each(['unchanged', 'changed'] as const)('handles a clean update of a person-a
   const review = vi.spyOn(ctx.work, 'repairReview')
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: 'merger', name: 'Merger' })
   const at = Date.now() - 6 * 60_000
+  const approval = approvalBy === 'person'
+    ? { mergeApproval: { at }, reviewNotice: 'Person decided.' }
+    : { reviewedBy: reviewer.name, reviewedAt: at, reviewTree: sh('rev-parse', 'HEAD^{tree}'), reviewNotice: mergePolicy.CATCH_UP_NOTICE }
   const approved = ctx.projects.record(task.id, {
-    status: 'Review', pr, worktree: folder, pushRepo: 'a/b', branch: 'task', approvalBy: 'person', approvedHead: head,
-    diffBase: base, mergeApproval: { at }, dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.',
+    status: 'Review', pr, worktree: folder, pushRepo: 'a/b', branch: 'task', approvalBy, approvedHead: head,
+    diffBase: base, dispatchState: 'awaiting_merge', ...approval,
   })
+  if (approvalBy === 'reviewer') {
+    const record = {
+      id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: reviewer.id, agentName: reviewer.name,
+      nodeId: ctx.nodes.self().id, nodeName: 'Desk', source: reviewSource(approved), prompt: 'Review',
+      state: 'queued' as const, note: '', createdAt: at,
+    }
+    ctx.projects.createReview(record)
+    ctx.projects.recordReview(record, { state: 'approved', finishedAt: at })
+    const work = ctx.work as unknown as { reviewerMerge(project: Project, task: Task, review: TaskReview): Promise<string | undefined> }
+    const merge = vi.spyOn(work, 'reviewerMerge').mockResolvedValue(undefined)
+
+    await ctx.work.checkMerges()
+
+    expect(pushed).toBe(sh('rev-parse', 'HEAD'))
+    expect(pushed).not.toBe(head)
+    expect(sh('diff', head, pushed, '--', 'change.txt')).toBe('')
+    const kept = { approvalBy: 'reviewer', approvedHead: pushed, reviewedBy: reviewer.name, reviewedAt: at, dispatchState: 'awaiting_merge' }
+    expect(ctx.projects.task(task.id)).toMatchObject(kept)
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ id: project.id }), expect.objectContaining(kept),
+      expect.objectContaining({ id: record.id, state: 'approved' }), undefined)
+    expect(review).not.toHaveBeenCalled()
+    return
+  }
   ctx.projects.recordMerge(approved, { id: 'card', pr, head, state: 'blocked', summary: '', reason: MERGE_CARD_CONFLICT, blockedAt: at })
 
   await ctx.repair.pass()
