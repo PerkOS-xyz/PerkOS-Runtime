@@ -22,6 +22,7 @@ let connections: string[]
 let initialSeq: number
 const router = { nodeId: 'router-id', name: 'Router', moves: true }
 let projectRouter: typeof router | undefined
+let projectRemovalError: string | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
 const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
@@ -44,6 +45,7 @@ beforeEach(async () => {
   pairs = []; calls = []; connections = []
   initialSeq = 1
   projectRouter = undefined
+  projectRemovalError = undefined
   directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
   server = createServer(async (req, res) => {
     let body = ''
@@ -62,8 +64,12 @@ beforeEach(async () => {
       const message = JSON.parse(String(raw))
       calls.push(message)
       if (message.method === 'nodes.call' && message.args[1] === 'bots.update') return
+      if (message.method === 'projects.remove' && projectRemovalError) {
+        socket.send(JSON.stringify({ id: message.id, error: projectRemovalError }))
+        return
+      }
       const results: Record<string, unknown> = {
-        'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
+        'projects.list': [{ id: 'other-project', name: 'Other project', router }, { id: 'project', name: 'Test project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
           merged: [{ taskId: 'merged', code: 'TASK-3', name: 'Shipped', at: 900 }],
           running: [
@@ -133,6 +139,28 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
   expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
   expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
 })
+it.each(['Other project', 'test project', 'Test project '])('refuses deletion with the name %j without calling projects.remove', async name => {
+  await client.pair('123456')
+  await expect(callTool(client, 'project_remove', { project: 'project', name })).rejects.toThrow('The project ID and exact name did not match.')
+  expect(calls.map(call => call.method)).toEqual(['projects.list'])
+})
+
+it('calls projects.remove when the project ID and exact name match', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'project_remove', { project: 'project', name: 'Test project' })).toBe('Project deleted.')
+  expect(calls.map(({ method, args }) => ({ method, args }))).toEqual([
+    { method: 'projects.list', args: [] },
+    { method: 'projects.remove', args: ['project'] },
+  ])
+})
+
+it('preserves the app refusal when deleting a project', async () => {
+  await client.pair('123456')
+  projectRemovalError = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
+  await expect(callTool(client, 'project_remove', { project: 'project', name: 'Test project' }))
+    .rejects.toHaveProperty('message', projectRemovalError)
+})
+
 it('sends task_create and task_send_back using project-scoped waits', async () => {
   await client.pair('123456')
   await callTool(client, 'task_create', { project: 'project', name: 'Next', prompt: 'Do it', agent: 'agent', computer: 'computer', priority: 'High', waits: ['TASK-1'] })
@@ -300,6 +328,9 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   expect(listed.find(t => t.name === 'task_create')).toMatchObject({
     inputSchema: { required: ['project', 'name', 'prompt'], properties: { pin: { type: 'boolean' } } },
   })
+  expect(listed.find(t => t.name === 'project_remove')).toMatchObject({
+    inputSchema: { required: ['project', 'name'], properties: { project: { type: 'string' }, name: { type: 'string' } } },
+  })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
   expect(listed.find(t => t.name === 'overview')?.description).toContain('Use workload for charts.')
   send(5, 'tools/call', { name: 'overview', arguments: {} })
@@ -320,7 +351,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
       { id: 'local-id', online: true, loadPerCorePercent: [50, 25, 12.5], builderSlots: { used: 1, allowed: 2, setting: 2 } },
       { id: 'other-id', online: false, lastSeenAt: 700, loadPerCorePercent: null, builderSlots: { used: null, allowed: null, setting: null } },
     ],
-    failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
+    failures: expect.arrayContaining([{ project: { id: 'project', name: 'Test project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
   expect(overview.running[2]).not.toHaveProperty('phase')
   expect(calls.map(call => call.method)).not.toContain('logs.query')
