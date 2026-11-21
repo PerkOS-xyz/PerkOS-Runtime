@@ -9,13 +9,14 @@ const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const boardTheme = /^board-(ethereum|base|solana|robinhood-chain|stellar|stacks)$/.exec(view)?.[1]
 const maximized = view === 'board-maximized'
+const notifications = view === 'board-notifications-closed' || view === 'board-notifications-open'
 const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
 const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
 const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -41,9 +42,10 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme ? 'board' : homeKnowledge ? 'home' : view
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
-      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
+      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications ? 'board' : homeKnowledge ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
+      const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
+        : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
         : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
         : view === 'settings-computer-held' ? '[data-shot-ready] .computer-pressure-notice'
@@ -64,6 +66,29 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
           window.perkosTheme.setUseProjectThemes(false)
           window.perkosTheme.choose(${theme})
           if (document.documentElement.dataset.theme !== ${theme}) throw new Error('Board theme did not apply')
+        })()`)
+      }
+      if (notifications) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const button = document.querySelector('.project-notifications-button')
+          const tabs = document.querySelector('.desk-center-tabs')
+          const columns = document.querySelector('.board-columns')
+          if (!button || button.textContent !== '37' || tabs?.nextElementSibling !== columns || !columns) {
+            throw new Error('Notifications fixture must show 37 items and the columns directly after the tabs')
+          }
+          if (${view === 'board-notifications-open'}) button.click()
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const panel = document.querySelector('.project-notifications-panel:popover-open')
+          if (${view === 'board-notifications-open'}) {
+            if (!panel || panel.querySelectorAll('.sparky-note').length !== 37 || panel.scrollHeight <= panel.clientHeight) {
+              throw new Error('Notifications panel must open with a scrollable list of 37 notices')
+            }
+            const bounds = panel.getBoundingClientRect()
+            if (bounds.top < button.getBoundingClientRect().bottom || bounds.left < 0 || bounds.right > innerWidth || bounds.bottom > innerHeight) {
+              throw new Error('Notifications panel must fit below the bell')
+            }
+            await Promise.all([...panel.querySelectorAll('.sparky-note')].flatMap(row => row.getAnimations().map(animation => animation.finished)))
+          } else if (panel) throw new Error('Notifications panel must start closed')
         })()`)
       }
       if (composer) {

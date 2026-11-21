@@ -34,6 +34,8 @@ it.each<ShotCase>([
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
+  { view: 'board-notifications-closed', density: undefined, chat: 'open' },
+  { view: 'board-notifications-open', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
   { view: 'nodes-map', density: undefined, chat: 'open' },
@@ -113,19 +115,24 @@ it.each<ShotCase>([
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
+  const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
   const painted = themedBoard || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings || themedBoard ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((themedBoard ? 2 : painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(Boolean(themedBoard)))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(notifications))
   if (themedBoard) {
     expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
     expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
     expect(executeJavaScript.mock.invocationCallOrder[2]).toBeLessThan(invalidate.mock.invocationCallOrder[0]!)
   }
   if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(composer[3] === 'draft' ? 'await write(draft(5))\n          checkClearance()' : "await write('')\n          checkClearance()")
+  if (notifications) {
+    expect(executeJavaScript.mock.calls[0]?.[0]).toContain('37 items need you')
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`if (${view.endsWith('-open')}) button.click()`)
+  }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(JSON.stringify(readySelector).slice(1, -1))
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
