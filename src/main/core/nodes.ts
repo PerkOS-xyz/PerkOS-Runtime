@@ -16,10 +16,11 @@ import type { BoardSnapshot } from '../../shared/board-events'
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
+import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerVersion, Bot, ChatMessage, CoreEvent, LinkShare, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
-import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import type { ComputerUpdateAnswer, ComputerVersion, Bot, ChatMessage, CoreEvent, LinkPermission, LinkShare, LinkWaiting, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus, UpdateAnswer } from '../../shared/contract'
+import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
@@ -27,6 +28,7 @@ import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
 import { NodeLink, type LinkOptions } from './node-link'
 import { PeerLinkJournal } from './peer-link-journal'
@@ -115,6 +117,7 @@ interface Linked {
   linkedAt: number
   lastSeenAt?: number
   permissionEnded?: number | null
+  permission?: LinkPermission
   share?: LinkShare
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
@@ -150,7 +153,7 @@ export function nodeAddress(address: string): string {
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /** What a computer answers when it lets this one in. */
-interface Admitted { token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
+interface Admitted { permission?: LinkPermission; token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
 
 /** Why the other computer's account statement was not taken, said to the person at this one. */
 const NOT_LINKED: Record<NotPeer, string> = {
@@ -198,6 +201,33 @@ export class Nodes extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     await this.updater?.updateNow()
   }
+
+  async requestUpdate(): Promise<UpdateAnswer> {
+    if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
+    return this.updater.requestUpdate()
+  }
+
+  async updateAll(): Promise<ComputerUpdateAnswer[]> {
+    const answers = await Promise.all(this.linked().map(async ({ id, name }) => ({
+      id, name, answer: await this.requestPeerUpdate(id),
+    })))
+    // Collect the linked computers' answers before this computer can restart.
+    return [{ ...this.identity, answer: await this.requestUpdate() }, ...answers]
+  }
+
+  private async requestPeerUpdate(id: string): Promise<UpdateAnswer> {
+    const link = this.links.get(id)
+    if (!link?.open) return 'no-answer'
+    try {
+      const computer = await link.call<ComputerVersion>('nodes.self', [], AT_THE_WINDOW)
+      if (computer?.updateRequestsSupported !== true) return 'unsupported'
+      return await link.call<UpdateAnswer>('nodes.requestUpdate', [], AT_THE_WINDOW)
+    } catch (error) {
+      if (reasonOf(error) === 'Unknown call nodes.requestUpdate.') return 'unsupported'
+      return 'no-answer'
+    }
+  }
+
   updateOrigin = ''
 
   saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
@@ -227,6 +257,7 @@ export class Nodes extends Service {
   private readonly storedId: string | undefined
   key?: NodeKey
   private readonly links = new Map<string, NodeLink>()
+  private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string }>()
   private readonly adopting = new Set<string>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
@@ -270,9 +301,7 @@ export class Nodes extends Service {
   }
 
   async [Service.init](): Promise<void> {
-    const key = await nodeKey(this.ctx.secrets, true, created => {
-      this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
-    })
+    const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
     if (key !== undefined) this.key = key
     // Existing IDs index local and shared records. New computers use the full key hash.
     if (this.storedId === undefined) {
@@ -297,7 +326,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true }
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true }
   }
 
   /**
@@ -398,6 +427,7 @@ export class Nodes extends Service {
   list(): NodeView[] {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
+      const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
       const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       return {
         ...computer,
@@ -410,6 +440,7 @@ export class Nodes extends Service {
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
         ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
+        ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
@@ -420,30 +451,77 @@ export class Nodes extends Service {
     this.ctx.emit('nodes/changed', this.list())
   }
 
-  /**
-   * Link another computer: with the one-time code it shows in Settings, under Devices, or with no code when both
-   * computers are signed in to the same PerkOS account.
-   * @param address - its address or name.
-   * @param code - the six digits it shows. Empty to link by the account.
-   * @returns the linked computer.
-   */
-  async link(address: string, code: string): Promise<NodeView> {
-    const url = nodeAddress(address)
-    if (code.trim() === '') {
-      const { admitted, deviceId } = await this.byAccount(url)
-      return this.adopt(url, admitted, deviceId)
+  /** Start linking and return the number to read at the sharing computer. */
+  async link(address: string, code: string): Promise<LinkWaiting> {
+    let fingerprint: string | undefined
+    if (address.trim().startsWith('perkos-link:')) {
+      const invite = new URL(address.trim())
+      address = invite.searchParams.get('address') ?? ''
+      code = invite.searchParams.get('code') ?? ''
+      fingerprint = invite.searchParams.get('fingerprint') ?? ''
+      if (invite.hostname !== 'invite' || !/^[0-9A-F]{4}(?:-[0-9A-F]{4}){3}$/.test(fingerprint) || !/^\d{6}$/.test(code)) throw new Error('That computer invitation is incomplete.')
     }
-    const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id, key: this.key?.jwk } })
-    // Silent: a body that is not JSON has no token, which is said to the person just below.
-    const body = await response.json().catch(() => ({})) as Admitted
-    if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
-    return this.adopt(url, body)
+    const url = nodeAddress(address)
+    code = code.trim()
+    if (code === '') return this.byAccount(url)
+    if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit invitation code.')
+    if (this.key === undefined) throw new Error('Unlock this computer’s key before linking.')
+    const exchange = startExchange(this.key)
+    const first = await this.ask(url, '/pair/computer', exchange.hello)
+    const answer = await this.linkAnswer(first, 'That computer did not open a computer invitation.')
+    const { channel, peer, reveal } = exchange.finish(answer, { ...this.linkIdentity(), code }, fingerprint)
+    const second = await this.ask(url, '/pair/computer/finish', reveal)
+    return this.keepWaiting(url, second, channel, peer, reveal.id)
+  }
+
+  private linkIdentity() {
+    return { nodeId: this.identity.id, name: this.identity.name, system: platform(), version: this.version.version ?? '' }
+  }
+
+  private async linkAnswer(response: Response, fallback: string): Promise<Record<string, unknown>> {
+    // Silent: a non-JSON reply has no error message or link fields, so the response checks use their fallback messages.
+    const body = objectOf(await response.json().catch(() => ({})))
+    if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : fallback)
+    return body
+  }
+
+  private async keepWaiting(url: string, response: Response, channel: LinkChannel, key: PublicJwk, id: string, accountId?: string): Promise<LinkWaiting> {
+    const fallback = 'That computer did not finish the link. Try again.'
+    const body = await this.linkAnswer(response, fallback)
+    if (response.status !== 202 || body.id !== id) throw new Error(fallback)
+    const now = Date.now()
+    // Use the local clock for polling; the sharing computer independently enforces its own deadline.
+    const expiresAt = now + 600_000
+    for (const [id, pending] of this.waiting) if (pending.expiresAt <= now) this.waiting.delete(id)
+    if (this.waiting.size >= 32) this.waiting.delete(this.waiting.keys().next().value!)
+    this.waiting.set(id, { url, channel, key, expiresAt, accountId })
+    return { id, check: channel.check, expiresAt }
+  }
+
+  async finishLink(id: string): Promise<NodeView | undefined> {
+    const pending = this.waiting.get(id)
+    if (pending === undefined || pending.expiresAt <= Date.now()) {
+      this.waiting.delete(id)
+      throw new Error('That link request expired.')
+    }
+    const { url, channel, key, accountId } = pending
+    const response = await this.ask(url, '/pair/computer/status', { id, poll: channel.poll })
+    if (response.status === 202) return undefined
+    if (response.status === 403 || response.status === 410) this.waiting.delete(id)
+    const body = await this.linkAnswer(response, 'That computer did not finish the link.')
+    if (this.waiting.get(id) !== pending) throw new Error('That link request is no longer waiting.')
+    const grant = objectOf(channel.open('grant', body.grant)) as Admitted
+    const offered = publicJwk(grant.key)
+    if (offered === undefined || thumbprintOf(offered) !== thumbprintOf(key)) throw new Error(KEY_CHANGED)
+    const node = await this.adopt(url, grant, accountId)
+    this.waiting.delete(id)
+    return node
   }
 
   /** Ask the other computer one thing while linking. */
   private async ask(url: string, path: string, body: unknown): Promise<Response> {
     try {
-      return await fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) })
+      return await fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(15_000) })
     } catch {
       throw new Error(`Could not reach ${url}. Check that PerkOS Runtime is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
     }
@@ -457,16 +535,17 @@ export class Nodes extends Service {
    * @returns what a code would have brought (this computer's token there, and which node that is), and the
    *   other computer's id in the account, kept with the link.
    */
-  private async byAccount(url: string): Promise<{ admitted: Admitted; deviceId: string }> {
+  private async byAccount(url: string): Promise<LinkWaiting> {
     const account = this.ctx.get('account')
     if (account === undefined || account.get() === undefined) throw new Error('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
     const own = await account.linking()
     // Signed in, with nothing to show for it: no key of its own, or a statement that ran out and no connection to renew it.
     if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
     const nonce = randomBytes(32).toString('base64url')
-    const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+    const exchange = startExchange(own.key)
+    const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce, exchange: exchange.hello })
     // Silent: a body that is not JSON fails the checks below, which say why to the person.
-    const shown = await first.json().catch(() => ({})) as { challenge?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
+    const shown = await first.json().catch(() => ({})) as { challenge?: unknown; exchange?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
     if (!first.ok) {
       // A computer that does not know this way of linking answers as for any unknown page.
       if (first.status === 404 || first.status === 405) throw new Error('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
@@ -479,15 +558,16 @@ export class Nodes extends Service {
     if (typeof shown.challenge !== 'string' || typeof shown.nonce !== 'string' || said === undefined || said['use'] !== 'perkos-link' || said['nonce'] !== nonce || said['from'] !== peer.deviceId || said['to'] !== own.deviceId) {
       throw new Error('That computer could not prove it holds its key. Nothing was linked.')
     }
+    if (shown.exchange === undefined) throw new Error('That computer did not finish the link. Try again.')
+    const { channel, reveal, peer: key } = exchange.finish(objectOf(shown.exchange), this.linkIdentity(), nodeFingerprint(peer.jwk))
+    if (reveal.id !== shown.challenge || thumbprintOf(key) !== thumbprintOf(peer.jwk)) throw new Error(KEY_CHANGED)
     const second = await this.ask(url, '/pair/account/finish', {
       challenge: shown.challenge,
+      exchange: reveal,
       // `proves`: this computer will sign each connection with its key, so the other may keep the key and ask for it.
       proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000), proves: true }),
     })
-    // Silent: a body that is not JSON has no token, which is said to the person just below.
-    const admitted = await second.json().catch(() => ({})) as Admitted
-    if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
-    return { admitted: { ...admitted, key: peer.jwk }, deviceId: peer.deviceId }
+    return this.keepWaiting(url, second, channel, key, reveal.id, peer.deviceId)
   }
 
   /**
@@ -513,7 +593,7 @@ export class Nodes extends Service {
       const others = this.linked().filter(each => each.id !== id)
       // A link made again with a code no longer depends on the account.
       const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
-      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, ...account, ...(offered === undefined ? {} : { key: offered }) }])
+      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }) }])
     } finally {
       this.adopting.delete(id)
     }
@@ -560,8 +640,8 @@ export class Nodes extends Service {
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
-    // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
+    // These calls are live and never stored in the linked-computer cache.
+    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -743,6 +823,7 @@ export class Nodes extends Service {
 
   /** This computer is no longer signed in: the links it made by the account are closed. Those made with a code stay. */
   private accountGone(): void {
+    for (const [id, pending] of this.waiting) if (pending.accountId !== undefined) this.waiting.delete(id)
     for (const node of this.linked()) if (node.account !== undefined) this.close(node, 'signed-out')
   }
 
@@ -772,10 +853,7 @@ export class Nodes extends Service {
   private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
     if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
     if (this.problems.get(nodeId) !== KEY_CHANGED) {
-      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
-        expectedFingerprint: nodeFingerprint(expected),
-        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
-      } })
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? expected) } })
     }
     return false
   }
@@ -807,6 +885,10 @@ export class Nodes extends Service {
       disconnected: reason => journal?.disconnect(reason),
       state: open => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
+        else {
+          const share = this.shares.get(nodeId)
+          if (share !== undefined) delete share.builderLimitEditable
+        }
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
@@ -891,8 +973,10 @@ export class Nodes extends Service {
     const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
+    // Editing support belongs to this connection. A reconnect may be to an older version.
+    const { builderLimitEditable: _live, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
-      ...node, share, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
     } : node))
     if (changed) {
       this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
@@ -907,7 +991,7 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed) this.changed()
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
     return changed
   }
 

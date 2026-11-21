@@ -1,6 +1,6 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, MERGE_TURN_TIMED_OUT } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry } from './review-exits'
 
 export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
   return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)
@@ -23,7 +23,7 @@ export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask)
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
     || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')) return undefined
   if (task.reviewNotice === MERGE_BASE_MOVED || isMergeBaseMoved(task.reviewNotice)) return MERGE_BASE_MOVED
-  if (isMergeTurnWaiting(task.reviewNotice) || task.reviewNotice === MERGE_TURN_TIMED_OUT) return task.reviewNotice
+  if (isMergeTurnWaiting(task.reviewNotice) || isMergeTurnRetry(task.reviewNotice)) return task.reviewNotice
   if (/^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
   if (task.reviewNotice === 'Merge stopped by the person.' || task.reviewNotice?.startsWith(CHECKS_OUTSIDE_TEST)) return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`
@@ -56,7 +56,7 @@ export function mergeFailureOutput(task: Pick<Task, 'status' | 'mergeRequest' | 
 /** A selected merger can resume either of these waits using the existing approval. */
 export function mergeTurnCardNotice(card: Task['mergeRequest']): string | undefined {
   if (card?.state === 'merging' && isMergeTurnWaiting(card.reason)) return card.reason
-  if (card?.state === 'retry' && card.reason === MERGE_TURN_TIMED_OUT) return card.reason
+  if (card?.state === 'retry' && isMergeTurnRetry(card.reason)) return card.reason
   return undefined
 }
 
@@ -65,6 +65,6 @@ export function mergeTurnLine(task: Pick<Task, 'dispatchState' | 'mergeRequest' 
   if (task.dispatchState !== 'awaiting_merge') return undefined
   const card = mergeTurnCardNotice(task.mergeRequest)
   if (card !== undefined) return card
-  if (isMergeTurnWaiting(task.reviewNotice) || task.reviewNotice === MERGE_TURN_TIMED_OUT) return task.reviewNotice
+  if (isMergeTurnWaiting(task.reviewNotice) || isMergeTurnRetry(task.reviewNotice)) return task.reviewNotice
   return undefined
 }

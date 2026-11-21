@@ -1,0 +1,150 @@
+import { randomInt, randomUUID } from 'node:crypto'
+import type { LinkInvitation, LinkPermission, LinkRequest } from '../../shared/contract'
+import { nodeFingerprint, type PublicJwk } from '../../shared/key'
+import { cleanComputerName } from '../../shared/computer-name'
+import { answerExchange, type LinkChannel, sameSecret } from './link-exchange'
+import { type NodeKey, thumbprintOf } from './node-key'
+
+const TTL = 600_000
+const TRIES = 5
+const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
+type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired'
+type Exchange = ReturnType<typeof answerExchange>
+type Pending = { request: LinkRequest; channel: LinkChannel; accountId?: string }
+type Decision = { poll: string; expiresAt: number; grant?: { deviceId: string; sealed: string } }
+
+export class LinkRequests {
+  private invitation?: LinkInvitation
+  private wrong: number[] = []
+  private readonly exchanges = new Map<string, { exchange: Exchange; invitation: string; expiresAt: number }>()
+  private readonly pending = new Map<string, Pending>()
+  private readonly decisions = new Map<string, Decision>()
+
+  constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string) => void) {}
+
+  /** Keep the legacy phone/MCP code distinct from a live computer invitation. */
+  deviceCode(): string {
+    let next = code()
+    while (next === this.invitation?.code) next = code()
+    return next
+  }
+
+  invite(key: NodeKey, address: string, permission: LinkPermission, deviceCode?: string): LinkInvitation {
+    this.expire()
+    if (this.wrong.length >= TRIES) throw new Error('Too many wrong codes. Wait before opening another invitation.')
+    const id = randomUUID()
+    const fingerprint = nodeFingerprint(key.jwk)
+    let next = code()
+    while (next === deviceCode) next = code()
+    const text = 'perkos-link://invite?' + new URLSearchParams({ address, code: next, fingerprint })
+    this.closeInvitation()
+    this.invitation = { id, code: next, fingerprint, expiresAt: Date.now() + TTL, text, permission }
+    this.journal('invited', id, fingerprint)
+    return structuredClone(this.invitation)
+  }
+
+  private closeInvitation(): void {
+    if (this.invitation === undefined) return
+    this.journal('expired', this.invitation.id, this.invitation.fingerprint)
+    this.invitation = undefined
+    this.exchanges.clear()
+  }
+
+  expire(): void {
+    const now = Date.now()
+    this.wrong = this.wrong.filter(at => now - at < TTL)
+    if (this.invitation !== undefined && this.invitation.expiresAt <= now) this.closeInvitation()
+    for (const [id, { request }] of this.pending) if (request.expiresAt <= now) {
+      this.pending.delete(id)
+      this.journal('expired', id, request.fingerprint)
+    }
+    for (const entries of [this.decisions, this.exchanges]) {
+      for (const [id, entry] of entries) if (entry.expiresAt <= now) entries.delete(id)
+    }
+  }
+
+  exchange(path: string, sent: Record<string, unknown>, key: NodeKey | undefined, self: string | undefined, address: string, linked: (deviceId: string) => boolean): [number, unknown] {
+    this.expire()
+    const id = typeof sent.id === 'string' ? sent.id : ''
+    if (path.endsWith('/status')) {
+      const pending = this.pending.get(id)
+      const decision = this.decisions.get(id)
+      const poll = pending?.channel.poll ?? decision?.poll
+      if (poll === undefined || !sameSecret(poll, sent.poll)) return [410, { error: 'That link request expired.' }]
+      if (pending !== undefined) return [202, {}]
+      if (decision?.grant !== undefined && linked(decision.grant.deviceId)) return [200, { grant: decision.grant.sealed }]
+      return [403, { error: 'That link request was denied.' }]
+    }
+    const invitation = this.invitation
+    if (invitation === undefined || key === undefined) return [410, { error: 'There is no open computer invitation.' }]
+    if (!path.endsWith('/finish')) {
+      if (this.exchanges.size >= 16) return [429, { error: 'That computer has too many exchanges in progress.' }]
+      const id = randomUUID()
+      const exchange = answerExchange(key, id, sent)
+      this.exchanges.set(id, { exchange, invitation: invitation.id, expiresAt: Date.now() + 60_000 })
+      return [200, exchange.answer]
+    }
+    const started = this.exchanges.get(id)
+    this.exchanges.delete(id)
+    if (started?.invitation !== invitation.id) return [410, { error: 'That invitation changed or expired.' }]
+    const { channel, payload } = started.exchange.finish(sent)
+    if (!sameSecret(invitation.code, payload.code)) {
+      this.wrong.push(Date.now())
+      this.journal('wrong_code', invitation.id, nodeFingerprint(started.exchange.peer))
+      if (this.wrong.length >= TRIES) this.closeInvitation()
+      return [401, { error: 'That code does not match.' }]
+    }
+    const waiting = this.queue(id, channel, started.exchange.peer, payload, address, invitation.permission, self, key)
+    if (waiting === undefined) return [429, { error: 'That computer has too many link requests.' }]
+    this.invitation = undefined
+    this.exchanges.clear()
+    return [202, waiting]
+  }
+
+  queue(id: string, channel: LinkChannel, key: PublicJwk, payload: Record<string, unknown>, address: string,
+    permission: LinkPermission, self: string | undefined, own: NodeKey, accountId?: string) {
+    this.expire()
+    if (this.pending.size >= 3 || this.decisions.size >= 128) return undefined
+    const nodeId = payload.nodeId
+    if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId) || nodeId === self || thumbprintOf(key) === own.thumbprint) throw new Error('Choose another computer with a valid identity.')
+    const fingerprint = nodeFingerprint(key)
+    const requestedAt = Date.now()
+    const expiresAt = requestedAt + TTL
+    const name = typeof payload.name === 'string' ? cleanComputerName(payload.name) : ''
+    const field = (value: unknown): string => typeof value === 'string' ? value.slice(0, 80) : ''
+    const request: LinkRequest = { id, nodeId, name: name || 'A computer', system: field(payload.system), version: field(payload.version),
+      requestedAt, expiresAt, address, fingerprint, key, check: channel.check, permission }
+    this.pending.set(id, { request, channel, accountId })
+    this.journal('requested', id, fingerprint)
+    return { id, expiresAt }
+  }
+
+  list(): LinkRequest[] {
+    this.expire()
+    return Array.from(this.pending.values(), ({ request }) => structuredClone(request))
+  }
+
+  decide(id: string, check?: string, admit?: (request: LinkRequest, accountId?: string) => { deviceId: string } | undefined): boolean {
+    this.expire()
+    const pending = this.pending.get(id)
+    if (pending === undefined) return false
+    const { request, channel, accountId } = pending
+    const admitted = sameSecret(request.check, check) ? admit?.(request, accountId) : undefined
+    const grant = admitted === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
+    this.pending.delete(id)
+    this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant })
+    this.journal(grant === undefined ? 'denied' : 'approved', id, request.fingerprint)
+    return grant !== undefined || admit === undefined
+  }
+
+  hasAccountRequests(): boolean {
+    this.expire()
+    return [...this.pending.values()].some(pending => pending.accountId !== undefined)
+  }
+
+  denyAccounts(refused: (accountId: string, requestedAt: number) => boolean): void {
+    for (const [id, { accountId, request }] of this.pending) {
+      if (accountId !== undefined && refused(accountId, request.requestedAt)) this.decide(id)
+    }
+  }
+}

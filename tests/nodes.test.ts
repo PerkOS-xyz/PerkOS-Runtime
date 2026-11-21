@@ -1,15 +1,17 @@
+import { approvePending, linkComputers } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
+import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
 import { KEY_CHANGED, NodeKey, type PublicJwk } from '../src/main/core/node-key'
+import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -83,8 +85,7 @@ async function until(check: () => boolean, ms = 4000): Promise<void> {
 }
 
 async function linkTo(laptop: Computer, home: Computer): Promise<string> {
-  const code = home.remote?.pair().pairing?.code ?? ''
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   return node.id
 }
@@ -99,12 +100,12 @@ afterEach(async () => {
   }
 })
 
-function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk }[] {
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown }[] {
   return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
 }
 
 function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
-  const legacy = records(machine, file).map(({ key: _key, ...rest }) => rest)
+  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, ...rest }) => rest)
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
@@ -128,10 +129,118 @@ it('creates one persistent key on the first run and journals only its fingerprin
   expect(entries.map(entry => entry.data)).toEqual([{ fingerprint }])
 })
 
+it('exchanges an invitation without sending its code, waits without access, then saves the approved grant', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const draft = { agents: [], projects: [], may: ['see state'], until: Date.now() + 60_000, taskLimit: 2 }
+  const invite = remote.invite(url, draft)
+  const journal = vi.spyOn(home.ctx.log, 'write')
+  const send = vi.spyOn(globalThis, 'fetch')
+  laptop.ctx.nodes.version = { version: 'test-version' }
+
+  const pending = await laptop.ctx.nodes.link(invite.text, '')
+  expect(pending.check).toMatch(/^\d{6}$/)
+  expect(send.mock.calls.map(([address]) => address)).toEqual([url + '/pair/computer', url + '/pair/computer/finish'])
+  for (const [, options] of send.mock.calls) expect(JSON.parse(String(options?.body))).not.toHaveProperty('code')
+  expect(remote.linkRequests()).toMatchObject([{ ...pending, expiresAt: expect.any(Number),
+    address: expect.stringContaining('127.0.0.1'), requestedAt: expect.any(Number), version: 'test-version', system: process.platform,
+    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, key: laptop.ctx.nodes.key!.jwk }])
+  expect(journal.mock.calls.find(([, event]) => event === 'link.requested')?.[2]).toEqual({
+    data: { id: pending.id, fingerprint: laptop.ctx.nodes.self().fingerprint },
+  })
+  expect(remote.status().devices).toEqual([])
+  expect(laptop.ctx.nodes.list()).toEqual([])
+  expect(await laptop.ctx.secrets.get('node/' + home.ctx.nodes.self().id)).toBeUndefined()
+  expect(await laptop.ctx.nodes.finishLink(pending.id)).toBeUndefined()
+  await expect(laptop.ctx.nodes.call(home.ctx.nodes.self().id, 'bots.list', [], AT_THE_WINDOW)).rejects.toThrow()
+  expect((await fetch(url + '/ticket', { method: 'POST', headers: { authorization: 'Bearer ' + pending.id } })).status).toBe(401)
+  await expect(laptop.ctx.nodes.link(url, invite.code)).rejects.toThrow('There is no open computer invitation.')
+
+  const linked = await approvePending(laptop.ctx.nodes, remote, pending)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(linked.id).toBe(home.ctx.nodes.self().id)
+  expect(records(laptop, 'nodes.json')[0]).toMatchObject({ key: home.ctx.nodes.key!.jwk, permission: invite.permission })
+  expect(records(home, 'devices.json')[0]).toMatchObject({ key: laptop.ctx.nodes.key!.jwk, permission: invite.permission })
+  await expect(laptop.ctx.nodes.call(linked.id, 'bots.create', [], AT_THE_WINDOW)).rejects.toThrow(/not allowed/)
+})
+
+it('refuses a fingerprint mismatch before revealing the code', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const invite = home.remote!.invite('http://127.0.0.1:' + home.port)
+  const text = new URL(invite.text)
+  text.searchParams.set('fingerprint', laptop.ctx.nodes.self().fingerprint!)
+  const send = vi.spyOn(globalThis, 'fetch')
+  await expect(laptop.ctx.nodes.link(text.toString(), '')).rejects.toThrow(KEY_CHANGED)
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(home.remote!.linkRequests()).toEqual([])
+  await approvePending(laptop.ctx.nodes, home.remote!, await laptop.ctx.nodes.link(invite.text, ''))
+})
+
+it('keeps the five-try limit across replacement invitations and expires waiting requests', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const clock = Date.now
+  let ahead = 0
+  vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead)
+  for (let i = 0; i < 5; i++) {
+    const invite = remote.invite(url)
+    await expect(laptop.ctx.nodes.link(url, invite.code === '000000' ? '999999' : '000000')).rejects.toThrow('That code does not match.')
+    if (i === 4) await expect(laptop.ctx.nodes.link(url, invite.code)).rejects.toThrow('There is no open computer invitation.')
+  }
+  expect(() => remote.invite(url)).toThrow('Too many wrong codes.')
+  ahead = 600_001
+  const pending = []
+  for (let i = 0; i < 3; i++) pending.push(await laptop.ctx.nodes.link(remote.invite(url).text, ''))
+  await expect(laptop.ctx.nodes.link(remote.invite(url).text, '')).rejects.toThrow('That computer has too many link requests.')
+  expect(remote.linkRequests()).toHaveLength(3)
+  ahead += 600_001
+  expect(remote.linkRequests()).toEqual([])
+  expect(remote.approveLink(pending[0]!.id, pending[0]!.check)).toBe(false)
+  expect(remote.status().devices).toEqual([])
+})
+
+it('denies approval when the joiner reads the check from a substituted key exchange', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const invite = remote.invite('http://127.0.0.1:' + home.port)
+  const substitute = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const send = async (path: string, body: unknown) => {
+    const response = await fetch('http://127.0.0.1:' + home.port + path, { method: 'POST', body: JSON.stringify(body) })
+    return { status: response.status, body: await response.json() as Record<string, unknown> }
+  }
+  const exchanged = startExchange(substitute)
+  const answer = await send('/pair/computer', exchanged.hello)
+  const sharing = exchanged.finish(answer.body, { code: invite.code, nodeId: laptop.ctx.nodes.self().id })
+  const request = await send('/pair/computer/finish', sharing.reveal)
+  expect(request.status).toBe(202)
+  expect(remote.linkRequests()[0]?.check).toBe(sharing.channel.check)
+
+  // The joiner saw a different responder key and ephemeral share. Its number comes from that separate channel.
+  const joiner = startExchange(laptop.ctx.nodes.key!)
+  let check: string
+  do {
+    const substituted = answerExchange(substitute, sharing.reveal.id, joiner.hello)
+    check = joiner.finish(substituted.answer, { code: invite.code }).channel.check
+  } while (check === sharing.channel.check)
+  expect(remote.approveLink(sharing.reveal.id, check)).toBe(false)
+  expect(remote.linkRequests()).toEqual([])
+  expect(remote.status().devices).toEqual([])
+  expect(await send('/pair/computer/status', { id: sharing.reveal.id, poll: sharing.channel.poll })).toMatchObject({ status: 403 })
+})
+
 it('pins each public key at pairing and learns each missing key on a legacy link after reconnecting', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
+  const journal = vi.spyOn(home.ctx.log, 'write')
+  const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   await linkTo(laptop, home)
+  expect(learned()).toEqual([])
 
   expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
   expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
@@ -148,6 +257,15 @@ it('pins each public key at pairing and learns each missing key on a legacy link
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
+  const expected = ['info', 'node.key_learned', { data: { fingerprint: laptop.ctx.nodes.self().fingerprint } }]
+  expect(learned()).toEqual([expected])
+
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  await home.remote?.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+
+  expect(learned()).toEqual([expected])
   for (const [local, peer] of [[laptop, home], [home, laptop]] as const) {
     const { entries } = await local.ctx.log.query({ eventPrefix: 'node.key_learned' })
     expect(entries.map(entry => entry.data)).toEqual([{ fingerprint: peer.ctx.nodes.self().fingerprint }])
@@ -160,8 +278,8 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   await linkTo(laptop, home)
   const from = changed === 'home' ? home : laptop
   const to = changed === 'home' ? laptop : home
-  const expectedFingerprint = from.ctx.nodes.self().fingerprint
   const expectedKey = from.ctx.nodes.key!.jwk
+  const journal = vi.spyOn(to.ctx.log, 'write')
 
   await home.remote?.disable()
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
@@ -172,8 +290,12 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline')
   if (changed === 'laptop') expect(home.remote?.status().devices[0]).toMatchObject({ online: false, problem: KEY_CHANGED })
   expect(records(to, changed === 'home' ? 'nodes.json' : 'devices.json')[0]?.key).toEqual(expectedKey)
+  const data = { fingerprint: from.ctx.nodes.self().fingerprint }
+  expect(journal.mock.calls.filter(([, event]) => event === 'node.key_mismatch')).toEqual([
+    ['info', 'node.key_mismatch', { data }],
+  ])
   const { entries } = await to.ctx.log.query({ eventPrefix: 'node.key_mismatch' })
-  expect(entries.map(entry => entry.data)).toEqual([{ expectedFingerprint, fingerprint: from.ctx.nodes.self().fingerprint }])
+  expect(entries.map(entry => entry.data)).toEqual([data])
 })
 
 it('shows the sharing computer’s ended permission and clears it when renewed', async () => {
@@ -236,6 +358,50 @@ describe('nodeAddress', () => {
 })
 
 describe('linked computers', () => {
+  it('requests updates over the link and reports older and offline computers independently', async () => {
+    const laptop = await computer()
+    const current = await computer({ serve: true })
+    const legacy = await computer({ serve: true })
+    const offline = await computer({ serve: true })
+    current.ctx.nodes.rename('Studio')
+    legacy.ctx.nodes.rename('Older Mac')
+    offline.ctx.nodes.rename('Offline Mac')
+    const currentUpdate = vi.spyOn(current.ctx.nodes, 'requestUpdate').mockResolvedValue('after-runs')
+    const legacyUpdate = vi.spyOn(legacy.ctx.nodes, 'requestUpdate')
+    const { updateRequestsSupported: _missing, ...oldIdentity } = legacy.ctx.nodes.self()
+    vi.spyOn(legacy.ctx.nodes, 'self').mockReturnValue(oldIdentity)
+    const localUpdate = vi.spyOn(laptop.ctx.nodes, 'requestUpdate').mockResolvedValue('updating')
+    const currentId = await linkTo(laptop, current)
+    const legacyId = await linkTo(laptop, legacy)
+    const offlineId = await linkTo(laptop, offline)
+    await until(() => laptop.ctx.nodes.onlineIds().length === 3)
+    await offline.remote?.dispose()
+    await until(() => !laptop.ctx.nodes.onlineIds().includes(offlineId))
+
+    const host: ApiHost = { local: true, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const api = createApi(laptop.ctx, host)
+    expect(await api.handlers['nodes.updateAll']!()).toEqual([
+      { id: laptop.ctx.nodes.self().id, name: 'Test Mac', answer: 'updating' },
+      { id: currentId, name: 'Studio', answer: 'after-runs' },
+      { id: legacyId, name: 'Older Mac', answer: 'unsupported' },
+      { id: offlineId, name: 'Offline Mac', answer: 'no-answer' },
+    ])
+    expect(currentUpdate).toHaveBeenCalledOnce()
+    expect(legacyUpdate).not.toHaveBeenCalled()
+    expect(localUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('keeps fleet updates at the desktop and only accepts a peer request from its window', async () => {
+    const home = await computer()
+    const host: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const phone = createApi(home.ctx, host)
+    const peer = createApi(home.ctx, { ...host, peer: 'linked' })
+    expect(() => phone.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => peer.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => phone.handlers['nodes.requestUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.requestUpdate']!()).toThrow()
+  })
+
   it('shares the running version and clears update status after a failure or restart', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
@@ -544,6 +710,35 @@ describe('who asks, said with each call to a linked computer', () => {
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
       .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
     expect(home.ctx.bots.list().map(bot => bot.name)).toContain('Cook')
+  })
+
+  it('changes the builder limit on the linked computer only while its grant allows it', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    let setting: BuilderLimit = 'auto'
+    const setBuilderLimit = vi.fn((value: BuilderLimit) => { setting = value; return setting })
+    home.ctx.provide('work')
+    home.ctx.set('work', {
+      states: () => [],
+      builderStatus: () => ({ setting }),
+      setBuilderLimit,
+    } as never)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === true)
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [4])).resolves.toBe(4)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [9])).rejects.toThrow('Choose Auto or 1 to 8')
+    const phoneCall = createApi(laptop.ctx, paired('Phone', 'act')).handlers['nodes.call']!
+    expect(() => phoneCall(nodeId, 'nodes.setBuilderLimit', [2])).toThrow(NOT_FROM_A_DEVICE)
+    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.setBuilderLimit', [2], BY_ITSELF)).rejects.toThrow()
+
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [2])).rejects.toThrow('not allowed to change folders and settings')
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === false)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(4)
   })
 
   it('reads ten-minute load history here and through a linked computer as a paired viewer', async () => {

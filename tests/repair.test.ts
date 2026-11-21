@@ -23,11 +23,10 @@ import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { manualMergeLine, reviewCardLine } from '../src/shared/review'
 import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
-// Repair can hand work to the reviewer, whose reconciliation cooldown can last five seconds.
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
@@ -38,7 +37,7 @@ afterEach(async () => {
   asked = []
 })
 
-async function machine(view?: () => Promise<GitPullRequest | undefined>): Promise<Context> {
+async function machine(view?: () => Promise<GitPullRequest | undefined>, github = async (_args: readonly string[]): Promise<string> => { throw new Error('Fake GitHub: unexpected call') }): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-repair-'))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
@@ -49,7 +48,7 @@ async function machine(view?: () => Promise<GitPullRequest | undefined>): Promis
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir: dir, reviewSpacingMs: 0, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Repair, { everyMs: 0 })
@@ -901,7 +900,7 @@ it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'una
       if (outcome === 'MERGED') expect(current.status).toBe('Done')
       return
     }
-    expect(bring).toHaveBeenCalledExactlyOnceWith(task.id, true)
+    expect(bring).toHaveBeenCalledExactlyOnceWith(task.id, true, expect.any(Function))
     expect(events.filter(event => event.event === 'repair.merging_main')).toEqual([expect.objectContaining({ data: expect.objectContaining({ card: true }) })])
     if (outcome === 'unavailable') {
       expect(current.approvedHead).toBe('head')
@@ -918,7 +917,7 @@ it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'una
     expect(current.dispatchState).toBeUndefined()
     expect(manualMergeLine(current)).toBeUndefined()
     if (outcome === 'person') {
-      expect(current.reviewNotice).toBe('Main was merged in. The change itself is the same. Approve it again to merge.')
+      expect(current.reviewNotice).toBe(REVIEW_AFTER_MAIN)
       expect(reviewCardLine('person', current)).toBe(current.reviewNotice)
       expect(review).not.toHaveBeenCalled()
       return
@@ -940,3 +939,75 @@ it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'una
     }
   },
 )
+
+it.each(['unchanged', 'changed'] as const)('handles a clean update of a person-approved change: %s', async outcome => {
+  const pr = 'https://github.com/a/b/pull/1'
+  const view = async () => ({ number: 1, url: pr, title: 'Change', state: 'OPEN' as const })
+  let pushed = ''
+  const github = vi.fn(async (args: readonly string[]) => {
+    const route = args[1]
+    if (route === 'repos/a/b/pulls/1') return JSON.stringify({
+      number: 1, title: 'Change', state: 'open', mergeable: !!pushed, additions: 1, deletions: 1,
+      head: { sha: pushed || head, ref: 'task', repo: { full_name: 'a/b' } },
+      base: { ref: 'main', repo: { full_name: 'a/b' } },
+    })
+    if (route === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
+    if (route === 'repos/a/b/pulls/1/files?per_page=100') return JSON.stringify([{ filename: 'change.txt', patch: '-before\n+after' }])
+    if (route?.startsWith(`repos/a/b/commits/${pushed}/`)) return JSON.stringify({ total_count: 0 })
+    throw new Error(`Unexpected GitHub route: ${route}`)
+  })
+  const ctx = await machine(view, github)
+  const { project, task } = board(ctx)
+  const folder = join(machines.at(-1)!.dir, 'worktree')
+  mkdirSync(folder)
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  const write = (content: string) => writeFileSync(join(folder, 'change.txt'), content)
+  sh('init', '-q', '-b', 'main')
+  sh('config', 'user.name', 'Test')
+  sh('config', 'user.email', 'test@example.com')
+  write('first\nsecond\nthird\nbefore\n')
+  sh('add', '.')
+  sh('commit', '-qm', 'Base')
+  const base = sh('rev-parse', 'HEAD')
+  sh('checkout', '-qb', 'task')
+  write('first\nsecond\nthird\nafter\n')
+  sh('commit', '-qam', 'Task change')
+  const head = sh('rev-parse', 'HEAD')
+  sh('checkout', '-q', 'main')
+  write(`new first line\nfirst\nsecond\nthird\n${outcome === 'changed' ? 'after' : 'before'}\n`)
+  sh('commit', '-qam', 'Main change')
+  const main = sh('rev-parse', 'HEAD')
+  sh('update-ref', 'refs/remotes/origin/main', main)
+  sh('checkout', '-q', 'task')
+  vi.mocked(mergePolicy.reviewedTree).mockImplementation(async () => sh('rev-parse', 'HEAD^{tree}'))
+  vi.spyOn(ctx.work, 'bringUpToDate').mockImplementation(async () => {
+    sh('merge', '-q', '--no-edit', 'origin/main')
+    pushed = sh('rev-parse', 'HEAD')
+    return { kind: 'merged' }
+  })
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const review = vi.spyOn(ctx.work, 'repairReview')
+  ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: 'merger', name: 'Merger' })
+  const at = Date.now() - 6 * 60_000
+  const approved = ctx.projects.record(task.id, {
+    status: 'Review', pr, worktree: folder, pushRepo: 'a/b', branch: 'task', approvalBy: 'person', approvedHead: head,
+    diffBase: base, mergeApproval: { at }, dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.',
+  })
+  ctx.projects.recordMerge(approved, { id: 'card', pr, head, state: 'blocked', summary: '', reason: MERGE_CARD_CONFLICT, blockedAt: at })
+
+  await ctx.repair.pass()
+
+  const current = ctx.projects.task(task.id)!
+  if (outcome === 'unchanged') {
+    expect(current).toMatchObject({ approvedHead: pushed, diffBase: main, approvalBy: 'person', mergeApproval: { at }, dispatchState: 'awaiting_merge',
+      mergeRequest: { head: pushed, state: 'ready' } })
+    expect(github).toHaveBeenCalledWith(['api', `repos/a/b/commits/${pushed}/check-runs?per_page=100`])
+    expect(review).not.toHaveBeenCalled()
+  } else {
+    expect(current.approvalBy).toBeUndefined()
+    expect(current.dispatchState).toBeUndefined()
+    expect(review).toHaveBeenCalledWith(task.id, expect.objectContaining({ note: CHANGED_AFTER_MAIN }), true)
+    expect(reviewCardLine('reviewer', current)).toBe(CHANGED_AFTER_MAIN)
+    expect(github).not.toHaveBeenCalled()
+  }
+})

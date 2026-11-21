@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -87,7 +88,7 @@ describe('one board across linked computers', () => {
     const target = await machine(true, runtime)
     const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Move a waiting task' })
     target.ctx.projects.adopt({ id: project.id, name: project.name })
-    const node = await source.ctx.nodes.link(`127.0.0.1:${target.port}`, target.remote!.pair().pairing!.code)
+    const node = await linkComputers(source.ctx.nodes, target.remote!)
     await until(() => source.ctx.nodes.list()[0]?.state === 'online')
     const builder = (computer: Machine, name: string) => computer.ctx.bots.create({ name, role: 'builder', runtime: 'fake', model: '', instructions: '' })
     const from = builder(source, 'Old builder')
@@ -179,7 +180,7 @@ describe('one board across linked computers', () => {
     expect(first.code).toBe('TASK-5')
     expect(second.code).toBe(first.code)
 
-    const node = await target.ctx.nodes.link(`127.0.0.1:${source.port}`, source.remote!.pair().pairing!.code)
+    const node = await linkComputers(target.ctx.nodes, source.remote!)
     await until(() => target.ctx.nodes.list()[0]?.state === 'online')
     await target.ctx.oplogSync.sync(node.id)
     const boardTask = (task: typeof first) => target.ctx.projects.board(task.projectId).find(each => each.code === 'TASK-5')
@@ -198,7 +199,7 @@ describe('one board across linked computers', () => {
     const target = await machine(false)
     const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Studio' })
     target.ctx.projects.adopt({ id: project.id, name: project.name })
-    const node = await target.ctx.nodes.link(`127.0.0.1:${source.port}`, source.remote!.pair().pairing!.code)
+    const node = await linkComputers(target.ctx.nodes, source.remote!)
     await until(() => target.ctx.nodes.list()[0]?.state === 'online')
     const update = createApi(source.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers['projects.update']
     const published: unknown[] = []
@@ -220,8 +221,7 @@ describe('one board across linked computers', () => {
     const studio = await machine(true)
     const laptop = await machine(false)
     const chef = studio.ctx.bots.create({ name: 'Chef', role: 'cook', runtime: 'fake', model: '', instructions: '' })
-    const code = studio.remote?.pair().pairing?.code ?? ''
-    const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, code)
+    const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
     studio.ctx.projects.adopt({ id: project.id, name: project.name })

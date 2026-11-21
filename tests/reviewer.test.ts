@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
@@ -381,8 +382,8 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
     return remote
   }
   const relay = await serve(b)
-  await a.nodes.link(`http://127.0.0.1:${relay.port}`, relay.pair().pairing!.code)
-  await c.nodes.link(`http://127.0.0.1:${relay.port}`, relay.pair().pairing!.code)
+  await linkComputers(a.nodes, relay)
+  await linkComputers(c.nodes, relay)
   for (const ctx of [a, b, c]) await ctx.plugin(OplogSync)
   // The computer in the middle sees one that connects to it a few milliseconds before that one's own link is
   // open. Each computer waits for its own link before it calls through it.

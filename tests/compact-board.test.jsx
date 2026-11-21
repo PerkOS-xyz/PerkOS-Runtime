@@ -134,6 +134,35 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
   }
 })
 
+it('shows the merge checks on a Done card and labels earlier checks when merge proof is missing', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const pr = 'https://github.com/a/b/pull/538'
+  const proof = [{ label: 'Tests', status: 'failed', at: 1 }]
+  const done = { ...task, status: 'Done', pr, proof }
+  const render = patch => act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...done, ...patch }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = () => host.querySelector('.board-card-checks')
+  await render({})
+  expect(line().textContent).toBe('Earlier attempt · 1 of 1 check failed')
+  expect(line().dataset.earlier).toBe('true')
+  expect(line().dataset.failed).toBe('false')
+  await render({ mergeChecks: { pr, passed: 1 } })
+  expect(line().textContent).toBe('Merge check passed')
+  expect(line().dataset.earlier).toBeUndefined()
+  await render({ mergeChecks: { pr: 'https://github.com/a/b/pull/537', passed: 1 } })
+  expect(line().textContent).toBe('Earlier attempt · 1 of 1 check failed')
+  await render({ mergeRequest: { id: 'merge', pr, head: 'approved', state: 'merged', summary: '', reason: '', checksPassed: 2 }, proof: [] })
+  expect(line().textContent).toBe('All 2 merge checks passed')
+  await render({ pr: undefined })
+  expect(line().textContent).toBe('1 of 1 check failed')
+  expect(line().dataset.failed).toBe('true')
+  expect(line().dataset.earlier).toBeUndefined()
+  await render({ status: 'Review' })
+  expect(line().textContent).toBe('1 of 1 check failed')
+  expect(line().dataset.failed).toBe('true')
+})
+
 it('shows missing captures separately on full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -844,8 +873,9 @@ it('shows a moved build’s destination wait in both board layouts', async () =>
 })
 
 it.each([
-  ['merging', 'Waiting for the project merge turn for 45s (held by TASK-343).'],
+  ['merging', 'Waiting for the project merge turn for 45s (held by TASK-343 for 2m 8s).'],
   ['retry', 'The project merge turn did not open within 5 minutes, so the merge will try again after 2 minutes.'],
+  ['retry', 'Merge checks on Omarchy exceeded the project merge turn limit after 3m 10s. The merge will try again.'],
 ])('shows the %s turn notice on full and compact cards', async (state, reason) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }

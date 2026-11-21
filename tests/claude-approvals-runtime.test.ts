@@ -58,7 +58,13 @@ function fakeClaude(): void {
   const script = join(dir, 'fake-claude.mjs')
   writeFileSync(script, FAKE_CLAUDE_SCRIPT)
   const file = join(bin, 'fake-claude')
-  writeFileSync(file, `#!/bin/sh\nexec node '${script.replaceAll("'", "'\\''")}' "$@"\n`)
+  // Metadata probes have no MCP configuration and need no Node process.
+  writeFileSync(file, `#!/bin/sh
+case "$1" in
+  --version|--help|auth) exit 1 ;;
+esac
+exec node '${script.replaceAll("'", "'\\''")}' "$@"
+`)
   chmodSync(file, 0o755)
 }
 

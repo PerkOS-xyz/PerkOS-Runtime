@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -1075,6 +1076,56 @@ describe("a project's own chat with Sparky", () => {
 
 
 describe('Sparky proposals', () => {
+  it.each([
+    ['x'.repeat(121), 'The task name is too long (121 characters).', 'at most 120 characters'],
+    ['Check\u0000 checkout', 'The task name contains an unsupported character (U+0000).', 'without hidden or control characters'],
+  ])('explains the rule for a refused name (%j)', (name, reason, rule) => {
+    const json = JSON.stringify([{ kind: 'create', name }])
+    expect(() => parseProposal(json)).toThrow(reason)
+    expect(() => parseProposal(json)).toThrow(rule)
+  })
+
+  it.each([false, true])('retries an invalid task name once and shows the corrected card (Home: %s)', async home => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const chatId = home ? sparky.id : sparkyChatId(project.id)
+      const name = 'Check checkout ' + 'x'.repeat(120)
+      const action = { kind: 'create', name, prompt: 'Verify card payments.', ...(home ? { project: project.id } : {}) }
+      answer = () => requests.length === 1 ? 'PROPOSE: ' + JSON.stringify([action]) : JSON.stringify('Check checkout')
+      const send = home ? ctx.sparkyDesk.sendHome('Add a checkout task.') : ctx.sparkyDesk.send(project.id, 'Add a checkout task.')
+      await until(() => ctx.chats.history(chatId).at(-1)?.id === send.turnId)
+      const history = ctx.chats.history(chatId)
+      expect(history.map(message => message.role)).toEqual(['user', 'assistant'])
+      expect(history.at(-1)?.content).toContain('The task name is too long')
+      expect(history.at(-1)?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
+        { label: expect.stringContaining('Create Check checkout'), details: expect.arrayContaining([expect.stringContaining('Verify card payments.')]) },
+      ] })
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.workspace).toBeUndefined()
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows both refusal reasons and leaves no card when the retry fails', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const chatId = sparkyChatId(project.id)
+      answer = () => requests.length === 1
+        ? 'PROPOSE: ' + JSON.stringify([{ kind: 'create', name: 'Check\ncheckout' }])
+        : JSON.stringify('x'.repeat(121))
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Add a checkout task.')
+      await until(() => ctx.chats.history(chatId).at(-1)?.id === turnId)
+      const reply = ctx.chats.history(chatId).at(-1)
+      expect(reply?.content).toContain('First attempt. Action 1. The task name contains an unsupported character (U+000A).')
+      expect(reply?.content).toContain('Second attempt. Action 1. The task name is too long (121 characters).')
+      expect(reply?.card).toBeUndefined()
+      expect(requests).toHaveLength(2)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
   it.each(['current failure', 'older handoff'])('diagnoses a linked owner’s %s and retries it once after confirmation', async kind => {
@@ -1392,6 +1443,8 @@ describe('Sparky proposals', () => {
       const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
+      const leftOut = { ...peer, id: 'left-out', name: 'Left-out computer' }
+      ctx.projects.update(project.id, { excludedBuildNodes: [leftOut.id] })
       const full = { ...peer, id: 'full', name: 'Full computer' }
       const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
       const noStatus = { ...peer, id: 'no-status', name: 'Computer without live status' }
@@ -1405,7 +1458,7 @@ describe('Sparky proposals', () => {
         { id: 'reviewer', name: 'Ollama Reviewer', runtime: 'ollama', role: 'reviewer', free: true },
         { id: 'ask-only', name: 'Ask-only Agent', runtime: 'echo', role: 'builder', accessLevels: ['ask' as const], free: true },
       ]
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline])
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline, leftOut])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([...[studio, mini, offline].map(node => ({
         nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask' as const] })),
@@ -1418,7 +1471,7 @@ describe('Sparky proposals', () => {
         if (method === 'tasks.work') return []
         if (method === 'nodes.load') return { memoryPressure: false }
         if (method === 'router.status' && nodeId !== noStatus.id) return {
-          version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
+          version: nodeId === leftOut.id ? ROUTING_VERSION - 1 : ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
           limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
           queued: nodeId === full.id ? 1 : 0, builders: advertised,
@@ -1442,6 +1495,7 @@ describe('Sparky proposals', () => {
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
       expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
       expect(brief).toContain('Mac mini [mini]: updating')
+      expect(brief?.split('\n').find(line => line.startsWith('Left-out computer'))).toBe('Left-out computer [left-out]: Left out in Project settings')
       expect(brief).toContain('Full computer [full]: no free slot')
       expect(brief).toContain('Computer without live status [no-status]: not answering')
       expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
@@ -1472,6 +1526,7 @@ describe('Sparky proposals', () => {
           } else {
             expect(reply.content).toContain('Mac Studio: 1 of 8 slots in use; free: ' + builders.slice(1).map(bot => bot.name).join(', ') + '.')
             expect(reply.content).toContain('Mac mini: 0 of 8 slots in use (updating).')
+            expect(reply.content).toContain('Left-out computer: slots unknown (Left out in Project settings).')
             expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
             expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
             expect(reply.content).toContain('Computer without live status: slots unknown (not answering).')
@@ -1500,7 +1555,7 @@ describe('Sparky proposals', () => {
       studio.bots.create({ ...source, name: 'Codex 6' })
       await studio.chats.setFolder(source.id, studioDir)
       await remote.enable()
-      const computer = await ctx.nodes.link('127.0.0.1:' + port, remote.pair().pairing!.code)
+      const computer = await linkComputers(ctx.nodes, remote)
       await until(() => ctx.nodes.list().some(node => node.id === computer.id && node.state === 'online'))
       await ctx.nodes.call(computer.id, 'bots.list', [], AT_THE_WINDOW)
       await expect(ctx.nodes.call(computer.id, 'bots.copy', [source.id, ['Background copy']], BY_ITSELF)).rejects.toThrow(NOT_FROM_A_DEVICE)

@@ -525,6 +525,24 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
 })
 
 describe('waiting task rebalancing', () => {
+  it('holds new local builds while the computer is excluded, then resumes them when included', async () => {
+    const ctx = await core()
+    try {
+      const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Excluded local computer' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait here', agentId: bot.id })
+      ctx.projects.update(project.id, { excludedBuildNodes: [ctx.nodes.self().id] })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', waitNotice: 'Left out in Project settings' })
+      expect(ctx.work.states()).toEqual([])
+
+      ctx.projects.update(project.id, { excludedBuildNodes: [] })
+      expect(await ctx.scheduler.look()).toEqual([task.id])
+      expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each([false, true])('starts on a free local builder with router moves = %s', async moves => {
     const ctx = await core()
     try {
@@ -552,6 +570,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'excluded', expected: 'linux' },
     { mode: 'access', expected: 'linux' },
     { mode: 'pinned', expected: undefined },
     { mode: 'fallback', expected: 'studio' },
@@ -581,18 +600,19 @@ describe('waiting task rebalancing', () => {
       const nodes = ['merger', 'studio', 'linux'].map(id => ({ id, name: id, url: '', state: 'online' as const, linkedAt: 0, queued: [] }))
       vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
-      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
         if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: mode === 'access' && id === 'studio' ? 'grok' : (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
         if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
         if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
         if (method === 'nodes.load') {
-          if (mode === 'fallback') throw new Error('No load sampler')
+          if (mode === 'fallback' || mode === 'excluded') throw new Error('No load sampler')
           return { latest: { at: Date.now(), cpuBusy: id === 'merger' ? 0 : id === 'studio' ? 10 : 40 }, series: [] }
         }
         throw new Error('Unexpected call ' + method)
       })
       if (mode === 'pinned') ctx.projects.updateTask(task.id, { pin: true })
+      if (mode === 'excluded') ctx.projects.update(project.id, { excludedBuildNodes: ['studio'] })
       if (mode === 'off') ctx.projects.setRebalanceWaiting(project.id, false)
       if (mode === 'started') {
         ctx.work.start(task.id)
@@ -611,6 +631,10 @@ describe('waiting task rebalancing', () => {
       expect(moved.ownerNode).toBe(expected ?? ctx.nodes.self().id)
       const moves = journal.mock.calls.filter(call => call[1] === 'task.rebalanced')
       const notes = ctx.oplog.list('project:' + project.id, 'chat-note')
+      if (mode === 'excluded') {
+        expect(call.mock.calls.some(([id]) => id === 'studio')).toBe(false)
+        expect(moves[0]?.[2]?.data).toMatchObject({ skipped: [{ nodeId: 'studio', reason: 'Left out in Project settings' }] })
+      }
       if (expected) {
         const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': Busy was busy'
         expect(moved.rebalanceNotice).toBe(line)

@@ -3,9 +3,9 @@ import { LocalUpdate } from './LocalUpdate'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -23,8 +23,17 @@ import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkL
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 import { useBuilderIdle } from './useBuilderIdle'
+import { LinkedBuilderLimit } from './LinkedBuilderLimit'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+const updateAnswerText: Record<UpdateAnswer, string> = {
+  updating: 'Updating now',
+  'after-runs': 'Updating after its runs',
+  unsupported: 'Unsupported on this version',
+  'no-answer': 'No answer',
+  'up-to-date': 'Up to date',
+  unavailable: 'Update unavailable',
+}
 
 interface SavedAgent {
   bot: Bot
@@ -141,8 +150,27 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const statsFor = useActivityStats(nodes)
   const localUpdate = <LocalUpdate computer={computer} />
   const [adding, setAdding] = useState(false)
+  const finishAdding = useCallback(() => setAdding(false), [])
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
+  const [updatingAll, setUpdatingAll] = useState(false)
+  const [updateAnswers, setUpdateAnswers] = useState<ComputerUpdateAnswer[]>()
+  const [updateError, setUpdateError] = useState<string>()
+  const updateAll = async (): Promise<void> => {
+    setUpdatingAll(true)
+    setUpdateAnswers(undefined)
+    setUpdateError(undefined)
+    try { setUpdateAnswers(await window.perkos.nodes.updateAll()) }
+    catch (failure) { setUpdateError(reason(failure)) }
+    finally { setUpdatingAll(false) }
+  }
+  const updateReport = <div role="status" aria-label="Computer update requests" hidden={!updatingAll && updateError === undefined && updateAnswers === undefined}>
+    {updatingAll && <p>Waiting for computers to answer…</p>}
+    {updateError !== undefined && <p className="error-line">{updateError}</p>}
+    {updateAnswers !== undefined && <ul>
+      {updateAnswers.map(({ id, name, answer }) => <li key={id}>{name} · {updateAnswerText[answer]}</li>)}
+    </ul>}
+  </div>
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
   const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
@@ -211,6 +239,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           <div className="source">{nodes.length === 0 ? 'Only this computer so far' : `${nodes.length} linked · ${online} online now`} · each node answers with its own subscriptions</div>
         </div>
         <div className="head-actions">
+          {!onDevice && <button type="button" className="ghost" disabled={updatingAll} onClick={() => void updateAll()}>
+            Update all computers
+          </button>}
           <div className="segmented nodes-mode" role="radiogroup" aria-label="Show the nodes as">
             {(['list', 'map'] as const).map(item => (
               <button key={item} type="button" role="radio" aria-checked={mode === item} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
@@ -233,8 +264,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       </header>
       {mode === 'map' ? (
         <div className="overview-scroll">
+          {updateReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
-          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
               onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
@@ -252,6 +284,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                   {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
+                  {selectedComputer.node && <LinkedBuilderLimit node={selectedComputer.node} />}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
@@ -265,6 +298,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         </div>
       ) : (
       <div className="overview-scroll">
+        {updateReport}
         {overview !== undefined && <RouterSummary overview={overview} />}
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
@@ -285,7 +319,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
-        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
@@ -303,6 +337,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               {loadPanel(node.id, node.state !== 'online')}
               {routing(node.id, node.state === 'online')}
             </header>
+            <LinkedBuilderLimit node={node} />
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online' || node.permissionEnded !== undefined}
@@ -399,14 +434,40 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>()
+  const [waiting, setWaiting] = useState<{ id: string; check: string }>()
+  useEffect(() => {
+    if (waiting === undefined) return
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const poll = (): void => {
+      void window.perkos.nodes.finishLink(waiting.id).then(node => {
+        if (!active) return
+        if (node === undefined) {
+          timer = setTimeout(poll, 1500)
+          return
+        }
+        setWaiting(undefined)
+        setBusy(false)
+        setAddress('')
+        setCode('')
+        onLinked()
+      }, (failure: unknown) => {
+        if (!active) return
+        setWaiting(undefined)
+        setBusy(false)
+        setError(reason(failure))
+      })
+    }
+    timer = setTimeout(poll, 1500)
+    return () => { active = false; clearTimeout(timer) }
+  }, [waiting, onLinked])
   const submit = (): void => {
     setBusy(true)
     setError(undefined)
-    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(() => {
-      setAddress('')
-      setCode('')
-      onLinked()
-    }, (failure: unknown) => setError(reason(failure))).finally(() => setBusy(false))
+    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(setWaiting, (failure: unknown) => {
+      setError(reason(failure))
+      setBusy(false)
+    })
   }
   return (
     <section className="computer-link" aria-labelledby="link-title">
@@ -415,7 +476,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
         <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
         <ol>
           <li>On the other computer, open PerkOS Runtime, then Settings, Devices.</li>
-          <li>Choose <b>Turn on</b>, then <b>Pair a device</b>.</li>
+          <li>Choose <b>Turn on</b>, then <b>Invite a computer</b>.</li>
           <li>Type the address and the code it shows here.</li>
         </ol>
         <p className="computer-link-account"><b>Same PerkOS account on both?</b> Turn Devices on there, type its address here and leave the code empty. The two computers know each other by the account.</p>
@@ -430,7 +491,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
           <input id="link-code" value={code} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
         </div>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {/* Six digits, or none at all: with no code the two computers link by the account they share. */}
+        {waiting !== undefined && <p role="status">Waiting for approval. Read this check number at the sharing computer <strong>{waiting.check}</strong>.</p>}
         <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
       </form>
     </section>

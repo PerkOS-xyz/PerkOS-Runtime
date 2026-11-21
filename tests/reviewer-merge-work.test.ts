@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -32,21 +32,35 @@ afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = un
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
 const changes = ['none', 'name', 'prompt', 'acceptance', 'branch files', 'branch head', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit', 'diff limit']
+let approvalSeed: string
+let approvalRefs: { base: string; head: string; tree: string }
+beforeAll(() => {
+  approvalSeed = mkdtempSync(join(tmpdir(), 'perkos-review-merge-seed-'))
+  const origin = join(approvalSeed, 'origin.git'), repo = join(approvalSeed, 'repo')
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  try {
+    git(approvalSeed, 'init', '-q', '--bare', '-b', 'main', origin); git(approvalSeed, 'clone', '-q', origin, repo)
+    git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
+    const check = `node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TMPDIR; fs.appendFileSync(path.join(dir, 'checking'), 'x'); const proceed = path.join(dir, 'proceed'); if (!fs.existsSync(proceed)) setInterval(() => { if (fs.existsSync(proceed)) process.exit(0) }, 20)"`
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
+    const base = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'switch', '-qc', 'task'); writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', 'task')
+    approvalRefs = { base, head: git(repo, 'rev-parse', 'HEAD'), tree: git(repo, 'rev-parse', 'HEAD^{tree}') }
+    git(repo, 'remote', 'set-url', 'origin', '../origin.git')
+  } finally { vi.unstubAllEnvs() }
+})
+afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
+
 it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' }, ...['check time', 'acceptance', 'branch files'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
+  cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
-  git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
-  git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
-  const checking = join(dir, 'checking')
-  const proceed = join(dir, 'proceed')
-  const check = `node -e "const fs = require('node:fs'); fs.appendFileSync('${checking}', 'x'); ${phase === 'running' ? `setInterval(() => { if (fs.existsSync('${proceed}')) process.exit(0) }, 20)` : ''}"`
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
-  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
-  const base = git(repo, 'rev-parse', 'HEAD')
-  git(repo, 'switch', '-qc', 'task'); writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
-  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', 'task')
-  const head = git(repo, 'rev-parse', 'HEAD'), tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+  const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
+  if (phase !== 'running') writeFileSync(proceed, '')
+  const { base, head, tree } = approvalRefs
   scratchPush(dir, origin)
   let merged = false
   let readable = false
@@ -172,6 +186,7 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     }
     if (change === 'none') {
       expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.mergeChecks).toEqual({ pr: pr.url, passed: 1 })
       const identity = { taskId: task.id, attemptId: attempt.attemptId, runId: attempt.runId, agentId: author.id, reviewId: record.id, pr: pr.url }
       expect(journal).toHaveBeenCalledWith('info', 'merge.attempt_finished', expect.objectContaining({
         ...identity, data: expect.objectContaining({ attempt: 1, outcome: 'merged', durationMs: expect.any(Number) }),

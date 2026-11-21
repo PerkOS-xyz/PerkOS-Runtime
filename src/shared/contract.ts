@@ -114,6 +114,8 @@ export interface Project {
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
   rebalanceWaiting?: boolean
+  /** Computer IDs left out of new builds for this project. */
+  excludedBuildNodes?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -449,11 +451,13 @@ export interface Task {
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
+  /** Passing checks verified for the pull request this task’s owner merged. */
+  mergeChecks?: { pr: string; passed: number }
   mergeCheckReuse?: string
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -1222,6 +1226,33 @@ export type DeviceScope = 'view' | 'act' | 'coordinate'
 export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
 export type LinkAction = typeof LINK_ACTIONS[number]
 
+export interface LinkInvitation {
+  id: string
+  code: string
+  fingerprint: string
+  expiresAt: number
+  permission: LinkPermission
+  text: string
+}
+
+export interface LinkWaiting {
+  id: string
+  check: string
+  expiresAt: number
+}
+
+export interface LinkRequest extends LinkWaiting {
+  nodeId: string
+  name: string
+  system: string
+  version: string
+  address: string
+  requestedAt: number
+  fingerprint: string
+  key: import('./key').PublicJwk
+  permission: LinkPermission
+}
+
 export interface LinkPermissionDraft {
   agents: 'all' | string[]
   projects: 'all' | string[]
@@ -1284,6 +1315,14 @@ export interface CheckSlots {
   workers: number
 }
 
+export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
+
+export interface ComputerUpdateAnswer {
+  id: string
+  name: string
+  answer: UpdateAnswer
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1297,6 +1336,7 @@ export interface ComputerVersion {
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
   updatesSupported?: boolean
+  updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
   updateDraining?: boolean
@@ -1321,6 +1361,8 @@ export interface NodeView extends ComputerVersion {
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
   permissionEnded?: number
+  /** Omitted when the connected computer does not advertise remote builder-limit changes. */
+  builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1516,6 +1558,7 @@ export interface LinkShare {
   projects: LinkPermission['projects']
   roster?: RosterNode
   syncWrites: boolean
+  builderLimitEditable?: boolean
 }
 
 export type CoreEvent =
@@ -1621,7 +1664,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1876,6 +1919,10 @@ export interface PerkosApi {
     disable(): Promise<RemoteStatus>
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
+    invite(address: string, permission?: LinkPermissionDraft): Promise<LinkInvitation>
+    linkRequests(): Promise<LinkRequest[]>
+    approveLink(id: string, check: string): Promise<boolean>
+    denyLink(id: string): Promise<boolean>
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
@@ -1893,6 +1940,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateAll(): Promise<ComputerUpdateAnswer[]>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>
@@ -1904,7 +1952,8 @@ export interface PerkosApi {
     /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
     watchLoad(open: boolean): Promise<void | false>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
-    link(address: string, code: string): Promise<NodeView>
+    link(address: string, code: string): Promise<LinkWaiting>
+    finishLink(id: string): Promise<NodeView | undefined>
     unlink(nodeId: string): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>

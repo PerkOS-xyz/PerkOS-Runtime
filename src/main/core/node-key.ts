@@ -18,7 +18,9 @@
  * or not anyone signs in.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
-import { publicKeyHash, type PublicJwk } from '../../shared/key'
+import { symbols } from '@deepseek-ai/cordis'
+import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
+import type { Log } from './log'
 import type { Secrets } from './secrets'
 
 /** Where the private half is kept in the keychain. */
@@ -141,26 +143,28 @@ export class NodeKey {
  * This computer's key, from the keychain.
  * @param secrets - the keychain.
  * @param make - make one when there is none.
- * @param created - called after saving a newly generated key.
+ * @param log - the journal that records successful key creation.
  * @returns the key, or undefined when there is none and none was asked for, or the keychain cannot keep one.
  */
-export async function nodeKey(secrets: KeyStore, make: boolean, created?: (key: NodeKey) => void): Promise<NodeKey | undefined> {
-  const pending = creating.get(secrets)
+export async function nodeKey(secrets: KeyStore, make: boolean, log?: Pick<Log, 'write'>): Promise<NodeKey | undefined> {
+  // Cordis can hand each caller a different proxy for the same keychain service.
+  const store = (secrets as KeyStore & { [symbols.original]?: KeyStore })[symbols.original] ?? secrets
+  const pending = creating.get(store)
   if (pending !== undefined) return pending
   if (!make) return readOrCreateKey(secrets, false)
-  const creation = readOrCreateKey(secrets, true, created)
-  creating.set(secrets, creation)
+  const creation = readOrCreateKey(secrets, true, log)
+  creating.set(store, creation)
   try {
     return await creation
   } finally {
-    creating.delete(secrets)
+    creating.delete(store)
   }
 }
 
 type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
 const creating = new WeakMap<KeyStore, Promise<NodeKey | undefined>>()
 
-async function readOrCreateKey(secrets: KeyStore, make: boolean, created?: (key: NodeKey) => void): Promise<NodeKey | undefined> {
+async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log, 'write'>): Promise<NodeKey | undefined> {
   const kept = await secrets.get(KEY)
   if (kept !== undefined) {
     try {
@@ -178,6 +182,6 @@ async function readOrCreateKey(secrets: KeyStore, make: boolean, created?: (key:
     return undefined
   }
   const key = new NodeKey(privateKey)
-  created?.(key)
+  log?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(key.jwk) } })
   return key
 }
