@@ -25,6 +25,8 @@ it.each([
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
+  { view: 'board-notifications-closed', density: undefined, chat: 'open' },
+  { view: 'board-notifications-open', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
   { view: 'nodes-map', density: undefined, chat: 'open' },
@@ -102,15 +104,20 @@ it.each([
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
+  const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
   const homeComposer = /^home-composer-(\d+)-(empty|draft|knowledge)$/.exec(view)
   const painted = settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || notifications ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)) + Number(notifications))
   if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(composer[3] === 'draft' ? 'await write(draft(5))\n          checkClearance()' : "await write('')\n          checkClearance()")
+  if (notifications) {
+    expect(executeJavaScript.mock.calls[0]?.[0]).toContain('37 items need you')
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`if (${view.endsWith('-open')}) button.click()`)
+  }
   if (homeComposer) {
     const checks = executeJavaScript.mock.calls[1]?.[0]
     expect(checks).toContain('const home = true')

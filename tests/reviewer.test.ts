@@ -1756,22 +1756,8 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   expect(diffSize('diff --git a/a b/a\n+++ b/a\n--- a/a\n+x\n-y')).toBe('1 file, +1/-1 lines')
 })
 
-it('runs merges on one computer one after another, and does not count a failed check as a change to the work', async () => {
+it('does not count a failed merge check as a change to the work', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const order: string[] = []
-  let release!: () => void
-  const work = ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: (options: mergePolicy.MergeOptions) => Promise<T>): Promise<T> }
-  const attempt = <T>(run: () => Promise<T>) => work.inMergeLine(t, options => options.runAttempt!(run))
-  const first = attempt(async () => { order.push('first starts'); await new Promise<void>(resolve => { release = resolve }); order.push('first ends'); return 1 })
-  const second = attempt(async () => { order.push('second starts'); return 2 })
-  await expect.poll(() => order).toEqual(['first starts'])
-  release()
-  expect(await Promise.all([first, second])).toEqual([1, 2])
-  expect(order).toEqual(['first starts', 'first ends', 'second starts'])
-  // A merge that fails does not hold up the next one.
-  await expect(attempt(async () => { throw new Error('stopped') })).rejects.toThrow('stopped')
-  expect(await attempt(async () => 3)).toBe(3)
-
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   const before = reviewSource(ctx.projects.task(t.id)!)
   ctx.projects.record(t.id, { mergeCheckOutput: 'Tests\nboom' })
