@@ -1247,6 +1247,29 @@ button { cursor: pointer; }
 
 .settings-section { animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
 .settings-section:has(.setting-options) { position: relative; z-index: 2; }
+.models-layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  align-items: start;
+  gap: 24px;
+  overflow-wrap: anywhere;
+}
+.models-layout > div { display: grid; min-width: 0; gap: 24px; }
+.models-layout .local-grid, .models-layout .conn-grid { grid-template-columns: minmax(0, 1fr); }
+.models-layout .conn-section-head { display: grid; gap: 4px; }
+.models-layout .bm-main { flex-basis: 180px; }
+.models-layout .bm-acts { flex: 1 1 115px; min-width: 0; justify-content: flex-end; align-items: center; }
+.models-layout .bm-facts dd { max-width: 100%; }
+.model-state { font-size: 12px; font-weight: 650; color: var(--text); }
+.model-action-details { margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+.model-action-details summary { cursor: pointer; }
+.model-action-details .actions { margin-top: 8px; }
+.model-action-details .setup-steps { flex: 1 1 100%; min-width: 0; }
+.bm-acts .model-action-details { flex-basis: 100%; margin-top: 0; text-align: right; }
+.bm-acts .model-action-details .actions { justify-content: flex-end; }
+@media (max-width: 680px) {
+  .settings-body:has(.models-layout) { padding-inline: 16px; }
+}
 .voice-test-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .voice-test-row .ghost { display: inline-flex; align-items: center; gap: 6px; }
 .voice-heard { font-size: 15px; }

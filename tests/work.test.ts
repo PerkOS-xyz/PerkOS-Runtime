@@ -1510,12 +1510,17 @@ describe('agents working their tasks', () => {
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
         expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
         for (const attempt of [firstAttempt, secondAttempt]) {
-          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
-          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+          const expected = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
             ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
-          ]))
+          ]
+          // Log lines are written after the work they describe, so under load wait for them.
+          await expect.poll(async () => {
+            const found = (await reloaded.log.query({ attemptId: attempt.attemptId })).entries.map(line => line.event)
+            return expected.filter(event => !found.includes(event))
+          }, { timeout: workTimeout }).toEqual([])
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
           for (const line of entries) {
             const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
             expect(line).toMatchObject({
