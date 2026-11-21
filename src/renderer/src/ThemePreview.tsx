@@ -1,13 +1,14 @@
 import { builtInThemes, cssTokens } from '../public/theme-palette.js'
+import type { ReactElement } from 'react'
 import type { ThemeFile } from '../../shared/themes'
 
-export function ThemePreview({ id, theme }: { id?: string; theme?: ThemeFile }) {
+export function ThemePreview({ id, theme, mark }: { id?: string; theme?: ThemeFile; mark?: ReactElement }) {
   theme ??= id ? builtInThemes[id]?.palette : undefined
   return (
     <span className="theme-preview" data-theme={id} data-theme-scheme={theme?.scheme}
       style={theme && cssTokens(theme)} aria-hidden="true">
       <span className="theme-preview-title" />
-      <span className="theme-preview-action" />
+      {mark ?? <span className="theme-preview-action" />}
       <span className="theme-preview-columns">
         {[2, 1, 2, 1].map((cards, index) => (
           <span className="theme-preview-column" key={index}>

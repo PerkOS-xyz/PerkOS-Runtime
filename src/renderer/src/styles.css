@@ -557,10 +557,16 @@
   --secondary-text: var(--text-muted-surface-2, var(--ember-soft));
 }
 
-.theme-caption { color: var(--text-muted); }
+.theme-caption, .theme-notices { color: var(--text-muted); }
+.theme-notices { font-size: 12px; }
+.theme-notices p { margin: 0; }
+.theme-notices p + p { margin-top: 4px; }
+.theme-trademarks { margin-top: 16px; }
+.theme-trademarks h4 { margin: 0 0 4px; }
 
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; }
 .theme-entry, .theme-form { display: grid; gap: 8px; }
+.theme-entry { align-content: start; }
 .theme-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .theme-form { margin-bottom: 16px; }
 .theme-colors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; }
@@ -572,6 +578,7 @@
 .theme-card-label { display: flex; justify-content: space-between; align-items: center; padding: 0 4px 2px; }
 .theme-card-label svg { color: var(--accent-text); }
 .theme-preview { --accent-fill: initial; --accent-fill-ink: initial; --text-muted-surface-2: initial; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; padding: 9px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; }
+.theme-preview-mark { display: block; width: auto; height: 16px; }
 .theme-preview-title { width: 42%; height: 4px; background: var(--text); border-radius: 5px; }
 .theme-preview-action { width: 20px; height: 7px; background: var(--logo-gradient); border-radius: 3px; }
 [data-theme='solana'] {

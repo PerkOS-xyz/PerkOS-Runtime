@@ -52,6 +52,7 @@ it.each<ShotCase>([
   { view: 'settings-voice', density: undefined, chat: 'closed', readySelector: '.speech-models' },
   { view: 'settings-profile', density: undefined, chat: 'closed', readySelector: '#profile-name' },
   { view: 'themes', density: undefined, chat: 'closed' },
+  { view: 'themes-stellar', chat: 'closed' },
   { view: 'usage', density: undefined, chat: 'closed', readySelector: '.usage-days' },
   { view: 'health', density: undefined, chat: 'closed', readySelector: '.health-computers' },
   { view: 'logs', density: undefined, chat: 'closed', readySelector: '.logs-table' },
@@ -114,15 +115,23 @@ it.each<ShotCase>([
   const themedBoard = boardThemes.find(theme => view === 'board-' + theme)
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
+  const stellarThemes = view === 'themes-stellar'
   const homeKnowledge = view.startsWith('home-knowledge')
   const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
-  const painted = themedBoard || settings || view === 'nodes-map'
+  const painted = themedBoard || stellarThemes || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : stellarThemes ? 'themes' : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(notifications))
+  if (stellarThemes) {
+    const selectTile = executeJavaScript.mock.calls[1]?.[0]
+    expect(selectTile).toContain('[aria-label="Stellar theme"]')
+    expect(selectTile).toContain('card.click()')
+    expect(selectTile).toContain('.theme-notices')
+    expect(executeJavaScript.mock.invocationCallOrder[2]).toBeLessThan(invalidate.mock.invocationCallOrder[0]!)
+  }
   if (themedBoard) {
     expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
     expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
