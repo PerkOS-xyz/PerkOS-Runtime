@@ -210,6 +210,7 @@ describe('coordinator project settings and cycles', () => {
     expect(await callTool(client, 'project_settings', { project })).toEqual({
       project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
       router: null, routerMoves: false, merger: null, mergeAfterApproval: false, autoRun: false,
+      excludedBuildAgents: [],
       mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true,
     })
 
@@ -217,6 +218,7 @@ describe('coordinator project settings and cycles', () => {
       review: 'person', reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
       merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
       checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+      excludedBuildAgents: [nodeId + ':' + agent.id],
     }
     for (const [field, value] of Object.entries(changes)) {
       await callTool(client, 'project_set_setting', { project, field, value })
@@ -224,12 +226,13 @@ describe('coordinator project settings and cycles', () => {
     expect(await callTool(client, 'project_settings', { project })).toMatchObject({
       ...changes, router: { nodeId, name }, merger: { ...changes.merger, name: agent.name + ' on ' + name.split(' · ')[0] },
     })
-    expect(here.projects.project(project)).toMatchObject({ mergeSensitivePaths: ['private/**'] })
+    expect(here.projects.project(project)).toMatchObject({ mergeSensitivePaths: ['private/**'], excludedBuildAgents: changes.excludedBuildAgents })
     expect(here.projects.project(project)?.access).toBe(before.access)
     await expect(callTool(client, 'project_set_setting', { project, field: 'merger', value: null })).resolves.toMatchObject({ merger: null })
     await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'nobody' })).resolves.toMatchObject({ router: null, routerMoves: false })
+    await expect(callTool(client, 'project_set_setting', { project, field: 'excludedBuildAgents', value: [] })).resolves.toMatchObject({ excludedBuildAgents: [] })
     const entries = (await here.log.query({ projectId: project, eventPrefix: 'project.setting_changed' })).entries
-    expect(entries).toHaveLength(Object.keys(changes).length + 2)
+    expect(entries).toHaveLength(Object.keys(changes).length + 3)
     for (const [field, value] of Object.entries(changes)) {
       expect(entries).toContainEqual(expect.objectContaining({ by: 'coordinator:Helper', data: { field, value } }))
     }
@@ -270,6 +273,7 @@ describe('coordinator project settings and cycles', () => {
     await expect(change('routerMoves', true)).rejects.toThrow('routing computer first')
     await expect(change('checkMinutes', 4)).rejects.toThrow('Invalid value')
     await expect(change('autoRun', 'true')).rejects.toThrow('Invalid value')
+    await expect(change('excludedBuildAgents', ['studio:builder', 'missing-computer'])).rejects.toThrow('Invalid value for excludedBuildAgents')
     await expect(callTool(client, 'cycle_close', { project, cycle: 1.5 })).rejects.toThrow('valid cycle')
     expect(here.projects.project(project)).toEqual(before)
     expect((await here.log.query({ projectId: project, eventPrefix: 'project.' })).entries).toEqual([])

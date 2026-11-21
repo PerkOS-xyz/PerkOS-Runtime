@@ -2363,6 +2363,7 @@ describe('Sparky proposals', () => {
         ['reviewRoundLimit', 4, '3', '4'],
         ['router', 'here', 'Nobody', name + ' (task moves off)'],
         ['routerMoves', true, name + ' (task moves off)', name + ' (task moves on)'],
+        ['excludedBuildAgents', [nodeId + ':' + agent.id], 'None', nodeId + ':' + agent.id],
         ['merger', { nodeId, agentId: agent.id }, 'You, on GitHub', agent.name + ' on ' + name.split(' · ')[0]],
         ['mergeAfterApproval', true, 'Ask me to merge', 'Merge on its own'],
         ['mergeMaxLines', 900, '700 lines', '900 lines'],
@@ -2384,6 +2385,7 @@ describe('Sparky proposals', () => {
         merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
         checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
         mergeSensitivePaths: ['private/**'],
+        excludedBuildAgents: [nodeId + ':' + agent.id],
       })
       expect(ctx.projects.project(project.id)?.access).toBe(before.access)
       const person = await offer(ctx, project.id, [
