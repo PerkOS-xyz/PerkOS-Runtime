@@ -62,18 +62,30 @@ it('restores separate Home and project drafts after the renderer is recreated', 
     coordination: { get: async () => ({ messages: [] }) },
     onEvent: () => () => {},
   }
-  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} />
+  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} onModel={vi.fn()} />
   const panel = id => <SparkyPanel project={{ id, name: id }} sparky={sparky} tasks={[]} computers={1} onNotice={vi.fn()} onRead={vi.fn()} />
   const render = element => act(async () => root.render(element))
   const draft = () => container.querySelector('textarea').value
   try {
     await render(home)
     const box = container.querySelector('textarea')
+    const composer = box.closest('.project-composer')
+    const controls = [...composer.querySelectorAll('textarea, .send-go, select, .project-composer-voice button')]
+    expect(box.rows).toBe(3)
+    expect(controls[1].disabled).toBe(false)
+    expect(controls[1].getAttribute('aria-disabled')).toBe('true')
+    expect(controls.map(control => control.getAttribute('aria-label'))).toEqual([
+      box.placeholder, 'Send', 'The model Sparky thinks with', 'Dictate', 'Live', 'Mute',
+    ])
+    expect(controls.slice(3).every(control => !box.closest('.composer-box').contains(control) && control.title)).toBe(true)
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'A question for Home')
       box.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await render(panel('coffee'))
+    const projectField = container.querySelector('.project-composer .composer-box .composer-row textarea')
+    expect(projectField.rows).toBe(box.rows)
+    expect(projectField.parentElement.className).toBe(box.parentElement.className)
     expect(draft()).toBe('')
     await hear('Coffee shop notes')
     await render(panel('bakery'))
@@ -222,8 +234,9 @@ it('starts and stops Home Live and mutes fast replies without stopping listening
     expect(face.querySelector('.home-sparky-glow')).not.toBeNull()
     expect(wave()).toBeNull()
     const box = container.querySelector('.home-sparky .composer-box')
-    const talk = box.querySelector('button[role="switch"]')
-    const mute = box.querySelector('button.live-mute')
+    const voiceButtons = box.nextElementSibling
+    const talk = voiceButtons.querySelector('button[role="switch"]')
+    const mute = voiceButtons.querySelector('button.live-mute')
     expect(box.querySelector('textarea')).not.toBeNull()
     expect(talk.textContent).toBe('Live')
     expect(talk.getAttribute('aria-checked')).toBe('false')

@@ -13,7 +13,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
+import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, personApprovalLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -257,6 +257,8 @@ function classify(input: StatusInput, task: Task, today: number): Classification
       ?? (mergeNode === undefined && task.ownerNode === undefined ? input.here : 'Computer unknown'),
     state: card?.state === 'merging' || owner?.startsWith('Merging on') ? 'working' : 'queued',
   })
+  const approval = personApprovalLine(task)
+  if (approval !== undefined && task.dispatchState !== 'awaiting_merge') return { decision: 'running', reason: approval }
   if (task.dispatchState === 'awaiting_merge' && (task.pr || card?.pr)
     && (task.approvalBy === 'person' || (task.approvalBy === undefined && task.reviewNotice === 'Person decided.'))
     && task.reviewNotice !== 'Merge stopped by the person.'
@@ -423,7 +425,7 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   for (const message of open) {
     const task = message.taskId === undefined ? undefined : board.find(each => each.id === message.taskId)
     if (message.taskId !== undefined && (task === undefined || task.status === 'Done' || wasMerged(task))) continue
-    if (task !== undefined && items.get(task.id)?.reason === APPROVED_FOR_MERGE) continue
+    if (task !== undefined && (items.get(task.id)?.reason === APPROVED_FOR_MERGE || personApprovalLine(task) !== undefined)) continue
     const asked = { id: message.id, ...(message.action === undefined ? {} : { action: message.action.kind }) }
     const parentId = message.action?.kind === 'drop-wait' ? message.action.parentId : undefined
     const headline = cut(noticeParts(message, task).headline)

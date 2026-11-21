@@ -77,6 +77,16 @@ it('renders the map shot with work tracks and numbers for all four computers', a
   expect(panel().textContent).toContain('v0.1.1236 · Up to date')
 })
 
+it('updates the desktop capture fixture to one, three, and four computers', async () => {
+  installNodesMapShotApi()
+  await act(async () => root.render(<ShotNodesMap />))
+  for (const count of [1, 3, 4]) {
+    await act(async () => window.dispatchEvent(new CustomEvent('shot:map-computers', { detail: count })))
+    expect(container.querySelectorAll('.netmap-card')).toHaveLength(count)
+    expect(panel().querySelector('[data-bot="l1"]')).not.toBeNull()
+  }
+})
+
 it('opens on the map when a computer is linked, on the list otherwise, and remembers the choice', async () => {
   await render()
   expect(radio('Map').getAttribute('aria-checked')).toBe('true')
@@ -216,6 +226,40 @@ it('distinguishes pending answers, empty facts, and unavailable numbers', async 
   await act(async () => container.querySelector('input[value="studio"]').click())
   expect(panel().querySelector('[role="status"]').textContent).toBe('Numbers not available')
   expect(panel().querySelector('.netmap-range-tiles')).toBeNull()
+})
+
+it('centers the graph as the frame and computer count change and preserves scaling in a tight frame', async () => {
+  const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1100)
+  let resize
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  const four = [...nodes, { ...nodes[0], id: 'box', name: 'Box' }]
+  const stage = () => container.querySelector('.netmap-stage').style
+  const draw = linked => act(async () => root.render(
+    <NetworkMap model={networkModel({ local, nodes: linked, teams, activity: {}, projects: [], slots: {} })}
+      selectedId="here" onSelect={() => {}} />,
+  ))
+  for (const linked of [four, nodes, []]) {
+    await draw(linked)
+    expect(container.querySelectorAll('.netmap-card')).toHaveLength(linked.length + 1)
+    for (const frameWidth of [1100, 1550, 1930]) {
+      width.mockReturnValue(frameWidth)
+      await act(async () => resize())
+      const graphWidth = parseFloat(stage().width)
+      expect(graphWidth).toBeLessThan(frameWidth)
+      const left = parseFloat(stage().left)
+      expect(left).toBeCloseTo(frameWidth - graphWidth - left)
+      expect(stage().transform).toBe('scale(1)')
+    }
+  }
+  await draw(four)
+  width.mockReturnValue(480)
+  await act(async () => resize())
+  expect(stage().left).toBe('0px')
+  expect(Number(stage().transform.match(/^scale\((.+)\)$/)?.[1])).toBeCloseTo(480 / parseFloat(stage().width), 5)
 })
 
 it('stacks the computer rings at phone widths with the cards and agents still selectable', async () => {

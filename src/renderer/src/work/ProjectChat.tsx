@@ -146,7 +146,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               key={speaker ?? 'team'}
               draftKey={'team:' + projectChatId(project.id, speaker)}
               compact
-              projectComposer
+              multilineComposer
               liveTalk
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}

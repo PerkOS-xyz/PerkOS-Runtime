@@ -14,10 +14,11 @@
  *
  * The key belongs to the computer, not to a session: it stays when the person
  * signs out, so the service knows the same computer when they sign in again.
- * A computer with no keychain has no key and signs in as before, tied to
- * nothing.
+ * Startup loads the same key for computer links and account requests, whether
+ * or not anyone signs in.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
+import { publicKeyHash, type PublicJwk } from '../../shared/key'
 import type { Secrets } from './secrets'
 
 /** Where the private half is kept in the keychain. */
@@ -26,7 +27,22 @@ const KEY = 'account/node-key'
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 
 /** The public half as a proof carries it: what the key is made of and nothing else. */
-export interface PublicJwk { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+export type { PublicJwk } from '../../shared/key'
+
+export const KEY_CHANGED = "This computer's key changed"
+export const TICKET_PROOF = 'perkos-ticket+jwt'
+export const TICKET_NONCE = 'x-perkos-key-nonce'
+
+/** The key a DPoP proof claims. Verify the proof before trusting it. */
+export function proofKey(token: unknown): PublicJwk | undefined {
+  if (typeof token !== 'string' || token.length > 4096) return undefined
+  try {
+    const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8')) as { jwk?: unknown }
+    return publicJwk(header.jwk)
+  } catch {
+    return undefined
+  }
+}
 
 /** A public key someone sent, when it is a P-256 key and nothing more. Anything else, a private half included, is not one. */
 export function publicJwk(value: unknown): PublicJwk | undefined {
@@ -38,7 +54,7 @@ export function publicJwk(value: unknown): PublicJwk | undefined {
 }
 
 /** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
-export const thumbprintOf = (jwk: PublicJwk): string => createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`).digest('base64url')
+export const thumbprintOf = (jwk: PublicJwk): string => publicKeyHash(jwk).toString('base64url')
 
 /**
  * Read something a computer signed with its key.
@@ -49,8 +65,8 @@ export const thumbprintOf = (jwk: PublicJwk): string => createHash('sha256').upd
  */
 export function signedBy(token: unknown, jwk: PublicJwk, typ: string): Record<string, unknown> | undefined {
   if (typeof token !== 'string' || token.length > 4096) return undefined
-  const [head, body, signature] = token.split('.')
-  if (head === undefined || body === undefined || signature === undefined) return undefined
+  const [head, body, signature, extra] = token.split('.')
+  if (head === undefined || body === undefined || signature === undefined || extra !== undefined) return undefined
   try {
     const header = JSON.parse(Buffer.from(head, 'base64url').toString('utf8')) as Record<string, unknown>
     if (header['alg'] !== 'ES256' || header['typ'] !== typ) return undefined
@@ -124,10 +140,27 @@ export class NodeKey {
 /**
  * This computer's key, from the keychain.
  * @param secrets - the keychain.
- * @param make - make one when there is none. Signing in does; renewing only uses the one a sign-in made.
+ * @param make - make one when there is none.
+ * @param created - called after saving a newly generated key.
  * @returns the key, or undefined when there is none and none was asked for, or the keychain cannot keep one.
  */
-export async function nodeKey(secrets: Pick<Secrets, 'get' | 'set'>, make: boolean): Promise<NodeKey | undefined> {
+export async function nodeKey(secrets: KeyStore, make: boolean, created?: (key: NodeKey) => void): Promise<NodeKey | undefined> {
+  const pending = creating.get(secrets)
+  if (pending !== undefined) return pending
+  if (!make) return readOrCreateKey(secrets, false)
+  const creation = readOrCreateKey(secrets, true, created)
+  creating.set(secrets, creation)
+  try {
+    return await creation
+  } finally {
+    creating.delete(secrets)
+  }
+}
+
+type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
+const creating = new WeakMap<KeyStore, Promise<NodeKey | undefined>>()
+
+async function readOrCreateKey(secrets: KeyStore, make: boolean, created?: (key: NodeKey) => void): Promise<NodeKey | undefined> {
   const kept = await secrets.get(KEY)
   if (kept !== undefined) {
     try {
@@ -136,7 +169,7 @@ export async function nodeKey(secrets: Pick<Secrets, 'get' | 'set'>, make: boole
       // What is there is not a key this app made. A new one replaces it when one is asked for.
     }
   }
-  if (!make) return undefined
+  if (!make || (kept === undefined && secrets.has?.(KEY) === true)) return undefined
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   try {
     await secrets.set(KEY, JSON.stringify(privateKey.export({ format: 'jwk' })))
@@ -144,5 +177,7 @@ export async function nodeKey(secrets: Pick<Secrets, 'get' | 'set'>, make: boole
     // No keychain to keep it in: a key that would be gone at the next start ties nothing.
     return undefined
   }
-  return new NodeKey(privateKey)
+  const key = new NodeKey(privateKey)
+  created?.(key)
+  return key
 }
