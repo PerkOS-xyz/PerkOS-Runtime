@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, parseProposal, splitProposal, proposalDecision } from '../src/shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -1084,6 +1084,20 @@ describe('Sparky proposals', () => {
     const json = JSON.stringify([{ kind: 'create', name }])
     expect(() => parseProposal(json)).toThrow(reason)
     expect(() => parseProposal(json)).toThrow(rule)
+  })
+
+  it('includes the task name rule in both proposal briefs', () => {
+    expect(proposalBrief).toContain(taskNameRule)
+    expect(homeProposalBrief).toContain(taskNameRule)
+  })
+
+  it.each([
+    ['empty', '  ', 'The prompt is empty.'],
+    ['too long', 'x'.repeat(8001), 'The prompt is too long. Use at most 8000 characters.'],
+    ['not text', 42, 'The prompt must be text.'],
+  ])('explains why a prompt was refused when it is %s', (_description, prompt, reason) => {
+    const json = JSON.stringify([{ kind: 'create', name: 'Check checkout', prompt }])
+    expect(() => parseProposal(json)).toThrow(reason)
   })
 
   it.each([false, true])('retries an invalid task name once and shows the corrected card (Home: %s)', async home => {
@@ -2673,7 +2687,7 @@ describe('Sparky proposals', () => {
     const acceptance = 'A'.repeat(4000)
     const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
     expect(parseProposal(proposal(' ' + acceptance + ' '))).toMatchObject([{ acceptance }])
-    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('Invalid acceptance')
+    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('The acceptance is too long. Use at most 4000 characters.')
   })
 
   const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'

@@ -54,6 +54,7 @@ export const proposalBrief = [
   'Use only these objects and include only fields needed:',
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
+  taskNameRule,
   '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
@@ -75,6 +76,7 @@ export const homeProposalBrief = [
   'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
+  taskNameRule,
   '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits replaces the whole list.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,
@@ -84,8 +86,11 @@ export const homeProposalBrief = [
 ].join('\n')
 
 function string(value: unknown, field: string, max: number, empty = false): string {
-  if (typeof value !== 'string' || value.trim().length > max || (!empty && value.trim() === '')) throw new Error('Invalid ' + field + '.')
-  return value.trim()
+  if (typeof value !== 'string') throw new Error(`The ${field} must be text.`)
+  const trimmed = value.trim()
+  if (!empty && trimmed === '') throw new Error(`The ${field} is empty.`)
+  if (trimmed.length > max) throw new Error(`The ${field} is too long. Use at most ${max} characters.`)
+  return trimmed
 }
 
 function only(value: Record<string, unknown>, keys: readonly string[]): void {
@@ -106,7 +111,7 @@ export function copyNames(value: unknown, existing: readonly string[] = []): str
 }
 
 const TEXT_FIELDS = [
-  ['prompt', 8000, true], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
+  ['prompt', 8000, false], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
 ] as const
 const EDIT_FIELDS = ['name', ...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
 
