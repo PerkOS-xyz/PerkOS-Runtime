@@ -29,6 +29,7 @@ import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
 import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { noteStopping, startCore } from './core/app'
+import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
@@ -78,6 +79,7 @@ async function main(): Promise<void> {
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
   const { ctx, remote } = await startCore({
+    statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
     remote: { webRoot: join(import.meta.dirname, '../renderer') },

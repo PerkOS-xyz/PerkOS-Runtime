@@ -56,6 +56,8 @@ declare module '@deepseek-ai/cordis' {
 
 export interface ProjectsConfig {
   dataDir: string
+  /** Read the project snapshot without imports, writes or event listeners. */
+  readOnly?: boolean
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
@@ -191,7 +193,7 @@ export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
-  private readonly taskJournal: TaskJournal
+  private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: Project[]
   private readonly reviewsRead = new Map<string, ReviewIndex>()
@@ -206,9 +208,10 @@ export class Projects extends Service {
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
-    this.taskJournal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
+    if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
+    if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
     // Refresh cached reviews before other listeners read the board.
     ctx.on('oplog/changed', (scope, touched) => {
@@ -284,6 +287,11 @@ export class Projects extends Service {
       this.journalPending.clear()
       for (const timer of this.boardTimers.values()) clearTimeout(timer)
     })
+  }
+
+  private get taskJournal(): TaskJournal {
+    if (this.journal === undefined) throw new Error('The project snapshot is read-only.')
+    return this.journal
   }
 
   /** The full board at the latest published revision, also used to start a delta stream. */
