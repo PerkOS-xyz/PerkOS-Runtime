@@ -20,7 +20,10 @@ interface ShotFixture {
 }
 
 export async function runShot({ view, density, chat, team, width = 1280, height = 800, staleFiles, applyProjectTheme, captureBitmap, measure }: ShotFixture) {
-  const loadFile = vi.fn()
+  // As in Electron, a window answers debugger commands only once its page loads.
+  let pageLoaded = () => {}
+  const loading = new Promise<void>(resolve => { pageLoaded = resolve })
+  const loadFile = vi.fn(async (_file: string, _options: { query: Record<string, string> }) => pageLoaded())
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const answers = measure && [undefined, ...measure.page]
@@ -54,7 +57,7 @@ export async function runShot({ view, density, chat, team, width = 1280, height 
   const invalidate = vi.fn(() => paint?.())
   const windowOptions = vi.fn()
   const focus = vi.fn()
-  const devtools = { attach: vi.fn(), sendCommand: vi.fn() }
+  const devtools = { attach: vi.fn(), sendCommand: vi.fn((_command: string, _params: unknown) => loading) }
   class BrowserWindow {
     constructor(options: unknown) { windowOptions(options) }
     loadFile = loadFile

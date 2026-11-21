@@ -112,16 +112,19 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
     }
     try {
       const contents = window.webContents
+      const emulation = []
       if (measuring) {
-        // Measure with motion on, whatever this computer's own setting is.
+        // Measure with motion on, whatever this computer's own setting is. A window
+        // answers these commands only once its page loads, so they are sent before
+        // the page and awaited with it.
         contents.debugger.attach()
-        await contents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+        emulation.push(contents.debugger.sendCommand('Emulation.setEmulatedMedia', {
           features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
-        })
-        if (offscreen) await contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true })
+        }))
+        if (offscreen) emulation.push(contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }))
       }
       const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query, ...(measuring ? capture.measure?.query : {}) }
-      await window.loadFile(resolve('out/renderer/index.html'), { query })
+      await Promise.all([window.loadFile(resolve('out/renderer/index.html'), { query }), ...emulation])
       if (measuring && !offscreen) {
         if (process.platform === 'darwin') app.focus({ steal: true })
         window.focus()
