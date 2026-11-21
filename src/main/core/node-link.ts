@@ -11,6 +11,7 @@ import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
+import { linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -59,6 +60,7 @@ export interface LinkOptions {
   silenceMs?: number
   positionFile?: string
   version?: () => string | undefined
+  computerName?: () => string | undefined
 }
 
 interface Message {
@@ -181,7 +183,7 @@ export class NodeLink {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(Object.assign(new Error('That computer took too long to answer.'), { name: 'TimeoutError' }))
+        reject(Object.assign(new Error(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
       }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
