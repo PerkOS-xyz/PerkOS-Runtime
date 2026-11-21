@@ -136,6 +136,7 @@ export type WorkRecord = Partial<{
   diffStart: string | null
   diffBase: string | null
   mergeCheckOutput: string | null
+  mergeCheckReuse: string | null
   pr: string | null
   dispatchState: DispatchState | null
   proof: TaskProof[] | null
@@ -501,9 +502,10 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, ...card } = value
+    const { tries, blockedAt, checksWithout, resumeManualMerge, mergeCheckReuse, ...card } = value
     return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
-      ...(checksWithout ? { checksWithout } : {}), ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
+      ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
+      ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
@@ -512,7 +514,7 @@ export class Projects extends Service {
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
       ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
-      resumeManualMerge: value.resumeManualMerge ?? null,
+      resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
@@ -1207,7 +1209,7 @@ export class Projects extends Service {
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
@@ -1232,12 +1234,12 @@ export class Projects extends Service {
     this.record(task.id, {
       status: 'Done', reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
       reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
-      mergeCheckOutput: null, catchUps: null, catchUp: null, error: null,
+      mergeCheckOutput: null, mergeCheckReuse: null, catchUps: null, catchUp: null, error: null,
     }, by)
     const request = task.mergeRequest
     if (request !== undefined && request.state !== 'merged' && request.state !== 'dismissed') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null,
+        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null, mergeCheckReuse: '',
       })
     }
     this.ctx.get('log')?.write('info', 'task.note', { ...mergeJournal(task), by, data: { noteId: note.id, text: reason } })

@@ -1,0 +1,10 @@
+[
+  {"size":"420x900","view":"desk-picker"},
+  {"chat":"closed","size":"1280x800","view":"board"},
+  {"size":"1280x800","view":"nodes"},
+  {"chat":"closed","size":"1440x1050","view":"home"},
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
+  {"chat":"closed","size":"420x1600","view":"home"},
+  {"chat":"open","size":"1280x800","view":"home"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-empty"}
+]

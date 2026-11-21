@@ -4,6 +4,9 @@ node_modules/
 !.perkos/proof/
 .perkos/proof/*
 !.perkos/proof/shots.json
+!.perkos/proof/shots/
+.perkos/proof/shots/*
+!.perkos/proof/shots/*.json
 out/
 dist/
 release/
