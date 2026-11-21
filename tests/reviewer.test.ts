@@ -18,7 +18,7 @@ import { needsYou } from '../src/shared/needs-you'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, splitReviewDiff, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
-import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
+import { noticeLine, PERSON_APPROVED, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
@@ -1762,8 +1762,10 @@ it('prevents a second merge while the first owner merge is pending', async () =>
   await ctx.work.reviewTasks()
   await new Promise(resolve => setTimeout(resolve, 50))
   expect(merge).toHaveBeenCalledTimes(1)
+  const currentNotice = ctx.projects.task(t.id)?.reviewNotice
   release('Waiting for you: test')
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
+  await expect.poll(() => ctx.work.load().merges).toBe(0)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe(currentNotice)
 })
 it.each(['approve', 'send back'])('revokes automatic merge when the person chooses %s during gates', async decision => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -1785,7 +1787,8 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   else ctx.work.sendBack(t.id, 'Person correction')
   expect(valid()).toBe(false)
   release('Waiting for you: task or project changed during checks')
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: task or project changed during checks')
+  await expect.poll(() => ctx.work.load().merges).toBe(0)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe(decision === 'approve' ? PERSON_APPROVED : undefined)
 })
 
 it.each([[8192, 8192], [131072, 131072], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
