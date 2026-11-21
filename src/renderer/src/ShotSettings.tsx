@@ -4,12 +4,15 @@ import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
 
 const shot = new URLSearchParams(location.search).get('shot')
-export const shotSettingsTab = shot === 'settings' ? 'general'
+const voiceShot = shot === 'settings-voice-listening' ? 'listening' : shot === 'settings-voice-silent' ? 'silent'
+  : shot === 'voice' || shot === 'settings-voice' ? 'idle' : undefined
+const updateWaiting = shot === 'settings-updates-waiting'
+export const shotSettingsTab = shot === 'settings' || updateWaiting || shot === 'settings-updates-current' ? 'general'
   : shot === 'themes' ? 'themes'
   : shot === 'account' ? 'account'
   : shot === 'settings-computer' || shot === 'settings-computer-held' ? 'computer'
   : shot === 'settings-models' ? 'models'
-  : shot === 'voice' || shot === 'settings-voice' ? 'voice'
+  : voiceShot ? 'voice'
   : shot === 'settings-profile' ? 'profile'
   : undefined
 
@@ -67,7 +70,14 @@ if (shotSettingsTab !== undefined && !window.perkos) {
     reports: { dailyHour: async () => 17 },
     notices: { prefs: async () => ({ ...DEFAULT_NOTICE_PREFS, conflicts: false }) },
     nodes: {
-      self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
+      self: async () => ({
+        id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true,
+        version: updateWaiting ? '1.4.182' : '1.4.241', latestBuild: 241,
+        ...(updateWaiting ? {
+          updatingTo: 'abcdef0', updatePending: true,
+          updatePendingSince: Date.now() - 48 * 60_000, updateWaitReason: 'merge check' as const,
+        } : {}),
+      }),
       builderLimit: async () => 2,
       watchLoad: async (open: boolean) => {
         if (open) for (const tell of loadListeners) {
@@ -101,8 +111,8 @@ if (shotSettingsTab !== undefined && !window.perkos) {
   window.runtimeSpeech = speech
 }
 
-export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
-  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
+export function ShotSettings({ tab = shotSettingsTab }: { tab?: NonNullable<typeof shotSettingsTab> }) {
+  return <SettingsView shot voiceShot={voiceShot} tab={tab === 'profile' ? 'account' : tab ?? 'general'} onTab={noop}
     runtimes={runtimes} connections={connections}
     profile={profile} onProfile={noop} onRunSetup={noop} />
 }

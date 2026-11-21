@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 /** Stylesheets are imported for their side effect; Vite bundles them. */
 declare module '*.css'
 
@@ -15,11 +17,6 @@ declare module '*.webp' {
 declare module '*.mp4' {
   const src: string
   export default src
-}
-
-/** Vite's `import.meta.glob`, in the one form the window uses: eager imports of file URLs. */
-interface ImportMeta {
-  glob<T>(pattern: string, options: { eager: true; query: '?url'; import: 'default' }): Record<string, T>
 }
 
 declare module '*?no-inline&url' {

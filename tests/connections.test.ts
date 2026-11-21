@@ -123,6 +123,7 @@ describe('connections', () => {
 
     const chunks = await answer(ctx, 'kilo/good-model')
     expect(chunks[0]).toEqual({ type: 'status', text: 'Thinking…' })
+    expect(chunks[1]).toEqual({ type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } })
     expect(chunks.filter(chunk => chunk.type === 'text').map(chunk => chunk.type === 'text' ? chunk.delta : '').join('')).toBe('free answer ')
     await ctx.fiber.dispose()
   })
@@ -138,6 +139,18 @@ describe('connections', () => {
     expect(chunks).toContainEqual({ type: 'status', text: 'BUSY is busy right now. Trying SPARE…' })
     expect(chunks.at(-1)).toEqual({ type: 'text', delta: 'spare ' })
     await ctx.fiber.dispose()
+  })
+
+  it('reports a resting runtime when its only provider is rate limited', async () => {
+    const busy = await fakeProvider({ models: ['good-model'], status: 429 })
+    const ctx = await core([provider('busy', busy, false)])
+    try {
+      await ctx.connections.connect('busy')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('BUSY is busy right now.')
+      expect(await ctx.runtimes.get('free')?.status()).toMatchObject({
+        state: 'busy', cooling: [{ label: 'BUSY', reason: 'busy (rate limited)' }],
+      })
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('stops using a provider that starts refusing its key', async () => {

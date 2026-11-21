@@ -103,7 +103,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       },
       sparky: {
         history: id => call('projects.sparky.history', id),
-        send: (id, text) => call('projects.sparky.send', id, text),
+        send: (id, text, proposalId) => call('projects.sparky.send', id, text, ...(proposalId === undefined ? [] : [proposalId])),
         status: id => call('projects.sparky.status', id),
         workload: id => call('projects.sparky.workload', id),
         decideProposal: (id, proposalId, accept, via) => call('projects.sparky.decideProposal', id, proposalId, accept, via),
@@ -153,6 +153,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       file: (id, path) => call('tasks.file', id, path),
       writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       finishEditing: id => call('tasks.finishEditing', id),
+      runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
@@ -164,7 +165,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
-      send: text => call('home.send', text),
+      retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
+      send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
       workload: projectId => projectId === undefined ? call('home.workload') : call('home.workload', projectId),

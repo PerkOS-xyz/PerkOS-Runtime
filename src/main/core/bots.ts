@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
-import { readRuntimeIdentity } from '../../shared/model'
+import { lastRunModel, readRuntimeIdentity } from '../../shared/model'
 import { copyNames } from '../../shared/sparky-proposal'
 import { readJson, writeJson } from './store'
 
@@ -183,9 +183,10 @@ export class Bots extends Service {
     this.save()
   }
 
-  observe(id: string, identity: NonNullable<Bot['observedRuntime']>): void {
-    const bot = this.get(id)
-    if (!bot) return
+  observe(agent: Bot, identity: NonNullable<Bot['observedRuntime']>): void {
+    const bot = this.get(agent.id)
+    if (!bot || bot.runtime !== agent.runtime || bot.model !== agent.model || bot.effort !== agent.effort) return
+    if (!lastRunModel({ runtime: bot.runtime, observedRuntime: identity }) && lastRunModel(bot)) return
     if (JSON.stringify(bot.observedRuntime) === JSON.stringify(identity)) return
     bot.observedRuntime = identity
     this.save()

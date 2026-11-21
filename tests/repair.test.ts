@@ -27,7 +27,6 @@ import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../sr
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
-// Repair can hand work to the reviewer, whose reconciliation cooldown can last five seconds.
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
@@ -49,7 +48,7 @@ async function machine(view?: () => Promise<GitPullRequest | undefined>): Promis
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir: dir, reviewSpacingMs: 0, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Repair, { everyMs: 0 })
@@ -771,7 +770,7 @@ it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', a
 
 it('keeps a standing question across an app update', async () => {
   const ctx = await machine(); const { task, project } = board(ctx)
-  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  stuck(ctx, task.id, 'Review stopped.', STUCK_MS + 1)
   await ctx.repair.pass()
   const first = ctx.projects.task(task.id)!.repair!
   for (const message of questions(ctx, project.id)) ctx.coordinator.close(project.id, message.id, 'Read it')
@@ -834,7 +833,7 @@ it.each([true, false])('only skips Person decided when approved and awaiting mer
 
 it('recognizes a standing question saved with the old versioned signature', async () => {
   const ctx = await machine(); const { task, project } = board(ctx)
-  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  stuck(ctx, task.id, 'Review stopped.', STUCK_MS + 1)
   const since = ctx.oplog.changedAt(`project:${project.id}`, 'task', 'reviewNotice').get(task.id)!
   const done = [repairSignature(task.id, 'person', 'the person stopped it', 'version-A', since)]
   ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done, times: [], note: '' } })

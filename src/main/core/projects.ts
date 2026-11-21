@@ -1,6 +1,6 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type MergePath } from './task-journal'
-import { journalModel } from './run-journal'
+import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -28,7 +28,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
-import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
@@ -83,6 +83,7 @@ export type WorkRecord = Partial<{
   commandAttempt: Task['commandAttempt']
   blockedProof: NonNullable<Task['blockedProof']> | null
   commandBlockId: string | null
+  editRetries: number | null
   attempt: Task['attempt']
   waitNotice: string | null
   connectionRetry: Task['connectionRetry'] | null
@@ -136,6 +137,7 @@ export type WorkRecord = Partial<{
   diffBase: string | null
   mergeCheckOutput: string | null
   mergeChecks: Task['mergeChecks'] | null
+  mergeCheckReuse: string | null
   pr: string | null
   dispatchState: DispatchState | null
   proof: TaskProof[] | null
@@ -501,10 +503,11 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, ...card } = value
+    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, ...card } = value
     return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
-      ...(checksWithout ? { checksWithout } : {}), ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
+      ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
+      ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
@@ -513,7 +516,7 @@ export class Projects extends Service {
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
       ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
-      resumeManualMerge: value.resumeManualMerge ?? null,
+      resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
@@ -1058,7 +1061,10 @@ export class Projects extends Service {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
         verdict: patch.state, reason: patch.note,
-        ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
+        ...(patch.state === 'reviewing' && { runtime: record.runtime, ...journalIdentity(patch.observedRuntime ?? { model: '' }, record.runtime, true) }),
+        ...(patch.finishedAt !== undefined && progress.state === 'reviewing' && {
+          runtime: record.runtime, ...journalIdentity(readRuntimeIdentity(progress.observedRuntime) ?? { model: '' }, record.runtime),
+        }),
         ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
         ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
           reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? this.reviewRoundLimit(record.projectId), metadata)),
@@ -1209,11 +1215,11 @@ export class Projects extends Service {
     else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
       || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1234,12 +1240,12 @@ export class Projects extends Service {
     this.record(task.id, {
       status: 'Done', reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
       reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
-      mergeCheckOutput: null, catchUps: null, catchUp: null, error: null,
+      mergeCheckOutput: null, mergeCheckReuse: null, catchUps: null, catchUp: null, error: null,
     }, by)
     const request = task.mergeRequest
     if (request !== undefined && request.state !== 'merged' && request.state !== 'dismissed') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null,
+        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null, mergeCheckReuse: '',
       })
     }
     this.ctx.get('log')?.write('info', 'task.note', { ...mergeJournal(task), by, data: { noteId: note.id, text: reason } })
@@ -1251,14 +1257,14 @@ export class Projects extends Service {
    * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     const reviewAgain = !decision.approval && current.status === 'Review'
       && (decision.status === undefined || decision.status === current.status)
       && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
-      reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
+      reviewAttempt: null, reviewNotice: decision.approval ? PERSON_APPROVED : decision.stop ? PERSON_STOPPED : reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
       ...(decision.status !== undefined && decision.status !== 'In progress' && current.connectionRetry !== undefined
@@ -1406,6 +1412,7 @@ export class Projects extends Service {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
+      else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)
       else if (event) this.step(after, event, by)
     }
   }

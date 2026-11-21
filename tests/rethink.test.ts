@@ -45,7 +45,7 @@ async function machine(withCoordinator = true): Promise<Context> {
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir: dir, reviewSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   if (withCoordinator) await ctx.plugin(Coordinator)
   for (const id of ['ollama', 'builtin']) {

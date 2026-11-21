@@ -512,7 +512,7 @@ export class Account extends Service {
 
   /**
    * This computer's key, for signing a request for tokens.
-   * @param make - make one when there is none. Signing in does; renewing only uses the one a sign-in made.
+   * @param make - make one when there is none. Sign-in can initialize a missing key; renewal only reads it.
    */
   private async proving(make: boolean): Promise<NodeKey | undefined> {
     this.key ??= await nodeKey(this.ctx.secrets, make)
@@ -521,8 +521,7 @@ export class Account extends Service {
 
   /**
    * Sign a proof that this computer holds its key, for one request to another computer: one that let this one in
-   * by the account asks for it each time a connection is opened. The key is the one the sign-in made; it is not
-   * made here.
+   * by the account asks for it each time a connection is opened. This reads the computer's existing key.
    * @param request - the request the proof goes with.
    * @returns the value of the `DPoP` header, or undefined when this computer has no key.
    */

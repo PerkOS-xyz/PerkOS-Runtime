@@ -2,15 +2,15 @@ import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
-import { ThemesSection } from './ThemesSection'
-import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { GlobalThemeSetting, ThemesSection } from './ThemesSection'
+import { MicrophoneTest, VoiceSample, type VoiceTestShot } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
@@ -18,8 +18,10 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot, voiceShot, nodes = [] }: {
   shot?: boolean
+  voiceShot?: VoiceTestShot
+  nodes?: readonly ComputerVersion[]
   tab: SettingsTab
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
@@ -89,6 +91,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
     entries={{
       general: [
+        { names: ['Global theme'], content: <GlobalThemeSetting /> },
         { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
           <section className="settings-card" aria-labelledby="notifications-title">
             <header><h3 id="notifications-title">Notifications</h3>
@@ -117,7 +120,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
             {dailyStatus && <p className="hint" role="alert">{dailyStatus}</p>}
           </section>,
         },
-        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
+        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting nodes={nodes} /> },
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
@@ -144,8 +147,8 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       }],
       voice: [
         { names: ['Voice model'], content: <SpeechSetting /> },
-        { names: ['Test the microphone'], content: <MicrophoneTest /> },
-        { names: ['Hear the voice'], content: <VoiceSample /> },
+        { names: ['Microphone', 'Test the microphone'], content: <MicrophoneTest shot={voiceShot} /> },
+        { names: ['Hear the voice', 'English voice', 'Spanish voice'], content: <VoiceSample shot={voiceShot} /> },
       ],
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],

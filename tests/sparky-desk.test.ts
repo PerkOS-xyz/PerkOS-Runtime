@@ -1,12 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
-import type { ChatMessage, CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
+import { FINISH_REVIEW, parseProposal, splitProposal, proposalDecision } from '../src/shared/sparky-proposal'
+import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
@@ -35,6 +36,7 @@ import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
+import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
@@ -64,7 +66,7 @@ const echo: BotRuntime = {
 }
 
 /** @param lead - with the coordinator, whose settled messages the chat reads. */
-async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests): Promise<Context> {
+async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests, keepRuntime = false): Promise<Context> {
   const ctx = new Context()
   const dataDir = testDataDir
   await ctx.plugin(Runtimes)
@@ -86,9 +88,169 @@ async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequ
   ctx.effect(() => ctx.runtimes.add(echo))
   const sparky = sparkyOf(ctx.bots.list())
   if (sparky === undefined) throw new Error('Sparky is missing.')
-  ctx.bots.update(sparky.id, { runtime: 'echo' })
+  if (!keepRuntime) ctx.bots.update(sparky.id, { runtime: 'echo' })
   return ctx
 }
+
+const signedOut: RuntimeStatus = {
+  id: 'subscription', label: 'Test Assistant', where: 'Using your plan', local: false, subscription: true,
+  state: 'needs-setup', detail: 'Sign in to Test Assistant to use your plan.',
+  models: ['plan-model'], defaultModel: 'plan-model', actions: [{ id: 'login', label: 'Sign in' }],
+  cli: { installed: true, signedIn: false, connected: true, login: 'login' },
+}
+
+describe('Sparky recovery', () => {
+  it('keeps a signed-out request through restart, then answers it once after sign-in', async () => {
+    const ctx = await core()
+    const { project } = stuck(ctx)
+    const sparky = sparkyOf(ctx.bots.list())!
+    const chatId = sparkyChatId(project.id)
+    const request = 'Add a task to check the checkout page'
+    let requestId: string
+    try {
+      ctx.effect(() => ctx.runtimes.add({ ...echo, id: signedOut.id, status: async () => signedOut }))
+      ctx.bots.update(sparky.id, { runtime: signedOut.id })
+      ctx.sparkyDesk.send(project.id, request)
+      await until(() => waitingForSparky(ctx.chats.history(chatId)).size === 1)
+      const history = ctx.chats.history(chatId)
+      requestId = history[0]!.id!
+      expect(history[0]).toMatchObject({ role: 'user', content: request })
+      expect(waitingForSparky(history).get(requestId)).toMatchObject({
+        role: 'assistant', content: expect.stringContaining('I received your message. I am signed out of Test Assistant on this computer.'),
+        sparkyFailure: { kind: 'signed-out', action: 'settings' },
+      })
+      expect(requests).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+
+    const reopened = await core(false, dataDir, undefined, true)
+    try {
+      await reopened.plugin(Log, { dataDir })
+      let runtime = signedOut
+      reopened.runtimes.add({ ...echo, id: signedOut.id, status: async () => runtime })
+      reopened.bots.update(sparky.id, { runtime: signedOut.id })
+      await reopened.runtimes.refresh(signedOut.id)
+      expect(waitingForSparky(reopened.chats.history(chatId)).has(requestId)).toBe(true)
+      runtime = { ...signedOut, state: 'ready', actions: [], cli: { ...signedOut.cli!, signedIn: true } }
+      await reopened.runtimes.refresh(signedOut.id)
+      await until(() => waitingForSparky(reopened.chats.history(chatId)).size === 0)
+      await reopened.runtimes.refresh()
+      reopened.sparkyDesk.retry(chatId, requestId)
+      expect(requests.map(each => each.messages.at(-1)?.content)).toEqual([request])
+      expect(reopened.chats.history(chatId).filter(message => message.role === 'user')).toHaveLength(1)
+      expect((await reopened.log.query({ eventPrefixes: ['sparky.turn_resumed'] })).entries).toEqual([
+        expect.objectContaining({ event: 'sparky.turn_resumed', data: { requestId } }),
+      ])
+    } finally { await reopened.fiber.dispose() }
+  })
+
+  it('offers another ready model and uses it once without changing the Home model', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.runtimes.add({ ...echo, id: signedOut.id, status: async () => signedOut })
+      await ctx.runtimes.refresh()
+      ctx.bots.update(sparky.id, { runtime: signedOut.id })
+      ctx.sparkyDesk.sendHome('What can you help with?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      const [requestId, failure] = [...waitingForSparky(history())][0]!
+      expect(failure.sparkyFailure?.alternative).toEqual({ runtime: 'echo', label: 'm' })
+      expect((await ctx.log.query({ eventPrefixes: ['sparky.turn_failed'] })).entries).toEqual([
+        expect.objectContaining({ event: 'sparky.turn_failed', data: { reason: 'signed-out', requestId } }),
+      ])
+      ctx.sparkyDesk.retry(sparky.id, requestId)
+      ctx.sparkyDesk.retry(sparky.id, requestId)
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(ctx.bots.get(sparky.id)?.runtime).toBe(signedOut.id)
+      expect(requests.map(each => each.bot.runtime)).toEqual(['echo'])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('answers the waiting request when the person chooses a model', async () => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      await ctx.runtimes.refresh()
+      ctx.bots.update(sparky.id, { runtime: 'no-model' })
+      ctx.sparkyDesk.sendHome('What can you help with?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('no-model')
+      ctx.bots.update(sparky.id, { runtime: 'echo', model: 'm' })
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(requests.map(each => each.messages.at(-1)?.content)).toEqual(['What can you help with?'])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('resumes as soon as a resting provider comes back', async () => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      let runtime: RuntimeStatus = {
+        ...signedOut, state: 'busy', detail: 'The assistant is resting after reaching its limit.', cli: { ...signedOut.cli!, signedIn: true }, actions: [],
+        cooling: [{ label: signedOut.label, reason: 'usage limit reached', until: Date.now() + 60_000 }],
+      }
+      ctx.runtimes.add({ ...echo, id: runtime.id, status: async () => runtime })
+      ctx.bots.update(sparky.id, { runtime: runtime.id })
+      await ctx.runtimes.refresh()
+      ctx.sparkyDesk.sendHome('What needs me?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('resting')
+      runtime = { ...runtime, state: 'ready', cooling: [] }
+      await ctx.runtimes.refresh(runtime.id)
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps the request after a timeout and discards a late answer', async () => {
+    const ctx = await core()
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const sparky = sparkyOf(ctx.bots.list())!
+      const id = 'slow'
+      let begin!: () => void
+      let release!: () => void
+      const started = new Promise<void>(resolve => { begin = resolve })
+      const delayed = new Promise<void>(resolve => { release = resolve })
+      ctx.runtimes.add({
+        ...echo, id, status: async () => ({ ...await echo.status(), id }),
+        async *chat() {
+          begin()
+          await delayed
+          yield { type: 'text', delta: 'This answer arrived too late' }
+        },
+      })
+      ctx.bots.update(sparky.id, { runtime: id })
+      ctx.sparkyDesk.sendHome('What happened today?')
+      await started
+      await vi.advanceTimersByTimeAsync(120_000)
+      const history = () => ctx.chats.history(sparky.id)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('timeout')
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(history().map(message => message.role)).toEqual(['user', 'assistant'])
+      expect(waitingForSparky(history()).size).toBe(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('puts an explanation before built-in status for a request that was not handled', async () => {
+    const ctx = await core()
+    try {
+      answer = 'PROJECT_STATUS'
+      const { project } = stuck(ctx)
+      ctx.sparkyDesk.send(project.id, 'Add a task to test checkout')
+      await until(() => waitingForSparky(ctx.sparkyDesk.history(project.id)).size > 0)
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.role === 'assistant')
+      expect(reply?.content).toMatch(/^I received your message\. I could only show the project status\. I did not handle your request\./)
+      expect(reply?.sparkyFailure?.kind).toBe('status-only')
+      expect(reply?.content).toContain('Checkout page')
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+  })
+})
 
 const until = async (check: () => boolean): Promise<void> => {
   for (let i = 0; i < 300 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
@@ -169,7 +331,6 @@ describe("a project's own chat with Sparky", () => {
       const decide = api['projects.sparky.decideProposal']!
       await expect(decide(project.id, report!.id, true, 'voice')).rejects.toThrow('Choose Do it')
       await ctx.work.reviewTasks()
-      ctx.projects.record(task.id, { feedback: 'Rechecked the same stop.' })
       await vi.advanceTimersByTimeAsync(250)
       expect(ctx.sparkyDesk.history(project.id)).toEqual([report])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
@@ -219,14 +380,14 @@ describe("a project's own chat with Sparky", () => {
         at: Date.now(), reason: 'Ready for your review',
       })
       await ctx.work.reviewTasks()
-      ctx.projects.record(retrying.id, { feedback: 'Same failed review.' })
       await vi.advanceTimersByTimeAsync(275)
       expect(ctx.sparkyDesk.history(project.id)).toEqual(history)
       expect(ctx.projects.board(project.id)).toHaveLength(2)
-      ctx.projects.record(retrying.id, { status: 'Backlog', reviewNotice: null })
+      const changed = ctx.projects.record(retrying.id, { feedback: 'The same stop now has new evidence.' })
+      expect(taskStop(changed, retryState.version)?.key).toBe(taskStop(stopped, retryState.version)?.key)
       expect(stopReports().find(message => message.id === retry?.id)?.card).toMatchObject({ available: false })
       const invoke = vi.fn()
-      await ctx.sparkyDesk.decideProposal(project.id, retry!.id!, true, 'button', AT_THE_WINDOW.for, invoke)
+      await expect(ctx.sparkyDesk.decideProposal(project.id, retry!.id!, true, 'button', AT_THE_WINDOW.for, invoke)).rejects.toThrow('no longer available')
       expect(invoke).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
   }, 10_000)
@@ -290,9 +451,9 @@ describe("a project's own chat with Sparky", () => {
 
       answer = 'The checkout task is waiting on checks.'
       api['projects.sparky.send']!(project.id, 'Why is the checkout task blocked?')
-      await until(() => ctx.sparkyDesk.history(project.id).length === 5)
-      expect(ctx.sparkyDesk.history(project.id).at(-2)?.card?.kind).toBe('status')
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.card).toBeUndefined()
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(0)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)).toMatchObject({ role: 'assistant', content: answer })
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -360,10 +521,15 @@ describe("a project's own chat with Sparky", () => {
   })
 
   it('reads full named tasks from this project and compact records for other open tasks', async () => {
+    writeFileSync(join(dataDir, 'node.json'), JSON.stringify({ name: 'Test computer' }))
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      contextWindow = 9_000
+      // A 9,000-token window clips the named record with fresh computer IDs:
+      // the 43-character key hash adds 490 characters across the 70 active
+      // rows alone compared with UUIDs. Leave room for those rows and the
+      // full named record while the oversized goal still forces trimming.
+      contextWindow = 10_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
@@ -373,16 +539,20 @@ describe("a project's own chat with Sparky", () => {
         projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
       })
       const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
-      const active = Array.from({ length: 70 }, (_, index) => {
+      // Supply a large board without timing the shared store's task creation.
+      const active = Array.from({ length: 70 }, (_, index): Task => {
         const status = index % 3 === 0 ? 'In progress' : 'Review'
-        const dispatch = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
-        const task = ctx.projects.createTask({ projectId: project.id, name: 'Board task ' + index, agentId: agent, ownerNode: computer })
-        ctx.projects.record(task.id, { status, dispatchState: dispatch })
-        return { task: task.code, name: task.name, status, agent, computer, dispatch }
+        const dispatchState = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
+        return {
+          ...open, id: 'board-task-' + index, code: 'BOARD-' + index, name: 'Board task ' + index,
+          status, dispatchState, agentId: agent, ownerNode: computer,
+        }
       })
       ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
       const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
       ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
+      const board = ctx.projects.board.bind(ctx.projects)
+      vi.spyOn(ctx.projects, 'board').mockImplementation(id => id === project.id ? [...board(id), ...active] : board(id))
       ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
@@ -395,12 +565,51 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).toContain(JSON.stringify({
         task: open.code, name: open.name, status: 'Backlog', agent: null, computer: null,
       }))
-      for (const row of active) expect(instructions).toContain(JSON.stringify(row))
+      for (const row of active) expect(instructions).toContain(JSON.stringify({
+        task: row.code, name: row.name, status: row.status, agent, computer, dispatch: row.dispatchState,
+      }))
       expect(instructions).not.toContain('Additional tasks omitted')
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
+
+  it.each([
+    [MERGE_CARD_CONFLICT, true, 'Sparky brings the latest main next.'],
+    [MERGE_CARD_CONFLICT, false, 'Resolve the conflicts and merge the pull request on GitHub.'],
+    ['Checks fail without this change: Typecheck: missing types', true, 'Fix the failing checks on the default branch so the merge can retry.'],
+    ['Needs a manual merge on GitHub: 1200 changed lines, over the 1000-line limit', true, 'Split the change or merge the pull request manually on GitHub.'],
+  ])('gives Sparky the recorded merge block and next step for %s with self-repair %s', async (reason, selfRepair, next) => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.projects.setSelfRepair(project.id, selfRepair)
+      ctx.projects.setReview(project.id, 'person')
+      const self = ctx.nodes.self()
+      ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: sparkyOf(ctx.bots.list())!.id, name: self.name })
+      const blocked = ctx.projects.createTask({ projectId: project.id, name: 'Blocked change' })
+      const pr = 'https://github.com/a/b/pull/384'
+      ctx.projects.record(blocked.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr })
+      ctx.projects.recordMerge(blocked, { id: 'blocked', pr, head: 'head', summary: '', state: 'blocked', reason })
+      const approval = ctx.projects.createTask({ projectId: project.id, name: 'Reviewable change' })
+      ctx.projects.record(approval.id, { status: 'Review', result: 'Finished.' })
+
+      ctx.sparkyDesk.send(project.id, `What should happen to ${blocked.code} and ${approval.code}?`)
+      await until(() => requests.length > 0)
+      const instructions = requests[0]!.bot.instructions
+      const rows = instructions.split('\n').filter(line => line.startsWith('{"task":')).map(line => JSON.parse(line))
+      expect(rows.filter(row => row.task === blocked.code)).toEqual([
+        expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
+        expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
+      ])
+      expect(rows.filter(row => row.task === approval.code)).toEqual([
+        expect.objectContaining({ next: 'Waiting for your approval on the task card.' }),
+        expect.objectContaining({ next: 'Waiting for your approval on the task card.' }),
+      ])
+      expect(instructions.split('\n').find(line => line.startsWith(`${blocked.code} ${blocked.name} ·`))).toContain(next)
+      expect(instructions).not.toContain('Accept it on its card')
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('includes one line for the latest local main-thread warning in status', async () => {
     const ctx = await core()
@@ -449,19 +658,28 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
-  it('shows no second card for an unchanged board, and Status always shows one without asking the model', async () => {
+  it('posts one card per status request, and the Status button bypasses the model', async () => {
     const ctx = await core()
-    const { project } = stuck(ctx)
-    ctx.sparkyDesk.send(project.id, 'What needs me?')
-    await until(() => ctx.sparkyDesk.history(project.id).length === 3)
-    ctx.sparkyDesk.send(project.id, 'And now?')
-    await until(() => ctx.sparkyDesk.history(project.id).length === 5)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(1)
-    await ctx.sparkyDesk.status(project.id)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(2)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).toContain('Merged since the last status: 0')
-    expect(requests).toHaveLength(2)
-    await ctx.fiber.dispose()
+    try {
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+      const history = () => ctx.sparkyDesk.history(project.id)
+      for (const [index, question] of ['How are we doing?', 'Could you give me a project status update?'].entries()) {
+        api['projects.sparky.send']!(project.id, question)
+        await until(() => history().length === (index + 1) * 3)
+        expect(cards(history(), 'status')).toHaveLength(index + 1)
+      }
+      await api['projects.sparky.status']!(project.id)
+      expect(cards(history(), 'status')).toHaveLength(3)
+      expect(history().at(-1)?.content).toContain('Merged since the last status: 0')
+      expect(requests).toHaveLength(2)
+
+      ctx.projects.createTask({ projectId: project.id, name: 'Check shipping' })
+      answer = 'The shipping task is on the board.'
+      api['projects.sparky.send']!(project.id, 'Summarize the shipping task.')
+      await until(() => history().at(-1)?.content === answer)
+      expect(cards(history(), 'status')).toHaveLength(3)
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('includes the idle reason and groups in the status card and answer', async () => {
@@ -577,6 +795,7 @@ describe("a project's own chat with Sparky", () => {
     const second = ctx.projects.createTask({ projectId: project.id, name: 'Price list', priority: 'Low' })
     const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bakery' })
     const bread = ctx.projects.createTask({ projectId: other.id, name: 'Bread menu' })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const at = Date.now()
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'needs-you', at })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: second.id, code: second.code, name: second.name, milestone: 'merged', at })
@@ -587,7 +806,9 @@ describe("a project's own chat with Sparky", () => {
     // Something a turn starting does not count as news.
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'started', at })
 
-    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1 && cards(ctx.sparkyDesk.history(other.id), 'news').length === 1)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
+    expect(cards(ctx.sparkyDesk.history(other.id), 'news')).toHaveLength(1)
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
     expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['needs-you', task.id], ['merged', second.id]])
@@ -598,9 +819,10 @@ describe("a project's own chat with Sparky", () => {
 
     // Within the minute, the next news waits for it to pass, then comes as one message.
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'approved', at: at + 1, by: 'reviewer' })
-    await wait(80)
+    await vi.advanceTimersByTimeAsync(249)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
-    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')[1]?.content).toBe(`${task.code} Checkout page: Approved by its reviewer.`)
     await ctx.fiber.dispose()
   })
@@ -943,6 +1165,167 @@ describe('Sparky proposals', () => {
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
+  function recalled(request: RuntimeChatRequest): { actions: { action: unknown; outcome: string }[]; details?: string }[] {
+    const prefix = 'Recent project proposal (data): '
+    return request.bot.instructions.split('\n').filter(line => line.startsWith(prefix))
+      .map(line => JSON.parse(line.slice(prefix.length)))
+  }
+
+  it.each(['failed', 'cancelled'] as const)('can repeat a %s proposal verbatim after restart', async outcome => {
+    let ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' }).id
+      const computer = ctx.nodes.self().id
+      const action = { kind: 'create', name: 'Menu', prompt: 'Show “all prices”.\nKeep filters.', acceptance: 'Prices match.\nEmpty menus still load.', agent, computer }
+      const first = await offer(ctx, project.id, [action])
+      if (outcome === 'cancelled') await first.decide(false)
+      else await ctx.sparkyDesk.decideProposal(project.id, first.id, true, 'button', { kind: 'person' }, () => {
+        throw new Error('Computer unavailable')
+      })
+      await ctx.fiber.dispose()
+      ctx = await core()
+      answer = request => 'Here it is again.\nPROPOSE: ' + JSON.stringify(recalled(request).at(-1)?.actions.map(row => row.action))
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Propose the same task again.')
+      await until(() => ctx.sparkyDesk.history(project.id).some(message => message.id === turnId))
+      expect(recalled(requests.at(-1)!)).toEqual([{ actions: [{ label: 'Create Menu', action, assignment: { agent, computer }, outcome }] }])
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)?.sparkyProposal)
+        .toMatchObject([{ action }])
+      expect(ctx.projects.board(project.id).some(task => task.name === action.name)).toBe(false)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('can revise one action while copying the other action exactly', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const actions = [
+        { kind: 'create', name: 'Menu', prompt: 'Show menu prices.', acceptance: 'Include tax.' },
+        { kind: 'create', name: 'Checkout receipt', prompt: 'Retain the receipt.\nKeep its formatting.', acceptance: 'Include the order ID.' },
+      ]
+      await offer(ctx, project.id, actions)
+      answer = request => {
+        const original = recalled(request).at(-1)?.actions.map(row => row.action as typeof actions[number]) ?? []
+        return 'Here is the revision.\nPROPOSE: ' + JSON.stringify(original.map((action, index) =>
+          index === 0 ? { ...action, acceptance: 'Include tax and shipping.' } : action))
+      }
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Change only the Menu acceptance to include tax and shipping.')
+      await until(() => ctx.sparkyDesk.history(project.id).some(message => message.id === turnId))
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)?.sparkyProposal?.map(row => row.action))
+        .toEqual([{ ...actions[0], acceptance: 'Include tax and shipping.' }, actions[1]])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shortens the oldest proposal first inside the request budget and retains its text in chat', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const old = { kind: 'create', name: 'Old menu', prompt: 'Old menu detail. '.repeat(400).trim(), acceptance: 'Check the old menu.' }
+      const latest = { kind: 'create', name: 'Latest receipt', prompt: 'New receipt detail. '.repeat(180).trim(), acceptance: 'Check the latest receipt.' }
+      const first = await offer(ctx, project.id, [old])
+      await first.decide(true)
+      const second = await offer(ctx, project.id, [latest])
+      await second.decide(false)
+      contextWindow = 6_500
+      answer = 'I found both proposals.'
+      ctx.sparkyDesk.send(project.id, 'Compare my recent proposals.')
+      await until(() => requests.length === 3)
+      const request = requests.at(-1)!
+      const size = [request.bot.instructions, ...request.messages.map(message => message.content)].join('\n\n').length
+      expect(Math.ceil(size / 4)).toBeLessThanOrEqual(Math.floor(contextWindow / 2))
+      expect(recalled(request)).toMatchObject([
+        { actions: [{ label: 'Create Old menu', outcome: 'done' }], details: '[shortened]' },
+        { actions: [{ action: latest, outcome: 'cancelled' }] },
+      ])
+      expect(request.bot.instructions).not.toContain(old.prompt)
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === first.id)?.sparkyProposal)
+        .toMatchObject([{ action: old }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  const wordDecisions = [
+    ['yes', true], ['yes please', true], ['ok', true], ['okay', true],
+    ['do it', true], ['go ahead', true], ['confirm', true], ['sure', true],
+    ['sí', true], ['si', true], ['dale', true], ['hazlo', true],
+    ['no', false], ['cancel', false], ['not now', false], ['stop', false],
+  ] as const
+
+  it.each(wordDecisions)('handles a plain reply of %s without asking the model', async (word, accept) => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu' }])
+      const reply = word.toUpperCase() + '! 👍🏽'
+      expect(proposalDecision(reply)).toBe(accept)
+      const { turnId } = api['projects.sparky.send']!(project.id, reply) as { turnId: string }
+      expect(turnId).toBe('result-' + proposal.id)
+      const history = () => ctx.sparkyDesk.history(project.id)
+      await until(() => history().at(-1)?.id === turnId)
+      expect(history().slice(-2)).toMatchObject([
+        { role: 'user', content: reply },
+        { role: 'assistant', content: accept ? 'Done: Create Menu.' : 'Cancelled' },
+      ])
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(accept)
+      expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: false })
+      expect(requests).toHaveLength(1)
+      const entries = (await ctx.log.query()).entries.filter(entry => entry.event === 'sparky.action')
+      expect(entries).toMatchObject([{ by: 'person:window', data: { proposalId: proposal.id, outcome: accept ? 'done' : 'cancelled', via: 'words' } }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Yes, but on the Studio', 'Can you explain?', 'Yes 👍 👎', 'Yes. No', '', 'Adelante'])('does not classify %j as a plain reply', reply => {
+    expect(proposalDecision(reply)).toBeUndefined()
+  })
+
+  it('sends edits and confirmations without an open proposal to the model', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const send = (text: string) => (api['projects.sparky.send']!(project.id, text) as { turnId: string }).turnId
+      const history = () => ctx.sparkyDesk.history(project.id)
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu' }])
+      answer = request => {
+        expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: true })
+        expect(JSON.stringify(request.messages)).toContain('Yes but on the Studio')
+        return 'I can check that assignment.'
+      }
+      send('Yes but on the Studio')
+      await until(() => history().at(-1)?.content === 'I can check that assignment.')
+      expect(history().at(-1)?.content).toBe('I can check that assignment.')
+      expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: false })
+
+      answer = 'What would you like to change?'
+      send('Yes')
+      await until(() => history().at(-1)?.content === answer)
+      expect(history().at(-1)?.content).toBe(answer)
+      expect(requests).toHaveLength(3)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('rejects spoken confirmation of a stale proposal and denies confirmations from a view-only device and a linked agent', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const proposal = await offer(ctx, project.id, [{ kind: 'review-again', task: task.code }])
+      const view = createApi(ctx, { ...host, local: false, scope: 'view' }).handlers
+      const agent = createApi(ctx, { ...host, local: false, peer: 'peer', asking: {
+        for: { kind: 'agent', agentId: 'builder' }, scope: 'act',
+      } }).handlers
+      for (const api of [view, agent]) expect(() => api['projects.sparky.send']!(project.id, 'Yes')).toThrow()
+      const history = () => ctx.sparkyDesk.history(project.id)
+      expect(history().at(-1)).toMatchObject({ id: proposal.id, card: { available: true } })
+      ctx.projects.record(task.id, { status: 'Backlog' })
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      expect(() => api['projects.sparky.send']!(project.id, 'Yes', proposal.id)).toThrow('no longer available')
+      expect(history().at(-1)?.card).toMatchObject({ available: false })
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows no reference note for existing files, functions and a named flow', async () => {
     const ctx = await core()
     try {
@@ -1208,6 +1591,111 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it('uses the same Home proposal for a spoken confirmation and preserves the transcript', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      expect(() => api['home.send']!('Sí', 'another-proposal')).toThrow('no longer available')
+      const { turnId } = api['home.send']!('Sí', proposal.reply?.id) as { turnId: string }
+      await until(() => proposal.history().at(-1)?.id === turnId)
+      expect(proposal.history().slice(-2)).toMatchObject([
+        { role: 'user', content: 'Sí' },
+        { role: 'assistant', content: 'Done: Create Menu in Coffee shop (My business).' },
+      ])
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(true)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('does not report names that exist on the main branch as missing, even when the folder is on another branch', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Merger', orgId: ctx.orgs.active() })
+      const folder = join(dataDir, 'repo')
+      mkdirSync(join(folder, 'src'), { recursive: true })
+      const run = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-C', folder, ...args], { stdio: 'pipe' })
+      run('init', '-q', '-b', 'main')
+      writeFileSync(join(folder, 'src', 'reviewer-merge.ts'), 'export async function recheckBase() {\n  return true\n}\n')
+      writeFileSync(join(folder, 'README.md'), '# Merger\n')
+      run('add', '.')
+      run('commit', '-q', '-m', 'Main')
+      run('checkout', '-q', '-b', 'older')
+      run('rm', '-q', 'src/reviewer-merge.ts')
+      run('commit', '-q', '-m', 'Older')
+      ctx.projects.setFolder(project.id, folder)
+      const prompt = 'Fix `recheckBase()` in reviewer-merge.ts and call `vanishedHelper()`.'
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Fix recheck', prompt }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+      expect(reply?.content).toContain('Not found in the local project folder: function vanishedHelper.')
+      expect(reply?.content).not.toMatch(/recheckBase|reviewer-merge/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('says nothing about missing names when the folder cannot be checked', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Desks', orgId: ctx.orgs.active() })
+      // The project has no local folder, so nothing can be checked.
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Fix', prompt: 'Update `parseDownloadedDesk()` in desks.ts.' }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+      expect(reply?.content).not.toMatch(/Not found|Could not verify/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  describe('after a restart, while another computer has not reported yet', () => {
+    const bots = [{ id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['full' as const], free: true }]
+    const link = (ctx: Context, project: { id: string }, ageMs: () => number) => {
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: bots }])
+      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'bots.list') return bots
+        if (method === 'tasks.work') return []
+        if (method === 'nodes.load') return { memoryPressure: false }
+        if (method === 'router.status') return {
+          version: ROUTING_VERSION, at: Date.now() - ageMs(), nodeId, name: nodeId,
+          stopped: false, updating: false, updatePending: false, takes: true, limit: 8, working: 0, queued: 0, builders: bots,
+          projects: { [project.id]: { folder: true, held: false, builders: ['codex'] } },
+        } satisfies RouterStatus
+        throw new Error('Unavailable in test')
+      })
+    }
+
+    it('assigns the task as soon as the computer’s status arrives, without another request', async () => {
+      const ctx = await core(true)
+      try {
+        const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
+        const before = requests.length
+        // The status read for the brief is old; the model answers later, and the next read is current.
+        link(ctx, project, () => requests.length > before ? 0 : 120_000)
+        const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: peer.id, agent: 'codex' }])
+        const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+        expect(reply?.content).not.toMatch(/old status|reserved for merges/)
+        expect(reply?.card).toMatchObject({ rows: [{ details: expect.arrayContaining(['Assignment: Codex on Omarchy']) }] })
+        await proposal.decide(true)
+        expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({ name: 'Menu', ownerNode: peer.id, agentId: 'codex' }))
+      } finally { await ctx.fiber.dispose() }
+    })
+
+    it('says plainly that it cannot see the builders and that the task will be unassigned', async () => {
+      const ctx = await core(true)
+      try {
+        const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
+        link(ctx, project, () => 120_000)
+        const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: peer.id, agent: 'codex' }])
+        const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+        expect(reply?.content).toContain('I cannot see yet which builders are free on Omarchy. Ask me again when its status arrives, or pick an agent.')
+        expect(reply?.content).toContain('This task will be created unassigned.')
+        expect(reply?.content).not.toMatch(/old status|No free fitting builder|reserved for merges/)
+        await proposal.decide(true)
+        const [task] = ctx.projects.board(project.id)
+        expect(task).toMatchObject({ name: 'Menu' })
+        expect(task?.agentId).toBeUndefined()
+      } finally { await ctx.fiber.dispose() }
+    })
+  })
+
   it('checks Home updates in the action’s project folder', async () => {
     const ctx = await core()
     try {
@@ -1329,7 +1817,7 @@ describe('Sparky proposals', () => {
   it.each([
     ['open', 'The pull request is still open.'],
     ['unreadable', 'Could not read the pull request'],
-    ['not in Review', 'is not in Review'],
+    ['not in Review', 'no longer available'],
   ])('refuses to finish a task when the pull request is %s or the task is ineligible', async (condition, message) => {
     const url = 'https://github.com/example/repo/pull/12'
     const view = vi.fn().mockResolvedValue(condition === 'unreadable' ? undefined : { number: 12, url, state: 'OPEN', title: 'Open work' })
@@ -1344,8 +1832,11 @@ describe('Sparky proposals', () => {
       const proposal = await offer(ctx, project.id, [action])
       if (condition === 'not in Review') ctx.projects.record(task.id, { status: 'Backlog' })
       const before = ctx.projects.task(task.id)
-      await proposal.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain(message)
+      if (condition === 'not in Review') await expect(proposal.decide(true)).rejects.toThrow(message)
+      else {
+        await proposal.decide(true)
+        expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain(message)
+      }
       expect(ctx.projects.task(task.id)).toEqual(before)
       expect(view).toHaveBeenCalledTimes(condition === 'not in Review' ? 0 : 1)
     } finally { await ctx.fiber.dispose() }
@@ -1430,7 +1921,7 @@ describe('Sparky proposals', () => {
       const { project } = stuck(ctx)
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
       await proposal.decide(false, 'voice')
-      expect(proposal.history().at(-1)?.content).toBe('Proposal canceled.')
+      expect(proposal.history().at(-1)?.content).toBe('Cancelled')
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
@@ -1717,10 +2208,6 @@ describe('Sparky proposals', () => {
       '[{"kind":"note","task":"TASK-1","note":" "}]',
       '[{"kind":"goal","goal":"Ship","permissions":"full"}]',
     ]) expect(() => parseProposal(payload)).toThrow()
-    expect(['Yes.', 'Do it!', ' Go ahead ', '¡SÍ!', 'Hazlo.', 'Adelante'].map(spokenProposalDecision))
-      .toEqual([true, true, true, true, true, true])
-    expect(['No', 'Cancel', 'Yes, but change the priority', 'Sí, pero espera', ''].map(spokenProposalDecision))
-      .toEqual([false, false, false, false, undefined])
   })
 
   it('rejects permissions, unrelated settings and malformed setting values', () => {
@@ -2053,7 +2540,36 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['update', 'start'])('refuses to %s a task whose state changed after the proposal', async kind => {
+  it('removes stored stopped-task proposals for Done tasks and keeps only the newest per open task', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const create = (name: string) => ctx.projects.createTask({ projectId: project.id, name })
+      const stop = (task: Task) => ctx.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The builder stopped.' })
+      const open = stop(create('Open task'))
+      const finished = stop(create('Finished task'))
+      const entries = [open, finished, open].map((task, index) => {
+        const id = 'task-stop-stored-' + index
+        const at = Date.now() + index
+        ctx.chats.postOnce(sparkyChatId(project.id), {
+          id, role: 'assistant', at, content: 'Investigate ' + task.code,
+          card: { kind: 'proposal', intro: '', rows: [], available: true },
+        })
+        const key = taskStop(task, ctx.nodes.self().version ?? 'unknown')!.key
+        return ['task-stop:' + project.id + ':' + id, { id, actions: [], checked: [], stop: { taskId: task.id, key } }] as const
+      })
+      const file = join(dataDir, 'sparky-proposals.json')
+      writeFileSync(file, JSON.stringify(Object.fromEntries(entries)))
+      ctx.projects.record(finished.id, { status: 'Done' })
+      const available = () => cards(ctx.sparkyDesk.history(project.id), 'proposal').filter(message => message.card?.kind === 'proposal' && message.card.available)
+      expect(available().map(message => message.id)).toEqual([entries[2]![1].id])
+      expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')))).toEqual([entries[2]![0]])
+      await ctx.sparkyDesk.decideProposal(project.id, entries[2]![1].id, false, 'button', AT_THE_WINDOW.for, vi.fn())
+      expect(available()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['update', 'start'])('removes a proposal to %s a task whose state changed', async kind => {
     const ctx = await core()
     try {
       const { project } = stuck(ctx)
@@ -2062,8 +2578,8 @@ describe('Sparky proposals', () => {
       const action = kind === 'update' ? { kind, task: task.code, prompt: 'Proposed text' } : { kind, task: task.code }
       const proposal = await offer(ctx, project.id, [action])
       ctx.projects.updateTask(task.id, { status: 'In progress', prompt: 'New text' })
-      await proposal.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toContain('The task ' + task.code + ' changed.')
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)?.card).toMatchObject({ available: false })
+      await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
     } finally { await ctx.fiber.dispose() }
   })
@@ -2169,12 +2685,11 @@ describe('Sparky proposals', () => {
       const canceled = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Canceled' }])
       await canceled.decide(false)
       await expect(canceled.decide(true)).rejects.toThrow('no longer available')
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Proposal canceled.')
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Cancelled')
 
       const stale = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Stale' }, { kind: 'review-again', task: task.code }])
       ctx.projects.record(task.id, { status: 'Backlog' })
-      await stale.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toMatch(/Action 2: .*not in Review.*\n2 remaining actions were skipped/)
+      await expect(stale.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
 
       const failing = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Changed' }, { kind: 'create', name: 'Blocked' }, { kind: 'goal', goal: 'Skipped' }])
@@ -2185,6 +2700,8 @@ describe('Sparky proposals', () => {
       })
       expect(attempted.map(call => call[0])).toEqual(['projects.update', 'tasks.create'])
       expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Change the project goal.\nCould not create Blocked: Computer unavailable\n1 remaining action was skipped.')
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.sparkyProposalResult)
+        .toEqual({ proposalId: failing.id, outcomes: ['done', 'failed', 'skipped'] })
     } finally { await ctx.fiber.dispose() }
   })
 })

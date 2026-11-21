@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
+import { ThemePreview } from '../src/renderer/src/ThemePreview'
+import stellarLogo from '../src/renderer/src/assets/theme-marks/stellar-logo-white.png'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 
 const html = readFileSync('src/renderer/index.html', 'utf8')
 // jsdom runs classic scripts in its window. Inline the two modules in dependency order.
@@ -14,6 +18,11 @@ const boot = `(() => {
 ${palette}
 ${startup}
 })()`
+const networks = [
+  ['ethereum', 'Ethereum'], ['base', 'Base'], ['solana', 'Solana'],
+  ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
+]
+const networkNames = networks.map(([, name]) => name)
 const css = readFileSync('src/renderer/src/styles.css', 'utf8')
 let media
 let reducedMotion
@@ -42,6 +51,8 @@ afterEach(() => {
   root = undefined
   document.body.replaceChildren()
   delete document.documentElement.dataset.theme
+  delete document.documentElement.dataset.themeScheme
+  document.documentElement.removeAttribute('style')
   delete document.startViewTransition
   delete window.runtimeAppearance
   delete window.perkosTheme
@@ -53,20 +64,153 @@ function openThemes() {
   act(() => root.render(<ThemesSection />))
 }
 
+async function openGeneralAndThemes() {
+  vi.stubGlobal('perkos', {
+    nodes: { self: async () => ({}) },
+    onEvent: () => () => {},
+  })
+  const noop = () => {}
+  const props = {
+    runtimes: [], connections: [], profile: { name: 'Ana', introduced: true },
+    onTab: noop, onProfile: noop, onRunSetup: noop,
+  }
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () => root.render(<>
+    <SettingsView {...props} tab="general" />
+    <SettingsView {...props} tab="themes" />
+  </>))
+}
+
+const globalTheme = () => document.querySelector('button[aria-label="Global theme"]')
+function chooseGlobalTheme(label) {
+  act(() => globalTheme().click())
+  const options = [...document.querySelectorAll('[role="listbox"][aria-label="Global theme"] [role="option"]')]
+  act(() => options.find(option => option.textContent === label).click())
+}
+
+it('shares one live global preference between General and Themes and restores it on restart', async () => {
+  window.perkosTheme.saveTheme(themeData())
+  const custom = window.perkosTheme.getPreference()
+  await openGeneralAndThemes()
+  expect(globalTheme().textContent).toBe('Shared theme')
+
+  const card = label => [...document.querySelectorAll('.theme-card')].find(button => button.textContent === label)
+  // Change selection while the project keeps the same visible palette.
+  act(() => window.perkosTheme.setProjectTheme('copper', false))
+  chooseGlobalTheme('Ember day')
+  expect(card('Ember day').getAttribute('aria-pressed')).toBe('true')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+  expect(localStorage.getItem('perkos.theme')).toBe('ember-day')
+
+  act(() => card('Matrix').click())
+  expect(globalTheme().textContent).toBe('Matrix')
+  chooseGlobalTheme('Shared theme')
+  expect(card('Shared theme').getAttribute('aria-pressed')).toBe('true')
+  expect(localStorage.getItem('perkos.theme')).toBe(custom)
+  const storedKeys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+  expect(storedKeys.sort()).toEqual(['perkos.theme', 'perkos.theme.custom'])
+
+  act(() => root.unmount())
+  window.eval(boot)
+  await openGeneralAndThemes()
+  expect(document.documentElement.dataset.theme).toBe(custom)
+  expect(globalTheme().textContent).toBe('Shared theme')
+  expect(card('Shared theme').getAttribute('aria-pressed')).toBe('true')
+  chooseGlobalTheme('PerkOS')
+})
+
+it('shows system matching in General and keeps the saved dark and light pair', async () => {
+  const appearance = window.perkosTheme
+  appearance.chooseSystemTheme('dark', 'copper')
+  appearance.chooseSystemTheme('light', 'golden-hour')
+  appearance.choose('system')
+  await openGeneralAndThemes()
+  expect(globalTheme().textContent).toBe('Match the system')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+
+  chooseGlobalTheme('Matrix')
+  const system = document.querySelector('button[aria-label="Match the system"]')
+  expect(system.getAttribute('aria-checked')).toBe('false')
+  chooseGlobalTheme('Match the system')
+  expect(system.getAttribute('aria-checked')).toBe('true')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
+  media.matches = false
+  act(() => media.dispatchEvent(new Event('change')))
+  expect(document.documentElement.dataset.theme).toBe('golden-hour')
+  expect(globalTheme().textContent).toBe('Match the system')
+})
+
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
   const cards = [...document.querySelectorAll('.theme-card')]
-  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember', 'Matrix', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour'])
+  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember', 'Matrix', 'Retro Pop', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour', ...networkNames])
   expect(cards[0].getAttribute('aria-pressed')).toBe('true')
   expect(localStorage.getItem('perkos.theme')).toBeNull()
-  const day = cards.find(card => card.textContent === 'Ember day')
-  act(() => day.click())
-  expect(day.getAttribute('aria-pressed')).toBe('true')
-  expect(document.documentElement.dataset.theme).toBe('ember-day')
-  expect(localStorage.getItem('perkos.theme')).toBe('ember-day')
+  const retro = cards.find(card => card.textContent === 'Retro Pop')
+  act(() => retro.click())
+  expect(retro.getAttribute('aria-pressed')).toBe('true')
+  expect(document.documentElement.dataset.theme).toBe('retro-pop')
+  expect(localStorage.getItem('perkos.theme')).toBe('retro-pop')
   expect(native.setSource).toHaveBeenLastCalledWith('light')
   media.dispatchEvent(new Event('change'))
-  expect(document.documentElement.dataset.theme).toBe('ember-day')
+  expect(document.documentElement.dataset.theme).toBe('retro-pop')
+})
+
+it('shows only the original Stellar mark, inside the Stellar tile on its dark swatch', () => {
+  openThemes()
+  expect(Object.entries(window.perkosTheme.themes)
+    .filter(([, theme]) => Object.hasOwn(theme, 'mark'))
+    .map(([id, { mark }]) => [id, mark])).toEqual([['stellar', 'stellar-logo-white.png']])
+  const card = document.querySelector('button[aria-label="Stellar theme"]')
+  const image = card.querySelector('.theme-preview[data-theme="stellar"] > img')
+  expect([...document.querySelectorAll('img')]).toEqual([image])
+  expect(image.getAttribute('src')).toBe(stellarLogo)
+  expect(image.getAttribute('alt')).toBe('')
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    const rendered = getComputedStyle(image)
+    expect(rendered.height).toBe('16px')
+    expect(rendered.width).toBe('auto')
+    expect(getComputedStyle(image.parentElement).getPropertyValue('--bg-rgb')).toBe('15, 15, 15')
+    expect(parseFloat(getComputedStyle(image.parentElement).padding)).toBeGreaterThanOrEqual(4)
+    for (const property of ['filter', 'mask', 'mask-image', 'transform', 'rotate', 'clip-path']) {
+      expect(['', 'none'], property).toContain(rendered.getPropertyValue(property))
+    }
+    expect(['', 'none', 'currentcolor none']).toContain(rendered.boxShadow)
+  } finally {
+    style.remove()
+  }
+
+  act(() => card.click())
+  act(() => root.render(<ThemePreview id="stellar" />))
+  expect(document.documentElement.dataset.theme).toBe('stellar')
+  expect(document.querySelector('.theme-preview[data-theme="stellar"]')).not.toBeNull()
+  expect(document.querySelector('img')).toBeNull()
+})
+
+it('shows the verbatim notices under the focused or selected tile and keeps the fallback credits visible', () => {
+  openThemes()
+  const notices = [
+    '"Stellar" is a trademark of the Stellar Development Foundation. All rights reserved.',
+    'This is independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.',
+  ]
+  const card = document.querySelector('button[aria-label="Stellar theme"]')
+  const tileNotices = () => [...card.parentElement.querySelectorAll('.theme-notices p')].map(p => p.textContent)
+  const credits = document.querySelector('section[aria-labelledby="theme-trademarks-title"]')
+  expect(credits.querySelector('h4').textContent).toBe('Trademarks')
+  expect([...credits.querySelectorAll('p')].map(p => p.textContent)).toEqual(notices)
+  expect(tileNotices()).toEqual([])
+  act(() => card.focus())
+  expect(tileNotices()).toEqual(notices)
+  act(() => card.blur())
+  expect(tileNotices()).toEqual([])
+  act(() => card.click())
+  expect(card.getAttribute('aria-pressed')).toBe('true')
+  expect(tileNotices()).toEqual(notices)
+  act(() => document.querySelector('.theme-card').click())
+  expect(tileNotices()).toEqual([])
 })
 
 it.each([
@@ -74,6 +218,7 @@ it.each([
   [null, false, 'perkos'],
   ['ember-night', false, 'ember-night'],
   ['matrix', false, 'matrix'],
+  ['retro-pop', true, 'retro-pop'],
   ['rosewood', true, 'rosewood'],
   ['system', false, 'ember-day'],
   ['system', true, 'ember-night'],
@@ -130,8 +275,8 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   for (const [label, names, chosen] of [
-    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood'], 'Copper'],
-    ['Light theme', ['Ember Day', 'Golden Hour'], 'Golden Hour'],
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...networkNames], 'Copper'],
+    ['Light theme', ['Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -198,6 +343,7 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
   style.textContent = css
   try {
     for (const [id, { scheme }] of Object.entries(window.perkosTheme.themes)) {
+      if (networks.some(([network]) => network === id)) continue
       const token = themeTokens(style, id)
       expect(token('color-scheme'), id).toBe(scheme)
       for (const ink of ['--text', '--text-muted', '--text-faint']) {
@@ -205,7 +351,7 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
           expect(contrast(token(ink), token(surface)), `${id} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
         }
       }
-      for (const fill of ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
+      for (const fill of token('--accent-fill') ? ['--accent-fill'] : ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
         expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
       }
       for (const ink of ['--ember-soft', '--danger-soft']) {
@@ -219,13 +365,91 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
   }
 })
 
-it.each(['perkos', 'matrix'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
+it('keeps both Sparky message tones distinct and readable across built-in themes', () => {
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    for (const id of Object.keys(window.perkosTheme.themes)) {
+      window.perkosTheme.choose(id)
+      const cssToken = themeTokens(style, id)
+      const token = name => document.documentElement.style.getPropertyValue(name) || cssToken(name)
+      const userFill = token('--accent-fill') ?? token('--ember-rgb')
+      const replyFill = token('--bg-raised-rgb')
+      expect(luminance(userFill), id).not.toBe(luminance(replyFill))
+      expect(contrast(token('--primary-ink'), userFill), id).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(token('--text'), replyFill), id).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(token('--text-strong'), replyFill), id).toBeGreaterThanOrEqual(4.5)
+    }
+  } finally {
+    style.remove()
+  }
+})
+
+it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
+  openThemes()
+  const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
+  expect(entry.querySelector('.theme-caption').textContent).toBe('Official colors of ' + name + '. Not affiliated with or endorsed by it.')
+  const preview = entry.querySelector('.theme-preview')
+  expect(preview.dataset.themeScheme).toBe('dark')
+  act(() => entry.querySelector('.theme-card').click())
+  const root = document.documentElement
+  expect(root.dataset.theme).toBe(id)
+  expect(root.dataset.themeScheme).toBe('dark')
+  const token = name => root.style.getPropertyValue(name)
+  for (const [ink, fill] of [
+    ['--text', '--bg-rgb'], ['--text-muted', '--bg-rgb'],
+    ['--text', '--surface-rgb'], ['--text-muted', '--surface-rgb'],
+    ['--text', '--bg-raised-rgb'], ['--text-muted', '--bg-raised-rgb'],
+    ['--text', '--surface-hover-rgb'], ['--text-muted-surface-2', '--surface-hover-rgb'],
+    ['--primary-ink', '--accent-fill'], ['--accent-fill-ink', '--accent-fill'], ['--team-picker-ink', '--ember-soft-rgb'],
+    ['--stop-ink', '--danger-rgb'], ['--stop-ink', '--warn-rgb'],
+  ]) {
+    const foreground = token(ink)
+    const background = token(fill)
+    expect(foreground, ink).toBeTruthy()
+    expect(background, fill).toBeTruthy()
+    expect(contrast(foreground, background), id + ' ' + ink + ' (' + foreground + ') on ' + fill + ' (' + background + ')')
+      .toBeGreaterThanOrEqual(4.5)
+  }
+  expect(preview.style.getPropertyValue('--accent-fill')).toBe(token('--accent-fill'))
+  if (id === 'base') {
+    expect(token('--accent-fill')).toBe('#0000FF')
+    expect(token('--primary-ink')).toBe('#FFFFFF')
+    expect(token('--ember-rgb')).toBe('60, 138, 255')
+  }
+})
+
+it.each([
+  ['base', '#B1B7C3', '#FFFFFF', '91, 97, 110'],
+  ['stacks', '#B7B4B0', '#F3F2F0', '72, 71, 71'],
+])('keeps %s muted labels on their official colors for each surface', (id, muted, muted2, surface2) => {
+  window.perkosTheme.choose(id)
+  const style = document.documentElement.style
+  expect(style.getPropertyValue('--text-muted')).toBe(muted)
+  expect(style.getPropertyValue('--text-muted-surface-2')).toBe(muted2)
+  expect(style.getPropertyValue('--surface-hover-rgb')).toBe(surface2)
+  const sheet = document.head.appendChild(document.createElement('style'))
+  sheet.textContent = css
+  try {
+    const card = document.body.appendChild(document.createElement('div'))
+    card.className = 'board-card'
+    card.dataset.reviewing = 'true'
+    const rules = [...sheet.sheet.cssRules].filter(rule => rule.selectorText && card.matches(rule.selectorText))
+    const rule = rules.findLast(rule => rule.style.getPropertyValue('background'))
+    expect(rule.style.getPropertyValue('background')).toBe('var(--surface-hover)')
+    expect(rule.style.getPropertyValue('--text-muted')).toContain('var(--text-muted-surface-2,')
+  } finally {
+    sheet.remove()
+  }
+})
+
+it.each(['perkos', 'matrix', 'retro-pop'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
   const style = document.head.appendChild(document.createElement('style'))
   style.textContent = css
   try {
     const token = themeTokens(style, id)
     const foregrounds = [
-      '--text', '--text-strong', '--text-muted', '--text-faint', '--white',
+      '--text', '--text-strong', '--text-muted', '--text-faint',
       '--ok', '--warn', '--danger', '--danger-soft', '--info', '--info-soft',
       '--off', '--waiting', '--waiting-text', '--priority-high', '--dictation-error', '--learned',
       '--ember', '--ember-soft', '--ember-light', '--sparky', '--sparky-light',
@@ -237,8 +461,11 @@ it.each(['perkos', 'matrix'])('keeps %s text and status colors at 4.5:1 or more 
       '--terminal-bright-green', '--terminal-bright-yellow', '--terminal-bright-blue',
       '--terminal-bright-magenta', '--terminal-bright-cyan', '--terminal-bright-white',
     ]
+    if (id !== 'retro-pop') foregrounds.push('--white')
+    const surfaces = ['--bg', '--surface', '--bg-raised']
+    if (id === 'retro-pop') surfaces.push('--bar-fill')
     for (const foreground of foregrounds) {
-      for (const surface of ['--bg', '--surface', '--bg-raised']) {
+      for (const surface of surfaces) {
         expect(contrast(token(foreground), token(surface)), `${foreground} on ${surface}`).toBeGreaterThanOrEqual(4.5)
       }
     }
@@ -270,6 +497,8 @@ it.each([
   [JSON.stringify(themeData({ '--unknown': '#000' })), 'Unknown theme token: --unknown.'],
   [JSON.stringify(themeData({ '--text': 'url(https://example.com/image)' })), 'Invalid value for --text.'],
   [JSON.stringify(themeData({ '--font-display': 'expression(alert(1))' })), 'Invalid value for --font-display.'],
+  [JSON.stringify(themeData({ '--outline-weight': '-3px' })), 'Invalid value for --outline-weight.'],
+  [JSON.stringify(themeData({ '--shadow-style': '4px 4px 8px #000000' })), 'Invalid value for --shadow-style.'],
   ['é'.repeat(16385), 'Theme files must be 32 KB or smaller.'],
 ])('refuses an invalid file and leaves the window unchanged (%#)', async (text, reason) => {
   openThemes()
@@ -279,7 +508,7 @@ it.each([
   expect(document.documentElement.dataset.theme).toBe('perkos')
 })
 
-it('exports every built-in palette and re-imports Ember, Matrix and Ember day', async () => {
+it('exports every built-in palette and re-imports representative themes', async () => {
   const stylesheet = document.head.appendChild(document.createElement('style'))
   stylesheet.textContent = css
   const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:theme')
@@ -289,11 +518,15 @@ it('exports every built-in palette and re-imports Ember, Matrix and Ember day', 
     openThemes()
     const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
     for (const button of exports) act(() => button.click())
-    expect(createUrl).toHaveBeenCalledTimes(8)
+    expect(createUrl).toHaveBeenCalledTimes(9 + networks.length)
     const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
       const text = await blob.text()
       return window.perkosTheme.parseTheme(text, blob.size)
     }))
+    // Hash the complete resolved export for every palette that predates Retro Pop.
+    expect(Object.fromEntries(palettes.filter(({ name }) => name !== 'Retro Pop').map(({ name, scheme, tokens }) => [
+      name, createHash('sha256').update(JSON.stringify([scheme, Object.entries(tokens).sort()])).digest('hex'),
+    ]))).toMatchSnapshot('existing built-in palette values')
     expect(palettes[0]).toMatchObject({
       name: 'PerkOS', version: 1, scheme: 'dark',
       tokens: {
@@ -310,6 +543,8 @@ it('exports every built-in palette and re-imports Ember, Matrix and Ember day', 
       ['Ember', 'ember', 'dark', '13, 10, 9'],
       ['Matrix', 'matrix', 'dark', '5, 10, 7'],
       ['Ember day', 'ember-day', 'light', '255, 248, 239'],
+      ['Retro Pop', 'retro-pop', 'light', '228, 213, 250'],
+      ['Base', 'base', 'dark', '10, 11, 13'],
     ]) {
       const index = palettes.findIndex(palette => palette.name === name)
       expect(click.mock.contexts[index].download).toBe(slug + '.perkos-theme.json')
@@ -327,6 +562,14 @@ it('exports every built-in palette and re-imports Ember, Matrix and Ember day', 
       expect(window.perkosTheme.getCustomTheme(id)).toEqual(palettes[index])
       expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe(background)
       expect(document.documentElement.dataset.themeScheme).toBe(scheme)
+      if (name === 'Retro Pop') {
+        const style = document.documentElement.style
+        expect(style.getPropertyValue('--outline-weight')).toBe('3px')
+        expect(style.getPropertyValue('--shadow-style')).toBe('4px 4px #000000')
+        expect(style.getPropertyValue('--radius')).toBe('0')
+        expect(style.getPropertyValue('--control-radius')).toBe('var(--radius)')
+        expect(style.getPropertyValue('--bar-fill')).toBe('#fff4d6')
+      }
       expect(native.setSource).toHaveBeenLastCalledWith(scheme)
     }
     await new Promise(resolve => setTimeout(resolve, 0))

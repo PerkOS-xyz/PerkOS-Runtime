@@ -1,6 +1,7 @@
 import { lstat, opendir, realpath } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { ProposedAction } from '../../shared/sparky-proposal'
+import { git } from './git'
 import { protectedPath, readText } from './task-files'
 
 type Reference = { kind: 'file' | 'function' | 'flow'; name: string }
@@ -149,10 +150,56 @@ export async function proposalReferenceNote(folder: string | undefined, actions:
   }
   const wanted = [...unique.values()].slice(0, 40)
   if (!wanted.length) return undefined
-  // Silent: If the local folder cannot be opened, report unverified references and keep the proposal available.
+  // Silent: When the check cannot run, the proposal says nothing about missing names.
   const complete = folder !== undefined && await search(folder, wanted, signal).catch(() => false)
-  const names = wanted.map(ref => ref.kind + ' ' + ref.name).join(', ')
-  const note = !names ? '' : complete ? 'Not found in the local project folder: ' + names + '.'
-    : 'Could not verify in the local project folder: ' + names + '.'
+  // Silent: A main branch that cannot be read leaves the references unverified, which is not shown.
+  const missing = !complete || folder === undefined ? undefined
+    : wanted.length === 0 ? [] : await absentFromMain(folder, wanted, signal).catch(() => undefined)
+  const names = missing?.map(ref => ref.kind + ' ' + ref.name).join(', ')
+  const note = names ? 'Not found in the local project folder: ' + names + '.' : ''
   return [note, unique.size > 40 ? 'Some references were beyond the proposal check limit.' : ''].filter(Boolean).join(' ') || undefined
+}
+
+const MAIN_REFS = ['refs/remotes/origin/main', 'refs/heads/main']
+const MAIN_CANDIDATES = 100
+
+/**
+ * The local folder may be on another branch or behind. A name that exists on the project's main branch is not missing.
+ * @returns the references main does not hold, all of them when the folder is not a Git repository, or undefined when main cannot be read.
+ */
+async function absentFromMain(folder: string, wanted: readonly Reference[], signal: AbortSignal): Promise<Reference[] | undefined> {
+  const inside = await git(folder, ['rev-parse', '--is-inside-work-tree'], 5_000, signal)
+  if (inside.code === 128) return [...wanted]
+  if (inside.code !== 0 || signal.aborted) return undefined
+  const refs: string[] = []
+  for (const ref of MAIN_REFS) {
+    if ((await git(folder, ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], 5_000, signal)).code === 0) refs.push(ref)
+  }
+  if (refs.length === 0) return undefined
+  let remaining = [...wanted]
+  for (const ref of refs) {
+    if (remaining.length === 0) break
+    const listing = await git(folder, ['ls-tree', '-r', '--name-only', '-z', ref], 10_000, signal)
+    if (listing.code !== 0 || signal.aborted) return undefined
+    const paths = listing.stdout.split('\0').filter(path => path !== '' && !protectedPath(path))
+    const names = new Set(paths.map(path => basename(path)))
+    const inPaths = new Set(paths)
+    remaining = remaining.filter(item => item.kind !== 'file' || !(item.name.includes('/') ? inPaths.has(item.name) : names.has(item.name)))
+    for (const item of remaining.filter(each => each.kind !== 'file')) {
+      const check = evidence(item)
+      const needle = item.kind === 'function' ? item.name : words(item.name).trim().split(/\s+/)[0]!
+      const found = await git(folder, ['grep', '-l', '-i', '-F', '-e', needle, ref, '--'], 20_000, signal)
+      if (found.code !== 0 && found.code !== 1) return undefined
+      const candidates = found.stdout.split('\n').map(line => line.slice(ref.length + 1))
+        .filter(path => path !== '' && searchable.test(path) && !protectedPath(path)
+          && !path.split('/').some(part => skipped.has(part))).slice(0, MAIN_CANDIDATES)
+      let present = item.kind === 'flow' && paths.some(path => check.path?.test(words(path.replace(/\.[^.\/]+$/, ''))))
+      for (const path of present ? [] : candidates) {
+        const shown = await git(folder, ['show', ref + ':' + path], 10_000, signal)
+        if (shown.code === 0 && check.source.test(item.kind === 'flow' ? words(shown.stdout) : shown.stdout)) { present = true; break }
+      }
+      if (present) remaining = remaining.filter(each => each !== item)
+    }
+  }
+  return signal.aborted ? undefined : remaining
 }

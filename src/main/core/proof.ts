@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
 import type { CheckPhase } from './check-line'
 import type { Log, LogFields } from './log'
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ProofCaptureRun, TaskProof } from '../../shared/contract'
@@ -19,7 +19,8 @@ import { readProofShot } from '../../shared/proof'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
-import { MAX_SHOTS, SHOT_MANIFEST } from './proof-manifest'
+import { checkIdentity, type CheckCache } from './check-cache'
+import { MAX_SHOTS, SHOT_MANIFEST, SHOT_MANIFEST_DIR } from './proof-manifest'
 
 export interface Check {
   label: string
@@ -44,12 +45,13 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string; reused?: true; proofAt?: number } = {}): CheckFinished {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string } = {}): CheckFinished {
   const phaseStartLoad = log && loadavg()
   return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
+      ...(check.reusedFrom === undefined ? {} : { reused: true, proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
       ...(check.captureToolFailure ? { captureToolFailure: check.captureToolFailure } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
@@ -322,20 +324,40 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const checkMinutes = options.checkMinutes ?? DEFAULT_CHECK_MINUTES
   const timeoutMs = checkMinutes * 60_000
   const stopped = `Stopped after ${checkMinutes} minutes`
   const proof: TaskProof[] = []
+  const cache = options.cache
+  const identity = async () => {
+    if (!cache) return undefined
+    const snapshot = await checkIdentity(folder, signal)
+    signal?.throwIfAborted()
+    return options.expectedTree === undefined || options.expectedTree === snapshot?.tree ? snapshot : undefined
+  }
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
-    const started = performance.now()
+    let started = performance.now()
     const startLoad = options.onFinished && loadavg()
     if (!full && !isSafeCheck(check.command)) {
       proof.push({ status: 'skipped', label: check.label, command: check.command, note: 'Not run: in Ask first only build and test commands run on their own. Give the project Full access to run it.', at: Date.now() })
       options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), undefined, undefined, startLoad)
       continue
     }
+    signal?.throwIfAborted()
+    const before = await identity()
+    const reused = before && !options.fresh ? await cache?.find(before, check.command) : undefined
+    signal?.throwIfAborted()
+    if (reused && before) {
+      const time = new Date(reused.at).toTimeString().slice(0, 5)
+      const reusedCheck: TaskProof = { ...check, status: 'passed', tree: before.tree, at: Date.now(),
+        note: `Reused the passing run from ${time} (same code)`, reusedFrom: reused.at, savedMs: reused.durationMs }
+      proof.push(reusedCheck)
+      options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad)
+      continue
+    }
+    started = performance.now()
     onCheck?.(check)
     const tests = check.label.toLowerCase() === 'tests'
     // The output kept is only its end, so the failures are heard from every line while the tests run.
@@ -351,9 +373,13 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
       })
     } catch (error) {
+      if (before && !signal?.aborted) await cache?.record(before, check.command)
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started), undefined, undefined, startLoad)
       throw error
     }
+    const suitePassed = result.code === 0 && !result.timedOut
+    if (before && !suitePassed) await cache?.record(before, check.command)
+    let isolatedPassed = true
     let failedFiles: FailedFiles | undefined
     let prefix = ''
     const suiteNote = noteOf(result.output)
@@ -396,6 +422,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
           if (command) {
             const quoted = `'./${file.replace(/'/g, "'\\''")}'`
             const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+            isolatedPassed &&= isolated.code === 0 && !isolated.timedOut
             if (failedFiles?.own.includes(file)) options.onRetried?.([file], isolated.code === 0 && !isolated.timedOut)
             if (isolated.timedOut) {
               results.push(`${file} (${stopped})`)
@@ -410,8 +437,13 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       prefix = ownLine + '\n' + prefix
     }
     const note = prefix + suiteNote
-    proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
-    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles, startLoad,
+    const at = Date.now()
+    const duration = Math.round(performance.now() - started)
+    const after = before && suitePassed && isolatedPassed ? await identity() : undefined
+    const stable = after && after.tree === before?.tree && after.versions === before.versions
+    if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration } : undefined)
+    proof.push({ ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at })
+    options.onFinished?.(proof.at(-1)!, duration, result.output, failedFiles, startLoad,
       result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined)
   }
   return proof
@@ -459,6 +491,43 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
   return proof
 }
 
+async function readShotRequests(root: string): Promise<unknown[]> {
+  async function checkPath(path: string, label: string) {
+    const rel = relative(root, await realpath(path))
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`${label} must be inside the worktree`)
+    }
+  }
+
+  const groups = join(root, SHOT_MANIFEST_DIR)
+  const legacy = join(root, SHOT_MANIFEST)
+  const manifests: Array<{ name: string; path: string }> = []
+  if (existsSync(groups)) {
+    await checkPath(groups, 'Shot manifest directory')
+    for (const name of await readdir(groups)) {
+      if (!name.endsWith('.json')) continue
+      const sortName = name === '01-capture-registry.json' ? '90-inherited-00-capture-registry.json' : name
+      manifests.push({ name: sortName, path: join(groups, name) })
+    }
+  }
+  // Older tasks put their requests at the front of the legacy list.
+  if (existsSync(legacy)) manifests.push({ name: '50-legacy.json', path: legacy })
+  manifests.sort((a, b) => {
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+  })
+  const shots: unknown[] = []
+  for (const { path } of manifests) {
+    const label = path.slice(path.lastIndexOf(sep) + 1)
+    await checkPath(path, label)
+    const entries = await readJsonFile(path)
+    if (!Array.isArray(entries)) throw new Error(`${label} must contain an array`)
+    shots.push(...entries.slice(0, MAX_SHOTS - shots.length))
+    if (shots.length === MAX_SHOTS) break
+  }
+  return shots
+}
+
 /** Run captures in the app's desktop session, after ordinary checks. */
 export async function runShots(folder: string, dataDir: string, captureRun: ProofCaptureRun, signal?: AbortSignal, onFinished?: CheckFinished, onRetried?: (retry: CaptureRetry) => void): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
@@ -467,15 +536,9 @@ export async function runShots(folder: string, dataDir: string, captureRun: Proo
   try {
     const scripts = await shotScripts(folder)
     if (typeof scripts?.shot !== 'string') return proof
-    const manifestPath = join(folder, SHOT_MANIFEST)
-    if (!existsSync(manifestPath)) return proof
-    const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
-    if (manifestRel === '..' || manifestRel.startsWith(`..${sep}`) || isAbsolute(manifestRel)) throw new Error('shots.json must be inside the worktree')
-    const manifest = await readJsonFile(manifestPath)
-    if (manifest === undefined) return proof
-    if (!Array.isArray(manifest)) throw new Error('shots.json must contain an array')
-    const shots = manifest.slice(0, MAX_SHOTS)
     const root = await realpath(folder)
+    const shots = await readShotRequests(root)
+    if (!shots.length) return proof
     const outputDir = join(root, '.perkos/proof')
     const rel = relative(root, await realpath(outputDir))
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')

@@ -1,6 +1,25 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`exports every built-in palette and re-imports Ember, Matrix and Ember day > original Ember palette tokens 1`] = `
+exports[`exports every built-in palette and re-imports representative themes > existing built-in palette values 1`] = `
+{
+  "Base": "3b77930c8ed3d6d85866b64e7a58610e8e251342cac3d486822ce4a532ed65dd",
+  "Copper": "204578d5c50b8d743423a94846973726d12ccb0667b7c052fce090969e202ade",
+  "Ember": "dbbe318ef65efb052c0df35c1d7341406c74c028b79bb378e42484c9bc3f494f",
+  "Ember day": "b78eec41a7d22dcf522137f9b831546f12df375784a45de685233a09fad2c969",
+  "Ethereum": "c9aa0df7870bb1c3d7a61adb0a891566a901ef9394823489f08b4d3cf38421bb",
+  "Golden hour": "b14db8efa28d58ba3970f4af8e9d34aab5eca55890e041fc4df40e48858cc344",
+  "High contrast": "987b4e7b568431bf20efd35181154c07144c3ae5db21b0a5363053e88f828649",
+  "Matrix": "6649836b47922c07e9ee427f1d3627e2baff5cf0f152493cca33442ed3d16f38",
+  "PerkOS": "ad042318cff59cd30522bc17afc49970cfe52d2cd077cb458222524b7048ccbc",
+  "Robinhood Chain": "e96f7223b14c16b50da837f43bf8605d93b07dbec22849350d359ef2a312dc88",
+  "Rosewood": "115b54948df1c6ac825a26e569e52423f85a6d4ce3b9e7abe3c17f44cadb424f",
+  "Solana": "b6cd9bb2b917efd24b6a454f2a69cc06d89ccadb9103b667a220c3cdab415ebe",
+  "Stacks": "b32fed78d3914517da75152e1480ffa2b19b038105cb5be15062aa415a7f8117",
+  "Stellar": "ae67f043f271b250f46bcd4d31132f85a16a73468c95fd99dd805bce61dc2fe2",
+}
+`;
+
+exports[`exports every built-in palette and re-imports representative themes > original Ember palette tokens 1`] = `
 {
   "--bg-raised-rgb": "#15100e",
   "--bg-rgb": "#0d0a09",

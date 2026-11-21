@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -306,7 +306,10 @@ export function checkActions(
   }
   const freeOnMerger = computers.find(node => isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
   const freeElsewhere = computers.some(node => !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
-  const onlyMerger = freeOnMerger === undefined || freeElsewhere ? undefined
+  const unseen = computers.filter(node => node.reason === 'old status' && !isMergingComputer(project, node.id))
+  const cannotSee = (names: string[]) => 'I cannot see yet which builders are free on ' + names.join(' and ')
+    + '. Ask me again when its status arrives, or pick an agent.'
+  const onlyMerger = freeOnMerger === undefined || freeElsewhere || unseen.length > 0 ? undefined
     : 'The only free fitting builders are on ' + freeOnMerger.name + ', which is reserved for merges and merge checks.'
   let closed = false
   return actions.map((action, index) => {
@@ -401,6 +404,7 @@ export function checkActions(
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
+              : chosen.reason === 'old status' ? 'I cannot see yet which builders are free on ' + chosen.name
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
               : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? `${chosen.name} is ${pressureReason(chosen)}`
@@ -411,9 +415,11 @@ export function checkActions(
             if (reason !== undefined) {
               const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
               const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
-              assignmentReason = reason + (choice === undefined
-                ? '. No free fitting builder is available' + unavailable + '.'
-                : ', so Sparky chose ' + choice + '.')
+              assignmentReason = choice === undefined && chosen.reason === 'old status'
+                ? cannotSee([chosen.name])
+                : reason + (choice === undefined
+                  ? '. No free fitting builder is available' + unavailable + '.'
+                  : ', so Sparky chose ' + choice + '.')
               if (replacement === undefined && onlyMerger !== undefined) assignmentReason += ' ' + onlyMerger
             }
           } else if (action.kind === 'create') {
@@ -422,9 +428,10 @@ export function checkActions(
               group = 'with the router'
               details.push('Assignment: router (' + project.router.name + ')')
             }
-            assignmentReason = onlyMerger
+            assignmentReason = onlyMerger ?? (unseen.length === 0 ? undefined : cannotSee(unseen.map(node => node.name)))
           }
-          if (home && action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined) {
+          if (action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined
+            && (home || (assignmentReason !== undefined && (agent !== undefined || computer !== undefined || unseen.length > 0)))) {
             assignmentReason = [assignmentReason, 'This task will be created unassigned.'].filter(Boolean).join(' ')
           }
           if (assignmentReason !== undefined) details.push(assignmentReason)
@@ -553,12 +560,24 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
   }
 }
 
+export type ProposalVia = 'button' | 'voice' | 'words'
+
+export function journalProposalAction(
+  ctx: Context, projectId: string, proposalId: string, action: CheckedAction, outcome: string,
+  by: Initiator, via: ProposalVia, taskId?: string,
+): void {
+  ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
+    by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
+  })
+}
+
 export async function runProposal(
-  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: 'button' | 'voice',
+  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: ProposalVia,
   actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
-): Promise<string> {
+): Promise<{ content: string; outcomes: ProposalOutcome[] }> {
   const results: string[] = []
+  const outcomes: ProposalOutcome[] = []
   const createdByProject = new Map<string, Map<string, string>>()
   let skipped = 0
   let stopped = false
@@ -566,14 +585,14 @@ export async function runProposal(
     preflight()
   } catch (error) {
     stopped = true
-    results.push('The proposal could not run. ' + errorText(error))
+    results.push('The proposal could not run. ' + errorText(error).replace(/\s+/g, ' '))
   }
   for (const [index, action] of actions.entries()) {
     const projectId = projectFor(index)
     const created = createdByProject.get(projectId) ?? new Map<string, string>()
     createdByProject.set(projectId, created)
     let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
-    let outcome = 'skipped'
+    let outcome: ProposalOutcome = 'skipped'
     if (!stopped) {
       try {
         const call = check(index, created)
@@ -604,10 +623,9 @@ export async function runProposal(
       }
     }
     if (outcome === 'skipped') skipped++
-    ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
-      by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
-    })
+    outcomes.push(outcome)
+    journalProposalAction(ctx, projectId, proposalId, action, outcome, by, via, taskId)
   }
-  if (skipped > 0) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
-  return results.join('\n')
+  if (skipped > 0 && skipped < actions.length) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
+  return { content: results.join('\n'), outcomes: skipped === actions.length ? outcomes.map(() => 'failed') : outcomes }
 }

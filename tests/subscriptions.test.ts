@@ -94,7 +94,9 @@ it('reads a terminal sign-out when models request fresh statuses', async () => {
 })
 
 it('checks every fifteen minutes and polls quickly only during a requested login', async () => {
-  fakeCli('waiting-account', 'sleep 30')
+  fakeCli('waiting-account', `
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+sleep 30`)
   const account = vi.fn().mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   const ctx = await core([{ ...CLAUDE_CODE, binary: 'waiting-account', account }])
@@ -732,6 +734,7 @@ if [ "$1" = "auth" ] && [ "$2" = "login" ]; then echo "Could not open a browser"
 
   it('shows the code a device login prints and opens its page, only on the vendor\'s own host', async () => {
     fakeCli('fake-grok', `
+if [ "$1" = "--version" ]; then echo 'grok 1.0.0'; exit 0; fi
 if [ "$1" = "models" ]; then echo "You are not authenticated."; exit 0; fi
 printf 'To sign in, open this URL in your browser:\\n\\n  \\033[1mhttps://accounts.x.ai/oauth2/device?user_code=8CVS-H686\\033[0m\\n\\nWaiting for authorization...\\n'
 sleep 30`)
@@ -820,6 +823,7 @@ JSON`)
     const ctx = await core([as(GROK, 'fake-grok')])
     await expect(answer(ctx, 'grok')).rejects.toThrow(/^Your Grok CLI version \(1\.0\.4\) is outdated\. Please update\.$/)
     const stale = await ctx.runtimes.get('grok')?.status()
+    expect(stale?.state).toBe('needs-setup')
     expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
     expect(stale?.detail).toContain('is outdated')
     await ctx.runtimes.act('grok', 'update')

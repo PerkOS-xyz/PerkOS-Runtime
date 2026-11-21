@@ -77,6 +77,18 @@ const MERGE_AGAIN_MS = 2 * 60_000
 const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
 /** A merge notice older than this, with no merge under way on this computer, was cut short by a restart. */
 export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
+export const PERSON_APPROVED = 'Approved by the person.'
+export const PERSON_SENT_BACK = 'Sent back by the person.'
+export const PERSON_STOPPED = 'Stopped by the person.'
+export const OPENING_APPROVED_PR = 'You approved it. Opening the pull request.'
+export const WAITING_FOR_APPROVED_MERGE = 'You approved it. Waiting for its merge turn.'
+
+export function personApprovalLine(task: Pick<Task, 'reviewNotice' | 'dispatchState'>): string | undefined {
+  if (task.dispatchState === 'awaiting_merge' && (task.reviewNotice === PERSON_APPROVED || task.reviewNotice === 'Person decided.')) return WAITING_FOR_APPROVED_MERGE
+  if (task.reviewNotice === PERSON_APPROVED) return OPENING_APPROVED_PR
+  return undefined
+}
+
 export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
 export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
@@ -101,7 +113,16 @@ export function isMergeBaseMoved(reason: string | undefined): boolean {
   return /^(?:Waiting for you: )?(?:GitHub could not merge pull request: )?(?:gh: )?(?:the )?(?:base branch was modified|head branch (?:is|was) out of date|head branch (?:is|was) not up[ -]to[ -]date)(?=$|[.!\s])/i.test(reason ?? '')
 }
 
-export const MERGE_RUNNING = /^(Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
+export const MERGE_TURN_WAITING = 'Waiting for the project merge turn'
+export const MERGE_TURN_WAIT_MINUTES = 5
+export const MERGE_TURN_RETRY_MS = 2 * 60_000
+export const MERGE_TURN_TIMED_OUT = `The project merge turn did not open within ${MERGE_TURN_WAIT_MINUTES} minutes, so the merge will try again after ${MERGE_TURN_RETRY_MS / 60_000} minutes.`
+
+export function isMergeTurnWaiting(notice: string | undefined): boolean {
+  return notice === MERGE_TURN_WAITING || notice?.startsWith(MERGE_TURN_WAITING + ' ') === true
+}
+
+export const MERGE_RUNNING = /^(Waiting for the project merge turn(?: |$)|Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -113,7 +134,8 @@ const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
-  if (isMergeBaseMoved(notice)) return 0
+  if (notice === MERGE_TURN_TIMED_OUT) return MERGE_TURN_RETRY_MS
+  if (isMergeTurnWaiting(notice) || isMergeBaseMoved(notice)) return 0
   if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
@@ -234,8 +256,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /\d+ changed lines, over the \d+-line limit/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
-  { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
-  { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
+  { match: /^(Stopped by the person|Review stopped|Merge stopped by the person)\./, kind: 'person', reason: 'the person stopped it' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
   { match: /over the \d+-character limit for automatic merge/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /no project checks configured|dependency setup needs permission/, kind: 'person', reason: 'the checks need the person' },
@@ -248,7 +269,9 @@ export const BLOCKED_PROOF_NOTICE = 'The builder could not run: '
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
   if (isMergeBaseMoved(notice)) return { kind: 'none', reason: 'main moved while merging' }
+  if (isMergeTurnWaiting(notice) || notice === MERGE_TURN_TIMED_OUT) return { kind: 'none', reason: 'waiting for the project merge turn' }
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
+  if (notice === PERSON_APPROVED || notice === PERSON_SENT_BACK) return { kind: 'none', reason: 'nothing' }
   if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
@@ -312,7 +335,7 @@ function sentenceCase(text: string): string {
  */
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
   if (notice === MERGE_BASE_MOVED || isMergeBaseMoved(notice)) return MERGE_BASE_MOVED
-  if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
+  if (isMergeTurnWaiting(notice) || notice === MERGE_TURN_TIMED_OUT || notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
     return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
   }
