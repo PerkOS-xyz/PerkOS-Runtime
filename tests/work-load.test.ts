@@ -1,9 +1,61 @@
 import { expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
+import type { MergeCheckComputer } from '../src/main/core/merge-check-computer'
 import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge-turn'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { Work } from '../src/main/core/work'
+
+it.each([true, false])('keeps merge checks off a hot computer (free linked computer: %s)', async linkedFree => {
+  const task = {
+    id: 'TASK-343', projectId: 'project', status: 'Review', dispatchState: 'awaiting_merge',
+    approvedHead: 'head', mergeRequest: { state: 'merging' },
+  } as Task
+  const peer = { id: 'linked', name: 'Workshop', cpuBusy: 0 }
+  const call = vi.fn(async () => linkedFree ? peer : undefined)
+  const recordMerge = vi.fn()
+  const runPeerMergeCheck = vi.fn(async () => true)
+  const mergeCheckStops = new Map<string, Set<AbortController>>()
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: peer.id, state: 'online' }], call },
+      projects: { task: () => task, project: () => ({ folder: '/project', merger: { nodeId: 'here' } }), recordMerge },
+      get: (name: string) => name === 'nodeLoad' ? { thermalPressure: true, read: () => ({ latest: null }) } : undefined,
+    },
+    braked: () => false, load: () => ({ agents: 0, checks: 0, reviews: 0 }),
+    mergeCheckStops, waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
+    peerMergeJobs: new Map(), mergeCheckTimes: new Map(),
+    mergeOptions: () => ({}), workFinished: vi.fn(), runPeerMergeCheck,
+  }) as {
+    mergeCheckComputer(projectId: string, remote: boolean): Promise<MergeCheckComputer | undefined>
+    inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T>
+  }
+  expect(await work.mergeCheckComputer(task.projectId, false)).toBeUndefined()
+  expect(await work.mergeCheckComputer(task.projectId, true)).toBeUndefined()
+  const localChecks = vi.fn()
+  const input = { base: 'base', head: 'head', tree: 'tree', full: true }
+  const result = work.inMergeLine(task, async options => {
+    if (!await options.peerChecks!(input, undefined)) localChecks()
+  })
+  if (linkedFree) {
+    await result
+    expect(runPeerMergeCheck).toHaveBeenCalledWith(peer, task, input, expect.any(Number), expect.any(AbortSignal))
+    expect(recordMerge).not.toHaveBeenCalled()
+  } else {
+    const rejected = expect(result).rejects.toHaveProperty('name', 'AbortError')
+    try {
+      await vi.waitFor(() => expect(recordMerge).toHaveBeenCalledWith(task, {
+        state: 'merging', reason: 'Waiting for the project merge turn while a computer cools.',
+      }, undefined))
+      expect(runPeerMergeCheck).not.toHaveBeenCalled()
+    } finally {
+      for (const stop of mergeCheckStops.get(task.id) ?? []) stop.abort()
+      await rejected
+    }
+  }
+  expect(call).toHaveBeenCalledWith(peer.id, 'tasks.mergeCheckComputer', [task.projectId], expect.anything())
+  expect(localChecks).not.toHaveBeenCalled()
+})
 
 it('reports builder capacity using executing builds while queued work waits', () => {
   const load = { pressure: false, read: () => ({ latest: null }) }
