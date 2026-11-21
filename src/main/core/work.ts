@@ -12,6 +12,7 @@ import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextT
 import { postReviewEscalation, readRethink } from './coordinator'
 import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
+import { mergeApprovalTime, oplogMergeTurnStore, withMergeTurn } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
@@ -364,8 +365,6 @@ export class Work extends Service {
   private readonly baseProbes = new Map<string, number>()
   private readonly baseCheckStop = new AbortController()
   private disposed = false
-  /** Merges on this computer, one after another: two at once move the default branch under each other. */
-  private mergeLine: Promise<unknown> = Promise.resolve()
   readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   private readonly sizeRetryStop = new AbortController()
@@ -887,30 +886,50 @@ export class Work extends Service {
     this.reviewerTimers.add(timer)
   }
 
-  /** Run a merge after the ones already under way on this computer. */
-  private inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>, saveOutput?: (output: string) => void, fields = mergeJournal(task)): Promise<T> {
+  /** Run each try under the project's shared merge turn. */
+  private inMergeLine(task: Task, job: (options: MergeOptions) => Promise<string>, saveOutput?: (output: string) => void, fields = mergeJournal(task), progress = (notice: string) => this.noteMerge(task.id, notice)): Promise<string> {
     const controller = new AbortController()
     // A task can have more than one merge under way: Stop and disposal reach every one of them.
     const controllers = this.mergeCheckStops.get(task.id) ?? new Set<AbortController>()
     controllers.add(controller)
     this.mergeCheckStops.set(task.id, controllers)
-    const runAttempt = <Result>(run: () => Promise<Result>): Promise<Result> => {
-      // An attempt still parked in the line never starts once Work is gone.
-      const start = (): Promise<Result> => {
+    let retryingBaseMove = task.reviewNotice === MERGE_BASE_MOVED || isMergeBaseMoved(task.reviewNotice)
+      || task.mergeRequest?.reason === MERGE_BASE_MOVED
+    const runAttempt: NonNullable<MergeOptions['runAttempt']> = (project, run) => {
+      let waited = false
+      const onError = (error: unknown, phase: 'storage' | 'release') =>
+        this.caught('work.merge_check', 'merge-turn.ts ' + phase, undefined, { taskId: task.id })(error)
+      const store = oplogMergeTurnStore(this.ctx, project, error => onError(error, 'storage'))
+      return withMergeTurn(store, task, controller.signal, event => {
+        const { entry } = event
+        const log = this.ctx.get('log')
+        const subject = entry.taskId === task.id ? fields : {
+          projectId: project.id, taskId: entry.taskId, taskCode: entry.taskCode,
+        }
+        if (event.event === 'merge.turn_waiting') {
+          waited = true
+          progress(event.notice)
+          log?.write('info', event.event, { ...subject, data: { position: event.position, ahead: event.ahead, nodeId: entry.nodeId } })
+        } else {
+          const data = event.event === 'merge.turn_freed' ? { reason: event.reason, nodeId: entry.nodeId } : { nodeId: entry.nodeId }
+          log?.write('info', event.event, { ...subject, data })
+        }
+      }, turn => {
         if (this.gone()) throw new Error('Work stopped.')
+        if (waited && retryingBaseMove) progress(MERGE_BASE_MOVED)
         const current = this.ctx.projects.task(task.id)
         if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
-        return run()
-      }
-      const attempt = this.mergeLine.then(start, start)
-      // Silent: only the line's order is kept here; the caller of `attempt` gets the error and says it.
-      this.mergeLine = attempt.catch(() => undefined)
-      return attempt
+        return withGitTiming({ projectId: project.id, taskId: task.id, taskCode: task.code, signal: turn.signal }, () => run(turn))
+      }, error => onError(error, 'release'))
     }
-    const start = async (): Promise<T> => {
+    const start = async (): Promise<string> => {
       if (this.gone()) throw new Error('Work stopped.')
+      const options = this.mergeOptions(task, controller, fields, saveOutput, progress)
       return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
-        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt }))
+        () => job({ ...options, runAttempt, waitingToRetry: notice => {
+          if (notice === MERGE_BASE_MOVED) retryingBaseMove = true
+          options.waitingToRetry?.(notice)
+        } }))
     }
     return start().finally(() => {
       controllers.delete(controller)
@@ -939,8 +958,7 @@ export class Work extends Service {
   }
 
   /** What a merge reports while waiting, running checks, or retrying. */
-  private mergeOptions(task: Task, controller: AbortController, about = mergeJournal(task), saveOutput?: (output: string) => void): MergeOptions {
-    const showNotice = (reviewNotice: string): void => { this.noteMerge(task.id, reviewNotice) }
+  private mergeOptions(task: Task, controller: AbortController, about = mergeJournal(task), saveOutput?: (output: string) => void, showNotice = (notice: string) => this.noteMerge(task.id, notice)): MergeOptions {
     return {
       checkTurn: {
         code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
@@ -1696,12 +1714,12 @@ export class Work extends Service {
           },
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
           attemptFinished: history.attemptFinished,
-          waitingToRetry: reason => {
-            if (this.gone()) return
-            this.ctx.projects.recordMerge(task, { ...request, state: 'merging', reason, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by)
-            options.waitingToRetry?.(reason)
-          },
-        }), output => { mergeCheckOutput = output }, fields)
+        }), output => { mergeCheckOutput = output }, fields, reason => {
+          const current = !this.gone() && this.ctx.projects.task(taskId)?.mergeRequest
+          if (current && current.id === requestId && current.state === 'merging') {
+            this.ctx.projects.recordMerge(task, { ...current, reason, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by)
+          }
+        })
         if (this.gone()) return
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
@@ -1778,7 +1796,8 @@ export class Work extends Service {
         || old.reason.startsWith(CHECKS_WITHOUT_CHANGE) || old.reason.startsWith(CHECKS_OUTSIDE_TEST) || old.reason === MERGE_BASE_MOVED_STOP
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       )
-      if (sameHead && !retrying && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
+      // A merging card without a local job can be left behind by a restart.
+      if (sameHead && !retrying && old.state !== 'retry' && old.state !== 'merging' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
         return
@@ -2369,12 +2388,13 @@ export class Work extends Service {
 
   private async lookAtMerges(): Promise<number> {
     let merged = 0
+    const pending: Promise<unknown>[] = []
     for (const project of this.ctx.projects.list()) {
       if (this.gone()) return merged
       const board = this.ctx.projects.board(project.id)
       // Approved work whose merge stopped for a cause that passes, or was cut short, is merged again by its owner.
       const noticeAt = project.review === 'reviewer' && board.some(task => task.status === 'Review') ? this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice') : new Map<string, string>()
-      for (const task of board) {
+      for (const task of [...board].sort((a, b) => mergeApprovalTime(a) - mergeApprovalTime(b) || a.id.localeCompare(b.id))) {
         if (this.gone()) return merged
         this.checkingMergeTask = task.id
         const since = this.mergeAgainSince(project, task, noticeAt)
@@ -2383,9 +2403,7 @@ export class Work extends Service {
           if (task.dispatchState === 'awaiting_merge' || since !== undefined) updater.holdMergeCheck(task.id)
           continue
         }
-        if (since !== undefined) {
-          if (await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
-        }
+        if (since !== undefined && await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
         if (task.status === 'Done' || task.pr === undefined) continue
         if (task.dispatchState !== 'awaiting_merge') {
           // Extra reconciliation never prepares a merge or changes unmerged work.
@@ -2416,11 +2434,18 @@ export class Work extends Service {
         if (ready && project.merger?.nodeId === this.ctx.nodes.self().id
           && ((ready.state === 'retry' && ready.reason === MERGE_BASE_MOVED)
             || (ready.state === 'ready' && this.ctx.projects.project(project.id)?.mergeAfterApproval))) {
-          await this.acceptMerge(task.id, ready.id, true, true)
+          const attempt = this.acceptMerge(task.id, ready.id, true, true).then(async () => {
+            if (!this.gone() && await this.reconcilePullRequest(task) === 'MERGED') merged += 1
+          }).catch(this.caught('work.merge_check', 'work.ts acceptMerge', undefined, { taskId: task.id }))
+          // Let the updater reserve the boundary before starting another local automatic attempt.
+          if (updater?.status.keepLatest) await attempt
+          else pending.push(attempt)
+          continue
         }
         if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
       }
     }
+    await Promise.all(pending)
     return merged
   }
 

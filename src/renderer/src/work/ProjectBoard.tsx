@@ -22,12 +22,13 @@ import { TaskSteps } from './TaskSteps'
 import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
 import { SparkyNotes } from './SparkyNotes'
+import { ProjectNotifications } from './ProjectNotifications'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput, mergeTurnWaiting, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -125,7 +126,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
 export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
-  open?: { taskIds: string[]; questionId?: string; version: number }
+  open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
   focusSetting?: 'reviewLimit' | 'workspace'
   leaveSettings?: React.RefObject<((after?: () => void) => void) | undefined>
@@ -374,7 +375,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const askedTasks = new Set(questions.map(question => question.taskId))
   const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
-  // What the lead decided lately, said once on the board for half a day.
+  // What the lead decided lately, shown for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
@@ -408,9 +409,16 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   // A clicked notice, once, when its tasks are on the board.
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
   const opened = useRef(0)
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
   const hasDesk = desk !== undefined
   useEffect(() => {
     if (open === undefined || opened.current === open.version) return
+    if (open.notifications) {
+      opened.current = open.version
+      onOpened?.(open.version)
+      setNotificationsOpen(true)
+      return
+    }
     if (open.questionId !== undefined) {
       opened.current = open.version
       onOpened?.(open.version)
@@ -553,7 +561,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}{finishedToday > 0 && <span className="done-today">+{finishedToday} today</span>}</span>,
-    needsYou: oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>,
+    needsYou: <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
+      <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={setNotificationsOpen}
+        projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
+    </>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })
       try { localStorage.setItem(`perkos.projectBoard.compact.${project.id}`, String(!compact)) } catch { /* Optional persistence. */ }
@@ -617,7 +628,6 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
-          {!editing && !gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
           {!editing && !gitOpen && (!knowledge || maximized) && workload?.idleReason !== undefined && waitingGroups !== undefined &&
             <p className="board-builder-idle">
               {workload.idleReason}{waitingGroups.map((group, index) => <span key={group.taskIds[0]}>
@@ -884,6 +894,7 @@ const TaskCard = memo(function TaskCard({
   </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
+  const turnWaiting = mergeTurnWaiting(task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
   const approval = personApprovalLine(task)
   const showPersonDecision = approval !== undefined || task.reviewNotice === PERSON_STOPPED
@@ -950,7 +961,7 @@ const TaskCard = memo(function TaskCard({
     const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
       : !connectionWait && (queuedNotice || afterUpdate) ? <span className="board-card-live" role="status">{queuedNotice ?? 'Starts after the update'}</span>
       : !connectionWait && boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-      : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
+      : quiet && (turnWaiting ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnWaiting ?? ownerMerge}</span>
       : (task.reviewNotice === REVIEW_AGAIN || task.reviewNotice === APPROVE_AFTER_MAIN) ? <span className="board-card-review">{reviewText}</span>
       : attention && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : attention && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
@@ -986,7 +997,7 @@ const TaskCard = memo(function TaskCard({
         {slowStatus}
         {buildWaitLine}
         {connectionWait}
-        {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
+        {ownerMerge === undefined && (task.reviewNotice?.startsWith('Waiting for checks on ') || (turnWaiting && task.mergeRequest === undefined)) && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
         {!connectionWait && (queuedNotice || afterUpdate) && <span className="board-card-live" role="status">{queuedNotice ?? 'Starts after the update'}</span>}
@@ -1003,7 +1014,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN)) && task.status !== 'Done' && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge === undefined && !turnWaiting && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN)) && task.status !== 'Done' && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
