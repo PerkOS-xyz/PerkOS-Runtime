@@ -72,6 +72,8 @@ if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get
     reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.',
     notes: [{ id: 'demo-note', text: 'Keep the title', author: 'Person', at: now, state: 'queued' }],
   } satisfies Partial<Task>)
+  const passingPr = 'https://github.com/perkos/runtime/pull/538'
+  Object.assign(tasks[3]!, { pr: passingPr, mergeChecks: { pr: passingPr, passed: 10 }, updatedAt: now })
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   Object.assign(tasks[4]!, {
     pr, approvalBy: 'person',
@@ -105,7 +107,8 @@ if (density && !waitShot) {
     dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
     ...(modelShot && i >= 30 && i < 35 ? { agentId: agents[1]!.id } : {}),
     ...(i >= 35 ? { ownerNode: 'away' } : {}),
-    ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
+    ...(i < 20 && !(i === 1 && tasks[3]!.mergeChecks) ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
+    ...(i <= 1 && tasks[3]!.mergeChecks ? { proof: [{ label: 'Tests', status: 'failed', at: now - 60_000 }] } : {}),
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))

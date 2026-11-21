@@ -124,6 +124,10 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  const mergeChecks = fields.mergeChecks as Task['mergeChecks'] | null
+  if (mergeChecks && typeof mergeChecks.pr === 'string' && Number.isSafeInteger(mergeChecks.passed) && mergeChecks.passed > 0) {
+    optional.mergeChecks = { pr: mergeChecks.pr, passed: mergeChecks.passed }
+  }
   if (status === 'Done' && typeof fields.reviewClosedAt === 'number' && fields.reviewClosedAt === fields.statusAt) optional.reviewClosed = true
   const attempt = readTaskAttempt(id, fields.attempt)
   if (attempt !== undefined) optional.attempt = attempt

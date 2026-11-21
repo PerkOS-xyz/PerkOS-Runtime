@@ -136,6 +136,7 @@ export type WorkRecord = Partial<{
   diffStart: string | null
   diffBase: string | null
   mergeCheckOutput: string | null
+  mergeChecks: Task['mergeChecks'] | null
   mergeCheckReuse: string | null
   pr: string | null
   dispatchState: DispatchState | null
@@ -502,8 +503,9 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, mergeCheckReuse, ...card } = value
+    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, ...card } = value
     return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+      ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
       ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
   }
@@ -515,6 +517,7 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
       ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
+      checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
@@ -1208,6 +1211,9 @@ export class Projects extends Service {
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
+    if (record.mergeChecks !== undefined) fields.mergeChecks = record.mergeChecks
+    else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
+      || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]

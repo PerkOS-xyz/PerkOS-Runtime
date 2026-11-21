@@ -1810,6 +1810,7 @@ export class Work extends Service {
         if (this.gone()) return
         const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as TaskReview
         let checksWithout: Task['checksWithout']
+        let checksPassed: number | undefined
         const stillApproved = () => {
           if (this.gone()) return false
           const fresh = this.ctx.projects.task(taskId)
@@ -1837,6 +1838,7 @@ export class Work extends Service {
           },
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
           attemptFinished: history.attemptFinished,
+          checksMerged: passed => { checksPassed = passed },
           waitingToRetry: reason => {
             if (this.gone() || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) return
             const card = this.ctx.projects.task(taskId)?.mergeRequest
@@ -1855,7 +1857,7 @@ export class Work extends Service {
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
         this.ctx.projects.recordMerge(task, {
-          ...request, state: merged ? 'merged' : 'blocked', checksWithout, mergeCheckReuse, resumeManualMerge: checksWithout && !automaticMerge ? true : undefined,
+          ...request, state: merged ? 'merged' : 'blocked', checksPassed, checksWithout, mergeCheckReuse, resumeManualMerge: checksWithout && !automaticMerge ? true : undefined,
           blockedAt: merged ? undefined : Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}),
           reason: merged ? '' : notice.replace(/^Waiting for you: /, ''),
           ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automaticMerge ? ' after your approval' : ' after you clicked Merge'}` } : {}),
@@ -1900,7 +1902,7 @@ export class Work extends Service {
       }
       if (this.gone()) return
       if (pr.state === 'closed' && pr.merged === true) {
-        if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt, mergeAttemptRecorded: task.mergeRequest.mergeAttemptRecorded } : {}) }, LOOKING, null)
+        if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt, mergeAttemptRecorded: task.mergeRequest.mergeAttemptRecorded, checksPassed: task.mergeRequest.checksPassed } : {}) }, LOOKING, null)
         return
       }
       // A waiting update lets merges go on; only one being put in place holds a new merge card.
@@ -1990,6 +1992,7 @@ export class Work extends Service {
     const { fields } = history
     const source = reviewSource(shipped)
     const folder = shipped.worktree!
+    let checksPassed: number | undefined
     let mergeCheckReuse = ''
     const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
       if (this.gone()) return false
@@ -2001,7 +2004,7 @@ export class Work extends Service {
     }, undefined, {
       ...options, currentProject: () => this.ctx.projects.project(project.id),
       reusedChecks: note => { mergeCheckReuse = note },
-      attemptFinished: history.attemptFinished, ...(idle ? { idle } : {}),
+      attemptFinished: history.attemptFinished, checksMerged: passed => { checksPassed = passed }, ...(idle ? { idle } : {}),
     }), undefined, fields)
     if (this.gone()) return undefined
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
@@ -2009,8 +2012,14 @@ export class Work extends Service {
     if (merged) log?.write('info', 'merge.merged', { ...fields, msg: notice, data: history.merged(notice === 'Already merged' ? 'github' : undefined) })
     else if (notice !== MERGE_TURN_TIMED_OUT && !notice.startsWith(CHECKS_OUTSIDE_TEST)) log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
     const current = this.ctx.projects.task(taskId)
-    if (current === undefined || current.status === 'Done' || (merged && current.pr !== shipped.pr)) return undefined
-    const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, mergeCheckReuse: mergeCheckReuse || null, ...(merged ? { mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
+    if (current === undefined || (merged && current.pr !== shipped.pr)) return undefined
+    const mergeChecks = checksPassed !== undefined && shipped.pr !== undefined ? { pr: shipped.pr, passed: checksPassed } : null
+    if (current.status === 'Done') {
+      // The PR poll can finish the card while the merge response is still in flight.
+      if (mergeChecks && !current.reviewClosed) this.ctx.projects.record(taskId, { mergeChecks })
+      return undefined
+    }
+    const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, mergeCheckReuse: mergeCheckReuse || null, ...(merged ? { mergeChecks, mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
     this.ctx.get('projectChat')?.manualMerge(shipped, notice)
     if (merged) await this.reconcileReviewerMerge(recorded).catch(this.caught('work.merge_check', 'work.ts reconcileReviewerMerge', undefined, { taskId }))
     return notice
