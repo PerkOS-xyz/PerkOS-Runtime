@@ -48,7 +48,25 @@ async function check({ contents, option, size }) {
   console.log('Nodes map layout:', JSON.stringify(layout))
 }
 
+async function prepareUpdateReport({ contents }) {
+  await contents.executeJavaScript(`new Promise((resolve, reject) => {
+    const button = [...document.querySelectorAll('.nodes .head-actions button')]
+      .find(item => item.textContent.trim() === 'Update all computers')
+    const report = document.querySelector('[aria-label="Computer update requests"]')
+    if (!button || !report) return reject(new Error('Computer update controls are missing'))
+    const observer = new MutationObserver(() => {
+      if (report.textContent.includes('Unsupported on this version')) {
+        observer.disconnect()
+        resolve()
+      }
+    })
+    observer.observe(report, { childList: true, subtree: true })
+    button.click()
+  })`)
+}
+
 export default [
   { name: 'nodes', component: 'ShotNodes' },
+  { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },
   { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
 ]

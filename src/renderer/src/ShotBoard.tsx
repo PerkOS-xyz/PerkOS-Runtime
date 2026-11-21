@@ -5,7 +5,7 @@ import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { connectionRetryNotice } from '../../shared/runtime-exits'
-import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -83,11 +83,14 @@ if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
 if (shotOptions.has('mergeTurn')) {
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
-  const waiting = ['Waiting for the project merge turn for 1m 15s (held by TASK-343).', MERGE_TURN_TIMED_OUT]
+  const waiting = [
+    'Waiting for the project merge turn for 1m 15s (held by TASK-403 for 3m 10s).',
+    'Merge checks on Omarchy exceeded the project merge turn limit after 3m 10s. The merge will try again.',
+  ]
   for (const [index, reason] of waiting.entries()) {
     const task = tasks[index === 0 ? 2 : 4]!
     const pr = `https://github.com/perkos/runtime/pull/${295 + index}`
-    Object.assign(task, { pr, dispatchState: 'awaiting_merge', approvalBy: 'person',
+    Object.assign(task, { code: index === 0 ? 'TASK-404' : 'TASK-403', pr, dispatchState: 'awaiting_merge', approvalBy: 'person',
       mergeRequest: { id: task.id, pr, head: 'approved', state: index === 0 ? 'merging' : 'retry', reason, summary: '' },
     } satisfies Partial<Task>)
   }

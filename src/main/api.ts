@@ -4,6 +4,8 @@ import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES,
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
+import { MAIN_TEST_CALL } from './core/main-test-call'
+import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
@@ -100,7 +102,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -219,12 +221,12 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
-  return { theme, ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return { theme, excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -753,6 +755,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
+    'tasks.mergeCheckComputer': projectId => {
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
+      }
+    },
+    'tasks.peerMergeCheck': (id, token, expiresAt, request) => {
+      if (host.peer === undefined || behind?.for.kind !== 'sparky' || typeof token !== 'string'
+        || !/^[a-f0-9-]{36}$/.test(token) || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)) return
+      const taskId = text(id, 'task')
+      if (request == null) return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt)
+      const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
+      const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+      if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full })
+      }
+    },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.buildWaits': id => {
       const project = ctx.projects.project(text(id, 'project'))
@@ -876,6 +894,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
+    [MAIN_TEST_CALL]: (projectId, file) => {
+      if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)
+      return checkTestOnMain(ctx, text(projectId, 'project'), text(file, 'test file'))
+    },
     [PR_DIAGNOSIS]: (projectId, taskId) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.work.pullRequestDiagnosis(text(projectId, 'project'), text(taskId, 'task'))
@@ -1171,6 +1193,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
+    'nodes.updateAll': () => {
+      linksHere()
+      return ctx.nodes.updateAll()
+    },
+    'nodes.requestUpdate': () => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || device) {
+        throw new Error('Ask for an update from the PerkOS Runtime window on a linked computer.')
+      }
+      return ctx.nodes.requestUpdate()
+    },
     'nodes.updateEvenWhenBusy': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.updateEvenWhenBusy(enabled)
@@ -1185,7 +1217,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.work.getBuilderLimit()
     },
     'nodes.setBuilderLimit': limit => {
-      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) throw new Error(NOT_AT_THE_WINDOW)
       if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
         throw new Error('Choose Auto or 1 to 8 builder runs.')
       }
@@ -1267,6 +1299,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)

@@ -114,6 +114,8 @@ export interface Project {
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
   rebalanceWaiting?: boolean
+  /** Computer IDs left out of new builds for this project. */
+  excludedBuildNodes?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -1313,6 +1315,14 @@ export interface CheckSlots {
   workers: number
 }
 
+export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
+
+export interface ComputerUpdateAnswer {
+  id: string
+  name: string
+  answer: UpdateAnswer
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1326,6 +1336,7 @@ export interface ComputerVersion {
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
   updatesSupported?: boolean
+  updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
   updateDraining?: boolean
@@ -1350,6 +1361,8 @@ export interface NodeView extends ComputerVersion {
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
   permissionEnded?: number
+  /** Omitted when the connected computer does not advertise remote builder-limit changes. */
+  builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1545,6 +1558,7 @@ export interface LinkShare {
   projects: LinkPermission['projects']
   roster?: RosterNode
   syncWrites: boolean
+  builderLimitEditable?: boolean
 }
 
 export type CoreEvent =
@@ -1650,7 +1664,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1926,6 +1940,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateAll(): Promise<ComputerUpdateAnswer[]>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>

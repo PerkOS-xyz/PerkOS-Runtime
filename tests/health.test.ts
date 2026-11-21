@@ -9,6 +9,7 @@ import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { causeOf, Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
+import { MAIN_TEST_CALL } from '../src/main/core/main-test-call'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
@@ -156,7 +157,7 @@ it('raises one high-priority fix with the evidence from three tasks in a day, in
   const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
   expect(fixes).toHaveLength(1)
   expect(fixes[0]).toMatchObject({ priority: 'High', name: `Fix a test that fails in tasks that did not change it: ${TEST_FILE}` })
-  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', ...tasks.map(task => task.code!)]) {
+  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', 'could not run on another available computer', ...tasks.map(task => task.code!)]) {
     expect(fixes[0]?.prompt).toContain(fact)
   }
   expect(questions(ctx, made.id)).toHaveLength(0)
@@ -170,6 +171,45 @@ it('raises one high-priority fix with the evidence from three tasks in a day, in
   const open = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE && task.status !== 'Done')
   expect(open).toHaveLength(1)
   expect(open[0]?.id).not.toBe(fixes[0]!.id)
+})
+
+it.each(['passed', 'failed', 'unavailable'] as const)('handles an untouched failure when the main check is %s', async status => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const peer = { id: 'studio', name: 'Studio', url: '', state: 'online' as const, linkedAt: 0, queued: [], version: 'different-version' }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+    { ...peer, id: 'offline', state: 'offline' }, { ...peer, id: 'updating', updatingTo: 'next' },
+    { ...peer, id: 'older' }, peer,
+  ])
+  const commit = 'a'.repeat(40)
+  const remote = vi.spyOn(ctx.nodes, 'call').mockImplementation(async node => {
+    if (node === 'older') throw new Error('Unknown call')
+    return status === 'unavailable' ? null : { status, commit, at: Date.now(), load: [1, 2, 3], output: 'Peer test output' }
+  })
+  for (const task of tasks) failedCheck(ctx, task)
+  failedCheck(ctx, tasks[0]!)
+  const fixes = () => ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
+  expect(fixes()).toHaveLength(0)
+  if (status === 'passed') {
+    await vi.waitFor(() => expect(questions(ctx, made.id)).toHaveLength(1))
+    expect(questions(ctx, made.id)[0]?.text).toContain(`${ctx.nodes.self().name} looks overloaded (load average 8, 6, 4)`)
+    expect(questions(ctx, made.id)[0]?.text).toContain('passed on main')
+    expect(fixes()).toHaveLength(0)
+    ctx.log.flush()
+    const journal = await ctx.log.query({ eventPrefix: 'health.flaky-test' })
+    expect(journal.entries[0]?.msg).toContain(`${ctx.nodes.self().name} looks overloaded (load average 8, 6, 4)`)
+  } else {
+    await vi.waitFor(() => expect(fixes()).toHaveLength(1))
+    expect(fixes()[0]?.prompt).toContain('waits for the worker')
+    if (status === 'failed') {
+      expect(fixes()[0]?.prompt).toContain(`failed on main (${commit}) on Studio`)
+      expect(fixes()[0]?.prompt).toContain('Peer test output')
+    } else expect(fixes()[0]?.prompt).toContain('could not run on another available computer')
+  }
+  expect(remote.mock.calls.map(([node, method, args]) => [node, method, args])).toEqual([
+    ['older', MAIN_TEST_CALL, [made.id, TEST_FILE]], ['studio', MAIN_TEST_CALL, [made.id, TEST_FILE]],
+  ])
 })
 
 it('needs three different tasks and ignores changed files and passing checks', async () => {

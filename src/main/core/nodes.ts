@@ -19,8 +19,8 @@ import { rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerVersion, Bot, ChatMessage, CoreEvent, LinkPermission, LinkShare, LinkWaiting, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
-import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import type { ComputerUpdateAnswer, ComputerVersion, Bot, ChatMessage, CoreEvent, LinkPermission, LinkShare, LinkWaiting, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus, UpdateAnswer } from '../../shared/contract'
+import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
@@ -201,6 +201,33 @@ export class Nodes extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     await this.updater?.updateNow()
   }
+
+  async requestUpdate(): Promise<UpdateAnswer> {
+    if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
+    return this.updater.requestUpdate()
+  }
+
+  async updateAll(): Promise<ComputerUpdateAnswer[]> {
+    const answers = await Promise.all(this.linked().map(async ({ id, name }) => ({
+      id, name, answer: await this.requestPeerUpdate(id),
+    })))
+    // Collect the linked computers' answers before this computer can restart.
+    return [{ ...this.identity, answer: await this.requestUpdate() }, ...answers]
+  }
+
+  private async requestPeerUpdate(id: string): Promise<UpdateAnswer> {
+    const link = this.links.get(id)
+    if (!link?.open) return 'no-answer'
+    try {
+      const computer = await link.call<ComputerVersion>('nodes.self', [], AT_THE_WINDOW)
+      if (computer?.updateRequestsSupported !== true) return 'unsupported'
+      return await link.call<UpdateAnswer>('nodes.requestUpdate', [], AT_THE_WINDOW)
+    } catch (error) {
+      if (reasonOf(error) === 'Unknown call nodes.requestUpdate.') return 'unsupported'
+      return 'no-answer'
+    }
+  }
+
   updateOrigin = ''
 
   saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
@@ -299,7 +326,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true }
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true }
   }
 
   /**
@@ -400,6 +427,7 @@ export class Nodes extends Service {
   list(): NodeView[] {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
+      const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
       const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       return {
         ...computer,
@@ -412,6 +440,7 @@ export class Nodes extends Service {
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
         ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
+        ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
@@ -611,8 +640,8 @@ export class Nodes extends Service {
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
-    // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
+    // These calls are live and never stored in the linked-computer cache.
+    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -856,6 +885,10 @@ export class Nodes extends Service {
       disconnected: reason => journal?.disconnect(reason),
       state: open => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
+        else {
+          const share = this.shares.get(nodeId)
+          if (share !== undefined) delete share.builderLimitEditable
+        }
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
@@ -939,8 +972,10 @@ export class Nodes extends Service {
     const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
+    // Editing support belongs to this connection. A reconnect may be to an older version.
+    const { builderLimitEditable: _live, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
-      ...node, share, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
     } : node))
     if (changed) {
       this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
@@ -955,7 +990,7 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed) this.changed()
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
     return changed
   }
 

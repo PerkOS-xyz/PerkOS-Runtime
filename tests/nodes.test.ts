@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
+import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
@@ -358,6 +358,50 @@ describe('nodeAddress', () => {
 })
 
 describe('linked computers', () => {
+  it('requests updates over the link and reports older and offline computers independently', async () => {
+    const laptop = await computer()
+    const current = await computer({ serve: true })
+    const legacy = await computer({ serve: true })
+    const offline = await computer({ serve: true })
+    current.ctx.nodes.rename('Studio')
+    legacy.ctx.nodes.rename('Older Mac')
+    offline.ctx.nodes.rename('Offline Mac')
+    const currentUpdate = vi.spyOn(current.ctx.nodes, 'requestUpdate').mockResolvedValue('after-runs')
+    const legacyUpdate = vi.spyOn(legacy.ctx.nodes, 'requestUpdate')
+    const { updateRequestsSupported: _missing, ...oldIdentity } = legacy.ctx.nodes.self()
+    vi.spyOn(legacy.ctx.nodes, 'self').mockReturnValue(oldIdentity)
+    const localUpdate = vi.spyOn(laptop.ctx.nodes, 'requestUpdate').mockResolvedValue('updating')
+    const currentId = await linkTo(laptop, current)
+    const legacyId = await linkTo(laptop, legacy)
+    const offlineId = await linkTo(laptop, offline)
+    await until(() => laptop.ctx.nodes.onlineIds().length === 3)
+    await offline.remote?.dispose()
+    await until(() => !laptop.ctx.nodes.onlineIds().includes(offlineId))
+
+    const host: ApiHost = { local: true, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const api = createApi(laptop.ctx, host)
+    expect(await api.handlers['nodes.updateAll']!()).toEqual([
+      { id: laptop.ctx.nodes.self().id, name: 'Test Mac', answer: 'updating' },
+      { id: currentId, name: 'Studio', answer: 'after-runs' },
+      { id: legacyId, name: 'Older Mac', answer: 'unsupported' },
+      { id: offlineId, name: 'Offline Mac', answer: 'no-answer' },
+    ])
+    expect(currentUpdate).toHaveBeenCalledOnce()
+    expect(legacyUpdate).not.toHaveBeenCalled()
+    expect(localUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('keeps fleet updates at the desktop and only accepts a peer request from its window', async () => {
+    const home = await computer()
+    const host: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const phone = createApi(home.ctx, host)
+    const peer = createApi(home.ctx, { ...host, peer: 'linked' })
+    expect(() => phone.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => peer.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => phone.handlers['nodes.requestUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.requestUpdate']!()).toThrow()
+  })
+
   it('shares the running version and clears update status after a failure or restart', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
@@ -666,6 +710,35 @@ describe('who asks, said with each call to a linked computer', () => {
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
       .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
     expect(home.ctx.bots.list().map(bot => bot.name)).toContain('Cook')
+  })
+
+  it('changes the builder limit on the linked computer only while its grant allows it', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    let setting: BuilderLimit = 'auto'
+    const setBuilderLimit = vi.fn((value: BuilderLimit) => { setting = value; return setting })
+    home.ctx.provide('work')
+    home.ctx.set('work', {
+      states: () => [],
+      builderStatus: () => ({ setting }),
+      setBuilderLimit,
+    } as never)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === true)
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [4])).resolves.toBe(4)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [9])).rejects.toThrow('Choose Auto or 1 to 8')
+    const phoneCall = createApi(laptop.ctx, paired('Phone', 'act')).handlers['nodes.call']!
+    expect(() => phoneCall(nodeId, 'nodes.setBuilderLimit', [2])).toThrow(NOT_FROM_A_DEVICE)
+    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.setBuilderLimit', [2], BY_ITSELF)).rejects.toThrow()
+
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [2])).rejects.toThrow('not allowed to change folders and settings')
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === false)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(4)
   })
 
   it('reads ten-minute load history here and through a linked computer as a paired viewer', async () => {

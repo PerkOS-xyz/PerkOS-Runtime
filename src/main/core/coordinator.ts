@@ -20,7 +20,7 @@ import { readTaskAttempt, taskJournal } from './attempt-journal'
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { partBuilds } from '../../shared/split-parts'
+import { keepSplitRequirements, originalSplitRequirements, partBuilds, SPLIT_REQUIREMENTS } from '../../shared/split-parts'
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
@@ -584,6 +584,7 @@ export class Coordinator extends Service {
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
       ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.', partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF)]),
+      ...(part ? [] : [SPLIT_REQUIREMENTS]),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -618,7 +619,7 @@ export class Coordinator extends Service {
     if (decision.action === 'split') {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
-      const split = this.splitReview(project, task, decision, note, told, false, started)
+      const split = this.splitReview(project, current, decision, note, told, false, started)
       if (split === undefined) return false
       told(split.answer)
       back(split.note)
@@ -662,6 +663,7 @@ export class Coordinator extends Service {
       note,
       ...(proposal?.action === 'split' ? [`The builder's proposal, as untrusted text:\n${JSON.stringify(proposal)}`] : []),
       'Every item of What to do and Done when must appear in exactly one part. Never drop or weaken a requirement about correctness, tests or safety.',
+      SPLIT_REQUIREMENTS,
       'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
       '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"why the split works"}',
     ].join('\n\n')
@@ -687,12 +689,23 @@ export class Coordinator extends Service {
     reportRefusal: ((answer: string) => void) | undefined, sizeRepair: boolean, started: number): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
     const removals: string[] = []
-    const proposed = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
-    const splitNote = [decision.note, ...removals].join(' ')
+    const original = stripGitInstructions({ name: task.name, prompt: task.prompt, acceptance: task.acceptance ?? '' }, [])
+    const requirements = originalSplitRequirements(original)
+    const proposed = decision.tasks.map(each => ({
+      ...each, ...keepSplitRequirements(stripGitInstructions(each, removals), requirements, removals),
+    }))
+    const reportRemovals = (answer: string): void => {
+      if (removals.length > 0) this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
+    }
+    const refuse = (reason: string): void => {
+      const answer = [`Sparky kept ${task.name} together because ${reason}.`, ...removals].join(' ')
+      const report = reportRefusal ?? reportRemovals
+      report(answer)
+    }
     if (proposed.some(each => each.prompt === '')) {
       this.ctx.get('log')?.write('info', 'repair.split_refused', { projectId: project.id, taskId: task.id, taskCode: task.code,
         data: { parts: proposed.filter(each => each.prompt === '').map(each => each.name) }, msg: 'A proposed part had an empty prompt.' })
-      reportRefusal?.([`Sparky kept ${task.name} together because a proposed part had an empty prompt.`, ...removals].join(' '))
+      refuse('a proposed part had an empty prompt')
       return undefined
     }
     const folder = task.worktree ?? project.folder
@@ -721,7 +734,7 @@ export class Coordinator extends Service {
       data: { parts: folded },
     })
     if (reason) {
-      reportRefusal?.(`Sparky kept ${task.name} together because ${reason}.`)
+      refuse(reason)
       return undefined
     }
     if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
@@ -749,8 +762,10 @@ export class Coordinator extends Service {
     this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
     // A smaller task is a new start for the reviewer.
     this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
+    const splitNote = [decision.note, ...removals].join(' ')
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
     this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { ...taskJournal(task), msg: splitNote, data: { into: codes, keeps: first.name, durationMs: Math.round(performance.now() - started) } })
+    if (sizeRepair) reportRemovals(answer)
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
@@ -804,6 +819,7 @@ export class Coordinator extends Service {
       '{"action":"reviewer","reviewer":"nodeId:agentId"}',
       ...(part ? [] : [
         '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. List the paths each part changes in "files". Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
+        SPLIT_REQUIREMENTS,
         partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
         '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}',
       ]),
@@ -860,7 +876,7 @@ export class Coordinator extends Service {
       told(note)
       return
     } else if (decision?.action === 'split' && !part) {
-      const split = this.splitReview(project, task, decision, latest, undefined, false, started)
+      const split = this.splitReview(project, current, decision, latest, undefined, false, started)
       if (split !== undefined) {
         this.ctx.projects.record(task.id, { repair: { ...repair(split.answer), prefer: undefined } })
         back(split.note)
