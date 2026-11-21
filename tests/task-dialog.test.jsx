@@ -287,3 +287,18 @@ it('lists resolved conflict files first in the task changes', async () => {
   expect([...files.querySelectorAll('button span')].map(file => file.textContent)).toEqual(['src/resolved.ts', 'src/other.ts'])
   expect(files.firstElementChild.getAttribute('aria-pressed')).toBe('true')
 })
+
+
+it('shows the original check time on the card and requests a fresh run', async () => {
+  const note = 'Reused the passing run from 15:02 (same code)'
+  const { node } = await mount({ ...reviewTask, worktree: '/project/task', mergeCheckReuse: `Typecheck · ${note}`,
+    proof: [{ label: 'Tests', command: 'npm test', status: 'passed', note, at: 100 }] })
+  const runFreshChecks = vi.fn().mockResolvedValue(undefined)
+  window.perkos.tasks.runFreshChecks = runFreshChecks
+  expect(node.querySelector('[aria-label="Checks of the work"]').textContent).toContain(note)
+  expect(node.querySelector('[aria-label="Reused merge checks"]').textContent).toContain(note)
+  const fresh = [...node.querySelectorAll('button')].find(button => button.textContent === 'Run fresh checks')
+  expect(fresh).toBeDefined()
+  await act(async () => fresh.click())
+  expect(runFreshChecks).toHaveBeenCalledExactlyOnceWith(reviewTask.id)
+})
