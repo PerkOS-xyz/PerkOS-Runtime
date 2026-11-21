@@ -21,8 +21,9 @@ import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
 import { taskSummary } from '../src/shared/review'
-import { MERGE_TURN_WAIT_MS } from '../src/main/core/merge-turn'
+import { MERGE_TURN_WAIT_MS, type MergeTurnStore } from '../src/main/core/merge-turn'
 import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
+import { needsYou } from '../src/shared/needs-you'
 import { scratchPush } from './scratch-push'
 
 let dir: string
@@ -55,11 +56,12 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const overrunsTurn = scenario === 'automatic turn overruns'
   const waitsForTurn = scenario.endsWith('waiting for turn')
   let releaseTurn: (() => Promise<void>) | undefined
   const savedBaseMove = scenario === 'saved manual base move'
@@ -87,6 +89,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
+    : overrunsTurn ? 'node -e "setTimeout(() => {}, 30_000)"'
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
   if (baseFailure) writeFileSync(join(repo, 'typecheck.cjs'), `console.error(${JSON.stringify(error)}); process.exitCode = 1;`)
@@ -166,7 +169,17 @@ console.log(JSON.stringify(value));
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
+  const budgets: number[] = []
+  const shortLease: MergeTurnStore = {
+    take: async expiresAt => {
+      const now = Date.now()
+      budgets.push(expiresAt - now)
+      return { lease: { version: 'test-turn', expiresAt: now + 9_000 } }
+    },
+    release: async () => {},
+  }
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    ...(overrunsTurn ? { mergeTurnStore: () => shortLease } : {}),
     pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
   })
   // The optional summary must not depend on a runtime installed on the host.
@@ -178,6 +191,7 @@ console.log(JSON.stringify(value));
   ctx.projects.setAccess(project.id, 'full')
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
   ctx.projects.setMergeAfterApproval(project.id, automatic)
+  if (overrunsTurn) ctx.projects.setMergePolicy(project.id, [], project.mergeMaxLines!, project.mergeMaxDiff, 9)
   if (waitsForTurn) {
     const holder = gitMergeTurnStore('a/b', project.id, 'TASK-343')
     const taken = await holder.take(Date.now() + 15 * 60_000, AbortSignal.timeout(10_000))
@@ -193,6 +207,51 @@ console.log(JSON.stringify(value));
   expect(approvedHead).not.toBe(base)
   expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(approvedHead)
   expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+  if (overrunsTurn) {
+    const self = ctx.nodes.self()
+    const current = () => ctx!.projects.task(task.id)!
+    const runAgain = async (count: number, state = 'retry') => {
+      const time = current().mergeRequest?.blockedAt
+      const offset = time === undefined ? 0 : Math.max(0, time + MERGE_TURN_RETRY_MS - realNow())
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+      try {
+        await ctx!.work.checkMerges()
+        await expect.poll(() => current().mergeRequest, { timeout: 15_000 }).toMatchObject({
+          state, mergeTurnOverruns: { count },
+        })
+      } finally { clock?.mockRestore() }
+    }
+    const realNow = Date.now.bind(Date)
+    await runAgain(1)
+    await runAgain(2)
+    expect(budgets[0]).toBeLessThan(9 * 60_000)
+    for (const budget of budgets) expect(Number.isSafeInteger(budget)).toBe(true)
+    expect(budgets[1]).toBeGreaterThanOrEqual(9 * 60_000)
+    expect(budgets[1]).toBeLessThanOrEqual(9 * 60_000 + 5_000)
+    await runAgain(3, 'blocked')
+    expect(current()).toMatchObject({ approvedHead, approvalBy: 'person', status: 'Review', dispatchState: 'awaiting_merge' })
+    const stopped = current().mergeRequest!
+    expect(stopped.reason).toContain(`Merge checks take longer than the project allows on ${self.name}. The last try ran for `)
+    expect(stopped.reason).toMatch(/ran for \d+s\./)
+    expect(needsYou(project, [current()])[0]?.taskId).toBe(task.id)
+    await ctx.work.checkMerges()
+    expect(current().mergeRequest).toEqual(stopped)
+    expect(budgets).toHaveLength(3)
+
+    git(repo, 'commit', '--allow-empty', '-qm', 'Advance main')
+    git(repo, 'push', '-q', 'origin', 'main')
+    await runAgain(1)
+    expect(current().mergeRequest?.mergeTurnOverruns?.base).toBe(git(repo, 'rev-parse', 'HEAD'))
+
+    git(worktree, 'commit', '--allow-empty', '-qm', 'Advance the task branch')
+    git(worktree, 'push', '-q', 'origin', 'task')
+    const newHead = git(worktree, 'rev-parse', 'HEAD')
+    ctx.projects.record(task.id, { approvedHead: newHead })
+    await runAgain(1)
+    expect(current().mergeRequest?.mergeTurnOverruns?.head).toBe(newHead)
+    expect(budgets).toHaveLength(5)
+    return
+  }
   if (latePush) {
     writeFileSync(join(worktree, 'late.txt'), 'Late change\n')
     git(worktree, 'add', '.')

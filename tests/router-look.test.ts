@@ -148,6 +148,37 @@ it.each([ROUTING_VERSION, ROUTING_VERSION - 1])('skips a computer left out in Pr
   expect(handlers['projects.update']!(projectId, { excludedBuildNodes: [] })).not.toHaveProperty('excludedBuildNodes')
 })
 
+it('skips excluded agents reported by a peer with the original routing status shape', async () => {
+  chooseRouter(true)
+  fullOwner()
+  const self = ctx.nodes.self()
+  const handlers = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+  const builder = ctx.bots.create({ name: 'Assigned', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+  const existingExclusion = self.id + ':' + builder.id
+  const excludedBuildAgents = [remote + ':free', existingExclusion]
+  expect(handlers['projects.update']!(projectId, { excludedBuildAgents: [...excludedBuildAgents, ...excludedBuildAgents] }))
+    .toMatchObject({ excludedBuildAgents })
+  const waiting = task()
+  const assigned = ctx.projects.createTask({ projectId, ownerNode: self.id, agentId: builder.id, name: 'Keep assignment' })
+  const calls = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  await advance(300)
+  expect(ctx.router.overview().projects[0]).toMatchObject({
+    whyNot: { [remote]: 'Kept out of building in Project settings' },
+    skippedBuilders: { [remote]: ['Free'] },
+  })
+  expect(lines('router.moved')).toEqual([])
+  expect(calls.mock.calls.every(([, method]) => method === 'router.status')).toBe(true)
+
+  expect(handlers['projects.update']!(projectId, { excludedBuildAgents: [existingExclusion] }))
+    .toMatchObject({ excludedBuildAgents: [existingExclusion] })
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: remote, name: 'Linked', busy: 0,
+    agents: [{ id: 'free', name: 'Free', runtime: 'fake', role: 'builder' }],
+  }])
+  await advance(15_000)
+  expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(remote)
+  expect(ctx.projects.task(assigned.id)).toMatchObject({ ownerNode: self.id, agentId: builder.id })
+})
+
 it('blocks moves into an excluded computer and still routes its ready work out', async () => {
   chooseRouter(false, { excluded: [remote] })
   const self = ctx.nodes.self()
@@ -598,7 +629,11 @@ it('times out a silent remote owner after three seconds', async () => {
   await advance(3_299)
   expect(lines('router.move_refused')).toEqual([])
   await advance(1)
-  expect(lines('router.move_refused')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner did not answer within 3 seconds' } }])
+  expect(lines('router.move_refused')).toMatchObject([{
+    taskId: waiting.id,
+    data: { reason: "Linked did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying." },
+  }])
+  expect(lines('router.move_refused')[0]?.msg).not.toContain(ctx.nodes.self().name)
   expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toHaveLength(1)
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(remote)
   expect(write).not.toHaveBeenCalled()

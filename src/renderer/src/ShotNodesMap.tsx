@@ -10,8 +10,8 @@ import type { StatFacts, StatReview, StatStep } from '../../shared/stats'
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0 },
-  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://100.64.0.3:3170', queued: [], linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime() },
+  { id: 'studio', name: 'Mac Studio', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0, encrypted: true },
+  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://100.64.0.3:3170', queued: [], linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime(), encrypted: false },
   { id: 'box', name: 'Build box', version: '0.1.1235', state: 'online', url: 'http://100.64.0.4:3170', queued: [], linkedAt: 0 },
 ]
 const runtime = (id: string, label: string, system: string, chip: string | undefined, memoryGb: number): RuntimeStatus => ({

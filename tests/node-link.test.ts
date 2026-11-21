@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { CoreEvent } from '../src/shared/contract'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { NodeLink } from '../src/main/core/node-link'
 import { writeJson } from '../src/main/core/store'
 
@@ -93,6 +94,28 @@ describe('the link to another computer', () => {
     closing.push(other.close)
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
     expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&token=secret-token`])
+  })
+
+  it('names the linked computer when it does not answer a request', async () => {
+    const other = await otherComputer(true, 'secret-token')
+    const link = new NodeLink(other.url, 'secret-token', {
+      state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn(),
+    }, { computerName: () => 'Studio' })
+    closing.push(() => link.stop(), other.close)
+    link.start()
+    await vi.waitFor(() => expect(link.open).toBe(true))
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const message = link.call('bots.update', ['builder', { name: 'Updated builder' }], AT_THE_WINDOW)
+        .catch((error: Error) => error.message)
+      await vi.advanceTimersByTimeAsync(60_000)
+      const notice = await message
+      expect(notice).toBe("Studio did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying.")
+      expect(notice).not.toContain('PerkOS')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps a full board when a linked computer sends a delta', async () => {

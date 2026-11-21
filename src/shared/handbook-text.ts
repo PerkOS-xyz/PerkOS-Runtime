@@ -155,8 +155,9 @@ Topics: private, privacy, data, leave, safe, secret, password, keychain, encrypt
 
 Topics: link, node, another computer, other computer, mac, phone, iphone, android, ipad, pair, device, remote, remotely, tailscale, network, internet, outside, sync
 
-- To link another computer: on that computer open Settings, Devices, turn it on and press Pair a device. On this one open Nodes. The first time the form is already there; after that press Link a node. Type the address the other computer shows and its six-digit code, then press Link.
-- Two computers signed in to the same PerkOS account link the same way with the code left empty.
+- On the computer sharing access, open Nodes or Settings, Devices, and choose Invite a computer. Choose what the other computer may see and do, then give it the invitation.
+- On the other computer, open Nodes and choose Join a computer. Paste the invitation, or enter its address and six-digit code. Read the check number to the person at the inviting computer, who approves the request there.
+- Computers signed in to the same PerkOS account can also ask to join from the account list. Each request still needs approval on the sharing computer.
 - A link goes one way. The linked computer's agents appear in Nodes and in Chat on the computer that made the link. To use the agents both ways, link each computer from the other.
 - Each agent answers on its own computer, with the models and subscriptions set up there.
 - To work on a project from another computer: open the project and, in the sidebar under Also work on it from, press the linked computer, then choose its folder there. After that a task can be given to an agent on that computer. Each computer works in its own folder, and the app does not copy files between them.

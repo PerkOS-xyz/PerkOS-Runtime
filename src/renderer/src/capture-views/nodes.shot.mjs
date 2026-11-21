@@ -65,8 +65,25 @@ async function prepareUpdateReport({ contents }) {
   })`)
 }
 
+async function prepareWaiting({ contents }) {
+  await contents.executeJavaScript(`new Promise((resolve, reject) => {
+    const invitation = document.querySelector('#link-invitation')
+    const form = invitation?.form
+    if (!form) return reject(new Error('Computer link form missing'))
+    const observer = new MutationObserver(() => {
+      if (form.querySelector('.link-waiting')) { observer.disconnect(); resolve() }
+    })
+    observer.observe(form, { childList: true, subtree: true })
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(invitation, 'perkos-link://invite?address=http%3A%2F%2Fstudio.local%3A3170&code=042917&fingerprint=56E9-D81A-390B-05D2')
+    invitation.dispatchEvent(new Event('input', { bubbles: true }))
+    requestAnimationFrame(() => form.requestSubmit())
+  })`)
+}
+
 export default [
   { name: 'nodes', component: 'ShotNodes' },
+  { name: 'node-link-join', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, ready: '#link-invitation' },
+  { name: 'node-link-waiting', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, prepare: prepareWaiting, paint: true },
   { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },
   { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
 ]

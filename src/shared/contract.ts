@@ -116,6 +116,8 @@ export interface Project {
   rebalanceWaiting?: boolean
   /** Computer IDs left out of new builds for this project. */
   excludedBuildNodes?: string[]
+  /** Computer and agent IDs joined by a colon. Applies only to build work. */
+  excludedBuildAgents?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -367,6 +369,14 @@ export interface TaskNote {
   state: 'queued' | 'delivered' | 'recorded'
 }
 
+export interface MergeTurnOverruns {
+  nodeId: string
+  head: string
+  base?: string
+  count: number
+  checkMinutes: number
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -457,7 +467,8 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeTurnOverruns?: MergeTurnOverruns
+  mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -1239,9 +1250,14 @@ export interface LinkWaiting {
   id: string
   check: string
   expiresAt: number
+  name: string
+  fingerprint: string
 }
 
-export interface LinkRequest extends LinkWaiting {
+export interface LinkRequest {
+  id: string
+  expiresAt: number
+  network: 'Same network' | 'Private overlay network' | 'Outside your network'
   nodeId: string
   name: string
   system: string
@@ -1249,8 +1265,9 @@ export interface LinkRequest extends LinkWaiting {
   address: string
   requestedAt: number
   fingerprint: string
-  key: import('./key').PublicJwk
   permission: LinkPermission
+  permissionSource: 'invitation' | 'account link'
+  invitationId?: string
 }
 
 export interface LinkPermissionDraft {
@@ -1270,6 +1287,7 @@ export interface LinkPermission extends LinkPermissionDraft {
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  encrypted?: boolean
   fingerprint?: string
   problem?: string
   id: string
@@ -1286,6 +1304,8 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  invitationId?: string
+  linkedByAccount?: boolean
   permission?: LinkPermission
 }
 
@@ -1349,6 +1369,7 @@ export interface ComputerVersion {
 }
 
 export interface NodeView extends ComputerVersion {
+  encrypted?: boolean
   id: string
   name: string
   /** Its address, such as http://100.64.0.2:3170. */
@@ -1561,9 +1582,16 @@ export interface LinkShare {
   builderLimitEditable?: boolean
 }
 
+export interface MergeStall {
+  since: number
+  at: number
+  text: string
+}
+
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; stopKey?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'merge/stall'; projectId: string; alert?: MergeStall }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1595,6 +1623,9 @@ export type CoreEvent =
   // An approval was asked or settled; the same id comes again when it settles.
   | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
   | { type: 'remote'; remote: RemoteStatus }
+  | { type: 'link/requests'; count: number }
+  | { type: 'link/open' }
+  | { type: 'link/joined'; id: string; name: string; recipients?: string[] }
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
@@ -1664,7 +1695,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1920,6 +1951,8 @@ export interface PerkosApi {
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
     invite(address: string, permission?: LinkPermissionDraft): Promise<LinkInvitation>
+    currentInvitation(): Promise<LinkInvitation | undefined>
+    cancelInvitation(id: string): Promise<boolean>
     linkRequests(): Promise<LinkRequest[]>
     approveLink(id: string, check: string): Promise<boolean>
     denyLink(id: string): Promise<boolean>
@@ -1951,9 +1984,10 @@ export interface PerkosApi {
     load(): Promise<NodeLoad>
     /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
     watchLoad(open: boolean): Promise<void | false>
-    /** Link a computer with the one-time code it shows in Settings, under Devices. */
-    link(address: string, code: string): Promise<LinkWaiting>
+    /** Join by invitation or ask a computer on the same account to approve. */
+    link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
+    cancelLink(id: string): Promise<boolean>
     unlink(nodeId: string): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>

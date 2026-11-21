@@ -159,10 +159,11 @@ it('journals reconciliation exceptions once as scheduler failures', async () => 
   expect(ctx.projects.reviews(project.id)).toEqual([])
 })
 
-it('applies a completed local review after the reconciliation cooldown', async () => {
+it.each([false, true])('applies a completed local review after the reconciliation cooldown (builder excluded: %s)', async excluded => {
   const ctx = await machine(false, true)
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
+  if (excluded) ctx.projects.update(t.projectId, { excludedBuildAgents: [ctx.nodes.self().id + ':' + local.id] })
   await ctx.work.reviewTasks()
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(local.name)
@@ -417,7 +418,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   expect(a.projects.reviews(project.id)[0]).toMatchObject({ nodeId: c.nodes.self().id, agentId: remote.id, state: 'approved' })
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   // The outgoing link is still open; removing the only live first hop removes the route.
-  a.nodes.unlink(b.nodes.self().id)
+  await a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
 it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a refused edit from a %s', async kind => {

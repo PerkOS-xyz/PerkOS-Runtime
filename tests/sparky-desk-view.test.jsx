@@ -9,6 +9,7 @@ import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
 import { HomeView } from '../src/renderer/src/home/HomeView'
+import { SparkyUpdate } from '../src/renderer/src/nodes/LocalUpdate'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
@@ -89,6 +90,27 @@ async function type(element, value) {
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('shows one update notice in Sparky’s chat and starts the update from its button', async () => {
+  const computer = { version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }
+  api.nodes = { updateNow: vi.fn().mockResolvedValue() }
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const render = updateWaitReason => act(async () => root.render(
+    <SparkyPanel project={project} sparky={sparky} tasks={tasks} computers={1} onNotice={() => {}} onRead={() => {}}
+      updateNotice={<SparkyUpdate computer={{ ...computer, updateWaitReason }} />} />
+  ))
+  await render('sparky')
+  const notices = container.querySelectorAll('.sparky-update')
+  expect(notices).toHaveLength(1)
+  expect(notices[0].querySelector('[role="status"]').textContent).toBe('Update waiting · 2 builds behind')
+  await click(button('Update now', notices[0]))
+  expect(api.nodes.updateNow).toHaveBeenCalledOnce()
+
+  await render('installing')
+  expect(container.querySelector('.sparky-update')).toBeNull()
+})
 
 it('shows the same model notice on Home and in project chat, with one action on the saved reply', async () => {
   const runtime = { id: sparky.runtime, label: 'Codex', state: 'needs-setup', local: false,
@@ -619,4 +641,21 @@ it('ends Answering when the proposal arrives and only runs it after Do it', asyn
   expect(container.querySelector('.sparky-panel').dataset.phase).toBe('listening')
   expect(button('Do it')).toBeUndefined()
   expect(container.textContent).toContain('Done: Close Cycle 2.')
+})
+
+it('replaces the project merge-stall message on a reminder and removes it on settlement', async () => {
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const text = '2 approved tasks have been waiting for the merge turn.'
+  const render = mergeStall => act(async () => root.render(<SparkyPanel project={project} sparky={sparky}
+    tasks={[]} computers={2} mergeStall={mergeStall} onNotice={() => {}} onRead={() => {}} />))
+  const alerts = () => [...container.querySelectorAll('.msg.assistant')].filter(message => message.textContent.includes(text))
+
+  await render({ text, since: NOW, at: NOW + 31 * 60_000 })
+  expect(alerts()).toHaveLength(1)
+  await render({ text, since: NOW, at: NOW + 91 * 60_000 })
+  expect(alerts()).toHaveLength(1)
+  await render(undefined)
+  expect(alerts()).toHaveLength(0)
 })

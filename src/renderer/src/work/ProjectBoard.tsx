@@ -1,3 +1,4 @@
+import { buildAgentExclusion } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
@@ -34,7 +35,7 @@ import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
-import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -125,8 +126,9 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
+  mergeStall?: MergeStall | undefined
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
@@ -375,7 +377,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   const askedTasks = new Set(questions.map(question => question.taskId))
-  const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
+  const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
   // What the lead decided lately, shown for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
@@ -497,6 +499,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
   const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
+  if (mergeStall !== undefined) {
+    attention.push({ name: 'Merge turn stalled', projectId: project.id, reason: mergeStall.text, since: mergeStall.since, action: 'open' })
+    attention.sort((a, b) => a.since - b.since)
+  }
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const states = new Map((selectedGroup === undefined ? visible : [...new Set([...visible, ...cards])]).map(task => [task.id,
     compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
@@ -529,7 +535,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     } else if (oldest.questionId !== undefined) {
       setDialog(undefined)
       setOpenQuestion({ projectId: project.id, id: oldest.questionId })
-    }
+    } else setNotificationsOpen(true)
   }
   const setAutoRun = (value: boolean): void => {
     setError(undefined)
@@ -576,7 +582,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     </div>,
     needsYou: <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
       <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={setNotificationsOpen}
-        projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
+        projectId={project.id} mergeStall={mergeStall} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
     </>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })
@@ -879,7 +885,7 @@ const TaskCard = memo(function TaskCard({
 }: {
   task: Task
   index: number
-  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit'>
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit' | 'excludedBuildAgents'>
   crews: Crew[]
   compact: boolean
   readOnly: boolean
@@ -920,6 +926,8 @@ const TaskCard = memo(function TaskCard({
   const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
   const agent = agentOf(crews, task)
   const agentName = agent?.name ?? task.agentName
+  const excludedAgent = buildAgentExclusion(project, task.ownerNode ?? crewOf(crews, task)?.nodeId, task.agentId)
+  const excludedAgentLine = excludedAgent && <span className="board-card-waits">{agentName ?? 'Assigned agent'} · {excludedAgent}</span>
   const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
   const working = (run?.state ?? task.dispatchState) === 'working'
   const model = taskModelLabel(agent, working ? task.observedRuntime : undefined)
@@ -1009,7 +1017,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{reuseStatus}{captureStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1028,6 +1036,7 @@ const TaskCard = memo(function TaskCard({
           <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
           <TaskStatePill state={{ kind: stateKind, label: stateLabel }} />
         </div>
+        {excludedAgentLine}
         {task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}
         {slowStatus}
         {buildWaitLine}

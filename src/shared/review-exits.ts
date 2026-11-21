@@ -122,11 +122,20 @@ export const MERGE_TURN_WAIT_MINUTES = 5
 export const MERGE_TURN_RETRY_MS = 2 * 60_000
 export const MERGE_TURN_TIMED_OUT = `The project merge turn did not open within ${MERGE_TURN_WAIT_MINUTES} minutes, so the merge will try again after ${MERGE_TURN_RETRY_MS / 60_000} minutes.`
 
+export const MERGE_TURN_RESTART = 'The merge checks will try again.'
 export const MERGE_TURN_OVERRUN = 'Merge checks on '
 
+export function isMergeTurnOverrun(notice: string | undefined): boolean {
+  return notice?.startsWith(MERGE_TURN_OVERRUN) === true && notice.includes(' exceeded the project merge turn limit')
+}
+
+export const MERGE_TURN_OVERRUN_LIMIT = 3
+export const MERGE_TURN_STOP = 'Merge checks take longer than the project allows on '
+export const MERGE_TURN_STOP_ACTION = 'Raise the check time in Project settings or move the task to another computer.'
+
 export function isMergeTurnRetry(notice: string | undefined): boolean {
-  return notice === MERGE_TURN_TIMED_OUT
-    || (notice?.startsWith(MERGE_TURN_OVERRUN) === true && notice.includes(' exceeded the project merge turn limit'))
+  return notice === MERGE_TURN_TIMED_OUT || notice === MERGE_TURN_RESTART
+    || isMergeTurnOverrun(notice)
 }
 
 export function isMergeTurnWaiting(notice: string | undefined): boolean {
@@ -281,6 +290,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
   if (isMergeBaseMoved(notice)) return { kind: 'none', reason: 'main moved while merging' }
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice)) return { kind: 'none', reason: 'waiting for the project merge turn' }
+  if (notice.startsWith(MERGE_TURN_STOP)) return { kind: 'person', reason: 'merge checks take longer than the project allows' }
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === PERSON_APPROVED || notice === PERSON_SENT_BACK) return { kind: 'none', reason: 'nothing' }
   if (isReviewAfterMain(notice)) return { kind: 'none', reason: 'waiting for a fresh approval' }
@@ -307,6 +317,7 @@ const PERSON_FALLBACK = 'Needs you: review it yourself or send it back.'
 
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'merge checks take longer than the project allows': MERGE_TURN_STOP_ACTION,
   'main moved during five merge attempts': 'Try the merge again.',
   'the builder still declined after a size retry': 'Resize the task or send it back with your note.',
   'both reviewers ran out of time': 'Review it yourself or split the change.',
@@ -358,7 +369,7 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   if (isBuildSizeNotice(notice)) return 'The change needs sizing before review. Sparky checks its size and retries it.'
   sparky = canRepairTask(sparky, repair, today)
   const exit = reviewExit(notice)
-  if (exit.kind === 'none') return notice
+  if (exit.kind === 'none' || notice.startsWith(MERGE_TURN_STOP)) return notice
   const personAction = PERSON_ACTIONS[exit.reason] ?? PERSON_FALLBACK
   const locations = commitSecretDetails(notice)
   if (locations !== undefined) {

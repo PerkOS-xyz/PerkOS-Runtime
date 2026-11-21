@@ -84,9 +84,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'mcp.pair': () => remote?.pairAgent(),
     'mcp.test': (id: unknown) => remote?.testAgent(id) ?? false,
   }
+  const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if ((name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.')) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
+      if ((name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
         throw new Error(NOT_FROM_A_DEVICE)
       }
       return handler(...args)

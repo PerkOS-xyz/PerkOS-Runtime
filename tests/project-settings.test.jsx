@@ -294,6 +294,24 @@ it('stages and saves project computer exclusions with routing off', async () => 
   expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildNodes: [] })
 })
 
+it('defaults agents to Builds tasks and saves per-agent choices with routing off', async () => {
+  const reviewer = { id: 'reviewer', name: 'Reviewer', role: 'reviewer' }
+  await render({ crews: [{ ...crews[0], agents: [...crews[0].agents, reviewer] }] })
+  await click('Routing')
+  const [builder, review] = field('Builds tasks').querySelectorAll('input')
+  expect(builder.checked).toBe(true)
+  expect(review.checked).toBe(true)
+  await act(async () => review.click())
+  expectNoWrites()
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildAgents: ['mac:reviewer'] })
+  expect(builder.checked).toBe(true)
+  expect(review.checked).toBe(false)
+  await act(async () => review.click())
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildAgents: [] })
+})
+
 it('shows and saves the three routing choices only when a router is set', async () => {
   const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
     { id: 'codex', name: 'Codex', role: 'developer' },

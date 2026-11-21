@@ -9,6 +9,15 @@ it('captures the Nodes list directly', async () => {
   expect(result.exitCode).toBe(0)
 })
 
+it('submits the join form and waits for the check number before capture', async () => {
+  const result = await runShot({ view: 'node-link-waiting' })
+  expect(result.query).toMatchObject({ shot: 'nodes', linkWaiting: 'true' })
+  expect(result.scripts[1]).toContain('form.requestSubmit()')
+  expect(result.scripts[1]).toContain('.link-waiting')
+  expect(result.painted).toBe(true)
+  expect(result.exitCode).toBe(0)
+})
+
 it('captures the update report after clicking Update all computers', async () => {
   const result = await runShot({ view: 'nodes-update-all' })
   expect(result.query.shot).toBe('nodes')

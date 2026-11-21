@@ -18,11 +18,13 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { nodeLine } from './nodeLine'
+import { encryptionLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 import { useBuilderIdle } from './useBuilderIdle'
+import { JoinComputer } from './JoinComputer'
+import { InviteComputer } from '../settings/InviteComputer'
 import { LinkedBuilderLimit } from './LinkedBuilderLimit'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -149,8 +151,15 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     <ComputerRouting overview={overview} id={id} computer={online ? workload?.computers.find(node => node.id === id) : undefined} />
   const statsFor = useActivityStats(nodes)
   const localUpdate = <LocalUpdate computer={computer} />
-  const [adding, setAdding] = useState(false)
-  const finishAdding = useCallback(() => setAdding(false), [])
+  const [linkScreen, setLinkScreen] = useState<'invite' | 'join' | null>()
+  const [linkMode, setLinkMode] = useState<NodesMode>()
+  const linking = linkMode !== undefined
+  const activeLinkScreen = linkScreen === undefined && nodes.length === 0 ? 'join' : linkScreen
+  const [linkedNotice, setLinkedNotice] = useState<string>()
+  const finishAdding = useCallback((name: string) => {
+    setLinkScreen(null)
+    setLinkedNotice(`Linked to ${name}.`)
+  }, [])
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
   const [updatingAll, setUpdatingAll] = useState(false)
@@ -174,7 +183,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
   const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
-  const mode: NodesMode = chosen ?? (nodes.length > 0 ? 'map' : 'list')
+  // The first approval can update the roster before its poll returns. Keep the form mounted until it does.
+  const mode: NodesMode = linkMode ?? chosen ?? (nodes.length > 0 ? 'map' : 'list')
+  const setLinking = useCallback((busy: boolean) => setLinkMode(busy ? mode : undefined), [mode])
+  const linkPanel = onDevice ? null : activeLinkScreen === 'invite' ? <InviteComputer standalone />
+    : (activeLinkScreen === 'join' || linking) ? <JoinComputer busy={linking} setBusy={setLinking} onLinked={finishAdding} /> : null
   const choose = (next: NodesMode): void => {
     setChosen(next)
     try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
@@ -244,7 +257,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </button>}
           <div className="segmented nodes-mode" role="radiogroup" aria-label="Show the nodes as">
             {(['list', 'map'] as const).map(item => (
-              <button key={item} type="button" role="radio" aria-checked={mode === item} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
+              <button key={item} type="button" role="radio" aria-checked={mode === item} disabled={linking} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
                 onKeyDown={event => {
                   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
                   event.preventDefault()
@@ -255,18 +268,20 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 }}>{item === 'list' ? 'List' : 'Map'}</button>
             ))}
           </div>
-          {nodes.length > 0 && (
-            <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding}>
-              <Link2 size={14} aria-hidden="true" /> {adding ? 'Close' : 'Link a node'}
+          {!onDevice && (['invite', 'join'] as const).map(screen => (
+            <button key={screen} type="button" className={activeLinkScreen === screen ? 'primary' : 'ghost'}
+              onClick={() => setLinkScreen(activeLinkScreen === screen ? null : screen)}
+              aria-expanded={activeLinkScreen === screen} disabled={linking}>
+              {screen === 'invite' && <Link2 size={14} aria-hidden="true" />} {screen === 'invite' ? 'Invite a computer' : 'Join a computer'}
             </button>
-          )}
+          ))}
         </div>
       </header>
       {mode === 'map' ? (
         <div className="overview-scroll">
           {updateReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
-          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
+          {linkPanel}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
               onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
@@ -319,7 +334,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
-        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
+        {linkPanel}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
@@ -328,6 +343,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
                 <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
+                <span>{encryptionLine(node)}</span>
                 <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
@@ -352,6 +368,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         ))}
       </div>
       )}
+      {linkedNotice !== undefined && <p className="notice link-notices" role="status">{linkedNotice} <button type="button" className="ghost" onClick={() => setLinkedNotice(undefined)}>Dismiss</button></p>}
       {addingLocalAgent && <BotDialog runtimes={here.runtimes} onClose={() => setAddingLocalAgent(false)} onSaved={() => setAddingLocalAgent(false)} />}
       {dialog !== undefined && <BotDialog key={dialog.node.id} computer={dialog.node} {...(dialog.bot === undefined ? {} : { bot: dialog.bot })} runtimes={[]} onClose={() => setDialog(undefined)} onSaved={bot => {
         const nodeId = dialog.node.id
@@ -417,83 +434,5 @@ function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }
 }
 
 function UnlinkButton({ node }: { node: NodeView }) {
-  const [asking, setAsking] = useState(false)
-  const waiting = node.queued.length
-  if (!asking) return <button type="button" className="ghost computer-unlink" onClick={() => setAsking(true)} title={`Stop using ${node.name} from here`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
-  return (
-    <span className="computer-confirm" role="group" aria-label={`Unlink ${node.name}`}>
-      <span>{waiting === 0 ? 'Unlink?' : `Unlink and drop ${waiting} waiting ${waiting === 1 ? 'message' : 'messages'}?`}</span>
-      <button type="button" className="ghost danger" onClick={() => void window.perkos.nodes.unlink(node.id)}>Unlink</button>
-      <button type="button" className="ghost" onClick={() => setAsking(false)}>Keep</button>
-    </span>
-  )
-}
-
-function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void }) {
-  const [address, setAddress] = useState('')
-  const [code, setCode] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | undefined>()
-  const [waiting, setWaiting] = useState<{ id: string; check: string }>()
-  useEffect(() => {
-    if (waiting === undefined) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout>
-    const poll = (): void => {
-      void window.perkos.nodes.finishLink(waiting.id).then(node => {
-        if (!active) return
-        if (node === undefined) {
-          timer = setTimeout(poll, 1500)
-          return
-        }
-        setWaiting(undefined)
-        setBusy(false)
-        setAddress('')
-        setCode('')
-        onLinked()
-      }, (failure: unknown) => {
-        if (!active) return
-        setWaiting(undefined)
-        setBusy(false)
-        setError(reason(failure))
-      })
-    }
-    timer = setTimeout(poll, 1500)
-    return () => { active = false; clearTimeout(timer) }
-  }, [waiting, onLinked])
-  const submit = (): void => {
-    setBusy(true)
-    setError(undefined)
-    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(setWaiting, (failure: unknown) => {
-      setError(reason(failure))
-      setBusy(false)
-    })
-  }
-  return (
-    <section className="computer-link" aria-labelledby="link-title">
-      <div className="computer-link-text">
-        <h2 id="link-title">{first ? 'Use your other computers from here' : 'Link a node'}</h2>
-        <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
-        <ol>
-          <li>On the other computer, open PerkOS Runtime, then Settings, Devices.</li>
-          <li>Choose <b>Turn on</b>, then <b>Invite a computer</b>.</li>
-          <li>Type the address and the code it shows here.</li>
-        </ol>
-        <p className="computer-link-account"><b>Same PerkOS account on both?</b> Turn Devices on there, type its address here and leave the code empty. The two computers know each other by the account.</p>
-      </div>
-      <form className="computer-link-form" onSubmit={event => { event.preventDefault(); submit() }}>
-        <div className="field">
-          <label htmlFor="link-address">Address or name</label>
-          <input id="link-address" value={address} placeholder="http://100.64.0.2:3170" autoComplete="off" spellCheck={false} onChange={event => setAddress(event.target.value)} />
-        </div>
-        <div className="field">
-          <label htmlFor="link-code">Code</label>
-          <input id="link-code" value={code} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
-        </div>
-        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {waiting !== undefined && <p role="status">Waiting for approval. Read this check number at the sharing computer <strong>{waiting.check}</strong>.</p>}
-        <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
-      </form>
-    </section>
-  )
+  return <button type="button" className="ghost computer-unlink" onClick={() => void window.perkos.nodes.unlink(node.id)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
 }

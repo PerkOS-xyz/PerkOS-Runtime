@@ -65,7 +65,7 @@ interface Promised {
 type AvailabilityInput = Pick<RouteInput, 'project' | 'settings' | 'statuses' | 'now' | 'board' | 'promised'>
 
 export interface RouteInput {
-  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined; excludedBuildNodes?: readonly string[] }
+  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined; excludedBuildNodes?: readonly string[]; excludedBuildAgents?: readonly string[] }
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
@@ -77,6 +77,12 @@ export interface RouteInput {
   now: number
 }
 
+export const BUILD_AGENT_EXCLUDED = 'Kept out of building in Project settings'
+
+export function buildAgentExclusion(project: { excludedBuildAgents?: readonly string[] }, nodeId: string | undefined, agentId: string | undefined): typeof BUILD_AGENT_EXCLUDED | undefined {
+  if (nodeId !== undefined && agentId !== undefined && project.excludedBuildAgents?.includes(nodeId + ':' + agentId)) return BUILD_AGENT_EXCLUDED
+}
+
 export const BUILD_NODE_EXCLUDED = 'Left out in Project settings'
 
 export function buildNodeExclusion(project: { excludedBuildNodes?: readonly string[] }, nodeId: string): typeof BUILD_NODE_EXCLUDED | undefined {
@@ -85,7 +91,7 @@ export function buildNodeExclusion(project: { excludedBuildNodes?: readonly stri
 
 export type DestinationReason = 'not answering' | 'old status' | 'other version' | 'stopped' | 'updating'
   | 'takes none' | 'excluded' | 'merger never builds' | 'no folder' | 'held there' | 'no builder'
-  | 'on trial' | 'no free slot' | 'no free builder' | typeof BUILD_NODE_EXCLUDED
+  | 'on trial' | 'no free slot' | 'no free builder' | typeof BUILD_NODE_EXCLUDED | typeof BUILD_AGENT_EXCLUDED
 
 export interface RouterOverview {
   computer?: { id: string; name: string }
@@ -94,6 +100,7 @@ export interface RouterOverview {
     name: string
     moves: boolean
     whyNot: Record<string, DestinationReason | null>
+    skippedBuilders?: Record<string, string[]>
     reviewHold: { held: string[]; open: string[] }
   }>
   lastLook?: { at: number; durationMs: number; ready: number; unanswered: string[] }
@@ -102,7 +109,7 @@ export interface RouterOverview {
 }
 
 type KeptReason = 'owner not answering' | 'owner can start it' | 'pinned' | 'started before'
-  | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached' | typeof BUILD_NODE_EXCLUDED
+  | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached' | typeof BUILD_NODE_EXCLUDED | typeof BUILD_AGENT_EXCLUDED
 
 interface Destination {
   nodeId: string
@@ -131,6 +138,15 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
+}
+
+export function skippedBuilders(project: RouteInput['project'], status: RouterStatus | undefined): RouterStatus['builders'] {
+  return status?.builders.filter(builder => status.projects[project.id]?.builders.includes(builder.id)
+    && buildAgentExclusion(project, status.nodeId, builder.id) !== undefined) ?? []
+}
+
+function eligibleBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {
+  return projectBuilders(input, status).filter(builder => buildAgentExclusion(input.project, status.nodeId, builder.id) === undefined)
 }
 
 function freeSlots(status: RouterStatus, promised?: Promised): number {
@@ -173,7 +189,9 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   if (!local?.folder) return 'no folder'
   if (local.held) return 'held there'
   if (status.limit === 0) return 'no free slot'
-  if (projectBuilders({ project, settings }, status).length === 0) return 'no builder'
+  const builders = projectBuilders({ project, settings }, status)
+  if (builders.length === 0) return 'no builder'
+  if (builders.every(builder => buildAgentExclusion(project, status.nodeId, builder.id) !== undefined)) return BUILD_AGENT_EXCLUDED
   const owned = board.filter(task => task.ownerNode === nodeId)
   if (!owned.some(task => task.status === 'Done') && owned.some(task => (task.route?.moves ?? 0) > 0)) return 'on trial'
   return undefined
@@ -186,7 +204,7 @@ export function buildAvailability(nodeId: string, input: AvailabilityInput):
   const status = input.statuses[nodeId]!
   const promised = input.promised[nodeId]
   if (freeSlots(status, promised) <= 0) return { reason: 'no free slot' }
-  const builders = freeBuilders(projectBuilders(input, status), promised)
+  const builders = freeBuilders(eligibleBuilders(input, status), promised)
   return builders.length === 0 ? { reason: 'no free builder' } : { builders }
 }
 
@@ -292,6 +310,11 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       continue
     }
 
+    const agentExclusion = buildAgentExclusion(input.project, from, task.agentId)
+    if (agentExclusion !== undefined) {
+      keep(agentExclusion)
+      continue
+    }
     const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId)).flatMap(nodeId => {
       const { builders } = buildAvailability(nodeId, current)
       return builders === undefined ? [] : [{ nodeId, builders }]

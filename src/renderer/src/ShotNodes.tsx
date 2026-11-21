@@ -12,8 +12,8 @@ const shot = new URLSearchParams(location.search)
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const older: NodeView = { id: 'older', name: 'Office Mac', version: '0.1.1180', state: 'online', url: 'http://office:3170', queued: [], linkedAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Linux workstation', builderLimitEditable: true, fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
-  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
+  { id: 'studio', name: 'Linux workstation', builderLimitEditable: true, fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0, encrypted: true },
+  { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000, encrypted: false },
   ...(shot.has('updateReport') ? [older] : []),
 ]
 const now = Date.now()
@@ -76,6 +76,8 @@ if (shot.get('shot') === 'nodes') {
         name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
       }),
+      link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),
+      finishLink: async () => undefined,
       updateNow: async () => {},
       updateAll: async () => [
         { id: 'here', name: 'MacBook Pro', answer: 'updating' },
@@ -92,8 +94,9 @@ if (shot.get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={nodes.length} onlineNodeCount={nodes.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
-    <NodesView nodes={nodes}
+  const shown = shot.has('linkWaiting') ? [] : nodes
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={shown.length} onlineNodeCount={shown.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
+    <NodesView nodes={shown}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
       onEditLocal={noop}
       onSignIn={noop}

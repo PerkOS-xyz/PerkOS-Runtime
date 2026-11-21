@@ -31,7 +31,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
@@ -861,6 +861,11 @@ export class SparkyDesk extends Service {
     })
   }
 
+  private skippedBuilderLine(project: Project, status: RouterStatus | undefined): string {
+    const skipped = skippedBuilders(project, status).slice(0, 20)
+    return skipped.length === 0 ? '' : ' ' + BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.'
+  }
+
   private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
     return this.liveBuilders(project, peers).map(({ node, status, builders, reason }) => {
       if (node.state === 'offline') {
@@ -872,17 +877,17 @@ export class SparkyDesk extends Service {
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
       return node.name + ': ' + slots + (builders === undefined
         ? ' (' + reason + ').'
-        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.')
+        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + this.skippedBuilderLine(project, status)
     }).join('\n')
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, builders, reason }) => {
+    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, status, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
       if (reason === BUILD_NODE_EXCLUDED) return label + reason
       if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
       return label + (builders?.slice(0, 20)
-        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason)
+        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason) + this.skippedBuilderLine(project, status)
     }).join('\n')
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),

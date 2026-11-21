@@ -2,9 +2,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task } from '../../../shared/contract'
 import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
+import { linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, placeNew, readyToRoute, routeMoves, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, placeNew, readyToRoute, routeMoves, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -100,6 +101,10 @@ export class RouterLook {
         return {
           id: project.id, name: project.name, moves: project.router?.moves === true,
           whyNot: Object.fromEntries(ids.map(nodeId => [nodeId, whyNot(nodeId, input) ?? null])),
+          skippedBuilders: Object.fromEntries(ids.flatMap(nodeId => {
+            const skipped = skippedBuilders(project, statuses[nodeId]).map(builder => builder.name)
+            return skipped.length === 0 ? [] : [[nodeId, skipped]]
+          })),
           reviewHold,
         }
       }),
@@ -268,7 +273,8 @@ export class RouterLook {
         const currentProject = this.ctx.projects.project(project.id)
         const router = currentProject?.router
         if (currentProject === undefined || router?.nodeId !== self || router.moves !== true
-          || JSON.stringify(router.settings) !== JSON.stringify(project.router?.settings)) break
+          || JSON.stringify(router.settings) !== JSON.stringify(project.router?.settings)
+          || JSON.stringify(currentProject.excludedBuildAgents) !== JSON.stringify(project.excludedBuildAgents)) break
         if (buildNodeExclusion(currentProject, placement.to.nodeId) !== undefined) continue
         if (placement.to.nodeId === self && placement.from !== self && !this.ctx.router.takes) continue
         const task = this.ctx.projects.task(placement.taskId)
@@ -291,7 +297,8 @@ export class RouterLook {
         const currentProject = this.ctx.projects.project(project.id)
         if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
           || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false
-          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)) break
+          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)
+          || JSON.stringify(currentProject.excludedBuildAgents) !== JSON.stringify(project.excludedBuildAgents)) break
         if (buildNodeExclusion(currentProject, move.to.nodeId) !== undefined) continue
         if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
@@ -332,9 +339,11 @@ export class RouterLook {
           this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<ReturnType<Context['router']['handover']>>,
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
         ])
-      if (move.from !== self && Date.now() >= why.deadline) return 'owner did not answer within 3 seconds'
+      if (move.from !== self && (result === undefined || Date.now() >= why.deadline)) {
+        return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      }
       if (result?.moved === true) return undefined
-      return result?.reason ?? 'owner did not answer within 3 seconds'
+      return result?.reason ?? 'The owner declined the handover.'
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
     } finally {

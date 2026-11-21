@@ -1,0 +1,82 @@
+import type { MergeStall, Task } from '../shared/contract'
+import { wasMerged } from '../shared/leftover'
+import { mergeTurnCardNotice } from '../shared/merges'
+import { isMergeTurnWaiting, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } from '../shared/review-exits'
+
+const WAIT_MS = 30 * 60_000
+const REMINDER_MS = 60 * 60_000
+
+function mergedAt(task: Task): number | undefined {
+  return task.mergeRequest?.mergedAt
+    ?? task.proof?.findLast(line => line.status === 'passed' && /^Merged\b/.test(line.label))?.at
+    ?? (task.mergeRequest?.state === 'merged' || wasMerged(task) ? task.statusAt ?? task.updatedAt : undefined)
+}
+
+function stamp(at: number): string {
+  return new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+}
+
+/** Observes the existing shared board, including waits recorded by older mergers. */
+export class MergeStallWatch {
+  private lastMerge: number | undefined
+  private waits = new Map<string, { head: string; since: number }>()
+  private holder: string | undefined
+  private alert: MergeStall | undefined
+  private announcedAt: number | undefined
+
+  observe(tasks: readonly Task[], now: number): void {
+    const previousMerge = this.lastMerge
+    const waits = new Map<string, { head: string; since: number }>()
+    this.holder = undefined
+    for (const task of tasks) {
+      const at = mergedAt(task)
+      if (at !== undefined) {
+        this.lastMerge = Math.max(this.lastMerge ?? -Infinity, at)
+        continue
+      }
+      if (task.status !== 'Review' || task.conflicts?.length) continue
+      const head = task.approvedHead
+      if (!head || (task.dispatchState !== 'awaiting_merge' && task.approvalBy !== 'reviewer' && task.reviewedAt === undefined)) continue
+      const card = task.mergeRequest
+      const matchingCard = card?.head === head && card.pr === task.pr ? card : undefined
+      const notice = matchingCard === undefined ? task.reviewNotice : mergeTurnCardNotice(matchingCard)
+      const timedOut = notice === MERGE_TURN_TIMED_OUT
+      const waiting = isMergeTurnWaiting(notice) || timedOut
+      const prior = this.waits.get(task.id)
+      const sameApproval = prior?.head === head
+      // Starting a retry briefly removes the turn reason from a merger card.
+      const startingRetry = sameApproval && matchingCard?.state === 'merging' && matchingCard.reason === ''
+        && !/^(?:Running merge checks|Waiting for checks on )/.test(task.reviewNotice ?? '')
+      if (!waiting && !startingRetry) continue
+      const elapsed = notice?.match(/ for (?:(\d+)m )?(\d+)s \(/)
+      const attemptSince = elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
+        : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now
+      const since = sameApproval ? prior.since : Math.min(now, Math.max(attemptSince, task.mergeApproval?.at ?? task.reviewedAt ?? -Infinity))
+      waits.set(task.id, { head, since })
+      this.holder ??= notice?.match(/\(held by (.+?)(?: for (?:(?:\d+)m )?\d+s)?\)\.$/)?.[1]
+    }
+    this.waits = waits
+    if (this.lastMerge !== previousMerge) {
+      this.alert = undefined
+      this.announcedAt = undefined
+    }
+  }
+
+  current(now: number): MergeStall | undefined {
+    let since = Infinity
+    for (const wait of this.waits.values()) since = Math.min(since, wait.since)
+    if (now - Math.max(since, this.lastMerge ?? -Infinity) <= WAIT_MS) {
+      this.alert = undefined
+      return undefined
+    }
+    if (this.announcedAt !== undefined && now - this.announcedAt < REMINDER_MS) return this.alert
+    this.announcedAt = now
+    const count = this.waits.size
+    const lastMerge = this.lastMerge === undefined ? 'No merge recorded.' : `Last merge at ${stamp(this.lastMerge)}.`
+    const holder = this.holder === undefined ? 'The merge turn cannot be read.' : `${this.holder} holds the merge turn.`
+    return this.alert = {
+      since, at: now,
+      text: `${count} approved ${count === 1 ? 'task has' : 'tasks have'} been waiting for the merge turn since ${stamp(since)}. ${lastMerge} ${holder}`,
+    }
+  }
+}

@@ -4,6 +4,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
+import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
 import { buildersFor } from '../../../shared/setup'
 import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
@@ -18,6 +19,7 @@ export function reviewMergeSummary(review: Project['review'], automatic: boolean
 const labels = {
   folder: 'Folder', access: 'Access', allow: 'Commands agents may run', review: 'Review', merger: 'Who merges',
   router: 'Who routes', moves: 'Move tasks', excluded: 'Computers that take moved tasks',
+  excludedBuildAgents: 'Builds tasks',
   excludedBuildNodes: 'Computers left out of new tasks',
   builders: 'Builders the router may use', mergerBuilds: 'The merging computer builds',
   automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
@@ -37,6 +39,7 @@ function readSettings(project: Project, localId: string) {
     moves: project.router?.moves === true,
     excluded: project.router?.settings?.excluded ?? [],
     excludedBuildNodes: project.excludedBuildNodes ?? [],
+    excludedBuildAgents: project.excludedBuildAgents ?? [],
     builders: project.router?.settings?.builders,
     mergerBuilds: project.router?.settings?.mergerBuilds ?? 'last',
     automatic: project.mergeAfterApproval === true,
@@ -87,7 +90,7 @@ const sectionForField: Record<Field, Section> = {
   selfRepair: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
   router: 'Routing', moves: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
-  excludedBuildNodes: 'Routing', rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
+  excludedBuildNodes: 'Routing', excludedBuildAgents: 'Routing', rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
 }
 
 export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle, workspace, about, ref }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void; workspace?: ReactNode; about?: ReactNode; ref?: Ref<ProjectSettingsHandle> }) {
@@ -260,6 +263,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     queue(['review'], () => api.setReview(id, values.review))
     queue(['merger'], () => api.setMerger(id, merger))
     queue(['excludedBuildNodes'], () => api.update(id, { excludedBuildNodes: values.excludedBuildNodes }))
+    queue(['excludedBuildAgents'], () => api.update(id, { excludedBuildAgents: values.excludedBuildAgents }))
     queue(['router'], () => api.setRouter(id, values.router === 'here' ? true : null))
     const routing: RouterSettings = {
       ...(changed('excluded') ? { excluded: values.excluded } : {}),
@@ -426,6 +430,20 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
             <input type="checkbox" checked={values.excludedBuildNodes.includes(nodeId)} disabled={disabled || readOnly} onChange={event => {
               const ids = values.excludedBuildNodes
               edit('excludedBuildNodes', event.target.checked ? [...ids, nodeId] : ids.filter(id => id !== nodeId))
+            }} /> {name}
+          </label>)}
+        </div>
+      }</Setting>
+      <Setting {...feedback('excludedBuildAgents')} hint="Turn off builds for an agent. It can still review, and existing tasks keep their assignment.">{id =>
+        <div id={id} className="routing-choices" role="group" aria-label={labels.excludedBuildAgents} aria-describedby={id + '-hint'}>
+          {Array.from(new Map([
+            ...baseline.excludedBuildAgents.map(key => [key, key] as const),
+            ...crews.flatMap(crew => crew.agents.map(agent =>
+              [crew.nodeId + ':' + agent.id, agent.name + ' · ' + crew.short] as const)),
+          ]), ([key, name]) => <label key={key}>
+            <input type="checkbox" checked={!values.excludedBuildAgents.includes(key)} disabled={disabled || readOnly} onChange={event => {
+              const ids = values.excludedBuildAgents
+              edit('excludedBuildAgents', event.target.checked ? ids.filter(id => id !== key) : [...ids, key])
             }} /> {name}
           </label>)}
         </div>
