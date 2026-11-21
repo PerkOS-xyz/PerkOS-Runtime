@@ -7,6 +7,7 @@ const option = name => { const i = args.indexOf(name); return i < 0 ? undefined 
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
+const retroView = /^(home|board|themes)-retro-pop$/.exec(view)?.[1]
 const boardTheme = /^board-(ethereum|base|solana|robinhood-chain|stellar|stacks)$/.exec(view)?.[1]
 const maximized = view === 'board-maximized'
 const mergeTurn = view === 'board-merge-turn'
@@ -19,7 +20,7 @@ const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const homeComposer = /^home-composer-(420|560|900)-(empty|draft|knowledge)$/.exec(view)
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'home-retro-pop|board-retro-pop|themes-retro-pop|board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -45,7 +46,7 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle || mergeTurn ? 'board' : homeKnowledge || homeComposer ? 'home' : view
+      const shot = retroView ?? (composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle || mergeTurn ? 'board' : homeKnowledge || homeComposer ? 'home' : view)
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(mergeTurn ? { mergeTurn: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer ? composer[2] : homeComposer[1] } : {}) } })
       const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
@@ -80,12 +81,12 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
           }
         })()`)
       }
-      if (boardTheme) {
-        const theme = JSON.stringify(boardTheme)
+      if (boardTheme || retroView) {
+        const theme = JSON.stringify(retroView ? 'retro-pop' : boardTheme)
         await window.webContents.executeJavaScript(`(() => {
           window.perkosTheme.setUseProjectThemes(false)
           window.perkosTheme.choose(${theme})
-          if (document.documentElement.dataset.theme !== ${theme}) throw new Error('Board theme did not apply')
+          if (document.documentElement.dataset.theme !== ${theme}) throw new Error('Screenshot theme did not apply')
         })()`)
       }
       if (boardCycle) {
@@ -469,7 +470,7 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
       const contents = window.webContents
-      const changedLayout = boardTheme || projectSettings || view === 'nodes-map'
+      const changedLayout = retroView || boardTheme || projectSettings || view === 'nodes-map'
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
         ? await new Promise(resolve => {

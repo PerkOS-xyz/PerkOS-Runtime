@@ -1,4 +1,7 @@
 [
+  {"size":"1440x960","view":"home-retro-pop","chat":"open"},
+  {"size":"1440x960","view":"board-retro-pop","chat":"closed","density":"full"},
+  {"size":"1440x960","view":"themes-retro-pop"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},

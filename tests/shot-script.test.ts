@@ -19,6 +19,9 @@ it.each<ShotCase>([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: undefined, chat: 'closed', disposed: true },
   { view: 'board', density: 'full', chat: 'closed' },
+  { view: 'home-retro-pop', chat: 'open' },
+  { view: 'board-retro-pop', density: 'full', chat: 'closed' },
+  { view: 'themes-retro-pop' },
   ...boardThemes.map(theme => ({ view: 'board-' + theme, density: 'full', chat: 'closed' })),
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900 },
@@ -129,6 +132,7 @@ it.each<ShotCase>([
   expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 75000)
   const query = loadFile.mock.calls[0]![1].query
   const themedBoard = boardThemes.find(theme => view === 'board-' + theme)
+  const retroView = /^(home|board|themes)-retro-pop$/.exec(view)?.[1]
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
@@ -136,14 +140,14 @@ it.each<ShotCase>([
   const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
   const homeComposer = /^home-composer-(\d+)-(empty|draft|knowledge)$/.exec(view)
-  const painted = themedBoard || settings || view === 'nodes-map'
+  const painted = retroView || themedBoard || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications || boardCycle ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
+  expect(query).toEqual({ shot: retroView ?? (maximized || settings || themedBoard || notifications || boardCycle ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view), chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' || view === 'sparky-search' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)) + Number(notifications) + Number(boardCycle))
-  if (themedBoard) {
-    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
+  if (themedBoard || retroView) {
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(retroView ? 'retro-pop' : themedBoard) + ')')
     expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
     expect(executeJavaScript.mock.invocationCallOrder[2]).toBeLessThan(invalidate.mock.invocationCallOrder[0]!)
   }

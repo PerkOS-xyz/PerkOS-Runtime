@@ -1,3 +1,4 @@
+import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
@@ -65,7 +66,7 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
   const read = (token: string): string => style.getPropertyValue(token).trim()
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
   const tokens: Record<string, string> = {}
-  for (const token of [...appearance.colorTokens, '--radius', '--font-display', '--font-mono']) {
+  for (const token of [...appearance.colorTokens, ...styleTokens]) {
     const value = read(token)
     if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
   }
