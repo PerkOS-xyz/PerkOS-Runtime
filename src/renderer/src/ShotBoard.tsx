@@ -3,6 +3,7 @@ import { explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
+import { connectionRetryNotice } from '../../shared/runtime-exits'
 import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
@@ -30,6 +31,12 @@ if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { 
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
+if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
+  Object.assign(tasks[1]!, {
+    dispatchState: 'queued', connectionRetry: { drops: 2, at: now + 120_000 },
+    waitNotice: connectionRetryNotice(now + 120_000, 2),
+  })
+}
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') === 'minimized' && !shotOptions.has('maximized')) {

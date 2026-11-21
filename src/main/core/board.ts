@@ -174,6 +174,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   if (typeof fields.commandBlockId === 'string') optional.commandBlockId = fields.commandBlockId
+  const connection = fields.connectionRetry
+  if (connection && typeof connection === 'object' && 'drops' in connection && 'at' in connection
+    && typeof connection.drops === 'number' && Number.isInteger(connection.drops) && connection.drops >= 0
+    && (connection.at === null || (typeof connection.at === 'number' && Number.isFinite(connection.at)))) {
+    optional.connectionRetry = { drops: connection.drops, at: connection.at }
+  }
   const commandAttempt = fields['commandAttempt']
   if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
     && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {

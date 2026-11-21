@@ -22,7 +22,8 @@ import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/ru
 import { startGitHubServer, GITHUB_TOKEN_ENV } from './github'
 import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
 import { modelEffort } from '../../../shared/model'
-import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, LIMIT_REST_MS, usageLimit, type Vendor, VENDORS } from './vendors'
+import { signedOut, LIMIT_REST_MS, usageLimit } from '../../../shared/runtime-exits'
+import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -790,6 +791,7 @@ class SubscriptionRuntime implements BotRuntime {
       } else {
         yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, { ...env, PERKOS_APPROVAL_MCP_BEARER: approvals.server.token, ...(github ? { [GITHUB_TOKEN_ENV]: github.token } : {}) })
       }
+      if (state.reconnecting !== undefined && !request.signal.aborted) throw new Error(state.reconnecting)
       if (this.lapsed && round === this.switched) {
         this.lapsed = false
         this.onChange()
