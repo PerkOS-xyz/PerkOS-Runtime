@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isMergeBaseMoved, isWorkRetryNotice, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isMergeBaseMoved, isWorkRetryNotice, personApprovalLine, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -17,14 +17,14 @@ export interface NeedsYouItem {
   action: 'open' | 'open-pull-request'
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
   if (task.status === 'Done') return undefined
   // The owner's computer merges it: a stale merge card there waits for no one.
   if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest
-  if (merge?.state === 'ready') return 'Ready to merge'
+  if (merge?.state === 'ready') return project.mergeAfterApproval && task.approvalBy === 'person' && task.approvedHead === merge.head ? undefined : 'Ready to merge'
   if (merge?.state === 'blocked') return isMergeBaseMoved(merge.reason) ? undefined : (!publicReasons && merge.reason) || 'Merge blocked'
   if (merge?.state === 'dismissed') return (!publicReasons && merge.reason) || 'Merge dismissed'
   if (task.status !== 'Review' || waiting || task.dispatchState === 'working' || task.dispatchState === 'queued' || merge?.state === 'merging' || merge?.state === 'merged' || merge?.state === 'retry') return undefined
@@ -32,6 +32,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
     const state = task.reviews?.find(review => review.id === task.reviewAttempt)?.state
     if (state === undefined || state === 'queued' || state === 'reviewing') return undefined
   }
+  if (personApprovalLine(task) !== undefined) return undefined
   const notice = task.reviewNotice
   if (waitingForReviewer(notice) || isWorkRetryNotice(notice)) return undefined
   const exit = reviewExit(notice)
@@ -43,7 +44,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
 }
 
 /** One item per task or standalone question, oldest first. */
-export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
+export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
   owner?: string | undefined
   waitingIds?: ReadonlySet<string>
   activeIds?: ReadonlySet<string>
@@ -62,7 +63,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
   for (const message of messages) {
     if (message.to !== 'person' || message.ok === true) continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
-    if (task?.status === 'Done') continue
+    if (task?.status === 'Done' || (task !== undefined && personApprovalLine(task) !== undefined)) continue
     if (task !== undefined) {
       const previous = questions.get(task.id)
       if (previous === undefined || previous.ts < message.ts) questions.set(task.id, message)
