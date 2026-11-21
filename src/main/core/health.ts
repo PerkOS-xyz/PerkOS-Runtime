@@ -728,15 +728,17 @@ export class Health extends Service {
       if (verify && main === undefined) {
         const key = `${project.id}\0${signature}`
         if (this.checkingMain.has(key)) continue
-        const peers = this.ctx.nodes.list().filter(peer => peer.id !== self.id && peer.state === 'online' && !peer.updatingTo)
+        const linked = this.ctx.nodes.list().filter(peer => peer.id !== self.id)
+        const peers = linked.filter(peer => peer.state === 'online' && !peer.updatingTo)
         if (peers.length > 0) {
           this.checkingMain.add(key)
           void this.checkMain(project.id, cause, peers).then(result => {
-            this.raise(rule, cause, count, recent, { ...options, projectId: project.id, main: result })
+            if (result !== null) this.raise(rule, cause, count, recent, { ...options, projectId: project.id, main: result })
           }).catch((error: unknown) => this.ctx.get('log')?.error('io.step', 'health.ts checkMain', error))
             .finally(() => this.checkingMain.delete(key))
           continue
         }
+        if (linked.length > 0) continue
       }
       const peerEvidence = !verify ? '' : main ? `\n${cause} ${main.run.status} on main (${main.run.commit}) on ${main.computer} at ${new Date(main.run.at).toISOString()}, load average ${main.run.load.join(', ')}.`
         : `\n${MAIN_CHECK_UNAVAILABLE}`
