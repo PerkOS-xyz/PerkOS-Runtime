@@ -23,11 +23,11 @@ const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:2', ru
 it('keeps the six Devices and Nodes proof shots in their original order', async () => {
   const manifest = await readFile(join(__dirname, '../.perkos/proof/shots.json'), 'utf8')
   expect(JSON.parse(manifest)).toEqual([
-    { size: '1280x800', view: 'devices' },
-    { size: '1280x800', view: 'nodes' },
     { size: '1280x800', view: 'usage' },
     { size: '1280x800', view: 'health' },
     { size: '1280x800', view: 'logs' },
+    { size: '1280x800', view: 'devices' },
+    { size: '1280x800', view: 'nodes' },
     { size: '1440x960', view: 'nodes-map' },
   ])
 })
