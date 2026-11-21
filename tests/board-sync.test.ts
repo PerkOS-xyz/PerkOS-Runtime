@@ -100,7 +100,7 @@ describe('one board across linked computers', () => {
       const task = source.ctx.projects.createTask({ projectId: project.id, name: 'Move me', agentId: from.id })
       source.ctx.work.start(task.id)
       expect(source.ctx.work.states()).toContainEqual(expect.objectContaining({ taskId: task.id, state: 'queued' }))
-      const updater = { updating: true, applying: true, beforeWork: async () => true }
+      const updater = { updating: true, holdingStarts: true, applying: true, beforeWork: async () => true }
       if (destination === 'updating') target.ctx.nodes.updater = updater as never
       if (destination === 'paused') {
         await target.ctx.plugin(Brakes)
@@ -121,7 +121,7 @@ describe('one board across linked computers', () => {
         expect(target.ctx.work.states().some(run => run.taskId === task.id)).toBe(false)
         expect((await target.ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries)
           .toContainEqual(expect.objectContaining({ taskId: task.id, msg: 'Starts after the update' }))
-        updater.updating = updater.applying = false
+        updater.updating = updater.applying = updater.holdingStarts = false
         updater.beforeWork = async () => false
         target.ctx.nodes.publishVersion()
       }

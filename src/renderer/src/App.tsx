@@ -452,7 +452,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updateForcedUntil: computer.updateForcedUntil, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -460,6 +460,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       name: chip.name,
       local: false,
       offline: chip.offline,
+      updateForcedUntil: nodes.find(node => node.id === chip.nodeId)?.updateForcedUntil,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       runtimes: teams[chip.nodeId]?.runtimes,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
@@ -935,11 +936,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
             onPickNode={pickNode}
-            onSend={text => {
+            onSend={(text, proposalId) => {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text)
+              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text, proposalId)
               return send.then(() => true, (error: unknown) => {
                 setNotice({ chatId: sparky.id, text: reason(error) })
                 return false

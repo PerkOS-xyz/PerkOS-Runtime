@@ -63,5 +63,12 @@
   {"chat":"closed","size":"1280x800","view":"board"},
   {"size":"520x1600","view":"settings-models"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
-  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"}
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"},
+  {"size":"1440x1050","view":"themes"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-ethereum"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-base"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-solana"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-robinhood-chain"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-stellar"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-stacks"}
 ]

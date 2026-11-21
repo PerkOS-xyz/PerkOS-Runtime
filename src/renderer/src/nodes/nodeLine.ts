@@ -1,4 +1,4 @@
-import { computerUpdateLine } from '../../../shared/build-version'
+import { computerUpdateLine, forcedStartLine } from '../../../shared/build-version'
 import type { Bot, NodeView, RuntimeStatus } from '../../../shared/contract'
 
 /** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
@@ -24,7 +24,7 @@ export function ago(at: number | undefined): string {
 export function nodeLine(node: NodeView): string {
   const waiting = node.queued.filter(item => item.state === 'waiting').length
   const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
-  const update = computerUpdateLine(node)
+  const update = (node.state === 'online' ? forcedStartLine(node.updateForcedUntil) : undefined) ?? computerUpdateLine(node)
   if (update !== undefined) return update
   if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem

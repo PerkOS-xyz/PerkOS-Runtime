@@ -1,4 +1,4 @@
-import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
+import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
 
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
@@ -89,7 +89,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
   function apply() {
     const preferred = preference === 'system' ? getSystemTheme(appearance.matches ? 'dark' : 'light') : preference
     const active = projectOverride() ?? preferred
-    const theme = draft ?? (typeof active === 'string' ? customThemes[active] : active)
+    const theme = draft ?? (typeof active === 'string' ? (customThemes[active] ?? builtInThemes[active]?.palette) : active)
     const id = draft ? 'preview' : typeof active === 'string' ? active : 'project-custom'
     const root = document.documentElement
     if (root.dataset.theme === id && appliedTheme === theme) return
@@ -152,7 +152,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
 
   const api = window.perkosTheme = {
     themes,
-    colorTokens,
+    colorTokens: [...colorTokens, ...optionalColorTokens],
     maxBytes,
     parseTheme,
     cssTokens,

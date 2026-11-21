@@ -190,6 +190,19 @@ it('keeps a Review card waiting when its parent is unfinished', async () => {
   expect(column.querySelector('.board-compact-task').dataset.needsYou).toBe('false')
 })
 
+it('shows forced update timing only on a held task card', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const ownerNode = crews[0].nodeId
+  const held = { ...task, id: 'held', ownerNode, status: 'In progress', dispatchState: 'after_update' }
+  const computer = { ...crews[0], updateForcedUntil: Date.now() + 7 * 60_000 }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, ownerNode }, held]} crews={[computer]} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = 'Starts after this computer updates (forced, about 7 min)'
+  expect(host.querySelector('[data-status="In progress"]').textContent).toContain(line)
+  expect(host.querySelector('[data-status="Backlog"]').textContent).not.toContain(line)
+})
+
 it('counts Review cards without a reviewer as waiting and queued reviews as reviewing', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }

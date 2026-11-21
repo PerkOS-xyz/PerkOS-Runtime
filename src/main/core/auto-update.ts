@@ -41,10 +41,19 @@ export const runUpdateCommand = async (cwd: string, command: string, args: strin
 }
 
 export const settleMs = 10 * 60_000
+const forcedGraceMs = 10 * 60_000
 const settleResetLimitMs = 15 * 60_000
 export const maxDelayMs = 45 * 60_000
 export const drainMs = 15 * 60_000
 export const retryMs = 30 * 60_000
+
+export interface UpdateRelaunch {
+  target: string
+  waitedMs: number
+  heldStarts: number
+  heldReviews: number
+  beganStarts: number
+}
 
 /** Source updates settle before reserving the computer for activation. */
 export class AutoUpdate {
@@ -71,6 +80,7 @@ export class AutoUpdate {
     version: string
     enabled: boolean
     relaunched?: boolean
+    freeBuilders?: () => number
     busy: () => boolean
     checkingMerges?: () => boolean
     canTakeGap?: () => boolean
@@ -80,7 +90,7 @@ export class AutoUpdate {
     waitingSince?: Record<string, number>
     saveWaitingSince?: (waits: Record<string, number>) => void
     changed: () => void
-    relaunch: () => void | Promise<void>
+    relaunch: (report: UpdateRelaunch) => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
     log?: (event: JournalEvent, data?: unknown) => void
     run?: typeof runUpdateCommand
@@ -97,6 +107,8 @@ export class AutoUpdate {
   get updating(): boolean {
     return this.installing || (this.status.keepLatest === true && this.drainingAt !== undefined)
   }
+  get holdingStarts(): boolean { return this.applying || this.takingGap || (this.status.keepLatest === true && this.forcedAt !== undefined) }
+
   private target = ''
   private pendingSince = 0
   private forcedAt?: number
@@ -111,6 +123,7 @@ export class AutoUpdate {
   private manual = false
   private sparkyRestartAccepted = false
 
+  private startsAllowedLogged = false
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
@@ -128,6 +141,8 @@ export class AutoUpdate {
 
   private syncWaitStatus(): boolean {
     const previous = this.status.updateWaitReason
+    if (this.forcedAt === undefined) delete this.status.updateForcedUntil
+    else this.status.updateForcedUntil = this.forcedAt + forcedGraceMs
     if (!this.status.updatingTo) {
       delete this.status.updatePendingSince
       delete this.status.updateWaitReason
@@ -151,7 +166,7 @@ export class AutoUpdate {
   }
 
   noteHeld(kind: keyof AutoUpdate['held'], taskId: string): void {
-    if (this.updating) this.held[kind].add(taskId)
+    if (kind === 'starts' ? this.holdingStarts : this.updating) this.held[kind].add(taskId)
   }
 
   /** Reserve the next boundary in the durable merge and review queues. */
@@ -181,6 +196,7 @@ export class AutoUpdate {
     delete this.status.updateDraining
     this.pausedCodes.clear()
     this.drainingAt = undefined
+    this.held.starts.clear()
   }
 
   setEnabled(enabled: boolean): void {
@@ -228,6 +244,7 @@ export class AutoUpdate {
 
   private clearTarget(): void {
     this.target = ''
+    this.startsAllowedLogged = false
     this.held.starts.clear()
     this.held.reviews.clear()
   }
@@ -246,12 +263,12 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Pending targets allow work. Draining targets hold task starts. */
+  /** Hold builders for a forced turn, reserved merge gap, or installation. */
   async beforeWork(): Promise<boolean> {
     if (this.applying) return true
     if (!this.status.keepLatest) return false
     await this.check(true)
-    return this.updating
+    return this.holdingStarts
   }
 
   async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
@@ -281,7 +298,7 @@ export class AutoUpdate {
       this.options.drainForUpdate?.(false)
       this.publishStatus()
     }
-    if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
+    if (this.forcedAt !== undefined && now - this.forcedAt >= forcedGraceMs) {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
     }
@@ -382,6 +399,10 @@ export class AutoUpdate {
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
       const busy = this.options.busy()
+      if (busy && !this.holdingStarts && !this.startsAllowedLogged) {
+        this.startsAllowedLogged = true
+        this.options.log?.('update.starts_allowed', { target, freeBuilders: this.options.freeBuilders?.() ?? 0 })
+      }
       if (busy && !this.waitSince.has(target)) {
         this.waitSince.set(target, now)
         this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
@@ -484,8 +505,9 @@ export class AutoUpdate {
           target, heldMergeChecks: this.heldMergeChecks.size, heldReviews: this.held.reviews.size,
           heldMs: Date.now() - this.gapAt,
         })
-        this.options.log?.('update.relaunched', { target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size })
-        await this.options.relaunch()
+        await this.options.relaunch({
+          target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size, beganStarts: 0,
+        })
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
         // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
