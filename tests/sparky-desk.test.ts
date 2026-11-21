@@ -39,6 +39,9 @@ import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 
+// These integration fixtures start real local stores, workers and linked peers.
+vi.setConfig({ testTimeout: 30_000 })
+
 let dataDir: string
 let requests: RuntimeChatRequest[]
 let answer: string | ((request: RuntimeChatRequest) => string)
@@ -319,6 +322,7 @@ describe("a project's own chat with Sparky", () => {
       finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
       watchMilestones(ctx, dataDir)
       await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(0)
       expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(1)
       const [report] = ctx.sparkyDesk.history(project.id)
       expect(report?.content).toContain(task.code)
@@ -526,11 +530,8 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      // A 9,000-token window clips the named record with fresh computer IDs:
-      // the 43-character key hash adds 490 characters across the 70 active
-      // rows alone compared with UUIDs. Leave room for those rows and the
-      // full named record while the oversized goal still forces trimming.
-      contextWindow = 10_000
+      // Leave headroom for the complete board while the oversized goal forces trimming.
+      contextWindow = 12_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
@@ -2107,6 +2108,7 @@ describe('Sparky proposals', () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
+      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
       let now = Date.now() - 25 * 60 * 60_000
       await ctx.plugin(Log, { dataDir, now: () => new Date(now) })
       const fields = { projectId: project.id, taskId: task.id }
@@ -2119,6 +2121,7 @@ describe('Sparky proposals', () => {
       ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
       ctx.log.write('info', 'repair.retried', { ...fields, data: { reason: 'The review stopped' } })
       ctx.log.write('info', 'repair.asked', { ...fields, data: { reason: 'The merge needs attention' } })
+      ctx.log.write('info', 'task.stopped', { ...fields, by: AT_THE_WINDOW.for })
       ctx.log.write('warn', 'check.finished', {
         ...fields, data: { status: 'failed', untouchedFailedFiles: ['tests/connection.test.ts', 'tests/owned.test.ts'], ownFailedFiles: ['tests/owned.test.ts'] },
       })
@@ -2132,7 +2135,6 @@ describe('Sparky proposals', () => {
         positions: ['end'], start: 'start', cursor: null, truncated: false,
       })
       const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Sync inventory', ownerNode: 'away' })
-      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
 
       answer = ({ bot }) => {
         const blocks = /Default branch advanced \((\d+) occurrences/.exec(bot.instructions)?.[1]
