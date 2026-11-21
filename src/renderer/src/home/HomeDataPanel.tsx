@@ -72,6 +72,7 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
       <small><b>{used}/{allowed}</b> builder slots{allowance && ` · ${allowance}`}</small>
     </div>}
     {hold !== undefined && <small>{hold}</small>}
+    {computer.idleReason !== undefined && <small>{computer.idleReason}</small>}
   </li>
 }
 

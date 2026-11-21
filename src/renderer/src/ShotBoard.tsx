@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
@@ -25,6 +26,7 @@ const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
+const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
@@ -65,6 +67,14 @@ const messages = [2, 4, 5].map(i => ({
 }))
 const attention = needsYou(project, tasks, messages)
 const work: WorkState[] = []
+if (idleShot) {
+  tasks[0]!.parents = [tasks[4]!.id]
+  Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
+  Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
+}
+const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [
+  { id: 'demo', online: true, used: 0, allowed: 3, queued: 0 },
+], 'demo') : undefined
 if (waitShot) {
   const running = tasks[1]!
   running.dispatchState = 'working'
@@ -141,6 +151,7 @@ if (shot === 'board' || deskShot) {
   }
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
+    ...(idle === undefined ? {} : { home: { workload: async () => idle } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
