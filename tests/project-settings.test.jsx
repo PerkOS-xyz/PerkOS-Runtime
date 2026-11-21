@@ -279,6 +279,21 @@ it('warns once per unlinked task owner when this computer routes', async () => {
   expect([...container.querySelectorAll('p')].filter(line => line.textContent.includes('its tasks are not routed.')).map(line => line.textContent)).toEqual([warning])
 })
 
+it('stages and saves project computer exclusions with routing off', async () => {
+  await render()
+  await click('Routing')
+  const input = field('Computers left out of new tasks').querySelector('input')
+  expect(input.checked).toBe(false)
+  await act(async () => input.click())
+  expectNoWrites()
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildNodes: ['mac'] })
+  expect(input.checked).toBe(true)
+  await act(async () => input.click())
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildNodes: [] })
+})
+
 it('shows and saves the three routing choices only when a router is set', async () => {
   const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
     { id: 'codex', name: 'Codex', role: 'developer' },

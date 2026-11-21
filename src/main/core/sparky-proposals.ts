@@ -9,7 +9,7 @@ import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
-import { buildAvailability, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
@@ -144,13 +144,18 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
       }
     }),
   ]
-  return computers.map(node => Object.hasOwn(statuses, node.id) ? node : ({
-    ...node,
-    candidates: node.candidates.map(bot => {
-      const tasks = occupied.get(agentKey(node.id, bot.id))
-      return tasks === undefined ? bot : { ...bot, busyOn: new Set(tasks.keys()) }
-    }),
-  }))
+  return computers.map(node => {
+    const exclusion = buildNodeExclusion(project, node.id)
+    if (exclusion !== undefined) return { ...node, reason: exclusion, candidates: [] }
+    if (Object.hasOwn(statuses, node.id)) return node
+    return {
+      ...node,
+      candidates: node.candidates.map(bot => {
+        const tasks = occupied.get(agentKey(node.id, bot.id))
+        return tasks === undefined ? bot : { ...bot, busyOn: new Set(tasks.keys()) }
+      }),
+    }
+  })
 }
 
 function numberedCopies(source: string, count: number, existing: readonly string[]): string[] {
@@ -402,7 +407,9 @@ export function checkActions(
               group = 'with the router'
               details.push('Assignment: router (' + router.name + ')')
             }
-            const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
+            const exclusion = buildNodeExclusion(project, chosen.id)
+            const reason = exclusion !== undefined ? chosen.name + ': ' + exclusion
+              : merging ? chosen.name + ' is reserved for merges and merge checks'
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
               : chosen.reason === 'old status' ? 'I cannot see yet which builders are free on ' + chosen.name
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason

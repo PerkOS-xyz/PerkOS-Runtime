@@ -1442,6 +1442,8 @@ describe('Sparky proposals', () => {
       const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
+      const leftOut = { ...peer, id: 'left-out', name: 'Left-out computer' }
+      ctx.projects.update(project.id, { excludedBuildNodes: [leftOut.id] })
       const full = { ...peer, id: 'full', name: 'Full computer' }
       const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
       const noStatus = { ...peer, id: 'no-status', name: 'Computer without live status' }
@@ -1455,7 +1457,7 @@ describe('Sparky proposals', () => {
         { id: 'reviewer', name: 'Ollama Reviewer', runtime: 'ollama', role: 'reviewer', free: true },
         { id: 'ask-only', name: 'Ask-only Agent', runtime: 'echo', role: 'builder', accessLevels: ['ask' as const], free: true },
       ]
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline])
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline, leftOut])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([...[studio, mini, offline].map(node => ({
         nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask' as const] })),
@@ -1468,7 +1470,7 @@ describe('Sparky proposals', () => {
         if (method === 'tasks.work') return []
         if (method === 'nodes.load') return { memoryPressure: false }
         if (method === 'router.status' && nodeId !== noStatus.id) return {
-          version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
+          version: nodeId === leftOut.id ? ROUTING_VERSION - 1 : ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
           limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
           queued: nodeId === full.id ? 1 : 0, builders: advertised,
@@ -1492,6 +1494,7 @@ describe('Sparky proposals', () => {
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
       expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
       expect(brief).toContain('Mac mini [mini]: updating')
+      expect(brief?.split('\n').find(line => line.startsWith('Left-out computer'))).toBe('Left-out computer [left-out]: Left out in Project settings')
       expect(brief).toContain('Full computer [full]: no free slot')
       expect(brief).toContain('Computer without live status [no-status]: not answering')
       expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
@@ -1522,6 +1525,7 @@ describe('Sparky proposals', () => {
           } else {
             expect(reply.content).toContain('Mac Studio: 1 of 8 slots in use; free: ' + builders.slice(1).map(bot => bot.name).join(', ') + '.')
             expect(reply.content).toContain('Mac mini: 0 of 8 slots in use (updating).')
+            expect(reply.content).toContain('Left-out computer: slots unknown (Left out in Project settings).')
             expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
             expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
             expect(reply.content).toContain('Computer without live status: slots unknown (not answering).')

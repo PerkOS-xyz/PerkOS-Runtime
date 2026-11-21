@@ -41,6 +41,7 @@ function takesLine(code: DestinationReason | null | undefined, project?: string)
     stopped: 'everything is stopped',
     updating: 'it is updating',
     'takes none': 'switched off on that computer',
+    'Left out in Project settings': 'Left out in Project settings',
     excluded: `excluded from ${project}`,
     'merger never builds': `it merges ${project} and never builds`,
     'no folder': `${project} has no folder there`,

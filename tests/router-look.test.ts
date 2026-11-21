@@ -130,6 +130,24 @@ it.each([false, true])('skips an excluded remote computer (has parent: %s)', asy
 })
 
 
+it.each([ROUTING_VERSION, ROUTING_VERSION - 1])('skips a computer left out in Project settings with status version %s', async version => {
+  chooseRouter(true)
+  fullOwner()
+  const handlers = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+  expect(handlers['projects.update']!(projectId, { excludedBuildNodes: [remote, remote] })).toMatchObject({ excludedBuildNodes: [remote] })
+  const waiting = ctx.projects.createTask({ projectId, name: 'Router decides' })
+  const assigned = task()
+  const calls = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => ({ ...status(), version }))
+  await advance(300)
+  expect(ctx.router.overview().projects[0]?.whyNot[remote]).toBe('Left out in Project settings')
+  expect(ctx.projects.task(waiting.id)?.placement).toEqual(waiting.placement)
+  expect(ctx.projects.task(assigned.id)?.ownerNode).toBe(ctx.nodes.self().id)
+  expect(calls.mock.calls.every(([, method]) => method === 'router.status')).toBe(true)
+  expect(lines('router.placed')).toEqual([])
+  expect(lines('router.moved')).toEqual([])
+  expect(handlers['projects.update']!(projectId, { excludedBuildNodes: [] })).not.toHaveProperty('excludedBuildNodes')
+})
+
 it('blocks moves into an excluded computer and still routes its ready work out', async () => {
   chooseRouter(false, { excluded: [remote] })
   const self = ctx.nodes.self()
@@ -500,6 +518,11 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     await ctx.scheduler.look()
     await advance(1_000)
     expect(entered).toHaveBeenCalledOnce()
+    expect(ctx.work.states()).toMatchObject([{ taskId: waiting.id, agentId: builder.id, state: 'working' }])
+    owner.projects.update(projectId, { excludedBuildNodes: [self.id] })
+    sync(owner, ctx)
+    expect(ctx.projects.project(projectId)?.excludedBuildNodes).toEqual([self.id])
+    await ctx.scheduler.look()
     expect(ctx.work.states()).toMatchObject([{ taskId: waiting.id, agentId: builder.id, state: 'working' }])
     ctx.work.stop(waiting.id)
   } finally {
