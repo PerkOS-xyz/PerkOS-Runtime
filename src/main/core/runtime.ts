@@ -120,7 +120,7 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
 
 export function projectBuilders(ctx: Context, project: Project) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
-  const available = builders.filter(bot => !cannotRunCommands(bot))
+  const available = builders.filter(bot => !cannotRunCommands(bot) && ctx.get('runtimes')?.connectionRestUntil(bot.runtime) === undefined)
   const fitting = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
   const load = ctx.get('nodeLoad')
   const candidates = load?.thermalPressure ? [] : buildCandidates(fitting, load?.pressure)
