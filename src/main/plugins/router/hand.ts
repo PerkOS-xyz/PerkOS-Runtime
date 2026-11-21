@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildNodeExclusion, pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -102,6 +102,9 @@ export class RouterHand extends Service {
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
+    const agentExclusion = project && (buildAgentExclusion(project, self.id, task.agentId)
+      ?? buildAgentExclusion(project, to.ownerNode, to.agentId))
+    if (agentExclusion !== undefined) return refuse(agentExclusion)
     if (why.rule === 'placed') {
       if (project?.router?.moves !== true) return refuse('router moves are off')
       if (task.placement === undefined) return refuse('placement cleared')
@@ -195,7 +198,8 @@ export class RouterHand extends Service {
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
         folder: hasFolder(project.folder),
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,
-        builders: projectBuilders(this.ctx, project).candidates.map(bot => bot.id),
+        // The router applies its copy of the shared project exclusions, even to status from older peers.
+        builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),
       }])),
     }
   }

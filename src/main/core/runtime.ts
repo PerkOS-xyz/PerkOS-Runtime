@@ -5,6 +5,7 @@
  */
 import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
+import { buildAgentExclusion, BUILD_AGENT_EXCLUDED } from '../../shared/routing'
 import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
 import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/model'
@@ -118,17 +119,20 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
   return runtimeAccess(runtime, ctx.get('runtimes')?.get(runtime)?.accessLevels)
 }
 
-export function projectBuilders(ctx: Context, project: Project) {
+export function projectBuilders(ctx: Context, project: Project, includeExcluded = false) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
   const available = builders.filter(bot => !cannotRunCommands(bot) && ctx.get('runtimes')?.connectionRestUntil(bot.runtime) === undefined)
   const fitting = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
+  const localId = includeExcluded ? undefined : ctx.get('nodes')?.self().id
+  const allowed = fitting.filter(bot => buildAgentExclusion(project, localId, bot.id) === undefined)
   const load = ctx.get('nodeLoad')
-  const candidates = load?.thermalPressure ? [] : buildCandidates(fitting, load?.pressure)
+  const candidates = load?.thermalPressure ? [] : buildCandidates(allowed, load?.pressure)
   const pressureNotice = load?.thermalPressure
     ? 'This computer is too hot. Try again when it cools.'
     : 'This computer is short of memory. Try again when memory is available.'
   const waitNotice = candidates.length > 0 ? undefined
-    : fitting.length > 0 ? pressureNotice
+    : allowed.length > 0 ? pressureNotice
+    : fitting.length > 0 ? BUILD_AGENT_EXCLUDED
     : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
   return { sparky, candidates, waitNotice }
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { HomeWorkload } from '../../../shared/contract'
-import { whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
 import { builderAllowance } from '../builder-allowance'
 import { builderHoldLine } from './builderHoldLine'
 
@@ -42,6 +42,7 @@ function takesLine(code: DestinationReason | null | undefined, project?: string)
     updating: 'it is updating',
     'takes none': 'switched off on that computer',
     'Left out in Project settings': 'Left out in Project settings',
+    [BUILD_AGENT_EXCLUDED]: BUILD_AGENT_EXCLUDED,
     excluded: `excluded from ${project}`,
     'merger never builds': `it merges ${project} and never builds`,
     'no folder': `${project} has no folder there`,
@@ -74,6 +75,7 @@ export function ComputerRouting({ overview, id, computer }: {
       {projects.map(project => <div key={project.id}>
         {projects.length > 1 && <strong>{project.name} · </strong>}
         {takesLine(project.whyNot[id], project.name)}
+        {project.skippedBuilders?.[id]?.map((name, index) => <div key={index}>{name} · {BUILD_AGENT_EXCLUDED}</div>)}
       </div>)}
     </section>
   </div>

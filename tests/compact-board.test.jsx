@@ -45,6 +45,19 @@ it('shows the person-approved conflict and builder handoff on full and compact c
   expect(host.querySelector('.board-compact-task .board-card-review').textContent).toBe(line)
 })
 
+it('shows the assigned agent exclusion on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const settings = { ...project, excludedBuildAgents: ['local:a'] }
+  const assigned = { ...task, ownerNode: 'local', agentId: 'a' }
+  await act(async () => root.render(<ProjectBoard project={settings} tasks={[assigned]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = 'Codex Four · Kept out of building in Project settings'
+  expect(host.querySelector('.board-card-waits')?.textContent).toBe(line)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-waits')?.textContent).toBe(line)
+})
+
 it('shows the assigned model on queued and starting cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
