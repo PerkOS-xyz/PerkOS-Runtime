@@ -77,6 +77,16 @@ it('renders the map shot with work tracks and numbers for all four computers', a
   expect(panel().textContent).toContain('v0.1.1236 · Up to date')
 })
 
+it('updates the desktop capture fixture to one, three, and four computers', async () => {
+  installNodesMapShotApi()
+  await act(async () => root.render(<ShotNodesMap />))
+  for (const count of [1, 3, 4]) {
+    await act(async () => window.dispatchEvent(new CustomEvent('shot:map-computers', { detail: count })))
+    expect(container.querySelectorAll('.netmap-card')).toHaveLength(count)
+    expect(panel().querySelector('[data-bot="l1"]')).not.toBeNull()
+  }
+})
+
 it('opens on the map when a computer is linked, on the list otherwise, and remembers the choice', async () => {
   await render()
   expect(radio('Map').getAttribute('aria-checked')).toBe('true')

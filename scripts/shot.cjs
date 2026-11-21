@@ -289,11 +289,13 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
           if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
             throw new Error('Builder command status did not render in the Nodes map')
           }
-          if (${option('--chat') === 'closed'}) {
+          const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const panelOpen = ${option('--chat') !== 'closed'}
+          if (!panelOpen) {
             // The live Map view always renders its details. Exercise the full-width map in proof.
             panel.style.display = 'none'
             panel.parentElement.style.gridTemplateColumns = 'minmax(0, 1fr)'
-            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+            await settle()
           } else {
             row.scrollIntoView({ block: 'center', behavior: 'instant' })
             const bounds = status.getBoundingClientRect()
@@ -301,14 +303,29 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
               throw new Error('Builder command status is outside the screenshot')
             }
           }
-          const frame = document.querySelector('.netmap-frame').getBoundingClientRect()
-          const stage = document.querySelector('.netmap-stage').getBoundingClientRect()
-          const left = stage.left - frame.left
-          const right = frame.right - stage.right
-          if (Math.abs(left - right) > 1 || Math.min(left, right) < -1) {
-            throw new Error('Nodes map is off center: left gap ' + left + 'px, right gap ' + right + 'px')
+          const results = []
+          for (const computers of [4, 1, 3, 4]) {
+            window.dispatchEvent(new CustomEvent('shot:map-computers', { detail: computers }))
+            await settle()
+            const frame = document.querySelector('.netmap-frame').getBoundingClientRect()
+            const stageElement = document.querySelector('.netmap-stage')
+            const stage = stageElement.getBoundingClientRect()
+            const left = stage.left - frame.left
+            const right = frame.right - stage.right
+            const expectedGap = Math.max(0, (frame.width - parseFloat(getComputedStyle(stageElement).width)) / 2)
+            if (innerWidth !== ${Number(size[1])} || (panel.getClientRects().length > 0) !== panelOpen ||
+                document.querySelectorAll('.netmap-card').length !== computers) {
+              throw new Error('Unexpected Nodes map fixture at ' + innerWidth + 'px with ' + computers + ' computers')
+            }
+            if (frame.width <= 0 || stage.width <= 0 ||
+                !(Math.abs(left - expectedGap) <= 1 && Math.abs(right - expectedGap) <= 1)) {
+              throw new Error('Nodes map is off center at ' + innerWidth + 'px with ' + computers +
+                ' computers and panel ' + (panelOpen ? 'open' : 'closed') +
+                ': left gap ' + left + 'px, right gap ' + right + 'px, expected ' + expectedGap + 'px')
+            }
+            results.push({ viewport: innerWidth, computers, panelOpen, left, right })
           }
-          return { viewport: innerWidth, panelOpen: panel.getClientRects().length > 0, left, right }
+          return results
         })()`)
         console.log('Nodes map layout:', JSON.stringify(layout))
       }
