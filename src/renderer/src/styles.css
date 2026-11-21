@@ -1659,7 +1659,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .board-state-pill[data-state='stopped'] { color: var(--danger-soft); }
 .board-state-pill i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 @media (prefers-reduced-motion: no-preference) {
-  .board-state-pill:is([data-state='working'], [data-state='reviewing'], [data-state='merging']) i { animation: tool-pulse 1.5s ease-in-out infinite; }
+  .board-state-pill:is([data-state='working'], [data-state='reviewing'], [data-state='merging']) i { will-change: opacity; animation: tool-pulse 1.5s ease-in-out infinite; }
 }
 .board-card:active { cursor: grabbing; }
 .board-card-name { font-weight: 650; font-size: 14px; line-height: 1.35; }
@@ -4304,20 +4304,23 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .desk-right .sparky-presence :is(.sparky-chips, .sparky-activity) { justify-content: flex-start; }
   .desk-right .sparky-caption { grid-column: 1 / -1; }
 }
-.sparky-orb-halo { position: absolute; inset: -34%; border-radius: 50%; background: var(--flat-clear, radial-gradient(circle, var(--sparky-45) 0%, var(--sparky-16) 40%, var(--transparent) 68%)); filter: blur(6px); animation: orb-breathe 5.2s ease-in-out infinite; }
-.sparky-orb-rings { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.sparky-orb-marks { fill: none; stroke: rgba(var(--warn-rgb), 0.35); stroke-width: 1; stroke-dasharray: 1 2; transform-box: fill-box; transform-origin: center; animation: spin 48s linear infinite; }
+.sparky-orb-halo { position: absolute; inset: -34%; animation: orb-breathe 5.2s ease-in-out infinite; }
+.sparky-orb-halo::before { content: ''; position: absolute; inset: 0; border-radius: 50%; background: var(--flat-clear, radial-gradient(circle, var(--sparky-45) 0%, var(--sparky-16) 40%, var(--transparent) 68%)); filter: blur(6px); }
+.sparky-orb-ring-layer, .sparky-orb-rings { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.sparky-orb-marks { fill: none; stroke: rgba(var(--warn-rgb), 0.35); stroke-width: 1; stroke-dasharray: 1 2; }
 .sparky-orb-track { fill: none; stroke: rgba(var(--ember-rgb), 0.12); stroke-width: 2; }
 .sparky-orb-job { fill: none; stroke: var(--warn); stroke-width: 2.4; stroke-linecap: round; filter: drop-shadow(0 0 4px rgba(var(--warn-rgb), 0.8)); transform-box: fill-box; transform-origin: center; transform: rotate(-90deg); transition: stroke-dasharray 420ms ease; }
-.sparky-orb[data-job='open'] .sparky-orb-job { animation: orb-job 1.6s linear infinite; }
+.sparky-orb-marks-layer { will-change: transform; animation: spin 48s linear infinite; }
+.sparky-orb[data-job='open'] .sparky-orb-job-layer { will-change: transform; animation: orb-job 1.6s linear infinite; }
 .sparky-orb-head { position: relative; width: 82%; height: 82%; object-fit: contain; filter: drop-shadow(0 0 8px var(--sparky-55)); }
 .sparky-orb-ripple { position: absolute; inset: 16%; border: 1.5px solid rgba(var(--warn-rgb), 0.85); border-radius: 50%; pointer-events: none; animation: orb-ripple 1.4s cubic-bezier(.2, .7, .2, 1) forwards; }
 .sparky-orb[data-phase='thinking'] .sparky-orb-halo { animation-duration: 1.4s; }
 .sparky-orb[data-phase='acting'] .sparky-orb-halo { animation-duration: 0.9s; }
-.sparky-orb[data-phase='speaking'] .sparky-orb-halo { animation-duration: 2s; background: var(--flat-clear, radial-gradient(circle, var(--sparky-75) 0%, var(--sparky-30) 40%, var(--transparent) 68%)); }
+.sparky-orb[data-phase='speaking'] .sparky-orb-halo { animation-duration: 2s; }
+.sparky-orb[data-phase='speaking'] .sparky-orb-halo::before { background: var(--flat-clear, radial-gradient(circle, var(--sparky-75) 0%, var(--sparky-30) 40%, var(--transparent) 68%)); }
 @keyframes orb-breathe { 0%, 100% { transform: scale(0.92); opacity: 0.72; } 50% { transform: scale(1.06); opacity: 1; } }
 @keyframes orb-core { 0%, 100% { transform: scale(0.97); filter: brightness(0.95); } 50% { transform: scale(1.03); filter: brightness(1.12); } }
-@keyframes orb-job { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+@keyframes orb-job { to { transform: rotate(360deg); } }
 @keyframes orb-ripple { from { transform: scale(1); opacity: 0.9; } to { transform: scale(2.1); opacity: 0; } }
 
 .sparky-card { margin-top: 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-72); white-space: normal; }
@@ -4423,6 +4426,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 @media (prefers-reduced-motion: reduce) {
   /* A still glow: Sparky is there without moving. */
+  .sparky-orb-marks-layer, .sparky-orb[data-job='open'] .sparky-orb-job-layer { will-change: auto; }
   .sparky-orb *, .desk-rail-orb, .sparky-chip[data-phase]::before, .sparky-pulse { animation: none !important; transition: none !important; }
   .sparky-orb-ripple { display: none; }
 }
@@ -4465,7 +4469,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .agent-face-glow, .agent-face-art, .hero-glow, .hero-team, .board-state-pill i,
   .startup-mark, .home-sparky-face, .home-sparky-glow, .home-sparky-wave i, .tool-dot,
   .gate-dot, .netmap-tether, .netmap-halo, .netmap-beads, .netmap-pulse,
-  .desk-rail-orb, .sparky-orb-halo, .sparky-orb-marks, .sparky-orb-job, .sparky-orb-ripple, .sparky-pulse
+  .desk-rail-orb, .sparky-orb-halo, .sparky-orb-marks-layer, .sparky-orb-job-layer, .sparky-orb-ripple, .sparky-pulse
 ),
 :root.decorative-motion-paused :is(.home-graph, .home .composer-box, .computer, .queue-meta span, .sparky-chip)::before,
 :root.decorative-motion-paused .board-card::after {
