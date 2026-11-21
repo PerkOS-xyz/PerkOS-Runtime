@@ -5,7 +5,7 @@ import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -25,6 +25,14 @@ import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverv
 import { useBuilderIdle } from './useBuilderIdle'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+const updateAnswerText: Record<UpdateAnswer, string> = {
+  updating: 'Updating now',
+  'after-runs': 'Updating after its runs',
+  unsupported: 'Unsupported on this version',
+  'no-answer': 'No answer',
+  'up-to-date': 'Up to date',
+  unavailable: 'Update unavailable',
+}
 
 interface SavedAgent {
   bot: Bot
@@ -143,6 +151,24 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const [adding, setAdding] = useState(false)
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
+  const [updatingAll, setUpdatingAll] = useState(false)
+  const [updateAnswers, setUpdateAnswers] = useState<ComputerUpdateAnswer[]>()
+  const [updateError, setUpdateError] = useState<string>()
+  const updateAll = async (): Promise<void> => {
+    setUpdatingAll(true)
+    setUpdateAnswers(undefined)
+    setUpdateError(undefined)
+    try { setUpdateAnswers(await window.perkos.nodes.updateAll()) }
+    catch (failure) { setUpdateError(reason(failure)) }
+    finally { setUpdatingAll(false) }
+  }
+  const updateReport = <div role="status" aria-label="Computer update requests" hidden={!updatingAll && updateError === undefined && updateAnswers === undefined}>
+    {updatingAll && <p>Waiting for computers to answer…</p>}
+    {updateError !== undefined && <p className="error-line">{updateError}</p>}
+    {updateAnswers !== undefined && <ul>
+      {updateAnswers.map(({ id, name, answer }) => <li key={id}>{name} · {updateAnswerText[answer]}</li>)}
+    </ul>}
+  </div>
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
   const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
@@ -211,6 +237,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           <div className="source">{nodes.length === 0 ? 'Only this computer so far' : `${nodes.length} linked · ${online} online now`} · each node answers with its own subscriptions</div>
         </div>
         <div className="head-actions">
+          {!onDevice && <button type="button" className="ghost" disabled={updatingAll} onClick={() => void updateAll()}>
+            Update all computers
+          </button>}
           <div className="segmented nodes-mode" role="radiogroup" aria-label="Show the nodes as">
             {(['list', 'map'] as const).map(item => (
               <button key={item} type="button" role="radio" aria-checked={mode === item} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
@@ -233,6 +262,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       </header>
       {mode === 'map' ? (
         <div className="overview-scroll">
+          {updateReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
           {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
           <div className="netmap-wrap">
@@ -265,6 +295,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         </div>
       ) : (
       <div className="overview-scroll">
+        {updateReport}
         {overview !== undefined && <RouterSummary overview={overview} />}
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">

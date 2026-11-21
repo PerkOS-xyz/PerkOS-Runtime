@@ -1177,6 +1177,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
+    'nodes.updateAll': () => {
+      linksHere()
+      return ctx.nodes.updateAll()
+    },
+    'nodes.requestUpdate': () => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || device) {
+        throw new Error('Ask for an update from the PerkOS Runtime window on a linked computer.')
+      }
+      return ctx.nodes.requestUpdate()
+    },
     'nodes.updateEvenWhenBusy': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.updateEvenWhenBusy(enabled)
