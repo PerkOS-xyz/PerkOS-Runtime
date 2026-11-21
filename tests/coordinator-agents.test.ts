@@ -286,7 +286,15 @@ describe('the coordinator self-repair score', () => {
       await ctx.plugin(Projects, { dataDir })
       await ctx.plugin(Stats, { dataDir })
     }
-    projectId = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime', goal: '' }).id
+    // Finish the fixture's board publication before any test spies on board reads.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      projectId = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime', goal: '' }).id
+      await Promise.resolve()
+      vi.runOnlyPendingTimers()
+    } finally {
+      vi.useRealTimers()
+    }
     here.log.write('info', 'repair.retried', { projectId, taskId: 'local-task' })
     studio.log.write('info', 'repair.retried', { projectId, taskId: 'linked-task' })
     const api = createApi(here, helper(false)).handlers
