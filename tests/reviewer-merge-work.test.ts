@@ -23,6 +23,7 @@ import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
 import { mergeCardState, mergeTurnLine, ownerMergeLine } from '../src/shared/merges'
+import { reviewCardLine } from '../src/shared/review'
 import { MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, PERSON_SENT_BACK, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
@@ -568,6 +569,86 @@ it('records and pushes a person-approved conflict resolution, then reviews and m
   await expect.poll(() => now().reviewNotice, mergeWait).toBe("Merged by PerkOS Runtime after Reviewer's review")
   expect(puts).toHaveLength(1)
 }, 90_000)
+
+async function personApprovedConflict() {
+  const fixture = await approved({ conflict: true })
+  const { ctx: work, project, task } = fixture
+  work.projects.setMerger(project.id, { nodeId: work.nodes.self().id, agentId: 'merger', name: 'Merger' })
+  work.projects.record(task.id, { approvalBy: 'person', reviewNotice: 'Person decided.' })
+  await work.work.checkMerges()
+  return fixture
+}
+
+it('shows why a person-approved pull request cannot merge and what happens next on the task card', async () => {
+  const { now, head, project } = await personApprovedConflict()
+  expect(now()).toMatchObject({
+    status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: head,
+    mergeRequest: { state: 'blocked', reason: MERGE_CARD_CONFLICT, head },
+  })
+  expect(reviewCardLine(project.review, now(), undefined, project.selfRepair !== false))
+    .toBe('Its pull request conflicts with main. Sparky brings in main, then sends any conflicts to its builder.')
+}, 60_000)
+
+it('hands a person-approved conflict to its builder after an aborted repair without another decision', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const { ctx: work, task, repo, now, head, mainSha } = await personApprovedConflict()
+  await work.plugin(Repair, { everyMs: 0 })
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  await work.repair.pass()
+  expect(start).not.toHaveBeenCalled()
+  expect(now().mergeRequest?.reason).toBe(MERGE_CARD_CONFLICT)
+
+  // GitHub becomes unreadable when Repair rechecks the PR after opening the merge.
+  later(6 * minute)
+  let openedMerge: string | undefined
+  const reconcile = vi.spyOn(work.work, 'reconcilePullRequest')
+    .mockResolvedValueOnce('OPEN').mockImplementationOnce(async () => {
+      openedMerge = git(repo, 'rev-parse', '--verify', 'MERGE_HEAD')
+      return undefined
+    })
+  try {
+    await work.repair.pass()
+    expect(reconcile).toHaveBeenCalledTimes(2)
+    expect(openedMerge).toBe(mainSha())
+    expect(start).not.toHaveBeenCalled()
+    expect(now().mergeRequest?.reason).toBe(MERGE_CARD_CONFLICT)
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head)
+    expect(git(repo, 'status', '--porcelain')).toBe('')
+    expect(() => git(repo, 'rev-parse', '--verify', 'MERGE_HEAD')).toThrow()
+  } finally {
+    reconcile.mockRestore()
+  }
+
+  later(6 * 60 * minute)
+  await work.repair.pass()
+  expect(start).toHaveBeenCalledExactlyOnceWith(task.id, { kind: 'sparky' })
+  expect(now()).toMatchObject({
+    agentId: task.agentId, conflictFiles: ['shared.txt'], feedbackBy: 'sparky',
+    feedback: resolveConflictsNote(['shared.txt']),
+  })
+  expect(now().mergeRequest).toBeUndefined()
+  expect(git(repo, 'rev-parse', 'MERGE_HEAD')).toBe(mainSha())
+}, 60_000)
+
+it('does not count a waiting person-approved conflict as an active merge while polling', async () => {
+  const { ctx: work, now, puts } = await personApprovedConflict()
+  expect(now().mergeRequest?.reason).toBe(MERGE_CARD_CONFLICT)
+  let finishPoll!: (state: 'OPEN') => void
+  const polling = new Promise<'OPEN'>(resolve => { finishPoll = resolve })
+  const reconcile = vi.spyOn(work.work, 'reconcilePullRequest').mockReturnValueOnce(polling)
+  const pass = work.work.checkMerges()
+  try {
+    await expect.poll(() => reconcile.mock.calls[0]?.[0].id).toBe(now().id)
+    expect(work.work.load().merges).toBe(0)
+    expect(work.work.checkingMerges()).toBe(false)
+    expect(work.work.computerBusy()).toBe(false)
+  } finally {
+    finishPoll('OPEN')
+    await pass
+  }
+  expect(now().mergeRequest?.reason).toBe(MERGE_CARD_CONFLICT)
+  expect(puts).toHaveLength(0)
+}, 60_000)
 
 it('reviews in full, journals why and clears the catch-up when the builder changed another file too', async () => {
   const fixture = await conflicted()
