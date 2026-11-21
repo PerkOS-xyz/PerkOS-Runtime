@@ -48,10 +48,17 @@ export function computerUpdateLine(computer: ComputerVersion): string | undefine
   return computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs'
 }
 
+export function forcedStartLine(until: number | undefined, now = Date.now()): string | undefined {
+  if (until === undefined) return undefined
+  const minutes = Math.max(1, Math.ceil((until - now) / 60_000))
+  return `Starts after this computer updates (forced, about ${minutes} min)`
+}
+
 export function updateWaitLine(computer: ComputerVersion, now: number): string | undefined {
   if (!computer.updatingTo) return undefined
   const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
+    : forcedStartLine(computer.updateForcedUntil, now)
+      ?? (computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer))
   if (computer.updatePendingSince === undefined) return waiting
   const minutes = Math.max(0, Math.floor((now - computer.updatePendingSince) / 60_000))
   return `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · ${waiting}`

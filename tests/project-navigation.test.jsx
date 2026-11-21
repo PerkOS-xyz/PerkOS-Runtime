@@ -28,9 +28,9 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, modelProblem, sparkyRecovery }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button>{modelProblem && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting }) => {
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting, open }) => {
   boardRenders++
-  return <div data-board={project.id} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
+  return <div data-board={project.id} data-notifications={open?.notifications} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
 } }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
   <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
@@ -328,6 +328,24 @@ it('restores and persists the last project business on startup', async () => {
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })
+it('opens notifications from the yellow line for the project on screen', async () => {
+  await start({ id: 'p', orgId: 'perkos' })
+  await act(async () => {
+    for (const receive of listeners) {
+      receive({ type: 'work/notice', projectId: 'other', text: '1 task waits for you in Other' })
+      receive({ type: 'work/notice', projectId: 'p', text: '2 tasks wait for you in Runtime', reason: 'Review' })
+    }
+  })
+  const [other, current] = container.querySelectorAll('.work-notice')
+  expect(other.querySelector('button')).toBeNull()
+  expect(other.textContent).toBe('1 task waits for you in Other')
+  expect(current.textContent).toBe('Review 2 tasks wait for you in Runtime')
+  const board = container.querySelector('[data-board="p"]')
+  expect(board.dataset.notifications).toBeUndefined()
+  await act(async () => current.querySelector('button').click())
+  expect(board.dataset.notifications).toBe('true')
+})
+
 it('uses local ownership and shows the board when the business is unknown', async () => {
   await start({ id: 'p', orgId: 'stale' }, true)
   expect(setActive).toHaveBeenCalledWith('perkos')

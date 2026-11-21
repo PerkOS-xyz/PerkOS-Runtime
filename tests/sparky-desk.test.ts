@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
+import { FINISH_REVIEW, parseProposal, splitProposal, proposalDecision } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -1103,6 +1103,90 @@ describe('Sparky proposals', () => {
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
+  const wordDecisions = [
+    ['yes', true], ['yes please', true], ['ok', true], ['okay', true],
+    ['do it', true], ['go ahead', true], ['confirm', true], ['sure', true],
+    ['sí', true], ['si', true], ['dale', true], ['hazlo', true],
+    ['no', false], ['cancel', false], ['not now', false], ['stop', false],
+  ] as const
+
+  it.each(wordDecisions)('handles a plain reply of %s without asking the model', async (word, accept) => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu' }])
+      const reply = word.toUpperCase() + '! 👍🏽'
+      expect(proposalDecision(reply)).toBe(accept)
+      const { turnId } = api['projects.sparky.send']!(project.id, reply) as { turnId: string }
+      expect(turnId).toBe('result-' + proposal.id)
+      const history = () => ctx.sparkyDesk.history(project.id)
+      await until(() => history().at(-1)?.id === turnId)
+      expect(history().slice(-2)).toMatchObject([
+        { role: 'user', content: reply },
+        { role: 'assistant', content: accept ? 'Done: Create Menu.' : 'Cancelled' },
+      ])
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(accept)
+      expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: false })
+      expect(requests).toHaveLength(1)
+      const entries = (await ctx.log.query()).entries.filter(entry => entry.event === 'sparky.action')
+      expect(entries).toMatchObject([{ by: 'person:window', data: { proposalId: proposal.id, outcome: accept ? 'done' : 'cancelled', via: 'words' } }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Yes, but on the Studio', 'Can you explain?', 'Yes 👍 👎', 'Yes. No', '', 'Adelante'])('does not classify %j as a plain reply', reply => {
+    expect(proposalDecision(reply)).toBeUndefined()
+  })
+
+  it('sends edits and confirmations without an open proposal to the model', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const send = (text: string) => (api['projects.sparky.send']!(project.id, text) as { turnId: string }).turnId
+      const history = () => ctx.sparkyDesk.history(project.id)
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu' }])
+      answer = request => {
+        expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: true })
+        expect(JSON.stringify(request.messages)).toContain('Yes but on the Studio')
+        return 'I can check that assignment.'
+      }
+      send('Yes but on the Studio')
+      await until(() => history().at(-1)?.content === 'I can check that assignment.')
+      expect(history().at(-1)?.content).toBe('I can check that assignment.')
+      expect(history().find(message => message.id === proposal.id)?.card).toMatchObject({ available: false })
+
+      answer = 'What would you like to change?'
+      send('Yes')
+      await until(() => history().at(-1)?.content === answer)
+      expect(history().at(-1)?.content).toBe(answer)
+      expect(requests).toHaveLength(3)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('reports a stale proposal in one line and denies confirmations from a view-only device and a linked agent', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const proposal = await offer(ctx, project.id, [{ kind: 'review-again', task: task.code }])
+      const view = createApi(ctx, { ...host, local: false, scope: 'view' }).handlers
+      const agent = createApi(ctx, { ...host, local: false, peer: 'peer', asking: {
+        for: { kind: 'agent', agentId: 'builder' }, scope: 'act',
+      } }).handlers
+      for (const api of [view, agent]) expect(() => api['projects.sparky.send']!(project.id, 'Yes')).toThrow()
+      const history = () => ctx.sparkyDesk.history(project.id)
+      expect(history().at(-1)).toMatchObject({ id: proposal.id, card: { available: true } })
+      ctx.projects.record(task.id, { status: 'Backlog' })
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const { turnId } = api['projects.sparky.send']!(project.id, 'Yes') as { turnId: string }
+      await until(() => history().at(-1)?.id === turnId)
+      expect(history().at(-1)?.content).toMatch(/^The proposal could not run\. Action 1: .*not in Review[^\n]*$/)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows no reference note for existing files, functions and a named flow', async () => {
     const ctx = await core()
     try {
@@ -1368,6 +1452,24 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it('uses the same Home proposal for a spoken confirmation and preserves the transcript', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      expect(() => api['home.send']!('Sí', 'another-proposal')).toThrow('no longer available')
+      const { turnId } = api['home.send']!('Sí', proposal.reply?.id) as { turnId: string }
+      await until(() => proposal.history().at(-1)?.id === turnId)
+      expect(proposal.history().slice(-2)).toMatchObject([
+        { role: 'user', content: 'Sí' },
+        { role: 'assistant', content: 'Done: Create Menu in Coffee shop (My business).' },
+      ])
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(true)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('checks Home updates in the action’s project folder', async () => {
     const ctx = await core()
     try {
@@ -1590,7 +1692,7 @@ describe('Sparky proposals', () => {
       const { project } = stuck(ctx)
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
       await proposal.decide(false, 'voice')
-      expect(proposal.history().at(-1)?.content).toBe('Proposal canceled.')
+      expect(proposal.history().at(-1)?.content).toBe('Cancelled')
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
@@ -1877,10 +1979,6 @@ describe('Sparky proposals', () => {
       '[{"kind":"note","task":"TASK-1","note":" "}]',
       '[{"kind":"goal","goal":"Ship","permissions":"full"}]',
     ]) expect(() => parseProposal(payload)).toThrow()
-    expect(['Yes.', 'Do it!', ' Go ahead ', '¡SÍ!', 'Hazlo.', 'Adelante'].map(spokenProposalDecision))
-      .toEqual([true, true, true, true, true, true])
-    expect(['No', 'Cancel', 'Yes, but change the priority', 'Sí, pero espera', ''].map(spokenProposalDecision))
-      .toEqual([false, false, false, false, undefined])
   })
 
   it('rejects permissions, unrelated settings and malformed setting values', () => {
@@ -2329,12 +2427,12 @@ describe('Sparky proposals', () => {
       const canceled = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Canceled' }])
       await canceled.decide(false)
       await expect(canceled.decide(true)).rejects.toThrow('no longer available')
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Proposal canceled.')
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Cancelled')
 
       const stale = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Stale' }, { kind: 'review-again', task: task.code }])
       ctx.projects.record(task.id, { status: 'Backlog' })
       await stale.decide(true)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toMatch(/Action 2: .*not in Review.*\n2 remaining actions were skipped/)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toMatch(/^The proposal could not run\. Action 2: .*not in Review[^\n]*$/)
       expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
 
       const failing = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Changed' }, { kind: 'create', name: 'Blocked' }, { kind: 'goal', goal: 'Skipped' }])

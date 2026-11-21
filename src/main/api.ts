@@ -38,7 +38,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import type {} from './core/sparky-desk'
-import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type SettingCall } from './core/sparky-proposals'
+import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
@@ -531,6 +531,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return handler(...args)
   }
 
+  const invokeProposal = (...call: CheckedAction['call']): unknown => {
+    const [method, ...args] = call
+    if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
+    if (method !== PR_RETRY) return handlers[method]!(...args)
+    const [, taskId, owner, token] = call
+    const task = ctx.projects.task(taskId)
+    if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
+    return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
+  }
+  const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? { by, invoke: invokeProposal } : undefined
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -677,25 +687,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
-    'projects.sparky.send': (id, message) => {
+    'projects.sparky.send': (id, message, spokenProposalId) => {
       const projectId = text(id, 'project')
       return ctx.sparkyDesk.send(projectId, text(message, 'message'), host.local, host.peer === undefined ? through() : null,
-        async () => (await readWorkload(projectId)).charts)
+        async () => (await readWorkload(projectId)).charts, proposalWindow, optionalText(spokenProposalId, 'proposal'))
     },
     'projects.sparky.workload': async id => (await readWorkload(text(id, 'project'))).charts,
     'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
-        (...call) => {
-          const [method, ...args] = call
-          if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
-          if (method !== PR_RETRY) return handlers[method]!(...args)
-          const [, taskId, owner, token] = call
-          const task = ctx.projects.task(taskId)
-          if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
-          return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
-        })
+        invokeProposal)
     },
     'projects.sparky.overview': id => {
       if (!host.local && (!coordinate || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
@@ -935,9 +937,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
-    'home.send': message => {
+    'home.send': (message, spokenProposalId) => {
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
-      return ctx.sparkyDesk.sendHome(text(message, 'message'), host.local)
+      return ctx.sparkyDesk.sendHome(text(message, 'message'), host.local, proposalWindow, optionalText(spokenProposalId, 'proposal'))
     },
     'home.retrySparky': (chatId, requestId) => {
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
@@ -947,7 +949,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
-        (...call) => call[0] === FINISH_REVIEW ? finishReview(call[1], call[2]) : handlers[call[0]]!(...call.slice(1)))
+        invokeProposal)
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {

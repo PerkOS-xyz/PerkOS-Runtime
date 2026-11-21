@@ -4,7 +4,7 @@ import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
 
-import type { ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
+import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
 type Appearance = NonNullable<Window['perkosTheme']>
 type Form = { kind: 'import'; theme: ThemeFile }
   | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
@@ -13,7 +13,7 @@ type Form = { kind: 'import'; theme: ThemeFile }
 declare global {
   interface Window {
     perkosTheme?: {
-      themes: Readonly<Record<string, { label: string; scheme: ThemeScheme }>>
+      themes: Readonly<Record<string, BuiltInTheme>>
       colorTokens: readonly string[]
       maxBytes: number
       parseTheme: (text: string, bytes: number) => ThemeFile
@@ -44,7 +44,8 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
   const tokens: Record<string, string> = {}
   for (const token of [...appearance.colorTokens, '--radius', '--font-display', '--font-mono']) {
-    tokens[token] = appearance.serializeColor(token, read(token))
+    const value = read(token)
+    if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
   }
   return { name, scheme, version: 1, tokens }
 }
@@ -213,7 +214,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             })}
           </div>
           <div className="theme-grid" role="group" aria-label="Themes">
-            {Object.entries(appearance.themes).map(([id, { label, scheme }]) => {
+            {Object.entries(appearance.themes).map(([id, { label, scheme, caption }]) => {
               const theme = appearance.getCustomTheme(id)
               return (
                 <div className="theme-entry" key={id} role="group" aria-label={label}>
@@ -221,6 +222,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                     <ThemePreview id={id} theme={theme} />
                     <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
                   </button>
+                  {caption && <small className="theme-caption">{caption}</small>}
                   <div className="theme-actions">
                     {(['Export', 'Duplicate'] as const).map(action => (
                       <button key={action} type="button" className="ghost" disabled={reading} onClick={event => {

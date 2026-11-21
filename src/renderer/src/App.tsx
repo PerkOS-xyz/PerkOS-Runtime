@@ -91,7 +91,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
-  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; version: number } | undefined>()
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; notifications?: true; version: number } | undefined>()
   const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
   const navigate = useCallback((action: () => void): void => {
     if (leaveProjectSettings.current) leaveProjectSettings.current(action)
@@ -458,7 +458,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updateForcedUntil: computer.updateForcedUntil, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -466,6 +466,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       name: chip.name,
       local: false,
       offline: chip.offline,
+      updateForcedUntil: nodes.find(node => node.id === chip.nodeId)?.updateForcedUntil,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       runtimes: teams[chip.nodeId]?.runtimes,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
@@ -882,7 +883,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason} />)}
+        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason}
+          {...(view === 'project' && project?.id === id ? { onOpen: () => navigate(() => {
+            setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
+          }) } : {})} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
@@ -946,10 +950,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
             onPickNode={pickNode}
-            onSend={text => {
+            onSend={(text, proposalId) => {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
-              return window.perkos.home.send(text).then(() => true, (error: unknown) => {
+              const send = proposalId === undefined ? window.perkos.home.send(text) : window.perkos.home.send(text, proposalId)
+              return send.then(() => true, (error: unknown) => {
                 setNotice({ chatId: sparky.id, text: reason(error) })
                 return false
               })

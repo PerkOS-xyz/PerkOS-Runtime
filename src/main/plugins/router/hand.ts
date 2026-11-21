@@ -76,7 +76,7 @@ export class RouterHand extends Service {
 
   private builder({ id, name, runtime, role }: Pick<Bot, 'id' | 'name' | 'runtime' | 'role'>): RouterStatus['builders'][number] {
     const idleSince = this.lastEnded.get(id)
-    return { id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime), free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
+    return { id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime), free: this.ctx.get('runtimes')?.connectionRestUntil(runtime) === undefined && !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
   }
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
@@ -180,7 +180,7 @@ export class RouterHand extends Service {
       nodeId: self.id,
       name: self.name,
       stopped: brakes.stopped,
-      updating: nodes.updater?.updating === true || nodes.updater?.applying === true,
+      updating: nodes.updater?.holdingStarts === true,
       updatePending: self.updatePending === true,
       takes: this.takes,
       limit,
