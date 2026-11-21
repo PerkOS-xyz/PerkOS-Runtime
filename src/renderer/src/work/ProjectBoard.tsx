@@ -23,6 +23,7 @@ import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
 import { SparkyNotes } from './SparkyNotes'
 import { ProjectNotifications } from './ProjectNotifications'
+import { SettingSelect } from '../settings/SettingControls'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
@@ -561,7 +562,17 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const shortcut = mac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M'
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
-    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}{finishedToday > 0 && <span className="done-today">+{finishedToday} today</span>}</span>,
+    progress: <div className="board-progress">
+      <SettingSelect label="Cycle" value={shown} onChange={value => {
+        setSelected(value === current ? undefined : value)
+        setDialog(undefined)
+      }} options={(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => ({
+        value: c.id,
+        label: `Cycle ${c.number}${c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}`,
+      }))} />
+      {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}
+      {finishedToday > 0 && <span className="done-today">+{finishedToday} today</span>}
+    </div>,
     needsYou: <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
       <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={setNotificationsOpen}
         projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
