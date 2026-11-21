@@ -183,8 +183,8 @@ class FreeRuntime implements BotRuntime {
     return {
       ...base,
       ...(cooling.length === 0 ? {} : { cooling }),
-      state: 'ready',
-      detail: `Answers come from ${names}, not this computer.`,
+      state: cooling.length === attempts.length ? 'busy' : 'ready',
+      detail: cooling.length === attempts.length ? 'All connected providers are resting.' : `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
       defaultModel: `${first.free.id}/${first.model}`,
       modelCatalog: (await Promise.all(attempts.map(async attempt => {

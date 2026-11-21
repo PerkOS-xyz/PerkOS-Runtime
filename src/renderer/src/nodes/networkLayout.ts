@@ -1,7 +1,7 @@
 /** Where everything on the network map sits, in one coordinate frame. Pure: no DOM. */
 
 export const CARD_W = 224
-export const CARD_H = 134
+export const CARD_H = 172
 /** How far outside its card an agent's ring runs. */
 export const RING = 46
 /** The distance between two agents along the ring. */

@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
 it.each([
+  ['updates-waiting', 'General', '.settings-update-status .hint', '59 builds behind main'],
+  ['updates-current', 'General', '.settings-update-status .hint', 'Up to date'],
   ['general', 'General', '[aria-labelledby="notifications-title"] [aria-live]', '4 of 5 on'],
   ['models', 'Models', '.models li', 'qwen2.5:7b'],
   ['voice', 'Voice', '.speech-models [aria-checked="true"]', 'Large, 620 MB'],
@@ -20,7 +22,7 @@ it.each([
   try {
     vi.resetModules()
     const { ShotSettings, shotSettingsTab } = await import('../src/renderer/src/ShotSettings')
-    expect(shotSettingsTab).toBe(view === 'computer-held' ? 'computer' : view)
+    expect(shotSettingsTab).toBe(view.startsWith('updates-') ? 'general' : view === 'computer-held' ? 'computer' : view)
     await act(async () => { root.render(<ShotSettings tab={shotSettingsTab} />) })
     expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
     const field = host.querySelector(`[data-shot-ready] ${selector}`)

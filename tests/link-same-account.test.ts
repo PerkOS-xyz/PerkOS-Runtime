@@ -909,15 +909,17 @@ it('opens a link made by the account only for the computer that made it: its tok
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
 })
 
-it('asks no proof of a computer linked with a code, which is let in as before', async () => {
+it('admits a computer linked with a code by token even when its key is recorded', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
   await linkWithCode(laptop, home)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
-  expect(letIn(home)[0]).not.toHaveProperty('key')
+  expect(letIn(home)[0]).toMatchObject({ key: laptop.ctx.nodes.key?.jwk })
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   const answer = await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
   expect(answer.status).toBe(200)
+  const { ticket } = await answer.json() as { ticket: string }
+  expect(await opens(`ws://${home.address}/ws?ticket=${ticket}`)).toBe(true)
   expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
   expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)
 })
@@ -928,7 +930,7 @@ it('keeps the link of a computer whose proof is not taken, says why on that comp
   await laptop.ctx.nodes.link(home.address, '')
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // As a version from before this would do, or a computer that lost its key: it asks with its token alone.
-  const silent = vi.spyOn(laptop.ctx.account, 'proof').mockResolvedValue(undefined)
+  const silent = vi.spyOn(laptop.ctx.nodes.key!, 'proof').mockReturnValue('')
   await home.remote?.disable()
   await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
   await home.remote?.enable()
@@ -950,12 +952,16 @@ it('sends each linked computer a proof made for that one alone', async () => {
   const other = await computer({ serve: true })
   const laptop = await computer({ wallet: JULIA })
   const sent: Array<{ url: string; for?: string }> = []
-  const real = laptop.ctx.account.proof.bind(laptop.ctx.account)
-  vi.spyOn(laptop.ctx.account, 'proof').mockImplementation(async request => { sent.push({ url: request.url, ...(request.for === undefined ? {} : { for: request.for }) }); return real(request) })
+  const key = laptop.ctx.nodes.key!
+  const real = key.proof.bind(key)
+  vi.spyOn(key, 'proof').mockImplementation(request => {
+    sent.push({ url: request.url, ...(request.for === undefined ? {} : { for: request.for }) })
+    return real(request)
+  })
   await laptop.ctx.nodes.link(home.address, '')
   await linkWithCode(laptop, other)
   await until(() => laptop.ctx.nodes.list().every(node => node.state === 'online'))
-  // One for each, naming it; the one linked with a code gets one too and does not read it.
+  // One for each, including the computer linked with a code.
   expect(sent).toEqual(expect.arrayContaining([
     { url: `http://${home.address}/ticket`, for: home.ctx.nodes.self().id },
     { url: `http://${other.address}/ticket`, for: other.ctx.nodes.self().id },
@@ -1003,20 +1009,19 @@ it('remembers each computer\'s proofs apart, forgets them when they are out of t
   } finally { vi.restoreAllMocks() }
 }, 30_000)
 
-it('makes no key by being asked for a proof, sends none without one, and keeps trying when making one fails', async () => {
+it('proves code links with the startup key even when the account proof is unavailable', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
-  // Never signed in: nothing to prove with, and asking does not make it.
-  expect(await laptop.ctx.account.proof({ method: 'POST', url: `http://${home.address}/ticket`, for: 'x' })).toBeUndefined()
-  expect(await nodeKey(laptop.ctx.secrets, false)).toBeUndefined()
-  // The keychain fails each time a proof is asked for: the link made with a code still opens, and comes back.
-  vi.spyOn(laptop.ctx.account, 'proof').mockRejectedValue(new Error('The keychain is locked.'))
+  expect(laptop.ctx.account.get()).toBeUndefined()
+  expect(await nodeKey(laptop.ctx.secrets, false)).toMatchObject({ jwk: laptop.ctx.nodes.key?.jwk })
+  const accountProof = vi.spyOn(laptop.ctx.account, 'proof').mockRejectedValue(new Error('Account proof unavailable.'))
   await linkWithCode(laptop, home)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await home.remote?.disable()
   await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
   await home.remote?.enable()
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(accountProof).not.toHaveBeenCalled()
 })
 
 it('keeps no key of a computer that does not say it will prove it, and lets that one in by its token as it expects', async () => {
@@ -1028,7 +1033,7 @@ it('keeps no key of a computer that does not say it will prove it, and lets that
     const { proves: _proves, ...rest } = claims
     return sign.call(this, typ, rest)
   })
-  vi.spyOn(laptop.ctx.account, 'proof').mockResolvedValue(undefined)
+  vi.spyOn(laptop.ctx.nodes.key!, 'proof').mockReturnValue('')
   await laptop.ctx.nodes.link(home.address, '')
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   expect(letIn(home)[0]).not.toHaveProperty('key')

@@ -1,3 +1,4 @@
+import { concreteModel } from '../../shared/model'
 import type { Log } from './log'
 import type { Usage as UsageLedger } from './usage'
 import { randomUUID } from 'node:crypto'
@@ -9,12 +10,11 @@ import type { RuntimeChunk } from './runtime'
 type Kind = 'build' | 'review' | 'chat' | 'coordinator' | 'repair'
 type Usage = Extract<RuntimeChunk, { type: 'usage' }>
 
-export function journalModel(identity: RuntimeIdentity, runtime?: string): string {
-  const model = identity.model.trim()
-  if (!model || /^(default model|default)$/i.test(model)) return 'unknown'
-  if (runtime === 'claude-code' && /^(sonnet|opus|haiku)(?:\[1m\])?$/.test(model)) return 'unknown'
-  if (runtime === 'codex' && identity.modelSource === 'default') return 'unknown'
-  return model
+export function journalIdentity(identity: RuntimeIdentity, runtime?: string, starting = false) {
+  const { model, modelSource, ...details } = identity
+  const name = concreteModel(model, runtime)
+  const source = modelSource ?? (starting && name === undefined ? 'default' : undefined)
+  return { ...details, ...(name === undefined ? {} : { model: name }), ...(source === undefined ? {} : { modelSource: source }) }
 }
 
 export class RunJournal {
@@ -68,7 +68,7 @@ export class RunJournal {
     this.finished = true
     this.unwatch?.()
     const { taskId, runId, attemptId, projectId, agentId } = this.fields
-    const model = journalModel(this.identity, this.runtime)
+    const identity = journalIdentity(this.identity, this.runtime)
     let input = 0, output = 0
     let cached: number | undefined
     let turns: number | undefined
@@ -79,7 +79,7 @@ export class RunJournal {
       if (use.turns !== undefined) turns = (turns ?? 0) + use.turns
       try { this.ledger?.record({
         at: use.at, botId: agentId ?? '', runtime: this.runtime, route: use.route ?? this.runtime,
-        model: use.model === undefined ? model : journalModel({ model: use.model }), prompt: use.prompt, output: use.output,
+        model: concreteModel(use.model) ?? identity.model ?? 'unknown', prompt: use.prompt, output: use.output,
         taskId, runId, attemptId, projectId, chatId: this.chatId,
       }) } catch (error) { this.log?.error('io.step', 'run-journal.ts record usage', error, this.fields) }
     }
@@ -90,8 +90,8 @@ export class RunJournal {
     this.log?.write('info', 'run.finished', {
       ...this.fields,
       data: {
-        kind: this.kind, attemptId, agentId, ...(this.chatId === undefined ? {} : { chatId: this.chatId }), runtime: this.runtime, model,
-        cliVersion: this.identity.cliVersion ?? null, ...(this.identity.effort === undefined ? {} : { effort: this.identity.effort }),
+        kind: this.kind, attemptId, agentId, ...(this.chatId === undefined ? {} : { chatId: this.chatId }), runtime: this.runtime, ...identity,
+        cliVersion: this.identity.cliVersion ?? null,
         durationMs, firstOutputMs: this.firstOutputMs, outcome,
         ...(turns === undefined ? {} : { turns }),
         ...(this.tools.size || turns !== undefined ? { toolCalls: this.tools.size } : {}),
