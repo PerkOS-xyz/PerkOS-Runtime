@@ -3362,6 +3362,20 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-head .project-control-title { flex: 1 1 14ch; min-width: 14ch; font-size: 20px; }
 .project-head .board-name { display: block; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-head .board-progress { padding: 3px 6px; font-size: 10px; }
+/* Anchor the menu outside the scrolling header row. */
+.board-progress .setting-select { anchor-scope: --cycle-trigger; }
+.board-progress .setting-select-trigger { anchor-name: --cycle-trigger; }
+.board-progress .setting-select-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-progress .setting-options {
+  position: fixed;
+  position-anchor: --cycle-trigger;
+  position-area: bottom span-right;
+  position-try-fallbacks: flip-inline;
+  inset: auto;
+  margin-top: 4px;
+  min-width: anchor-size(width);
+  white-space: normal;
+}
 .project-head .board-progress-bar { display: none; }
 .project-head-row > .project-control > button, .project-more .ghost, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
 .project-head .icon-label { gap: 4px; }
@@ -3397,7 +3411,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .project-head-primary { flex-wrap: wrap; }
   .project-head-row > .project-control-plan, .project-head-row > .project-control-settings { display: none; }
   .project-head .project-control-more { display: block; }
-  .project-head .board-progress select { field-sizing: content; width: auto; min-width: 0; }
   .project-head .board-goal { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 }
 
@@ -4013,7 +4026,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .board[data-maximized='true'] .project-control-task { order: 0; }
 .board[data-maximized='true'] .project-control-plan,
 .board[data-maximized='true'] .project-control-more { display: block; }
-.board[data-maximized='true'] .board-progress select { max-width: 24ch; }
+.board[data-maximized='true'] .board-progress .setting-select-trigger { max-width: 24ch; }
 .board[data-maximized='true'] .board-area { position: relative; }
 .project-knowledge { display: contents; }
 .board[data-maximized='true'] .project-knowledge {
@@ -4322,7 +4335,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .project-head .project-head-primary, .project-head .project-head-secondary { flex-wrap: nowrap; }
   .project-head .project-head-primary { overflow-x: auto; scrollbar-width: none; gap: 5px; }
   .project-head .board-progress { gap: 4px; }
-  .project-head .board-progress select { max-width: 12ch; }
+  .project-head .board-progress .setting-select-trigger { max-width: 18ch; }
 }
 @media (721px <= width < 850px) {
   .project-head-primary .auto-run-label { display: none; }

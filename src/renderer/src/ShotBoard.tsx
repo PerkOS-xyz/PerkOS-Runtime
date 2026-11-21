@@ -16,6 +16,7 @@ import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
 import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
+import { cycleId } from '../../shared/cycles'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -26,6 +27,17 @@ const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
+if (shotOptions.has('cycles')) {
+  const previous = cycleId(project.id, 1)
+  const current = cycleId(project.id, 2)
+  const startedAt = now - 7 * 24 * 60 * 60_000
+  project.currentCycleId = current
+  project.cycles = [
+    { id: previous, number: 1, startedAt: 0, closedAt: startedAt },
+    { id: current, number: 2, startedAt },
+  ]
+  for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
+}
 const notificationsShot = shotOptions.has('notifications')
 const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
