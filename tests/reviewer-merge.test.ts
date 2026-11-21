@@ -169,6 +169,87 @@ it.each([false, true])('checks while another computer holds the turn and recheck
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
 })
 
+it('merges a second task while the first task is still running merge checks', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const firstStore = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
+  const secondStore = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-2')
+  const second = join(dir, 'second-computer')
+  sh(dir, 'clone', '-q', origin, second)
+  sh(second, 'switch', '-qc', 'second-task')
+  writeFileSync(join(second, 'second-feature'), 'a separate change\n')
+  sh(second, 'add', 'second-feature')
+  sh(second, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Second task')
+  const secondHead = sh(second, 'rev-parse', 'HEAD')
+  const secondTask = { ...task, id: 't2', branch: 'second-task', pr: 'https://github.com/a/b/pull/2', reviewTree: sh(second, 'rev-parse', 'HEAD^{tree}') }
+  const stop = AbortSignal.timeout(20_000)
+  let secondMerged = false
+  const secondApi = async (args: string[]) => {
+    if (args.includes('PUT')) {
+      expect(args).toContain('repos/a/b/pulls/2/merge')
+      expect(args).toContain(`sha=${secondHead}`)
+      expect(await secondStore.observe!(stop)).toMatchObject({ code: 'TASK-2' })
+      secondMerged = true
+      return JSON.stringify({ merged: true })
+    }
+    if (args.includes('repos/a/b/pulls/2')) {
+      const pr = JSON.parse(await github(args))
+      return JSON.stringify({ ...pr, head: { ...pr.head, ref: secondTask.branch, sha: secondHead } })
+    }
+    return github(args)
+  }
+  let releaseChecks!: () => void
+  const finishChecks = new Promise<void>(resolve => { releaseChecks = resolve })
+  const firstCheck = vi.spyOn(shell, 'runShell').mockImplementation(async () => {
+    await finishChecks
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const first = mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: vi.fn(),
+    runAttempt: (finish, validate) => withMergeTurn(firstStore, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
+  })
+  try {
+    await vi.waitFor(() => expect(firstCheck).toHaveBeenCalled(), { timeout: 15_000 })
+    expect(await firstStore.observe!(stop)).toBeUndefined()
+    expect(await mergeReviewedTask(second, project, secondTask, { ...review, taskId: secondTask.id }, 'owner', secondApi, approved, undefined, {
+      ...options, beforeTurn: vi.fn(),
+      // The second task's checks pass on a peer with its own check slots.
+      peerChecks: async () => true,
+      runAttempt: (finish, validate) => withMergeTurn(secondStore, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
+    })).toContain('Merged by PerkOS Runtime')
+    expect(secondMerged).toBe(true)
+    expect(merged).toBe(false)
+  } finally {
+    releaseChecks()
+    await first
+  }
+  expect(await first).toContain('Merged by PerkOS Runtime')
+})
+
+it('holds the merge turn for the check rerun when main moves during the initial checks', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const store = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
+  const stop = AbortSignal.timeout(20_000)
+  const checked: { base: string; holder: unknown }[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    checked.push({ base: sh(cwd, 'rev-parse', 'HEAD'), holder: await store.observe!(stop) })
+    if (checked.length === 1) advance('main-only.txt', 'main moved during checks\n')
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: vi.fn(),
+    runAttempt: (finish, validate) => withMergeTurn(store, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
+  })).toContain('Merged by PerkOS Runtime')
+  expect(checked).toEqual([
+    { base: seedBase, holder: undefined },
+    { base, holder: { code: 'TASK-1', startedAt: expect.any(Number) } },
+  ])
+  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+})
+
 it('lets the next computer take an abandoned turn at expiry and fences off stale releases', async () => {
   const origin = join(dir, 'origin')
   scratchPush(dir, origin)
