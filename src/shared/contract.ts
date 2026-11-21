@@ -31,7 +31,7 @@ export interface BuilderStatus {
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default' | 'expected'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A runtime report about a command. */
 export type CommandOutcome = 'ran' | 'denied'
