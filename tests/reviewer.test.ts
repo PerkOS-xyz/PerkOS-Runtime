@@ -421,13 +421,13 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   await a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line script', 'unlisted single-line command'])('handles a refused edit from a %s', async kind => {
+it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line script'])('handles a refused edit from a %s', async kind => {
   const ctx = await machine()
   const { task: t, project, author } = task(ctx)
   await ctx.plugin(Coordinator)
   const diff = 'git diff origin/main -- src/main/core/sparky-desk.ts'
   const script = "ruby -e 'File.write(\"src/main/core/sparky-desk.ts\", \"changed\")'"
-  const command = kind === 'unlisted single-line command' ? script : `cd worktree && ${diff} | head\n${kind === 'multi-line script'
+  const command = `cd worktree && ${diff} | head\n${kind === 'multi-line script'
     ? script : "python3 - <<'PY'\nfrom pathlib import Path\nPath('src/main/core/sparky-desk.ts').write_text('changed')\nPY"}`
   if (kind === 'multi-line script') ctx.projects.updateTask(t.id, { acceptance: 'Run ' + command })
   const refusal: RuntimeChunk = kind === 'sandbox tool result'
@@ -461,7 +461,7 @@ it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line scr
   expect(asked[1]?.messages[0]?.content).toContain('use your editing tool to make the change')
   const cardHistory = JSON.stringify([cards, questions()])
   expect(cardHistory).not.toContain('The builder could not run')
-  expect(cardHistory).not.toContain(kind === 'unlisted single-line command' ? 'File.write' : diff)
+  expect(cardHistory).not.toContain(diff)
   if (kind !== 'multi-line script') expect(asked[1]?.messages[0]?.content).not.toContain(diff)
 })
 

@@ -4709,14 +4709,15 @@ export class Work extends Service {
           if (outcome === 'ran') ran = true
           else denied = true
         }, (command, reason, refused) => {
-          if (refused && (/[\r\n]/.test(command) || editsFiles(command) ||
-            (!checks.some(check => check.command === command) && !taskNamesCommand(command)))) {
+          if (refused && (/[\r\n]/.test(command) || editsFiles(command))) {
             refusedEdit = true
             run.state.text = ''
             proofIssues.delete(command)
             return true
           }
-          if (reason === undefined) proofIssues.delete(command)
+          if (reason === undefined || (refused && !checks.some(check => check.command === command) && !taskNamesCommand(command))) {
+            proofIssues.delete(command)
+          }
           else proofIssues.set(command, { command, reason })
           return false
         })
