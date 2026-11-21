@@ -96,6 +96,9 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     if (change === 'unreadable turn') {
       await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(MERGE_TURN_WAITING)
       expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
+        taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
+      }))
       expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
       expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.blocked', expect.anything())
       readable = true

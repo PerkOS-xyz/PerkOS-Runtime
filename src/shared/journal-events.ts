@@ -78,6 +78,7 @@ export const journalEvents = {
   'merge.turn_taken': ['version', 'expiresAt'],
   'merge.turn_released': ['version', 'expiresAt'],
   'merge.turn_expired': ['version', 'expiresAt'],
+  'merge.turn_store_failed': ['operation', 'error'],
   'node.check-failed': ['reason'],
   'node.closed': ['peerNodeId', 'why'],
   'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'tempC', 'tempCriticalC', 'main', 'processCpuUnit', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],

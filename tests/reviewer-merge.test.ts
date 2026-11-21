@@ -175,12 +175,14 @@ it('merges through the local path when the server persistently rejects turn tag 
   const stop = AbortSignal.timeout(10_000)
   const notice = vi.fn()
   const journal = vi.fn()
+  const storeError = vi.fn()
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
-  expect(await mergeReviewedTask(repo, project, task, review, task.ownerNode, github, approved, undefined, {
-    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, notice, journal, check, { pollMs: 10 }),
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, notice, journal, check, { pollMs: 10, storeError }),
   })).toBe("Merged by PerkOS Runtime after Reviewer's review")
   expect(merged).toBe(true)
   expect(take).toHaveBeenCalledTimes(3)
+  expect(storeError.mock.calls).toEqual(Array.from({ length: 3 }, () => ['take', expect.any(Error)]))
   expect(notice.mock.calls).toEqual([[MERGE_TURN_WAITING], [MERGE_TURN_LOCAL]])
   expect(journal).not.toHaveBeenCalled()
 })

@@ -29,7 +29,11 @@ export async function withMergeTurn<T>(
   store: MergeTurnStore, stop: AbortSignal, validate: () => void,
   waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
   run: (turn?: MergeTurn) => Promise<T>,
-  { pollMs = 5_000, canTake = () => true }: { pollMs?: number; canTake?: () => boolean } = {},
+  { pollMs = 5_000, canTake = () => true, storeError }: {
+    pollMs?: number
+    canTake?: () => boolean
+    storeError?: (operation: 'take' | 'release', error: unknown) => void
+  } = {},
 ): Promise<T> {
   let announced = false
   let failures = 0
@@ -43,7 +47,9 @@ export async function withMergeTurn<T>(
       try {
         taken = await store.take(expiresAt, stop)
         failures = 0
-      } catch {
+      } catch (error) {
+        stop.throwIfAborted()
+        storeError?.('take', error)
         // A failed store operation waits before falling back. A held turn resets the error count.
         failures += 1
       }
@@ -83,7 +89,10 @@ export async function withMergeTurn<T>(
         clearTimeout(timer)
         if (Date.now() < lease.expiresAt) {
           // A late release cannot clear a successor's turn.
-          const released = await store.release(lease).then(() => true, () => false)
+          const released = await store.release(lease).then(() => true).catch(error => {
+            storeError?.('release', error)
+            return false
+          })
           if (released) journal('merge.turn_released', lease)
         }
       }

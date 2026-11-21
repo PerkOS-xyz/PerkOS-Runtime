@@ -933,6 +933,9 @@ export class Work extends Service {
         },
           (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
             canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying,
+            storeError: (operation, error) => this.ctx.get('log')?.write('warn', 'merge.turn_store_failed', {
+              ...fields, data: { operation, error: error instanceof Error ? error.message : String(error) },
+            }),
           })
       }
       const previous = this.mergeLine.get(task.projectId)
