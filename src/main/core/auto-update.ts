@@ -8,7 +8,9 @@ import { projectEnvironment } from './project-env'
 import { trackGitMutation } from './git'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
-import type { ComputerVersion, Project } from '../../shared/contract'
+import type { ComputerVersion, Project, UpdateAnswer } from '../../shared/contract'
+
+type UpdateDecision = Exclude<UpdateAnswer, 'unsupported' | 'no-answer'>
 
 export function updateEnabled(saved: boolean | undefined, nodeId: string, projects: readonly Pick<Project, 'merger'>[]): boolean {
   return saved ?? projects.some(project => project.merger?.nodeId === nodeId)
@@ -106,7 +108,7 @@ export class AutoUpdate {
    * change asks for it, so it must not turn the person's own actions away.
    */
   get updating(): boolean {
-    return this.installing || (this.status.keepLatest === true && this.drainingAt !== undefined)
+    return this.installing || (this.wantsUpdate && this.drainingAt !== undefined)
   }
   get holdingStarts(): boolean { return this.applying || this.takingGap || (this.status.keepLatest === true && this.forcedAt !== undefined) }
 
@@ -122,8 +124,13 @@ export class AutoUpdate {
   private drainingAt?: number
   private retryAt = 0
   private manual = false
+  private oneShot = false
   private sparkyRestartAccepted = false
   private sparkyWaitUntil?: number
+
+  private get wantsUpdate(): boolean {
+    return this.status.keepLatest === true || this.oneShot
+  }
 
   private startsAllowedLogged = false
   private readonly pendingLogged = new Set<string>()
@@ -180,7 +187,7 @@ export class AutoUpdate {
   holdForGap(): boolean {
     if (this.takingGap) return true
     const now = Date.now()
-    if (this.applying || !this.status.keepLatest || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
+    if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
       || this.forcedAt !== undefined || now < this.retryAt || !(this.manual || this.settled(now))
       || !this.options.canTakeGap?.() || this.waitForSparky()) return false
     this.gapAt = now
@@ -208,7 +215,7 @@ export class AutoUpdate {
 
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
-    if (!enabled && !this.applying) {
+    if (!enabled && !this.applying && !this.oneShot) {
       this.clearTarget()
       this.releaseDrain()
       this.retryAt = 0
@@ -231,6 +238,15 @@ export class AutoUpdate {
     await this.check(true, true, true)
   }
 
+  /** Acknowledge the decision before building or restarting closes the link. */
+  async requestUpdate(): Promise<UpdateDecision> {
+    while (this.checking && !this.applying) await this.checking
+    if (this.applying) return 'updating'
+    return new Promise(resolve => {
+      void this.check(true, true, true, resolve).then(() => resolve('unavailable'), () => resolve('unavailable'))
+    })
+  }
+
   private deferUpdate(): void {
     if (this.drainingAt === undefined || this.installing) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
@@ -244,9 +260,10 @@ export class AutoUpdate {
 
   /** Recheck after any in-flight look has finished reading the current work state. */
   async workFinished(mayCheck = () => true): Promise<void> {
-    if (!this.updating || this.applying) return
+    const waiting = () => this.updating || (this.oneShot && !this.waitForSparky())
+    if (!waiting() || this.applying) return
     await this.checking
-    if (this.updating && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
+    if (waiting() && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
   }
 
   private clearTarget(): void {
@@ -279,25 +296,25 @@ export class AutoUpdate {
     return this.holdingStarts
   }
 
-  async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
+  async check(dispatch = false, forceFetch = false, requested = false, answer?: (decision: UpdateDecision) => void): Promise<void> {
     if (!requested && !this.updating && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
-    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested)).finally(() => {
+    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested, answer)).finally(() => {
       this.checking = undefined
       if (this.syncWaitStatus()) this.options.changed()
     })
     return this.checking
   }
 
-  private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
+  private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, answer?: (decision: UpdateDecision) => void): Promise<void> {
     if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (!this.takingGap && this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+    if (answer === undefined && !this.takingGap && this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
       this.deferUpdate()
       return
     }
     this.holdForGap()
-    if (this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
+    if (answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -328,8 +345,9 @@ export class AutoUpdate {
     let waitedMs = 0
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
+    if (answer !== undefined) this.oneShot = true
     try {
-      const blocked = !this.status.keepLatest ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      const blocked = !this.wantsUpdate ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
       if (blocked) {
         this.status.updateBlocked = blocked
         if (!this.blockedLogged.has(blocked)) {
@@ -351,7 +369,7 @@ export class AutoUpdate {
           if (build !== undefined) this.status.latestBuild = build
         }
       }
-      if (!this.status.keepLatest) return
+      if (!this.wantsUpdate) return
       target = this.fetchedTarget
       const before = await git('rev-parse', 'HEAD')
       this.logCheck(target === before ? {} : { target })
@@ -361,6 +379,7 @@ export class AutoUpdate {
         this.clearTarget()
         this.retryAt = 0
         this.manual = false
+        answer?.('up-to-date')
         return
       }
       if (this.lastStartedTarget !== target) {
@@ -369,12 +388,12 @@ export class AutoUpdate {
       }
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
-      if (!this.status.keepLatest) return
+      if (!this.wantsUpdate) return
       if (this.target !== target) {
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
-          if (!this.status.keepLatest) return
+          if (!this.wantsUpdate) return
           const oldest = Number(commits.split('\n')[0]) * 1000
           this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
         }
@@ -388,12 +407,13 @@ export class AutoUpdate {
       }
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
-      if (requested) this.manual = true
+      if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
       this.holdForGap()
       const due = this.manual || this.retryAt > 0 || this.settled(now)
       waiting = true
       if (due && this.waitForSparky()) {
         this.status.updatePending = true
+        answer?.('after-runs')
         return
       }
       if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
@@ -417,7 +437,10 @@ export class AutoUpdate {
         try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
         catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
       }
-      if (this.drainingAt === undefined || busy) return
+      if (this.drainingAt === undefined || busy) {
+        answer?.('after-runs')
+        return
+      }
       waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
       if (this.forcedAt !== undefined) {
         this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
@@ -425,6 +448,7 @@ export class AutoUpdate {
       waiting = false
       this.installing = true
       this.publishStatus()
+      answer?.('updating')
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -483,7 +507,7 @@ export class AutoUpdate {
       await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
       if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
-      if (stage === 'fetch' && !this.status.keepLatest) return
+      if (stage === 'fetch' && !this.wantsUpdate) return
       this.failed = { target, at: Date.now() }
       this.manual = false
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
@@ -494,6 +518,7 @@ export class AutoUpdate {
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
       if (!ready && !waiting) {
+        this.oneShot = false
         this.sparkyRestartAccepted = false
         delete this.status.updatingTo
         delete this.status.updatePending
@@ -523,6 +548,7 @@ export class AutoUpdate {
         if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
+        this.oneShot = false
         this.manual = false
         this.sparkyRestartAccepted = false
         this.installing = this.running = false

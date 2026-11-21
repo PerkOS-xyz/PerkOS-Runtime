@@ -31,7 +31,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { buildAvailability, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
@@ -855,7 +855,7 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: this.ctx.projects.board(project.id), promised: {} }
     return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: 'not answering' as const }
+      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
       return { node, status, ...buildAvailability(node.id, input) }
     })
@@ -863,8 +863,10 @@ export class SparkyDesk extends Service {
 
   private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
     return this.liveBuilders(project, peers).map(({ node, status, builders, reason }) => {
-      if (node.state === 'offline') return node.name + ': offline (slots unknown).'
-      if (status === undefined || reason === 'old status' || reason === 'other version') {
+      if (node.state === 'offline') {
+        return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
+      }
+      if (status === undefined || Date.now() - status.at > ROUTER_STATUS_MAX_AGE_MS || status.version !== ROUTING_VERSION) {
         return node.name + ': slots unknown (' + reason + ').'
       }
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
@@ -877,6 +879,7 @@ export class SparkyDesk extends Service {
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
     const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
+      if (reason === BUILD_NODE_EXCLUDED) return label + reason
       if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
       return label + (builders?.slice(0, 20)
         .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason)

@@ -1,5 +1,6 @@
 async function prepare({ contents, view }) {
   const settingsLimits = view === 'project-settings-limits'
+  const settingsRouting = view === 'project-settings-routing'
   const settingsBottom = view === 'project-settings-bottom'
   await contents.executeJavaScript(`(async () => {
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
@@ -10,7 +11,7 @@ async function prepare({ contents, view }) {
     await frame()
     const page = document.querySelector('main[aria-label="Project settings"]')
     if (!page) throw new Error('Project settings did not open')
-    const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : 'Workspace'
+    const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : ${settingsRouting} ? 'Routing' : 'Workspace'
     Array.from(page.querySelectorAll('nav button')).find(button => button.textContent === section)?.click()
     await frame()
     if (${settingsBottom}) {
@@ -28,6 +29,6 @@ async function prepare({ contents, view }) {
   })()`)
 }
 
-export default ['project-settings', 'project-settings-bottom', 'project-settings-limits'].map(name => ({
+export default ['project-settings', 'project-settings-bottom', 'project-settings-limits', 'project-settings-routing'].map(name => ({
   name, component: 'ShotBoard', query: { shot: 'board' }, prepare, paint: true,
 }))

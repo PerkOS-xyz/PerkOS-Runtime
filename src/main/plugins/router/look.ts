@@ -4,7 +4,7 @@ import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { placeNew, readyToRoute, routeMoves, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, placeNew, readyToRoute, routeMoves, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -265,9 +265,11 @@ export class RouterLook {
       const byId = new Map(board.map(task => [task.id, task]))
       for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused, settings: project.router?.settings })) {
         if (this.disposed || this.ctx.brakes.stopped) return
-        const router = this.ctx.projects.router(project.id)
-        if (router?.nodeId !== self || router.moves !== true
+        const currentProject = this.ctx.projects.project(project.id)
+        const router = currentProject?.router
+        if (currentProject === undefined || router?.nodeId !== self || router.moves !== true
           || JSON.stringify(router.settings) !== JSON.stringify(project.router?.settings)) break
+        if (buildNodeExclusion(currentProject, placement.to.nodeId) !== undefined) continue
         if (placement.to.nodeId === self && placement.from !== self && !this.ctx.router.takes) continue
         const task = this.ctx.projects.task(placement.taskId)
         const asked = task?.placement?.at
@@ -290,6 +292,7 @@ export class RouterLook {
         if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
           || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false
           || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)) break
+        if (buildNodeExclusion(currentProject, move.to.nodeId) !== undefined) continue
         if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
         const task = this.ctx.projects.task(move.taskId)

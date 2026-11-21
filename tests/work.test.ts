@@ -571,7 +571,8 @@ it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal',
     await ctx.plugin(Coordinator)
     const split = vi.spyOn(ctx.coordinator, 'splitOversized')
     const { task } = setup(ctx)
-    const item = task('Whole change')
+    const item = task('Whole change', 'Build the first feature\nBuild the second feature')
+    ctx.projects.updateTask(item.id, { acceptance: 'First feature works\nSecond feature works' })
     let answerSparky!: (answer: string) => void
     const answer = new Promise<string>(resolve => { answerSparky = resolve })
     const consult = vi.spyOn(ctx.work, 'consult').mockReturnValueOnce(answer)

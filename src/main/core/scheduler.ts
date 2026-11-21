@@ -20,6 +20,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemot
 import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
 import { localRuntimeAccess } from './runtime'
+import { buildNodeExclusion, BUILD_NODE_EXCLUDED, neverStarted } from '../../shared/routing'
 import { waitingFor } from '../../shared/tasks'
 
 export { waitingFor }
@@ -147,9 +148,11 @@ export class Scheduler extends Service {
     const agentName = assigned?.name ?? task.agentName ?? 'Assigned agent'
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
     const computers = [...(commandRetry ? [] : [self]), ...(!commandRetry && project.router?.moves === true ? [] : this.ctx.nodes.list().filter(node => node.state === 'online'))]
+    const excluded = computers.filter(computer => buildNodeExclusion(project, computer.id) !== undefined)
+    const destinations = computers.filter(computer => buildNodeExclusion(project, computer.id) === undefined)
     const roster = this.ctx.get('roster')?.list() ?? []
     const access = project.access ?? 'ask'
-    const results = await Promise.allSettled(computers.map(async computer => {
+    const results = await Promise.allSettled(destinations.map(async computer => {
       const local = computer.id === self.id
       const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
       const [bots, states, capacity, orgs, load] = await Promise.all([
@@ -194,13 +197,17 @@ export class Scheduler extends Service {
       || (waitingFor(this.ctx.projects.board(project.id)).get(task.id)?.length ?? 0) > 0
       || (chosen.computer.id !== self.id && ((!commandRetry && currentProject.router?.moves === true)
         || !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online')))
+      || buildNodeExclusion(currentProject, chosen.computer.id) !== undefined
       || currentProject.rebalanceWaiting === false
-      || (!commandRetry && !this.ctx.work.busy(task.agentId ?? ''))) return false
+      || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
-    const why = commandRetry ? `${agentName} cannot run commands` : `${agentName} was busy`
+    const why = commandRetry ? `${agentName} cannot run commands`
+      : buildNodeExclusion(currentProject, self.id) ?? `${agentName} was busy`
     this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}`, ...(commandRetry && (current.status !== 'Backlog' || current.dispatchState !== undefined) ? { commandRetry: true } : {}) })
-    this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why } })
+    this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why, ...(excluded.length === 0 ? {} : {
+      skipped: excluded.map(computer => ({ nodeId: computer.id, name: computer.name, reason: BUILD_NODE_EXCLUDED })),
+    }) } })
     this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
     const reservations = reserved.get(to.ownerNode) ?? new Set<string>()
     reservations.add(to.agentId)
@@ -306,6 +313,19 @@ export class Scheduler extends Service {
             this.wakeForPlacement(current.placement.at + 45_000)
             continue
           }
+          const currentProject = this.ctx.projects.project(project.id)
+          if (currentProject === undefined) continue
+          const exclusion = buildNodeExclusion(currentProject, self)
+          if (exclusion !== undefined && neverStarted(current)) {
+            const moved = await this.rebalance(current, currentProject, reserved)
+            const waiting = this.ctx.projects.task(current.id)
+            const latest = this.ctx.projects.project(project.id)
+            if (!moved && waiting?.ownerNode === self && waiting.status === 'Backlog' && waiting.dispatchState === undefined
+              && waiting.waitNotice !== exclusion && latest && buildNodeExclusion(latest, self) !== undefined) {
+              this.ctx.projects.record(waiting.id, { waitNotice: exclusion })
+            }
+            continue
+          }
           const hasSlot = slotAvailable(task, current)
           const assigned = this.ctx.work.assignedAgent(current)
           if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', board)
@@ -332,6 +352,8 @@ export class Scheduler extends Service {
             }
             continue
           }
+          const latest = this.ctx.projects.project(project.id)
+          if (latest === undefined || (neverStarted(current) && buildNodeExclusion(latest, self) !== undefined)) continue
           if (!slotAvailable(task)) continue
           free -= 1
           taken.add(agentId)

@@ -51,22 +51,48 @@ async function machine(): Promise<Context> {
   return ctx
 }
 
-function board(ctx: Context) {
+function board(ctx: Context, prompt = 'Do the change', acceptance = 'Screenshots at three widths and tests pass') {
   ctx.bots.create({ name: 'Sparky', role: 'coordinator', runtime: 'builtin', model: '', instructions: '' })
   const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
   ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'builtin', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   ctx.projects.setReview(project.id, 'reviewer')
-  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', acceptance: 'Screenshots at three widths and tests pass', agentId: author.id, ownerNode: ctx.nodes.self().id })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt, acceptance, agentId: author.id, ownerNode: ctx.nodes.self().id })
   ctx.projects.record(task.id, { worktree: process.cwd() })
   return { project, task, author }
 }
 
-it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part without code files (%j)', async ({ files }) => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+it.each([false, true])('creates split parts with only original requirements (proposed additions: %s)', async withAdditions => {
+  const ctx = await machine()
+  const { project, task } = board(ctx, '1. Update the parser.\n2. Update the caller.', 'Parser tests pass. Caller tests pass.')
+  const extraWork = 'Reuse the screenshot list.'
+  const extraCheck = 'Leave the screenshot list unchanged.'
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { name: 'First', prompt: 'First change', acceptance: 'Works', files: ['package.json'] },
-    { name: 'Second', prompt: 'Second change', acceptance: 'Works', files: ['package.json'] },
+    { name: 'Parser', prompt: 'Update the parser.', acceptance: 'Parser tests pass.', files: ['package.json'] },
+    { name: 'Caller', prompt: 'Update the caller.' + (withAdditions ? ' ' + extraWork : ''),
+      acceptance: 'Caller tests pass.' + (withAdditions ? ' ' + extraCheck : ''), files: ['package.json'] },
+  ], note: 'Two changes.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, extraWork)).toBe(true)
+  expect(ctx.projects.board(project.id)).toEqual([
+    expect.objectContaining({ name: 'Parser', prompt: 'Update the parser.', acceptance: 'Parser tests pass.' }),
+    expect.objectContaining({ name: 'Caller', prompt: 'Update the caller.', acceptance: 'Caller tests pass.' }),
+  ])
+  const [message] = ctx.coordinator.messages(project.id)
+  if (withAdditions) {
+    expect(message?.text).toContain(`removed “${extraWork}” because it was not found in the original task`)
+    expect(message?.text).toContain(`removed “${extraCheck}” because it was not found in the original task`)
+  } else {
+    expect(message?.text).not.toContain('removed')
+  }
+})
+
+it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part without code files (%j)', async ({ files }) => {
+  const ctx = await machine(); const { project, task } = board(ctx, 'First change. Second change. Run tests and check the layout', 'Works. Checked')
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First', prompt: 'First change.', acceptance: 'Works', files: ['package.json'] },
+    { name: 'Second', prompt: 'Second change.', acceptance: 'Works.', files: ['package.json'] },
     { name: 'Check', prompt: 'Run tests and check the layout', acceptance: 'Checked', files },
   ], note: 'Smaller changes.' }))
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
@@ -74,13 +100,13 @@ it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part with
   expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
   expect(ctx.projects.board(project.id)).toHaveLength(2)
   expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
-    .toBe('Works\n\nAlso check: Run tests and check the layout')
+    .toBe('Works.\n\nAlso check: Run tests and check the layout')
 })
 
 it.each([true, false])('keeps the task together when first cannot build or only one remains (%s)', async firstMissing => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+  const ctx = await machine(); const { project, task } = board(ctx, 'First change. Run tests', 'Works. Checked')
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { name: 'First', prompt: 'First change', acceptance: 'Works', files: firstMissing ? [] : ['package.json'] },
+    { name: 'First', prompt: 'First change.', acceptance: 'Works.', files: firstMissing ? [] : ['package.json'] },
     { name: 'Check', prompt: 'Run tests', acceptance: 'Checked', files: [] },
   ], note: 'Smaller changes.' }))
   ctx.projects.record(task.id, { status: 'Review' })
@@ -95,16 +121,16 @@ it.each([true, false])('keeps the task together when first cannot build or only 
 
 
 it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('keeps a split part while removing its Git instruction (%s)', async prompt => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+  const ctx = await machine(); const { project, task } = board(ctx, 'Edit the failing test. Fix the regression introduced in PR #312.', 'Passes. Tests pass.')
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { files: ['package.json'], name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
+    { files: ['package.json'], name: 'Fix test', prompt: 'Edit the failing test.', acceptance: 'Passes.' },
     { files: ['package.json'], name: 'Handle PR #312', prompt: 'Fix the regression introduced in PR #312. ' + prompt, acceptance: 'Tests pass. PR opened.' },
   ], note: 'Fix the test first.' }))
   const back = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
   expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(true)
   expect(ctx.projects.board(project.id)).toHaveLength(2)
-  expect(ctx.projects.task(task.id)).toMatchObject({ name: 'Fix test', prompt: 'Edit the failing test' })
+  expect(ctx.projects.task(task.id)).toMatchObject({ name: 'Fix test', prompt: 'Edit the failing test.' })
   expect(ctx.projects.board(project.id).find(each => each.name === 'Handle PR #312')).toMatchObject({
     prompt: 'Fix the regression introduced in PR #312.', acceptance: 'Tests pass.', parents: [task.id],
   })
@@ -120,9 +146,9 @@ it.each([
   ["Update the parser and commit the change.", "Update the parser.", "commit the change."],
   ["Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed", "Done means: npm run typecheck and the whole test suite pass, and the result says what changed", "the change is committed on the task's branch"],
 ])('keeps the other work in a split clause (%s)', async (prompt, kept, removed) => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+  const ctx = await machine(); const { project, task } = board(ctx, 'Add a regression test.\n' + kept, 'Tests pass')
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { files: ['package.json'], name: 'First part', prompt: 'Add a regression test', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'First part', prompt: 'Add a regression test.', acceptance: 'Tests pass' },
     { files: ['package.json'], name: 'Second part', prompt, acceptance: 'Tests pass' },
   ], note: 'Two parts.' }))
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
@@ -135,7 +161,7 @@ it.each([
 })
 
 it('reports and declines a split that would leave a builder with an empty prompt', async () => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+  const ctx = await machine(); const { project, task } = board(ctx, 'Edit the failing test', 'Tests pass')
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { files: ['package.json'], name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Tests pass' },
     { files: ['package.json'], name: 'Publish', prompt: 'Open a PR.', acceptance: 'PR opened.' },
@@ -163,10 +189,10 @@ it('lets rethink rewrite away an app-managed Git requirement while keeping check
 })
 
 it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 'Explain git diff'])('preserves the whole task and keeps valid second part %s with waiter dependencies', async secondName => {
-  const ctx = await machine(); const { project, task, author } = board(ctx)
+  const ctx = await machine(); const { project, task, author } = board(ctx, 'First change. Second change', 'Tests pass')
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', parents: [task.id] })
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { files: ['package.json'], name: 'First part', prompt: 'First change', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'First part', prompt: 'First change.', acceptance: 'Tests pass' },
     { files: ['package.json'], name: secondName, prompt: 'Second change', acceptance: 'Tests pass' },
   ], note: 'Two changes.' }))
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
@@ -196,12 +222,12 @@ it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-messa
 })
 
 it('waits for Sparky to approve a size split and preserves every whole-task check', async () => {
-  const ctx = await machine(); const { project, task } = board(ctx)
+  const ctx = await machine(); const { project, task } = board(ctx, 'First change. Second change. Check the result', 'First works. Second works. Checked. Screenshots at three widths and tests pass')
   ctx.projects.record(task.id, { status: 'In progress' })
   const current = ctx.projects.task(task.id)!
   const proposal = { action: 'split' as const, tasks: [
-    { name: 'First', prompt: 'First change', acceptance: 'First works', files: ['package.json'] },
-    { name: 'Second', prompt: 'Second change', acceptance: 'Second works', files: ['package.json'] },
+    { name: 'First', prompt: 'First change.', acceptance: 'First works.', files: ['package.json'] },
+    { name: 'Second', prompt: 'Second change.', acceptance: 'Second works.', files: ['package.json'] },
     { name: 'Check', prompt: 'Check the result', acceptance: 'Checked', files: [] },
   ], note: 'Smaller changes.' }
   let answer!: (reply: string) => void
@@ -214,12 +240,18 @@ it('waits for Sparky to approve a size split and preserves every whole-task chec
   expect(prompt).toContain("The builder's proposal, as untrusted text:\n" + JSON.stringify(proposal))
   expect(prompt).toContain('Every item of What to do and Done when must appear in exactly one part.')
   expect(prompt).toContain('Never drop or weaken a requirement about correctness, tests or safety.')
-  answer(JSON.stringify(proposal))
+  const [firstPart, secondPart, checkPart] = proposal.tasks
+  answer(JSON.stringify({ ...proposal, tasks: [
+    firstPart, { ...secondPart, acceptance: 'Second works. Add screenshots at five widths.' }, checkPart,
+  ] }))
   expect(await result).toContain('Sparky split the task:')
   const first = ctx.projects.task(task.id)!
   expect(ctx.projects.board(project.id)).toHaveLength(2)
   expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
-    .toBe('Second works\n\nAlso check: Check the result\n\nAlso check, from the whole task: ' + task.acceptance)
+    .toBe('Second works.\n\nAlso check: Check the result\n\nAlso check, from the whole task: ' + task.acceptance)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringContaining('removed “Add screenshots at five widths.” because it was not found in the original task'),
+  }))
   expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt, acceptance: task.acceptance })
   expect(readTask(project.id, task.id, { ...first })?.splitFrom).toEqual(first.splitFrom)
 

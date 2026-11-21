@@ -239,6 +239,43 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
 
+it('acknowledges an idle update before the build completes, bypassing the quiet period', async () => {
+  const f = await setup(false, undefined, { settleMs: 600_000 })
+  f.updater.setEnabled(false)
+  const run = f.run.getMockImplementation()!
+  let finishBuild!: () => void
+  const build = new Promise<void>(resolve => { finishBuild = resolve })
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'npm' && args[0] === 'run') await build
+    return run(cwd, command, args)
+  })
+
+  try {
+    expect(await f.updater.requestUpdate()).toBe('updating')
+    expect(f.updater.applying).toBe(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+  } finally {
+    finishBuild()
+    await f.updater.check()
+  }
+  expect(f.relaunch).toHaveBeenCalledOnce()
+  expect(f.updater.status.keepLatest).toBe(false)
+})
+
+it('acknowledges a busy update and relaunches only after the current runs finish', async () => {
+  const f = await setup(false, undefined, { settleMs: 600_000 })
+  f.updater.setEnabled(false)
+  f.busy()
+  expect(await f.updater.requestUpdate()).toBe('after-runs')
+  expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  f.idle()
+  await f.updater.workFinished()
+  expect(f.relaunch).toHaveBeenCalledOnce()
+  expect(f.updater.status.keepLatest).toBe(false)
+})
+
 it('relaunches when the last blocking check finishes without a periodic look', async () => {
   const line = new CheckLine()
   let finish!: () => void
@@ -299,6 +336,7 @@ it('journals the running check and review task codes once for an update target',
     runs: new Map([['review-record', { review: true, state: { taskId: 'review-record', projectId: 'project', state: 'working' } }]]),
     reviewing: new Set(),
     mergeCheckStops: new Map(),
+    peerMergeJobs: new Map(),
     mergeBusy: new Set(),
     merging: new Set(),
     shipping: new Map(),
@@ -1110,7 +1148,7 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     gone: () => false, braked: () => false,
     caught: () => (error: unknown) => { throw error },
     updatedRepositories: new Set(), runs: new Map(), reviewing: new Set(), shipping: new Map(),
-    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(),
+    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(), peerMergeJobs: new Map(),
     editOperations: new Set(), retryingPullRequests: new Set(),
     reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
   })
@@ -1159,7 +1197,7 @@ it('installs a pending update while the merge scan is waiting on a project turn'
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: { nodes: {} }, runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(['task']),
     checking: new Promise(() => {}), checkingMergeTask: 'task',
-    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn,
+    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn, peerMergeJobs: new Map(),
     baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
   })
   const { updater, relaunch } = await setup(false, () => work.computerBusy(), { settleMs: 0 })

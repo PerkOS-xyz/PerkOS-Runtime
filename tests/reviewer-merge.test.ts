@@ -75,7 +75,15 @@ it('merges on a legacy computer and then on an updated computer sharing the same
   const origin = join(dir, 'origin')
   scratchPush(dir, origin)
   const success = "Merged by PerkOS Runtime after Reviewer's review"
-  expect(await run()).toBe(success)
+  const legacy = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
+  const stop = AbortSignal.timeout(20_000)
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, runAttempt: (check, validate) => withMergeTurn(legacy, stop, validate, vi.fn(), vi.fn(), async turn => {
+      expect(await legacy.observe!(stop)).toEqual({ code: 'TASK-1', startedAt: expect.any(Number) })
+      return check(turn)
+    }, { pollMs: 10 }),
+  })).toBe(success)
   expect(merged).toBe(true)
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
   sh(repo, 'switch', 'main')
@@ -95,9 +103,10 @@ it('merges on a legacy computer and then on an updated computer sharing the same
   merged = false
   const store = gitMergeTurnStore(task.pushRepo!, project.id)
   const journal = vi.fn()
-  const stop = AbortSignal.timeout(10_000)
   expect(await mergeReviewedTask(repo, project, task, review, 'updated', github, approved, undefined, {
-    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, vi.fn(), journal, check, { pollMs: 10 }),
+    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, vi.fn(), journal, check, {
+      pollMs: 10, prepare: async () => ({ computer: 'Updated', limitMs: 30_000 }),
+    }),
   })).toBe(success)
   expect(merged).toBe(true)
   expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])

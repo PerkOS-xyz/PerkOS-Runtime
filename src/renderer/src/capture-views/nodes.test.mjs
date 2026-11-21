@@ -9,6 +9,15 @@ it('captures the Nodes list directly', async () => {
   expect(result.exitCode).toBe(0)
 })
 
+it('captures the update report after clicking Update all computers', async () => {
+  const result = await runShot({ view: 'nodes-update-all' })
+  expect(result.query.shot).toBe('nodes')
+  expect(result.scripts[1]).toContain('Update all computers')
+  expect(result.scripts[1]).toContain('Unsupported on this version')
+  expect(result.painted).toBe(true)
+  expect(result.exitCode).toBe(0)
+})
+
 it.each([
   { chat: 'open', width: 1440 },
   { chat: 'closed', width: 2000 },
