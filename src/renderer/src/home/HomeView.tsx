@@ -3,6 +3,7 @@ import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRig
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
+import { agoText } from '../../../shared/recap'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
@@ -103,8 +104,11 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const [decided, setDecided] = useState<string>()
   const [decisionError, setDecisionError] = useState<string>()
   const lastAnswer = history.findLast(message => message.role === 'assistant')
+  const cardWasDecided = (answer: ChatMessage): boolean => answer.card?.kind === 'proposal'
+    && (!answer.card.available || answer.id === undefined || answer.id === decided
+      || history.some(message => message.id === 'result-' + answer.id))
   const taskProposalId = !onDevice && lastAnswer?.card?.kind === 'proposal'
-    && lastAnswer.card.available && lastAnswer.id !== decided ? lastAnswer.id : undefined
+    && !cardWasDecided(lastAnswer) ? lastAnswer.id : undefined
   const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
   const decide = (id: string, accept: boolean): boolean => {
     if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
@@ -123,11 +127,13 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   }
   const lastReply = shown.findLast(message => message.role === 'assistant')
   const reply = completed?.role === 'assistant' && (lastReply === undefined || completed.at >= lastReply.at)
-    ? readAction(completed.content, known, desks).text
-    : lastReply?.content
+    ? { ...completed, content: readAction(completed.content, known, desks).text }
+    : lastReply
   const lastSaid = shown.findLast(message => message.role === 'user')?.content
   // Next to his face goes a headline, never a page: the whole answer is in the conversation.
-  const headline = sparkyHeadline(arriving?.text.trim() || reply?.trim() || '')
+  const arrivingText = arriving?.text.trim()
+  const headline = sparkyHeadline(arrivingText || reply?.content.trim() || '')
+  const headlineAnswer = !arrivingText && headline.line ? reply : undefined
   const openingQuestion = firstDay ? 'Would you like to start your first project?' : 'Would you like to see what needs your attention?'
   const [side, setSide] = useState<'map' | 'notes'>('map')
   const dashboard = useRef<HTMLDivElement>(null)
@@ -306,6 +312,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           <div className="home-sparky-words">
             <h1>{greeting}, {profile.name}.</h1>
             {sparky !== undefined && <p className="home-sparky-reply">{headline.line || openingQuestion}</p>}
+            {sparky !== undefined && headlineAnswer !== undefined && <p className="home-empty">Answered {agoText(headlineAnswer.at, now)}</p>}
+            {sparky !== undefined && headlineAnswer !== undefined && cardWasDecided(headlineAnswer) && <p className="home-empty">This card was already decided.</p>}
             {sparky !== undefined && headline.more && alone && <button type="button" className="link-button home-sparky-more" onClick={() => setTalking(true)}>Read the whole answer</button>}
             {lastSaid !== undefined && <p className="home-sparky-heard"><strong>You said</strong> {lastSaid}</p>}
           </div>

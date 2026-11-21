@@ -819,13 +819,18 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.sendBack': (id, note) => {
       const taskId = text(id, 'task')
       const feedback = text(note, 'note')
+      const cancelReview = (task: Task | undefined) => {
+        if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
+          ctx.projects.decide(task.id, {}, by)
+        }
+      }
       const task = ctx.projects.task(taskId)
       // Cancel any review on this computer immediately when the builder is elsewhere.
-      if (task && !ctx.projects.owns(task)) ctx.projects.decide(taskId, {})
+      if (task && !ctx.projects.owns(task)) cancelReview(task)
       return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
         const editing = ctx.work.finishTaskEditing(taskId)
         if (editing) await editing
-        ctx.projects.decide(taskId, {})
+        cancelReview(ctx.projects.task(taskId))
         ctx.work.sendBack(taskId, feedback, 'person', by)
       })
     },
@@ -1019,7 +1024,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.connections.disconnect(text(providerId, 'provider'))
     },
-    'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
+    'chats.history': botId => {
+      const id = text(botId, 'agent')
+      return ctx.sparkyDesk?.chatHistory(id, host.local) ?? ctx.chats.history(id)
+    },
     'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
