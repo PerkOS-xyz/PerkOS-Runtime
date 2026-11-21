@@ -18,8 +18,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerVersion, Bot, ChatMessage, CoreEvent, LinkShare, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
-import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import type { ComputerUpdateAnswer, ComputerVersion, Bot, ChatMessage, CoreEvent, LinkShare, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus, UpdateAnswer } from '../../shared/contract'
+import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
@@ -198,6 +198,33 @@ export class Nodes extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     await this.updater?.updateNow()
   }
+
+  async requestUpdate(): Promise<UpdateAnswer> {
+    if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
+    return this.updater.requestUpdate()
+  }
+
+  async updateAll(): Promise<ComputerUpdateAnswer[]> {
+    const answers = await Promise.all(this.linked().map(async ({ id, name }) => ({
+      id, name, answer: await this.requestPeerUpdate(id),
+    })))
+    // Collect the linked computers' answers before this computer can restart.
+    return [{ ...this.identity, answer: await this.requestUpdate() }, ...answers]
+  }
+
+  private async requestPeerUpdate(id: string): Promise<UpdateAnswer> {
+    const link = this.links.get(id)
+    if (!link?.open) return 'no-answer'
+    try {
+      const computer = await link.call<ComputerVersion>('nodes.self', [], AT_THE_WINDOW)
+      if (computer?.updateRequestsSupported !== true) return 'unsupported'
+      return await link.call<UpdateAnswer>('nodes.requestUpdate', [], AT_THE_WINDOW)
+    } catch (error) {
+      if (reasonOf(error) === 'Unknown call nodes.requestUpdate.') return 'unsupported'
+      return 'no-answer'
+    }
+  }
+
   updateOrigin = ''
 
   saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
@@ -270,9 +297,7 @@ export class Nodes extends Service {
   }
 
   async [Service.init](): Promise<void> {
-    const key = await nodeKey(this.ctx.secrets, true, created => {
-      this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
-    })
+    const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
     if (key !== undefined) this.key = key
     // Existing IDs index local and shared records. New computers use the full key hash.
     if (this.storedId === undefined) {
@@ -297,7 +322,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true }
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true }
   }
 
   /**
@@ -774,10 +799,7 @@ export class Nodes extends Service {
   private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
     if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
     if (this.problems.get(nodeId) !== KEY_CHANGED) {
-      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
-        expectedFingerprint: nodeFingerprint(expected),
-        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
-      } })
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? expected) } })
     }
     return false
   }

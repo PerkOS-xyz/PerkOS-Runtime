@@ -54,6 +54,21 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
       await capture.prepare?.(context)
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
       await capture.check?.(context)
+      let unthemed
+      if (capture.projectTheme) {
+        // Keep the same board, scroll position and viewport for both frames.
+        const baseline = await contents.capturePage()
+        if (baseline.isEmpty()) return toolFailure('Unthemed capture returned an empty image')
+        unthemed = baseline.toBitmap()
+        const theme = JSON.stringify(capture.projectTheme)
+        await contents.executeJavaScript(`(() => {
+          window.perkosTheme.setProjectTheme(${theme}, false)
+          if (document.documentElement.dataset.theme !== ${theme}) {
+            throw new Error(${JSON.stringify(`Theme "${capture.projectTheme}" did not apply to view "${view}"`)})
+          }
+          return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })()`)
+      }
       const changedLayout = capture.paint
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
@@ -66,6 +81,7 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
       if (image.isEmpty()) return toolFailure('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)
+      if (unthemed?.equals(image.toBitmap())) throw new Error(`Theme "${capture.projectTheme}" matches the unthemed capture for view "${view}"`)
       await writeArtifact(out, image.toPNG())
       console.log(`${out} (${size[1]}x${size[2]})`)
       clearTimeout(timeout); finish(0)

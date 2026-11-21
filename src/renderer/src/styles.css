@@ -1750,6 +1750,8 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .board-card-checks::before { content: '✓ '; }
 .board-card-checks[data-failed='true'] { color: var(--danger); }
 .board-card-checks[data-failed='true']::before { content: '✕ '; }
+.board-card-checks[data-earlier='true'] { color: inherit; }
+.board-card-checks[data-earlier='true']::before { content: none; }
 /* The checks of a task's work, and what shipping it did. */
 .proof-list { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); overflow: hidden; }
 .proof-list li { padding: 8px 12px; border-top: 1px solid var(--line); }

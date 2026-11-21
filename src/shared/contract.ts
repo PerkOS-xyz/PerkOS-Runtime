@@ -449,11 +449,13 @@ export interface Task {
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
+  /** Passing checks verified for the pull request this task’s owner merged. */
+  mergeChecks?: { pr: string; passed: number }
   mergeCheckReuse?: string
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -1284,6 +1286,14 @@ export interface CheckSlots {
   workers: number
 }
 
+export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
+
+export interface ComputerUpdateAnswer {
+  id: string
+  name: string
+  answer: UpdateAnswer
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1297,6 +1307,7 @@ export interface ComputerVersion {
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
   updatesSupported?: boolean
+  updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
   updateDraining?: boolean
@@ -1896,6 +1907,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateAll(): Promise<ComputerUpdateAnswer[]>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>

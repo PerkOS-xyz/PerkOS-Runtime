@@ -83,6 +83,24 @@ it.each([
   expect(call.mock.calls.map(([, method]) => method)).not.toContain('nodes.setBuilderLimit')
 })
 
+it.each(['list', 'map'])('shows each computer’s update answer in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  window.perkos.nodes.updateAll = vi.fn().mockResolvedValue([
+    { id: 'here', name: 'Here', answer: 'updating' },
+    { id: 'studio', name: 'Studio Mac', answer: 'after-runs' },
+    { id: 'laptop', name: 'Laptop', answer: 'no-answer' },
+    { id: 'old', name: 'Older Mac', answer: 'unsupported' },
+  ])
+  await render()
+  const button = [...container.querySelectorAll('button')].find(item => item.textContent.trim() === 'Update all computers')
+  await act(async () => button.click())
+  expect(window.perkos.nodes.updateAll).toHaveBeenCalledOnce()
+  const report = container.querySelector('[aria-label="Computer update requests"]')
+  expect([...report.querySelectorAll('li')].map(item => item.textContent)).toEqual([
+    'Here · Updating now', 'Studio Mac · Updating after its runs', 'Laptop · No answer', 'Older Mac · Unsupported on this version',
+  ])
+})
+
 it.each(['list', 'map'])('shows the pinned fingerprints and copies the local fingerprint in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   const fingerprint = '07C5-A6F2-D320-1B4F'

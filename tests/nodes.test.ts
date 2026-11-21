@@ -131,7 +131,10 @@ it('creates one persistent key on the first run and journals only its fingerprin
 it('pins each public key at pairing and learns each missing key on a legacy link after reconnecting', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
+  const journal = vi.spyOn(home.ctx.log, 'write')
+  const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   await linkTo(laptop, home)
+  expect(learned()).toEqual([])
 
   expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
   expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
@@ -148,6 +151,15 @@ it('pins each public key at pairing and learns each missing key on a legacy link
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
+  const expected = ['info', 'node.key_learned', { data: { fingerprint: laptop.ctx.nodes.self().fingerprint } }]
+  expect(learned()).toEqual([expected])
+
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  await home.remote?.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+
+  expect(learned()).toEqual([expected])
   for (const [local, peer] of [[laptop, home], [home, laptop]] as const) {
     const { entries } = await local.ctx.log.query({ eventPrefix: 'node.key_learned' })
     expect(entries.map(entry => entry.data)).toEqual([{ fingerprint: peer.ctx.nodes.self().fingerprint }])
@@ -160,8 +172,8 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   await linkTo(laptop, home)
   const from = changed === 'home' ? home : laptop
   const to = changed === 'home' ? laptop : home
-  const expectedFingerprint = from.ctx.nodes.self().fingerprint
   const expectedKey = from.ctx.nodes.key!.jwk
+  const journal = vi.spyOn(to.ctx.log, 'write')
 
   await home.remote?.disable()
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
@@ -172,8 +184,12 @@ it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keep
   expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline')
   if (changed === 'laptop') expect(home.remote?.status().devices[0]).toMatchObject({ online: false, problem: KEY_CHANGED })
   expect(records(to, changed === 'home' ? 'nodes.json' : 'devices.json')[0]?.key).toEqual(expectedKey)
+  const data = { fingerprint: from.ctx.nodes.self().fingerprint }
+  expect(journal.mock.calls.filter(([, event]) => event === 'node.key_mismatch')).toEqual([
+    ['info', 'node.key_mismatch', { data }],
+  ])
   const { entries } = await to.ctx.log.query({ eventPrefix: 'node.key_mismatch' })
-  expect(entries.map(entry => entry.data)).toEqual([{ expectedFingerprint, fingerprint: from.ctx.nodes.self().fingerprint }])
+  expect(entries.map(entry => entry.data)).toEqual([data])
 })
 
 it('shows the sharing computer’s ended permission and clears it when renewed', async () => {
@@ -236,6 +252,50 @@ describe('nodeAddress', () => {
 })
 
 describe('linked computers', () => {
+  it('requests updates over the link and reports older and offline computers independently', async () => {
+    const laptop = await computer()
+    const current = await computer({ serve: true })
+    const legacy = await computer({ serve: true })
+    const offline = await computer({ serve: true })
+    current.ctx.nodes.rename('Studio')
+    legacy.ctx.nodes.rename('Older Mac')
+    offline.ctx.nodes.rename('Offline Mac')
+    const currentUpdate = vi.spyOn(current.ctx.nodes, 'requestUpdate').mockResolvedValue('after-runs')
+    const legacyUpdate = vi.spyOn(legacy.ctx.nodes, 'requestUpdate')
+    const { updateRequestsSupported: _missing, ...oldIdentity } = legacy.ctx.nodes.self()
+    vi.spyOn(legacy.ctx.nodes, 'self').mockReturnValue(oldIdentity)
+    const localUpdate = vi.spyOn(laptop.ctx.nodes, 'requestUpdate').mockResolvedValue('updating')
+    const currentId = await linkTo(laptop, current)
+    const legacyId = await linkTo(laptop, legacy)
+    const offlineId = await linkTo(laptop, offline)
+    await until(() => laptop.ctx.nodes.onlineIds().length === 3)
+    await offline.remote?.dispose()
+    await until(() => !laptop.ctx.nodes.onlineIds().includes(offlineId))
+
+    const host: ApiHost = { local: true, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const api = createApi(laptop.ctx, host)
+    expect(await api.handlers['nodes.updateAll']!()).toEqual([
+      { id: laptop.ctx.nodes.self().id, name: 'Test Mac', answer: 'updating' },
+      { id: currentId, name: 'Studio', answer: 'after-runs' },
+      { id: legacyId, name: 'Older Mac', answer: 'unsupported' },
+      { id: offlineId, name: 'Offline Mac', answer: 'no-answer' },
+    ])
+    expect(currentUpdate).toHaveBeenCalledOnce()
+    expect(legacyUpdate).not.toHaveBeenCalled()
+    expect(localUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('keeps fleet updates at the desktop and only accepts a peer request from its window', async () => {
+    const home = await computer()
+    const host: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const phone = createApi(home.ctx, host)
+    const peer = createApi(home.ctx, { ...host, peer: 'linked' })
+    expect(() => phone.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => peer.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => phone.handlers['nodes.requestUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.requestUpdate']!()).toThrow()
+  })
+
   it('shares the running version and clears update status after a failure or restart', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()

@@ -4,6 +4,8 @@ import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES,
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
+import { MAIN_TEST_CALL } from './core/main-test-call'
+import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
@@ -876,6 +878,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
+    [MAIN_TEST_CALL]: (projectId, file) => {
+      if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)
+      return checkTestOnMain(ctx, text(projectId, 'project'), text(file, 'test file'))
+    },
     [PR_DIAGNOSIS]: (projectId, taskId) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.work.pullRequestDiagnosis(text(projectId, 'project'), text(taskId, 'task'))
@@ -1171,6 +1177,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
+    'nodes.updateAll': () => {
+      linksHere()
+      return ctx.nodes.updateAll()
+    },
+    'nodes.requestUpdate': () => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || device) {
+        throw new Error('Ask for an update from the PerkOS Runtime window on a linked computer.')
+      }
+      return ctx.nodes.requestUpdate()
+    },
     'nodes.updateEvenWhenBusy': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.updateEvenWhenBusy(enabled)
@@ -1263,6 +1279,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)

@@ -13,14 +13,17 @@ interface ShotFixture {
   width?: number
   height?: number
   staleFiles?: boolean
+  applyProjectTheme?: (script: string) => Promise<unknown>
+  captureBitmap?: () => Buffer
 }
 
-export async function runShot({ view, density, chat, team, width = 1280, height = 800, staleFiles }: ShotFixture) {
+export async function runShot({ view, density, chat, team, width = 1280, height = 800, staleFiles, applyProjectTheme, captureBitmap }: ShotFixture) {
   const loadFile = vi.fn()
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn(async (script: string) => {
     new Script(script)
+    if (script.includes('window.perkosTheme.setProjectTheme')) return applyProjectTheme?.(script)
     if (!script.includes('Project desk did not render')) return
     const node = (left: number, right: number) => ({
       dataset: { open: 'true' },
@@ -37,7 +40,10 @@ export async function runShot({ view, density, chat, team, width = 1280, height 
   })
   const error = vi.fn()
   const image = { isEmpty: () => false, getSize: () => ({ width, height }), toPNG: () => Buffer.from('png') }
-  const capturePage = vi.fn(async () => image)
+  const capturePage = vi.fn(async () => {
+    const bitmap = captureBitmap?.() ?? Buffer.from('pixels')
+    return { ...image, toBitmap: () => bitmap }
+  })
   let paint: (() => void) | undefined
   const once = vi.fn((_event, listener) => { paint = () => listener({}, {}, image) })
   const invalidate = vi.fn(() => paint?.())
@@ -51,7 +57,7 @@ export async function runShot({ view, density, chat, team, width = 1280, height 
     'node:path': { resolve: (path: string) => path, dirname: () => '.' },
     'node:fs/promises': { mkdir: vi.fn(), writeFile: vi.fn() },
   }
-  runInNewContext(await readFile(new URL('../scripts/shot.cjs', import.meta.url), 'utf8'), {
+  runInNewContext(await readFile(require.resolve('../scripts/shot.cjs'), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
     process: { argv: ['electron', 'shot.cjs', '--size', `${width}x${height}`, '--view', view, ...(chat ? ['--chat', chat] : []), ...(team ? ['--team', team] : []), '--out', 'fixture.png', ...(density ? ['--density', density] : [])], env: {} },
     console: { log: vi.fn(), error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),

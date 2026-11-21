@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
@@ -24,8 +24,28 @@ import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-
 import { scratchPush } from './scratch-push'
 
 let dir: string
+let seed: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'perkos-approval-seed-'))
+  const config = ['-c', 'init.templateDir=', '-c', 'init.defaultBranch=main']
+  git(seed, ...config, 'init', '-q', '--bare', 'origin.git')
+  git(seed, ...config, 'init', '-q', 'repo')
+  git(join(seed, 'repo'), 'config', 'user.name', 'Test')
+  git(join(seed, 'repo'), 'config', 'user.email', 'test@example.com')
+})
+
+afterAll(() => {
+  if (seed) rmSync(seed, { recursive: true, force: true })
+})
+
+function copyApprovalRepos(origin: string, repo: string) {
+  cpSync(join(seed, 'origin.git'), origin, { recursive: true })
+  cpSync(join(seed, 'repo'), repo, { recursive: true })
+  git(repo, 'remote', 'add', 'origin', origin)
+}
+
 afterEach(async () => {
   await ctx?.fiber.dispose()
   ctx = undefined
@@ -59,10 +79,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null')
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
-  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
-  git(dir, 'clone', '-q', origin, repo)
-  git(repo, 'config', 'user.name', 'Test')
-  git(repo, 'config', 'user.email', 'test@example.com')
+  copyApprovalRepos(origin, repo)
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
@@ -347,6 +364,7 @@ console.log(JSON.stringify(value));
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked', reason: card.reason } })
   } else if (mergedElsewhere) {
     expect(card).toMatchObject({ state: 'merged', reason: '' })
+    expect(card.checksPassed).toBeUndefined()
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
     expect(existsSync(worktree)).toBe(false)
     // Once Done, the person reads what to look at in the project chat, once.
@@ -378,7 +396,7 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
-    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
+    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1 } })
     expect(existsSync(worktree)).toBe(false)
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
@@ -413,10 +431,7 @@ it.each(['empty', 'in main', 'real change', 'local branch', 'missing destination
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
   const local = scenario === 'local branch'
   const missingDestination = scenario === 'missing destination'
-  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
-  git(dir, 'clone', '-q', origin, repo)
-  git(repo, 'config', 'user.name', 'Test')
-  git(repo, 'config', 'user.email', 'test@example.com')
+  copyApprovalRepos(origin, repo)
   git(repo, 'commit', '-qm', 'Initial', '--allow-empty')
   git(repo, 'push', '-qu', 'origin', 'main')
   if (local) git(repo, 'remote', 'remove', 'origin')

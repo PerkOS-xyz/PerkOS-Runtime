@@ -1075,6 +1075,56 @@ describe("a project's own chat with Sparky", () => {
 
 
 describe('Sparky proposals', () => {
+  it.each([
+    ['x'.repeat(121), 'The task name is too long (121 characters).', 'at most 120 characters'],
+    ['Check\u0000 checkout', 'The task name contains an unsupported character (U+0000).', 'without hidden or control characters'],
+  ])('explains the rule for a refused name (%j)', (name, reason, rule) => {
+    const json = JSON.stringify([{ kind: 'create', name }])
+    expect(() => parseProposal(json)).toThrow(reason)
+    expect(() => parseProposal(json)).toThrow(rule)
+  })
+
+  it.each([false, true])('retries an invalid task name once and shows the corrected card (Home: %s)', async home => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const chatId = home ? sparky.id : sparkyChatId(project.id)
+      const name = 'Check checkout ' + 'x'.repeat(120)
+      const action = { kind: 'create', name, prompt: 'Verify card payments.', ...(home ? { project: project.id } : {}) }
+      answer = () => requests.length === 1 ? 'PROPOSE: ' + JSON.stringify([action]) : JSON.stringify('Check checkout')
+      const send = home ? ctx.sparkyDesk.sendHome('Add a checkout task.') : ctx.sparkyDesk.send(project.id, 'Add a checkout task.')
+      await until(() => ctx.chats.history(chatId).at(-1)?.id === send.turnId)
+      const history = ctx.chats.history(chatId)
+      expect(history.map(message => message.role)).toEqual(['user', 'assistant'])
+      expect(history.at(-1)?.content).toContain('The task name is too long')
+      expect(history.at(-1)?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
+        { label: expect.stringContaining('Create Check checkout'), details: expect.arrayContaining([expect.stringContaining('Verify card payments.')]) },
+      ] })
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.workspace).toBeUndefined()
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shows both refusal reasons and leaves no card when the retry fails', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const chatId = sparkyChatId(project.id)
+      answer = () => requests.length === 1
+        ? 'PROPOSE: ' + JSON.stringify([{ kind: 'create', name: 'Check\ncheckout' }])
+        : JSON.stringify('x'.repeat(121))
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Add a checkout task.')
+      await until(() => ctx.chats.history(chatId).at(-1)?.id === turnId)
+      const reply = ctx.chats.history(chatId).at(-1)
+      expect(reply?.content).toContain('First attempt. Action 1. The task name contains an unsupported character (U+000A).')
+      expect(reply?.content).toContain('Second attempt. Action 1. The task name is too long (121 characters).')
+      expect(reply?.card).toBeUndefined()
+      expect(requests).toHaveLength(2)
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
   it.each(['current failure', 'older handoff'])('diagnoses a linked owner’s %s and retries it once after confirmation', async kind => {

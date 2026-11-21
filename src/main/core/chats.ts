@@ -43,6 +43,8 @@ const UNWATCHED_MS = 60_000
 /** Said to the model and in the chat when an approval is refused because nobody could answer it. */
 export const NOBODY_HERE = 'Nobody was here to allow this: no window is open on this computer and no device that may act is connected. It was refused. Ask again when someone is.'
 
+export type ReadOnlyFollowUp = (instructions: string, data: string) => Promise<string>
+
 /** A conversation and who answers in it. */
 export interface ChatThread {
   /** Where it is kept: the agent's id for its own chat, or an id from `projectChatId`. */
@@ -54,7 +56,7 @@ export interface ChatThread {
   brief?: (botId: string, runs?: string, signal?: AbortSignal) => ChatBrief | Promise<ChatBrief>
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
-  finish?: (message: ChatMessage, turnId: string, signal: AbortSignal) => ChatMessage | Promise<ChatMessage>
+  finish?: (message: ChatMessage, turnId: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp) => ChatMessage | Promise<ChatMessage>
   sparky?: {
     canPropose: boolean
     resume?: string
@@ -573,8 +575,28 @@ export class Chats extends Service {
     let afterTool = false
     let tools: ToolView[] = []
     let failure: string | undefined
+    let followUp: ReadOnlyFollowUp | undefined
     try {
       const window = await modelWindow(runtime, model)
+      if (thread.readOnly === true && thread.finish !== undefined) {
+        followUp = async (instructions, data) => {
+          const signal = controller.signal
+          signal.throwIfAborted()
+          const [rules, content] = buildContext([
+            { name: 'Instructions', priority: 0, required: true, text: instructions },
+            { name: 'Follow-up data', priority: 1, required: true, text: data },
+          ], window)
+          let reply = ''
+          for await (const chunk of runtime.chat({
+            bot: { ...bot, instructions: rules! }, model, cliVersion: journalRun.identity.cliVersion,
+            messages: [{ role: 'user', content: content!, at: Date.now() }], signal,
+          })) {
+            signal.throwIfAborted()
+            if (chunk.type === 'text') reply += chunk.delta
+          }
+          return reply
+        }
+      }
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
@@ -675,7 +697,7 @@ export class Chats extends Service {
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
-      const finished = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal)
+      const finished = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal, followUp)
       if (this.disposed) return ''
       if (thread.sparky !== undefined && controller.signal.aborted) {
         if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)

@@ -207,6 +207,11 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     if (chat === 'closed') {
       expect(host.querySelector('[data-status="Review"] .merge-approval button')?.textContent).toBe('Try the merge again')
+      expect([...host.querySelectorAll('[data-status="Done"] .board-card-checks')].map(line => line.textContent)).toEqual([
+        'All 10 merge checks passed',
+        'Earlier attempt · 1 of 1 check failed',
+        '1 of 1 check failed',
+      ])
       const conflict = host.querySelector('[data-status="In progress"] .board-card .board-card-review')
       const review = host.querySelector('[data-status="Review"] .board-card .board-card-review')
       expect(conflict.textContent).toBe('Its pull request conflicts with main. Sparky brings the latest main next.')

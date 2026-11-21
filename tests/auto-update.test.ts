@@ -207,6 +207,43 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
 
+it('acknowledges an idle update before the build completes, bypassing the quiet period', async () => {
+  const f = await setup(false, undefined, { settleMs: 600_000 })
+  f.updater.setEnabled(false)
+  const run = f.run.getMockImplementation()!
+  let finishBuild!: () => void
+  const build = new Promise<void>(resolve => { finishBuild = resolve })
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'npm' && args[0] === 'run') await build
+    return run(cwd, command, args)
+  })
+
+  try {
+    expect(await f.updater.requestUpdate()).toBe('updating')
+    expect(f.updater.applying).toBe(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+  } finally {
+    finishBuild()
+    await f.updater.check()
+  }
+  expect(f.relaunch).toHaveBeenCalledOnce()
+  expect(f.updater.status.keepLatest).toBe(false)
+})
+
+it('acknowledges a busy update and relaunches only after the current runs finish', async () => {
+  const f = await setup(false, undefined, { settleMs: 600_000 })
+  f.updater.setEnabled(false)
+  f.busy()
+  expect(await f.updater.requestUpdate()).toBe('after-runs')
+  expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  f.idle()
+  await f.updater.workFinished()
+  expect(f.relaunch).toHaveBeenCalledOnce()
+  expect(f.updater.status.keepLatest).toBe(false)
+})
+
 it('relaunches when the last blocking check finishes without a periodic look', async () => {
   const line = new CheckLine()
   let finish!: () => void
