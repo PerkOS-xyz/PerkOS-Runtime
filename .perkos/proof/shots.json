@@ -1,4 +1,5 @@
 [
+  {"size":"1440x900","view":"desk-project-chat"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
@@ -59,7 +60,6 @@
   {"chat":"open","size":"1440x960","view":"desk-sparky"},
   {"chat":"open","size":"1440x960","view":"editor"},
   {"size":"1440x900","view":"desk-sparky"},
-  {"size":"1440x900","view":"desk-project-chat"},
   {"size":"520x900","team":"minimized","view":"desk-sparky"},
   {"size":"520x900","team":"minimized","view":"desk-project-chat"},
   {"chat":"open","size":"520x1100","view":"home"},
