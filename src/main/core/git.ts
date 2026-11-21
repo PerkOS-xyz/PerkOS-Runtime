@@ -1195,19 +1195,20 @@ export async function gitPullRequestAt(folder: string, ref: string): Promise<Git
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
-/** Find only an open PR from this repository's exact task branch to its default branch.
+/** Find an open or merged PR from this repository's exact task branch to its default branch.
  * Use the host CLI outside the agent-controlled worktree's gh configuration.
  */
-export async function gitFindPullRequest(_folder: string, destination: { github: string; branch: string }): Promise<GitPullRequest | undefined> {
+export async function gitFindPullRequest(_folder: string, destination: { github: string; branch: string }, state: 'open' | 'merged' = 'open'): Promise<GitPullRequest | undefined> {
   const binary = ghBinary()
   const base = await run(binary, ['repo', 'view', destination.github, '--json', 'defaultBranchRef'], tmpdir(), NETWORK_MS)
   if (base.code !== 0) throw failure(base, 'GitHub could not read the default branch.')
   const branch = (JSON.parse(base.stdout) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name
   if (!branch) throw new Error('GitHub did not return a default branch.')
-  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
+  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', state, '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub could not look up the task pull request.')
   const values = JSON.parse(result.stdout) as Array<{ state: string; headRefName: string; baseRefName: string; isCrossRepository: boolean; headRepository?: { name: string }; headRepositoryOwner?: { login: string } }>
-  const found = values.find(pr => pr.state === 'OPEN' && pr.headRefName === destination.branch && pr.baseRefName === branch
+  const expectedState = state.toUpperCase()
+  const found = values.find(pr => pr.state === expectedState && pr.headRefName === destination.branch && pr.baseRefName === branch
     && pr.isCrossRepository === false
     && `${pr.headRepositoryOwner?.login}/${pr.headRepository?.name}`.toLowerCase() === destination.github.toLowerCase())
   return found === undefined ? undefined : readPullRequest(JSON.stringify(found))
