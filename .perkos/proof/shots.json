@@ -1,4 +1,5 @@
 [
+  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
@@ -33,7 +34,6 @@
   {"size":"520x900","view":"nodes"},
   {"chat":"closed","size":"1440x1050","view":"home"},
   {"chat":"closed","size":"420x1600","view":"home"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"520x1100","view":"home"},
   {"size":"1280x800","view":"desk-wizard"},
   {"size":"1280x800","view":"project-settings"},
