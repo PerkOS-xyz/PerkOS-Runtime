@@ -175,6 +175,8 @@ export const journalEvents = {
   'task.pr_merged': ['pr', 'mergedAt', 'mergedBy'],
   'task.rebalanced': ['from', 'to', 'why'],
   'task.returned_to_pin': ['task', 'from', 'to'],
+  'run.connection_dropped': [...runtimeFields, 'reasonKind', 'tryNumber', 'nextTryAt'],
+  'run.connection_recovered': [...runtimeFields, 'tryNumber'],
   'task.run_finished': [...runtimeFields, 'durationMs', 'reason'],
   'task.sent_back': ['note'],
   'task.start_deferred': [],
