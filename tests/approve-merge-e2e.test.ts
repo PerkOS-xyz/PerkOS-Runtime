@@ -8,7 +8,7 @@ import { createApi } from '../src/main/api'
 import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { gitClosePullRequest, hostGithub } from '../src/main/core/git'
+import { gitClosePullRequest, gitMergeTurnStore, hostGithub } from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -19,6 +19,7 @@ import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
 import { taskSummary } from '../src/shared/review'
+import { MERGE_TURN_WAITING } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 
 let dir: string
@@ -31,9 +32,11 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const waitsForTurn = scenario === 'automatic waiting for turn'
+  let turnAvailable = !waitsForTurn
   const savedBaseMove = scenario === 'saved manual base move'
   const outsideTest = scenario === 'automatic unhandled error'
   const unhandled = 'cannot get required service "runtimes" in inactive context'
@@ -141,7 +144,13 @@ console.log(JSON.stringify(value));
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
+    ...(waitsForTurn ? { mergeTurnStore: (repo: string, projectId: string) => {
+      const store = gitMergeTurnStore(repo, projectId)
+      return { ...store, take: async (...args: Parameters<typeof store.take>) => turnAvailable ? store.take(...args) : undefined }
+    } } : {}),
+  })
   // The optional summary must not depend on a runtime installed on the host.
   vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
   watchMilestones(ctx, dir)
@@ -216,6 +225,12 @@ console.log(JSON.stringify(value));
       try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
     }
   } else await ctx.work.checkMerges()
+  if (waitsForTurn) {
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'merging', reason: MERGE_TURN_WAITING } })
+    expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
+    turnAvailable = true
+    await expect.poll(() => ctx!.projects.task(task.id)?.status, { timeout: 30_000 }).toBe('Done')
+  }
   if (savedBaseMove) {
     const pending = ctx.projects.task(task.id)!
     expect(pending.mergeRequest?.state).toBe('ready')

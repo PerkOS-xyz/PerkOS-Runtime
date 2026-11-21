@@ -1,6 +1,6 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_TURN_WAITING } from './review-exits'
 
 export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
   return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)
@@ -23,6 +23,7 @@ export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask)
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
     || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')) return undefined
   if (task.reviewNotice === MERGE_BASE_MOVED || isMergeBaseMoved(task.reviewNotice)) return MERGE_BASE_MOVED
+  if (task.reviewNotice === MERGE_TURN_WAITING) return MERGE_TURN_WAITING
   if (/^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
   if (task.reviewNotice === 'Merge stopped by the person.' || task.reviewNotice?.startsWith(CHECKS_OUTSIDE_TEST)) return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`

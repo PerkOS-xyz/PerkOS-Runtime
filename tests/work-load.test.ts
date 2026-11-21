@@ -32,8 +32,10 @@ it('holds queued reviews for the gap while builder reservations and active merge
   const updater = { takingGap: false }
   const runs = new Map([['review', { review: true, state: { state: 'queued' } }]])
   const merging = new Set<string>()
+  const mergeCheckStops = new Map<string, Set<AbortController>>()
+  const waitingForMergeTurn = new Set<AbortController>()
   const work: Work = Object.assign(Object.create(Work.prototype), {
-    ctx: { nodes: { updater } }, runs, merging, reviewing: new Set(), mergeBusy: new Set(),
+    ctx: { nodes: { updater } }, runs, merging, mergeCheckStops, waitingForMergeTurn, reviewing: new Set(), mergeBusy: new Set(),
     baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
   })
 
@@ -50,5 +52,11 @@ it('holds queued reviews for the gap while builder reservations and active merge
   expect(work.computerBusy()).toBe(true)
   runs.get('review')!.state.state = 'queued'
   merging.add('approved-task')
+  expect(work.computerBusy()).toBe(true)
+  const merge = new AbortController()
+  mergeCheckStops.set('approved-task', new Set([merge]))
+  waitingForMergeTurn.add(merge)
+  expect(work.computerBusy()).toBe(false)
+  waitingForMergeTurn.delete(merge)
   expect(work.computerBusy()).toBe(true)
 })
