@@ -562,12 +562,13 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </div>
               )}
               {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review') && (
-                <section className="work-box">
-                  <label>Note to the agent
-                    <textarea value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
-                  </label>
-                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
-                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                <section className="field task-agent-note">
+                  <label htmlFor="task-agent-note">Note to the agent</label>
+                  <textarea id="task-agent-note" rows={3} value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
+                  <div className="task-agent-note-actions">
+                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
+                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                  </div>
                 </section>
               )}
               {task?.notes?.map(item => <div className="work-box" key={item.id}>
