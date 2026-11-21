@@ -7,6 +7,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
   ['minimized', undefined, 'desk-sparky', true, 'open', 300],
+  ['minimized', undefined, 'desk-project-chat', true, 'open', 300],
+  ['minimized', undefined, 'desk-project-chat', true, 'open', 360],
   ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
@@ -54,8 +56,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
         expect(composer.querySelector('textarea').rows).toBe(3)
         const controls = [...composer.querySelectorAll('textarea, .send-go, .project-composer-voice button')]
         expect(controls.map(control => control.getAttribute('aria-label'))).toEqual([
-          expect.stringContaining(projectChat ? 'Message the team' : 'Ask Sparky about'), 'Send', 'Dictate',
-          ...(projectChat ? [] : ['Live conversation']),
+          expect.stringContaining(projectChat ? 'Message the team' : 'Ask Sparky about'), 'Send', 'Dictate', 'Live conversation',
         ])
         const box = composer.querySelector('.composer-box')
         expect(controls.slice(0, 2).every(control => box.contains(control))).toBe(true)
