@@ -70,13 +70,14 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
   )
 }
 
-export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false, inNotifications = false }: {
+export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false, inNotifications = false, hideEmpty = false }: {
   projectId: string
   sparky: Bot | undefined
   questions: readonly CoordinationMessage[]
   handled: readonly CoordinationMessage[]
   initiallyExpanded?: boolean
   inNotifications?: boolean
+  hideEmpty?: boolean
   tasks: readonly Task[]
   onOpen: (task: Task) => void
   onError: (message: string) => void
@@ -183,7 +184,7 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
           </ol>
         </div>)}
       </div>}
-      {inNotifications && rows.length === 0 && <p className="sparky-notes-empty">No notices from Sparky.</p>}
+      {inNotifications && !hideEmpty && rows.length === 0 && <p className="sparky-notes-empty">No notices from Sparky.</p>}
       {handled.length > 0 && (
         <details className="sparky-notes-handled">
           <summary>Sparky handled {handled.length} lately</summary>

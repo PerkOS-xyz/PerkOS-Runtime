@@ -102,27 +102,28 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
     const resolved = new Set(history.map(message => message.id))
     for (const { id, card } of history) {
       if (id !== undefined && card?.kind === 'proposal' && card.available && !resolved.has('result-' + id)
-        && (id === latest?.id || isTaskStopProposal(id))) ids.add(id)
+        && id === latest?.id) ids.add(id)
     }
     return ids
   }, [history])
-  const pinned = history.findLast(({ id }) => id !== undefined && activeProposals.has(id) && !isTaskStopProposal(id))
-    ?? history.findLast(({ id }) => id !== undefined && activeProposals.has(id))
-  const pinnedStopId = isTaskStopProposal(pinned?.id) ? pinned?.id : undefined
+  const pinned = history.findLast(({ id }) => id !== undefined && activeProposals.has(id))
+  const pinnedId = pinned?.id
+  const transcript = useMemo(() => history.filter(message => !isTaskStopProposal(message.id)
+    && !(isTaskStopProposal(message.sparkyProposalResult?.proposalId) && message.content === 'Cancelled')), [history])
   useEffect(() => {
-    if (pinnedStopId === undefined) return
+    if (pinnedId === undefined) return
     let current = true
-    // A stopped task can move on without Sparky sending a new answer.
+    // A task can change without Sparky sending a new answer.
     void window.perkos.projects.sparky.history(project.id).then(messages => {
       if (!current) return
-      const proposal = messages.find(message => message.id === pinnedStopId)?.card
+      const proposal = messages.find(message => message.id === pinnedId)?.card
       if (proposal?.kind === 'proposal' && !proposal.available) {
-        setHistory(history => history.map(message => message.id === pinnedStopId && message.card?.kind === 'proposal'
+        setHistory(history => history.map(message => message.id === pinnedId && message.card?.kind === 'proposal'
           ? { ...message, card: { ...message.card, available: false } } : message))
       }
     }, () => undefined)
     return () => { current = false }
-  }, [pinnedStopId, project.id, setHistory, tasks])
+  }, [pinnedId, project.id, setHistory, tasks])
   const blockedReason = activeProposals.size === 0 ? undefined
     : job?.line ?? (live === undefined ? undefined : 'Wait for Sparky to finish answering.')
   useEffect(() => {
@@ -144,7 +145,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   }, [deskId, deskVersion, descriptor])
 
   // Read while it shows: the count in the sidebar stays at what arrived while the person looked elsewhere.
-  const latest = history.at(-1)?.at ?? 0
+  const latest = transcript.at(-1)?.at ?? 0
   const readRef = useRef(onRead)
   readRef.current = onRead
   useEffect(() => {
@@ -183,7 +184,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
     if (message.card?.kind === 'workload') return <SparkyWorkloadCard projectId={project.id} initialCharts={message.card.charts} summary={message.content} />
     if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })
     const id = message.id
-    return <ProposalCard proposal={message.card} active={id !== undefined && activeProposals.has(id)}
+    return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && activeProposals.has(id)}
       blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
   }, [project.id, tasks, desk.groups, activeProposals, blockedReason, decide])
   const firstNews = useRef<number | undefined>(undefined)
@@ -270,7 +271,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
               searchable
               draftKey={'project:' + project.id}
               speaker={sparky}
-              history={history}
+              history={transcript}
               sparkyRecovery={sparkyRecovery}
               live={visibleLive}
               completed={completed}
@@ -281,9 +282,9 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
               above={<>
                 <div className="sparky-starters">
                   <button type="button" className="room-starter sparky-status-button" onClick={status}>Status</button>
-                  {history.length === 0 && ['What needs me?', 'What merged today?'].map(text => <button key={text} type="button" className="room-starter" disabled={live !== undefined} onClick={() => send(text)}>{text}</button>)}
+                  {transcript.length === 0 && ['What needs me?', 'What merged today?'].map(text => <button key={text} type="button" className="room-starter" disabled={live !== undefined} onClick={() => send(text)}>{text}</button>)}
                 </div>
-                {pinned?.card?.kind === 'proposal' && <ProposalCard key={pinned.id} pinned proposal={pinned.card} active
+                {pinned?.card?.kind === 'proposal' && <ProposalCard key={pinned.id} pinned proposal={pinned.card} at={pinned.at} active
                   blockedReason={blockedReason} onDecision={accept => { if (pinned.id !== undefined) decide(pinned.id, accept) }} />}
               </>}
               empty={<div className="empty sparky-empty"><p>{greeting}</p></div>}

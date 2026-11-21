@@ -453,23 +453,50 @@ it.each([
   expect(button('Do it', proposal).disabled).toBe(false)
 })
 
-it('keeps separate stopped-task cards actionable alongside a newer proposal', async () => {
+it('lists stopped-task investigations with their age in notifications and dismisses one or all', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  window.runtimeLifecycle = {}
   const proposal = (id, label) => ({
-    id, role: 'assistant', at: NOW, content: label,
+    id, role: 'assistant', at: NOW - 180_000, content: label,
     card: { kind: 'proposal', available: true, intro: '', rows: [{ label, details: [] }] },
   })
-  api.projects.sparky.history.mockResolvedValue([
-    proposal('task-stop-rounds', 'Compare related diffs'),
-    proposal('task-stop-decision', 'Prepare decision options'),
-    proposal('regular-proposal', 'Create a task'),
-  ])
-  api.projects.sparky.decideProposal = vi.fn().mockResolvedValue()
-  await mount()
-  const actions = [...container.querySelectorAll('[aria-label="Proposed actions"]')]
-  expect(actions.map(section => button('Do it', section).disabled)).toEqual([false, false, false])
-  expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
-  await click(button('Do it', actions[0]))
-  expect(api.projects.sparky.decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'task-stop-rounds', true, 'button')
+  const proposals = [1, 2, 3].map(number => proposal('task-stop-' + number, 'Investigate what stopped TASK-' + number))
+  const requested = proposal('regular-proposal', 'Create a task')
+  let history = [...proposals, requested]
+  api.projects.sparky.history.mockImplementation(async () => history)
+  api.projects.sparky.decideProposal = vi.fn(async (_project, id) => {
+    history = history.map(message => message.id === id ? { ...message, card: { ...message.card, available: false } } : message)
+  })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const panel = <SparkyPanel project={project} sparky={sparky} tasks={tasks} computers={1} onNotice={() => {}} onRead={() => {}} />
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: panel }} />))
+  const open = container.querySelector('.desk-rail-sparky')
+  if (open !== null) await click(open)
+  const pinned = container.querySelector('.project-composer [aria-label="Pinned proposal"]')
+  expect(pinned.textContent).toContain('Create a task')
+  expect(pinned.querySelector('time').textContent).toBe('3 min ago')
+  expect(container.querySelector('.sparky-conversation').textContent).not.toContain('Investigate what stopped')
+  await click(container.querySelector('.project-notifications-button'))
+  const notices = container.querySelector('[aria-label="Sparky proposals"]')
+  expect(notices.textContent).toContain('Investigate what stopped TASK-3')
+  expect(notices.querySelector('time').textContent).toBe('3 min ago')
+  await click(button('Dismiss', notices))
+  expect(notices.textContent).not.toContain('Investigate what stopped TASK-3')
+  expect(notices.textContent).toContain('Investigate what stopped TASK-2')
+  expect(container.querySelector('.sparky-pinned-proposal')).toBe(pinned)
+  await click(button('Cancel', pinned))
+  expect(container.querySelector('.sparky-pinned-proposal')).toBeNull()
+  await click(container.querySelector('.project-notifications-button'))
+  await click(button('Dismiss all proposals', container.querySelector('[aria-label="Sparky proposals"]')))
+  expect(container.querySelector('[aria-label="Sparky proposals"]')).toBeNull()
+  expect(api.projects.sparky.decideProposal.mock.calls).toEqual(
+    ['task-stop-3', requested.id, 'task-stop-2', 'task-stop-1'].map(id => ['p', id, false, 'button']),
+  )
 })
 
 it.each(['Do it', 'Cancel', 'stale'])('keeps a proposal just above the composer after news arrives, until %s', async outcome => {
@@ -515,9 +542,9 @@ it.each(['Do it', 'Cancel', 'stale'])('keeps a proposal just above the composer 
   expect(button('Do it', original)).toBeUndefined()
 })
 
-it('unpins a stopped-task proposal when a board update makes it stale', async () => {
+it('unpins a requested proposal when a board update makes it stale', async () => {
   const proposal = {
-    id: 'task-stop-rounds', role: 'assistant', at: NOW, content: 'Compare related diffs',
+    id: 'requested-review', role: 'assistant', at: NOW, content: 'Compare related diffs',
     card: { kind: 'proposal', available: true, intro: '', rows: [{ label: 'Compare related diffs', details: [] }] },
   }
   api.projects.sparky.history.mockResolvedValue([proposal])
