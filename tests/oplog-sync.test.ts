@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -77,8 +78,7 @@ async function until(check: () => boolean): Promise<void> {
 async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
   const laptop = await machine(false)
-  const code = home.remote?.pair().pairing?.code ?? ''
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.oplogSync.sync(node.id)
   return { laptop, home, homeId: node.id }
@@ -109,8 +109,7 @@ it.runIf(process.env.PERKOS_SYNC_BENCHMARK === '1')('measures loopback oplog syn
       // Keep scheduled passes from competing with the explicit syncs for operations.
       const syncService = peer.ctx.oplogSync as unknown as { schedule: () => void }
       vi.spyOn(syncService, 'schedule').mockImplementation(() => {})
-      const code = remote.pair().pairing!.code
-      await peer.ctx.nodes.link('127.0.0.1:' + home.port, code)
+      await linkComputers(peer.ctx.nodes, remote)
       peers.push(peer)
     }
     const sync = () => Promise.all(peers.map(peer => peer.ctx.oplogSync.sync(hostId, [scope])))
@@ -235,8 +234,7 @@ it('shares roster, listings and project data within the grant, then replaces the
     applyGrant()
     remote.setLinkPermission(device.id, { agents: [visible.id], projects: [project.id], may: LINK_ACTIONS })
   })
-  const code = remote.pair().pairing?.code ?? ''
-  await newcomer.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  await linkComputers(newcomer.ctx.nodes, remote)
   await until(() => newcomer.ctx.nodes.sharingFrom(homeId)?.roster?.agents.length === 1)
   expect(newcomer.ctx.nodes.sharingFrom(homeId)?.roster?.agents.map(agent => agent.id)).toEqual([visible.id])
   await expect(newcomer.ctx.nodes.call(homeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([visible])
@@ -254,8 +252,7 @@ it('withholds global history when the sharing computer initiates a sync on a rec
   const sender = await machine(true)
   const receiver = await machine(true)
   const link = async (from: Machine, to: Machine) => {
-    const code = to.remote!.pair().pairing!.code
-    const node = await from.ctx.nodes.link(`127.0.0.1:${to.port}`, code)
+    const node = await linkComputers(from.ctx.nodes, to.remote!)
     await until(() => from.ctx.nodes.sharingFrom(node.id)?.syncWrites === true)
     return node.id
   }
@@ -331,7 +328,7 @@ describe('shared data between two nodes', () => {
     const laptop = await machine(false)
     home.ctx.nodes.version = { version: 'home-test' }
     laptop.ctx.nodes.version = { version: 'laptop-test' }
-    const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, home.remote!.pair().pairing!.code)
+    const node = await linkComputers(laptop.ctx.nodes, home.remote!)
     const log = async (machine: Machine, eventPrefix: string) => (await machine.ctx.log.query({ eventPrefix })).entries
     for (const [machine, direction, version] of [[laptop, 'outgoing', 'home-test'], [home, 'incoming', 'laptop-test']] as const) {
       await vi.waitFor(async () => expect(await log(machine, 'node.online')).toContainEqual(expect.objectContaining({
