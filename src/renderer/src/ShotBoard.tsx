@@ -27,6 +27,8 @@ const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const notificationsShot = shotOptions.has('notifications')
+const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
+if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
@@ -68,6 +70,7 @@ if (density && !waitShot) {
     ...tasks[0]!, id: `dense-${i}`, code: `TASK-${100 + i}`, name: `Board task ${i + 1}: keep the queue visible`,
     parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',
     dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
+    ...(modelShot && i >= 30 && i < 35 ? { agentId: agents[1]!.id } : {}),
     ...(i >= 35 ? { ownerNode: 'away' } : {}),
     ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
   })))
@@ -159,13 +162,15 @@ const statusMessage: ChatMessage = {
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const pinnedShot = shot === 'sparky-pinned-proposal'
-const sparkyShot = workloadShot || stopShot || pinnedShot
+const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
+const sparkyShot = workloadShot || stopShot || pinnedShot || chatToneShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
 const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
+  if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
   const narrow = window.matchMedia('(max-width: 1279px)').matches
   const shotWidth = pinnedShot ? (narrow ? 320 : 480) : shot === 'sparky-workload-light' ? 320 : 360
@@ -221,6 +226,10 @@ if (shot === 'board' || deskShot) {
       git: { status: async () => ({ repo: false, files: [] }) },
       sparky: {
         history: async (): Promise<ChatMessage[]> => {
+          if (chatToneShot) return [
+            { role: 'user', content: 'What should we check before the release?', at: now - 60_000 },
+            { role: 'assistant', content: 'The demo is ready. Please check the runtime notes and the board layout before we ship.', at: now },
+          ]
           if (stopShot) return [stopMessage]
           if (pinnedShot) return [{
             id: 'proposal-demo', role: 'assistant', at: now - 120_000, content: 'Review the release checks.',

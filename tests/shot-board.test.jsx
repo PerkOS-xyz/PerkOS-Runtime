@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
@@ -13,6 +14,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
+  ['closed', undefined, 'sparky-chat-dark'], ['closed', undefined, 'sparky-chat-light'],
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false) => {
@@ -103,8 +105,25 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(panel.querySelector('.transcript').textContent).toContain('The update flow changes merged.')
       return
     }
+    if (view.startsWith('sparky-chat-')) {
+      const style = document.head.appendChild(document.createElement('style'))
+      try {
+        style.textContent = readFileSync('src/renderer/src/styles.css', 'utf8')
+        const panel = host.querySelector('.desk-right[data-open="true"] .sparky-conversation')
+        const background = element => [...style.sheet.cssRules].findLast(rule =>
+          rule.selectorText && element.matches(rule.selectorText) && rule.style.getPropertyValue('background')
+        )?.style.getPropertyValue('background')
+        expect(background(panel.querySelector('.msg.user'))).toBe('var(--accent-fill, var(--ember))')
+        expect(background(panel.querySelector('.msg-reply'))).toBe('var(--bg-raised)')
+        expect(document.documentElement.dataset.theme).toBe(view.endsWith('-light') ? 'ember-day' : 'perkos')
+      } finally {
+        style.remove()
+      }
+      return
+    }
     if (view === 'sparky-task-stop') {
       const panel = host.querySelector('.desk-right[data-open="true"]')
+      expect(panel.querySelector('.msg-reply')).toBeNull()
       expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
       expect(panel.querySelector('.sparky-proposal-buttons .primary').textContent).toBe('Do it')
       return

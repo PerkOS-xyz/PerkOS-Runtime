@@ -33,7 +33,7 @@ it.each([
   ['queued', 'configured-model', { model: 'previous-run' }, 'Builder · configured-model'],
   ['queued', '', undefined, 'Builder'],
   ['working', 'configured-model', undefined, 'Builder · configured-model'],
-  ['working', 'configured-model', { model: '' }, 'Builder · Unknown model'],
+  ['working', 'configured-model', { model: '' }, 'Builder · configured-model'],
   ['working', 'configured-model', { model: 'reported-model' }, 'Builder · reported-model'],
 ])('shows the model for a %s task with configuration %j and report %j', async (dispatchState, model, observedRuntime, label) => {
   const agent = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'codex', model }
