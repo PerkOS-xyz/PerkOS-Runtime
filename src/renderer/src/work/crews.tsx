@@ -14,6 +14,7 @@ export interface Crew {
   local: boolean
   offline: boolean
   updatingTo?: string
+  updateForcedUntil?: number
   agents: Bot[]
   busyAgents?: ReadonlySet<string>
   runtimes?: readonly Pick<RuntimeStatus, 'id' | 'state'>[]

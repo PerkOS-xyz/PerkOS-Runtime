@@ -4,7 +4,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, ProjectOverview, Task } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES } from '../../shared/review'
-import { MERGE_TURN_LOST, MERGE_TURN_WAITING } from '../../shared/review-exits'
 import { projectScope } from './board'
 import type { Oplog } from './oplog'
 
@@ -55,7 +54,11 @@ const MARGIN_MS = 3 * 60_000
 const STOP_MARGIN_MS = 5_000
 const ELECTION_MARGIN_MS = 15_000
 const ENTITY = 'merge-turn'
-type TurnOplog = Pick<Oplog, 'get' | 'write' | 'mergePolicySeedWriter'>
+const MERGE_TURN_LOST = 'The merge turn was lost.'
+const MERGE_TURN_WAITING = 'Waiting for a merge turn:'
+type TurnOplog = Pick<Oplog, 'get' | 'write'> & {
+  mergePolicySeedWriter?(scope: string, projectId: string): string | undefined
+}
 const standaloneQueues = new WeakMap<TurnOplog, Map<string, Queue>>()
 
 type TurnProject = Pick<Project, 'id' | 'checkMinutes'>
@@ -67,7 +70,7 @@ function seed(oplog: TurnOplog, projectId: string): string | undefined {
   const scope = projectScope(projectId)
   const saved = oplog.get(scope, 'project', projectId, 'mergeTurnAuthority')?.mergeTurnAuthority
   // Legacy projects seeded the merge policy on their original computer.
-  return typeof saved === 'string' ? saved : oplog.mergePolicySeedWriter(scope, projectId)
+  return typeof saved === 'string' ? saved : oplog.mergePolicySeedWriter?.(scope, projectId)
 }
 
 function ordinal(position: number): string {

@@ -125,14 +125,8 @@ describe('a board that runs on its own', () => {
         return ''
       },
     })
-    if (mode === 'draining') {
-      expect(await ctx.scheduler.look()).toEqual([])
-      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
-      expect(ctx.nodes.updater.status.updatingTo).toBe('abcdef1')
-      // A restarted process has loaded the new version and no pending update.
-      ctx.nodes.updater = undefined
-    }
     expect(await ctx.scheduler.look()).toEqual([task.id])
+    if (mode === 'draining') expect(ctx.nodes.updater.status.updatingTo).toBe('abcdef1')
     if (mode === 'pending') expect(ctx.nodes.updater?.status.updatePending).toBe(true)
     if (mode === 'failed') expect(ctx.nodes.updater?.status.updateError).toContain('Network unavailable')
     await expect.poll(() => took).toContain('Next task')
@@ -522,7 +516,7 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update turn' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for restart', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
-    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    ctx.nodes.updater = { updating: true, holdingStarts: true, draining: true, applying: false, beforeWork: async () => true } as never
     expect(await ctx.scheduler.look()).toEqual([])
     ctx.work.start(task.id)
     expect(ctx.projects.task(task.id)?.dispatchState).toBe('after_update')
