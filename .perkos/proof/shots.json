@@ -102,5 +102,6 @@
   {"chat":"closed","density":"full","size":"1440x960","view":"board-retro-pop"},
   {"size":"1440x960","view":"themes-retro-pop"},
   {"size":"1440x960","view":"settings-voice-listening"},
-  {"size":"1440x960","view":"settings-voice-silent"}
+  {"size":"1440x960","view":"settings-voice-silent"},
+  {"density":"full","size":"1280x800","view":"board"}
 ]
