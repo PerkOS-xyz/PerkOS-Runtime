@@ -83,10 +83,69 @@ const click = async element => { await act(async () => element.click()) }
 const dialog = () => container.querySelector('dialog[open]')
 async function type(element, value) {
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(element, value)
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value)
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+const searchField = () => container.querySelector('input[aria-label="Search messages"]')
+const matchCount = () => container.querySelector('.chat-search-count')?.textContent
+const activeMatch = () => container.querySelector('[data-search-match="active"]')
+const searchButton = label => container.querySelector(`.chat-search button[aria-label="${label}"]`)
+
+async function mountSearch() {
+  api.projects.sparky.history.mockResolvedValue([
+    { role: 'user', content: 'Can we check the checkout?', at: NOW - 2 },
+    { role: 'assistant', content: 'Checkout is ready in TASK-384.', at: NOW - 1 },
+    { role: 'assistant', content: 'The price list is in TASK-3840.', at: NOW },
+  ])
+  await mount()
+}
+
+it('finds a word, highlights matches, and scrolls between them and back to the latest message', async () => {
+  await mountSearch()
+  const transcript = container.querySelector('.transcript')
+  const [first, second] = transcript.querySelectorAll('.msg.user, .msg-row')
+  Object.defineProperty(transcript, 'scrollHeight', { value: 800 })
+  transcript.scrollTop = 800
+  vi.spyOn(first, 'getBoundingClientRect').mockImplementation(() => ({ top: 100 - transcript.scrollTop, height: 40 }))
+  vi.spyOn(second, 'getBoundingClientRect').mockImplementation(() => ({ top: 300 - transcript.scrollTop, height: 40 }))
+
+  await type(searchField(), ' Checkout ')
+  expect(matchCount()).toBe('1 of 2')
+  expect(transcript.querySelectorAll('[data-search-match]')).toHaveLength(2)
+  expect(activeMatch()).toBe(first)
+  expect(transcript.scrollTop).toBe(100)
+  await click(searchButton('Next match'))
+  expect(matchCount()).toBe('2 of 2')
+  expect(activeMatch()).toBe(second)
+  expect(transcript.scrollTop).toBe(300)
+  await click(searchButton('Previous match'))
+  expect(activeMatch()).toBe(first)
+  expect(transcript.scrollTop).toBe(100)
+
+  await click(searchButton('Clear search'))
+  expect(searchField().value).toBe('')
+  expect(transcript.querySelector('[data-search-match]')).toBeNull()
+  expect(transcript.scrollTop).toBe(800)
+})
+
+it('finds a complete task code regardless of case', async () => {
+  await mountSearch()
+  await type(searchField(), 'task-384')
+  expect(matchCount()).toBe('1 of 1')
+  expect(activeMatch().textContent).toContain('Checkout is ready in TASK-384.')
+  expect(searchButton('Next match').disabled).toBe(true)
+})
+
+it('shows when no messages match and disables navigation', async () => {
+  await mountSearch()
+  await type(searchField(), 'receipts')
+  expect(matchCount()).toBe('No matches')
+  expect(activeMatch()).toBeNull()
+  expect(searchButton('Next match').disabled).toBe(true)
+  expect(searchButton('Previous match').disabled).toBe(true)
+})
 
 it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
   await mount()

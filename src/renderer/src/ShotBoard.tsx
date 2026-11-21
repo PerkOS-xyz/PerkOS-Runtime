@@ -161,9 +161,10 @@ const statusMessage: ChatMessage = {
 }
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
+const searchShot = shot === 'sparky-search'
 const pinnedShot = shot === 'sparky-pinned-proposal'
 const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
-const sparkyShot = workloadShot || stopShot || pinnedShot || chatToneShot
+const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
@@ -246,6 +247,12 @@ if (shot === 'board' || deskShot) {
             card: { kind: 'news', items: [{ what: 'sparky', name: 'Sparky', line }] },
           }))]
           if (workloadShot) return [workloadMessage]
+          if (searchShot) return [
+            { role: 'user', content: 'What is left on TASK-384?', at: now - 4 * 60_000 },
+            { role: 'assistant', content: 'TASK-384 is ready for review. The builder added the empty state and checked the layout on a phone.', at: now - 3 * 60_000 },
+            { role: 'user', content: 'Thanks. Anything else waiting on me?', at: now - 2 * 60_000 },
+            { role: 'assistant', content: 'The release notes are ready for your approval.', at: now - 60_000 },
+          ]
           if (waitStatus) return [{
             id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
           }]

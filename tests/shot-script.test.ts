@@ -34,6 +34,7 @@ it.each<ShotCase>([
   { view: 'sparky-chat-dark', readySelector: '.sparky-conversation .msg-reply' },
   { view: 'sparky-chat-light', readySelector: '.sparky-conversation .msg-reply' },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
+  { view: 'sparky-search', chat: 'open', readySelector: '.sparky-conversation .msg.user' },
   { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 520, height: 760 },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
@@ -126,7 +127,7 @@ it.each<ShotCase>([
   expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(notifications))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' || view === 'sparky-search' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(notifications))
   if (themedBoard) {
     expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
     expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
@@ -140,6 +141,7 @@ it.each<ShotCase>([
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(JSON.stringify(readySelector).slice(1, -1))
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
+  if (view === 'sparky-search') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('TASK-384')
   if (view === 'sparky-pinned-proposal') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-pinned-proposal .sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (homeKnowledge) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.home-card .home-knowledge .brain canvas')

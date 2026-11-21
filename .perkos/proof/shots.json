@@ -1,6 +1,5 @@
 [
-  {"chat":"open","size":"1440x900","view":"sparky-pinned-proposal"},
-  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"},
+  {"chat":"open","size":"1440x960","view":"sparky-search"},
   {"size":"1440x1050","view":"themes"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-ethereum"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-base"},
@@ -73,8 +72,10 @@
   {"chat":"open","density":"full","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x900","view":"board-notifications-closed"},
   {"chat":"open","size":"1440x900","view":"board-notifications-open"},
+  {"chat":"closed","density":"full","size":"1280x800","team":"minimized","view":"board"},
+  {"chat":"closed","density":"compact","size":"1280x800","team":"minimized","view":"board"},
   {"chat":"open","size":"1440x900","view":"sparky-chat-dark"},
   {"chat":"open","size":"1440x900","view":"sparky-chat-light"},
-  {"chat":"closed","density":"full","size":"1280x800","team":"minimized","view":"board"},
-  {"chat":"closed","density":"compact","size":"1280x800","team":"minimized","view":"board"}
+  {"chat":"open","size":"1440x900","view":"sparky-pinned-proposal"},
+  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"}
 ]
