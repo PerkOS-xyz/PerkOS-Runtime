@@ -175,6 +175,7 @@ it('raises one high-priority fix with the evidence from three tasks in a day, in
 
 it.each(['passed', 'failed', 'unavailable'] as const)('handles an untouched failure when the main check is %s', async status => {
   const { ctx } = await machine()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
   const { project: made, tasks } = project(ctx, APP_REPO)
   const peer = { id: 'studio', name: 'Studio', url: '', state: 'online' as const, linkedAt: 0, queued: [], version: 'different-version' }
@@ -191,8 +192,10 @@ it.each(['passed', 'failed', 'unavailable'] as const)('handles an untouched fail
   failedCheck(ctx, tasks[0]!)
   const fixes = () => ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
   expect(fixes()).toHaveLength(0)
+  // Let the mocked peer calls and the health handler finish before asserting the outcome.
+  await vi.advanceTimersByTimeAsync(0)
   if (status === 'passed') {
-    await vi.waitFor(() => expect(questions(ctx, made.id)).toHaveLength(1))
+    expect(questions(ctx, made.id)).toHaveLength(1)
     expect(questions(ctx, made.id)[0]?.text).toContain(`${ctx.nodes.self().name} looks overloaded (load average 8, 6, 4)`)
     expect(questions(ctx, made.id)[0]?.text).toContain('passed on main')
     expect(fixes()).toHaveLength(0)
@@ -200,7 +203,7 @@ it.each(['passed', 'failed', 'unavailable'] as const)('handles an untouched fail
     const journal = await ctx.log.query({ eventPrefix: 'health.flaky-test' })
     expect(journal.entries[0]?.msg).toContain(`${ctx.nodes.self().name} looks overloaded (load average 8, 6, 4)`)
   } else {
-    await vi.waitFor(() => expect(fixes()).toHaveLength(1))
+    expect(fixes()).toHaveLength(1)
     expect(fixes()[0]?.prompt).toContain('waits for the worker')
     if (status === 'failed') {
       expect(fixes()[0]?.prompt).toContain(`failed on main (${commit}) on Studio`)
