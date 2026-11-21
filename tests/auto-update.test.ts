@@ -305,7 +305,7 @@ it('journals the running check and review task codes once for an update target',
     reviewing: new Set(),
     mergeCheckStops: new Map(),
     peerMergeJobs: new Map(),
-    mergeBusy: new Set(),
+    mergeBusy: new Set(), mergeWaitNotifications: new Map(),
     merging: new Set(),
     shipping: new Map(),
     retryingPullRequests: new Set(),
@@ -1164,7 +1164,7 @@ it('installs a pending update while the merge scan is waiting on a project turn'
   const waitingForMergeTurn = new Set<AbortController>()
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: { nodes: {} }, runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(['task']),
-    checking: new Promise(() => {}), checkingMergeTask: 'task',
+    checking: new Promise(() => {}), mergeWaitNotifications: new Map([['task', () => {}]]),
     mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn, peerMergeJobs: new Map(),
     baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
   })
@@ -1177,4 +1177,40 @@ it('installs a pending update while the merge scan is waiting on a project turn'
   expect(work.checkingMerges()).toBe(false)
   await updater.workFinished()
   expect(relaunch).toHaveBeenCalledOnce()
+})
+
+it('installs an update while an approved conflict is only being polled', async () => {
+  const project = { id: 'project' } as Project
+  const task = {
+    id: 'task', status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: 'pr',
+    mergeRequest: { state: 'blocked' },
+  } as Task
+  let finishPoll!: (state: 'OPEN') => void
+  const poll = new Promise<'OPEN'>(resolve => { finishPoll = resolve })
+  const reconcilePullRequest = vi.fn(() => poll)
+  const prepareMerge = vi.fn(async () => {})
+  const nodes: { updater?: AutoUpdate } = {}
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes, emit: vi.fn(), projects: { list: () => [project], board: () => [task], task: () => task } },
+    runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(),
+    mergeWaitNotifications: new Map(), peerMergeJobs: new Map(), updatedRepositories: new Set(),
+    mergeCheckStops: new Map(), waitingForMergeTurn: new Set(),
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+    gone: () => false, braked: () => false,
+    caught: () => (error: unknown) => { throw error },
+    reconcilePullRequest, prepareMerge,
+  })
+  const { updater, relaunch } = await setup(false, () => work.computerBusy(), { settleMs: 0 })
+  nodes.updater = updater
+  const pass = work.checkMerges()
+  try {
+    expect(reconcilePullRequest).toHaveBeenCalledWith(task)
+    expect(work.checkingMerges()).toBe(false)
+    await updater.check(true)
+    expect(relaunch).toHaveBeenCalledOnce()
+  } finally {
+    finishPoll('OPEN')
+    await pass
+  }
+  expect(prepareMerge).not.toHaveBeenCalled()
 })
