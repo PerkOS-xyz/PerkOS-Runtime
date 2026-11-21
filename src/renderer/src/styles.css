@@ -3942,6 +3942,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .composer-box[data-foot='true'] .composer-row textarea { flex: 1 1 170px; }
 .composer-box[data-foot='true'] > .composer-foot { display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
 
+.sparky-update { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 6px; font-size: 12px; }
+.sparky-update .ghost { white-space: nowrap; }
+.sparky-panel > .sparky-update { flex: none; padding-inline: 12px; }
 .project-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
 .project-composer > .sparky-starters { grid-area: 1 / 1; align-self: end; margin-bottom: 4px; }
 .project-composer .room-starter { max-width: 100%; overflow-wrap: anywhere; }
