@@ -175,6 +175,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   if (typeof fields.commandBlockId === 'string') optional.commandBlockId = fields.commandBlockId
   const connection = fields.connectionRetry
+  if (typeof fields.editRetries === 'number' && Number.isInteger(fields.editRetries) && fields.editRetries > 0) optional.editRetries = fields.editRetries
   if (connection && typeof connection === 'object' && 'drops' in connection && 'at' in connection
     && typeof connection.drops === 'number' && Number.isInteger(connection.drops) && connection.drops >= 0
     && (connection.at === null || (typeof connection.at === 'number' && Number.isFinite(connection.at)))) {
