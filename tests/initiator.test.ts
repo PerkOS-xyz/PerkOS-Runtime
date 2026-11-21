@@ -553,6 +553,47 @@ it('carries a coordinator statement to a linked computer without widening its ri
   }
 })
 
+it('forwards a coordinator send-back for a linked task waiting to merge without recording approval', async () => {
+  const host: ApiHost = { ...tablet, scope: 'coordinate', device: 'Helper' }
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Studio' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: 'Stopped by the person.' })
+  expect(ctx.projects.task(task.id)?.ownerNode).toBe(owner.id)
+  expect(await decisions(task)).toEqual([])
+
+  // Route both ends of the call against the same shared board.
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{
+    ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [],
+  }])
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      dispatchState: 'awaiting_merge', reviewNotice: 'Stopped by the person.',
+    })
+    self.mockReturnValue(owner)
+    return call({ ...studio, asking }, method, ...args)
+  })
+  try {
+    await call(host, 'tasks.sendBack', task.id, 'Add the prices.')
+    expect(forward).toHaveBeenCalledOnce()
+    expect(ctx.projects.task(task.id)?.reviewNotice).not.toBe('Person decided.')
+    const actor = 'computer:node-studio/coordinator:Helper'
+    expect(await decisions(task)).toEqual([expect.objectContaining({
+      by: actor, data: { decision: 'sent-back', waitedMs: expect.any(Number), by: actor },
+    })])
+    expect(await steps(task)).toContain(`task.sent_back ${actor}`)
+    await inReview(task)
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+  }
+})
+
 it('journals the applied high effort beside the runtime-reported model', async () => {
   const cook = await call(windowHost, 'bots.create', { name: 'Cook', role: '', runtime: 'thinking', model: 'configured', effort: 'high', instructions: '' }) as import('../src/shared/contract').Bot
   expect(ctx.bots.get(cook.id)?.effort).toBe('high')

@@ -151,6 +151,15 @@ describe("a project's status for its Sparky chat", () => {
     expect(text).toContain('Needs you: TASK-3')
   })
 
+  it('reports tasks moved to In progress by hand as idle', () => {
+    const status = snapshot({
+      tasks: [task(14, { status: 'In progress', result: undefined })],
+      details: { complete: true, changedAt: () => undefined, offline: new Map(), computers: new Map() },
+    })
+    expect(status.running).toMatchObject([{ taskId: 't14', state: 'idle' }])
+    expect(status.running[0]).not.toHaveProperty('phase')
+  })
+
   it.each(['person', undefined] as const)('keeps a person-approved open PR in the merging group (approvalBy=%s)', approvalBy => {
     const pr = 'https://github.com/shop/site/pull/552'
     const status = snapshot({
