@@ -87,6 +87,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   const [answeringByChat, setAnsweringByChat] = useState(() => new Map<string, string>())
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  const [linkRequests, setLinkRequests] = useState(0)
+  const [joinedNotice, setJoinedNotice] = useState<string>()
   const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
@@ -106,6 +108,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [homeVisit, setHomeVisit] = useState(0)
   // A desk asks for a folder on this computer and makes agents, so it starts at the computer itself; a paired phone or browser starts a blank project.
   const onDevice = useOnDevice()
+  useEffect(() => {
+    if (onDevice) return
+    let active = true
+    void window.perkos.remote?.linkRequests?.().then(requests => { if (active) setLinkRequests(requests.length) }, () => {})
+    return () => { active = false }
+  }, [onDevice])
   const startProject = (): void => (onDevice ? setProjectDialog({}) : setStarting({}))
   const [railExpanded, setRailExpanded] = useState(false)
   // The person's own choice for a wide window, kept between visits.
@@ -281,6 +289,15 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
       switch (event.type) {
+        case 'link/requests':
+          setLinkRequests(event.count)
+          break
+        case 'link/open':
+          navigate(() => { setSettingsTab('devices'); setView('settings') })
+          break
+        case 'link/joined':
+          setJoinedNotice(`A computer joined: ${event.name}`)
+          break
         case 'work/open':
           navigate(() => {
             setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
@@ -808,6 +825,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       )}
       userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
       overlays={<>
+        {(joinedNotice !== undefined || (linkRequests > 0 && !(view === 'settings' && settingsTab === 'devices'))) && (
+          <aside className="link-notices" aria-label="Computer link notices">
+            {linkRequests > 0 && !(view === 'settings' && settingsTab === 'devices') && <button type="button" className="ghost" onClick={() => openSettings('devices')}>A computer asks to join</button>}
+            {joinedNotice !== undefined && <div><span role="status">{joinedNotice}</span> <button type="button" className="ghost" onClick={() => setJoinedNotice(undefined)}>Dismiss</button></div>}
+          </aside>
+        )}
         {businessDialog !== undefined && (
           <BusinessDialog
             {...(businessDialog.org === undefined ? {} : { name: businessDialog.org.name })}

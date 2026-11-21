@@ -34,14 +34,14 @@ export class LinkChannel {
     this.check = String(material.readUInt32BE(64) % 1_000_000).padStart(6, '0')
   }
 
-  seal(purpose: 'request' | 'grant', value: unknown): string {
+  seal(purpose: 'request' | 'waiting' | 'grant', value: unknown): string {
     const nonce = randomBytes(12)
     const cipher = createCipheriv('aes-256-gcm', this.key, nonce).setAAD(Buffer.from(purpose))
     const encrypted = Buffer.concat([cipher.update(bytes(value)), cipher.final()])
     return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]).toString('base64url')
   }
 
-  open(purpose: 'request' | 'grant', value: unknown): unknown {
+  open(purpose: 'request' | 'waiting' | 'grant', value: unknown): unknown {
     if (typeof value !== 'string') throw new Error(invalid)
     const sealed = Buffer.from(value, 'base64url')
     const decipher = createDecipheriv('aes-256-gcm', this.key, sealed.subarray(0, 12))

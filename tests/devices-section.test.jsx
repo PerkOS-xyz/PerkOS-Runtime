@@ -6,6 +6,55 @@ import { buildApi } from '../src/shared/client'
 import { DevicesSection } from '../src/renderer/src/settings/DevicesSection'
 import { LINK_ACTIONS } from '../src/shared/contract'
 
+it('labels every request fact and asks for six digits before approving', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const requestedAt = new Date(2026, 10, 21, 10).getTime()
+  const permission = { agents: ['agent'], projects: ['project'], may: ['assign tasks'], taskLimit: 10, until: new Date(2026, 10, 27).getTime() }
+  const request = { id: 'laptop', name: 'Workshop Mac', system: 'macOS', version: '0.1.1236',
+    address: '100.92.18.42', network: 'Private overlay network', requestedAt, fingerprint: '56E9-D81A-390B-05D2', permission, permissionSource: 'invitation' }
+  const approveLink = vi.fn().mockRejectedValue(new Error('The check number did not match. The request was denied.'))
+  const denyLink = vi.fn().mockResolvedValue(true)
+  let emit
+  window.perkos = {
+    remote: { status: async () => ({ enabled: false, urls: [], devices: [] }), linkRequests: async () => [request], approveLink, denyLink },
+    onEvent: listen => { emit = listen; return () => {} },
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const card = container.querySelector('.link-request')
+    const facts = [...card.querySelectorAll('dt')].map(label => [label.textContent, label.nextElementSibling.textContent])
+    expect(facts).toEqual([
+      ['Name (said by that computer)', 'Workshop Mac'],
+      ['System (said by that computer)', 'macOS'],
+      ['App version (said by that computer)', '0.1.1236'],
+      ['Connection address (seen by this computer)', '100.92.18.42 · Private overlay network'],
+      ['Asked at (this computer’s clock)', new Date(requestedAt).toLocaleString()],
+      ['Fingerprint (from the key exchange)', request.fingerprint],
+      ['Permission (from the invitation)', expect.stringMatching(/1 agent, 1 project, may assign tasks, until .+ or 10 tasks/)],
+    ])
+    const approve = card.querySelector('[type="submit"]')
+    expect(approve.disabled).toBe(true)
+    await act(async () => card.querySelector('[type="button"]').click())
+    expect(denyLink).toHaveBeenCalledWith(request.id)
+    await act(async () => emit({ type: 'link/requests', count: 1 }))
+    const input = card.querySelector('input')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '123 456')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => approve.click())
+    expect(approveLink).toHaveBeenCalledWith(request.id, '123456')
+    expect(container.querySelector('[role="status"]').textContent).toContain('The request was denied.')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('edits and ends a linked computer’s written permission', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const permission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: 1, givenBy: 'Ana', completed: 0 }
@@ -79,7 +128,7 @@ it('defaults reachability to the network and saves Only this computer', async ()
   const writeText = vi.fn(async () => {})
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
   const setReach = vi.fn(async reach => ({ ...status, reach }))
-  const call = vi.fn(async (method, reach) => method === 'remote.status' ? status : setReach(reach))
+  const call = vi.fn(async (method, reach) => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : setReach(reach))
   window.perkos = buildApi(call, () => () => {})
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)

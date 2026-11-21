@@ -36,7 +36,7 @@ let noticeFailed: (error: unknown) => void = () => undefined
 export function journalNoticeFailures(failed: (error: unknown) => void): void { noticeFailed = failed }
 
 /** Show and log a notice, including an explicit test while Settings is focused. */
-export function showNotice(window: BrowserWindow, title: string, body: string, open?: { projectId: string; taskIds: string[] }): void {
+export function showNotice(window: BrowserWindow, title: string, body: string, open?: { projectId: string; taskIds: string[] } | 'devices'): void {
   if (!Notification.isSupported()) throw new Error('System notices are not supported on this computer.')
   if (window.isDestroyed()) throw new Error('The app window has closed.')
   const notice = new Notification({ title, body })
@@ -49,7 +49,8 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
-    if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
+    if (open === 'devices') window.webContents.send('perkos:event', { type: 'link/open' } satisfies CoreEvent)
+    else if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
   notice.on('close', release)
   notice.on('failed', (_event, error) => {
@@ -59,6 +60,14 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
   })
   notice.show()
   guardConsoleWrite('stdout', () => console.info('[notice] Shown', { title, body }))
+}
+
+/** Bring a new request to the person's attention when the window is behind. */
+export function notifyLinkRequests(ctx: Context, window: BrowserWindow): () => void {
+  return ctx.on('link/requests', (_count, fresh) => {
+    if (!fresh || window.isDestroyed() || window.isFocused() || !Notification.isSupported()) return
+    showNotice(window, 'A computer asks to join', 'Review the request in Settings, Devices.', 'devices')
+  })
 }
 
 /**

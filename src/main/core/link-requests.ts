@@ -8,9 +8,11 @@ import { type NodeKey, thumbprintOf } from './node-key'
 const TTL = 600_000
 const TRIES = 5
 const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
+type LinkDecision = 'approved' | 'denied' | 'wrong-check' | 'unavailable'
 type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired'
 type Exchange = ReturnType<typeof answerExchange>
-type Pending = { request: LinkRequest; channel: LinkChannel; accountId?: string }
+type Request = Omit<LinkRequest, 'network'> & { key: PublicJwk }
+type Pending = { request: Request; channel: LinkChannel; accountId?: string }
 type Decision = { poll: string; expiresAt: number; grant?: { deviceId: string; sealed: string } }
 
 export class LinkRequests {
@@ -20,7 +22,7 @@ export class LinkRequests {
   private readonly pending = new Map<string, Pending>()
   private readonly decisions = new Map<string, Decision>()
 
-  constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string) => void) {}
+  constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string, request?: Request) => void) {}
 
   /** Keep the legacy phone/MCP code distinct from a live computer invitation. */
   deviceCode(): string {
@@ -56,14 +58,14 @@ export class LinkRequests {
     if (this.invitation !== undefined && this.invitation.expiresAt <= now) this.closeInvitation()
     for (const [id, { request }] of this.pending) if (request.expiresAt <= now) {
       this.pending.delete(id)
-      this.journal('expired', id, request.fingerprint)
+      this.journal('expired', id, request.fingerprint, request)
     }
     for (const entries of [this.decisions, this.exchanges]) {
       for (const [id, entry] of entries) if (entry.expiresAt <= now) entries.delete(id)
     }
   }
 
-  exchange(path: string, sent: Record<string, unknown>, key: NodeKey | undefined, self: string | undefined, address: string, linked: (deviceId: string) => boolean): [number, unknown] {
+  exchange(path: string, sent: Record<string, unknown>, key: NodeKey | undefined, self: { id: string; name: string } | undefined, address: string, linked: (deviceId: string) => boolean): [number, unknown] {
     this.expire()
     const id = typeof sent.id === 'string' ? sent.id : ''
     if (path.endsWith('/status')) {
@@ -71,7 +73,8 @@ export class LinkRequests {
       const decision = this.decisions.get(id)
       const poll = pending?.channel.poll ?? decision?.poll
       if (poll === undefined || !sameSecret(poll, sent.poll)) return [410, { error: 'That link request expired.' }]
-      if (pending !== undefined) return [202, {}]
+      if (pending !== undefined && sent.cancel === true) this.decide(id)
+      else if (pending !== undefined) return [202, {}]
       if (decision?.grant !== undefined && linked(decision.grant.deviceId)) return [200, { grant: decision.grant.sealed }]
       return [403, { error: 'That link request was denied.' }]
     }
@@ -102,39 +105,43 @@ export class LinkRequests {
   }
 
   queue(id: string, channel: LinkChannel, key: PublicJwk, payload: Record<string, unknown>, address: string,
-    permission: LinkPermission, self: string | undefined, own: NodeKey, accountId?: string) {
+    permission: LinkPermission, self: { id: string; name: string } | undefined, own: NodeKey, accountId?: string) {
     this.expire()
     if (this.pending.size >= 3 || this.decisions.size >= 128) return undefined
     const nodeId = payload.nodeId
-    if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId) || nodeId === self || thumbprintOf(key) === own.thumbprint) throw new Error('Choose another computer with a valid identity.')
+    if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId) || nodeId === self?.id || thumbprintOf(key) === own.thumbprint) throw new Error('Choose another computer with a valid identity.')
     const fingerprint = nodeFingerprint(key)
     const requestedAt = Date.now()
     const expiresAt = requestedAt + TTL
     const name = typeof payload.name === 'string' ? cleanComputerName(payload.name) : ''
     const field = (value: unknown): string => typeof value === 'string' ? value.slice(0, 80) : ''
-    const request: LinkRequest = { id, nodeId, name: name || 'A computer', system: field(payload.system), version: field(payload.version),
-      requestedAt, expiresAt, address, fingerprint, key, check: channel.check, permission }
+    const request: Request = { id, nodeId, name: name || 'A computer', system: field(payload.system), version: field(payload.version),
+      requestedAt, expiresAt, address, fingerprint, key, permission, permissionSource: accountId === undefined ? 'invitation' : 'account link' }
     this.pending.set(id, { request, channel, accountId })
-    this.journal('requested', id, fingerprint)
-    return { id, expiresAt }
+    this.journal('requested', id, fingerprint, request)
+    return { id, expiresAt, waiting: channel.seal('waiting', { name: self?.name }) }
   }
 
-  list(): LinkRequest[] {
+  get count(): number { return this.pending.size }
+
+  list(): Request[] {
     this.expire()
     return Array.from(this.pending.values(), ({ request }) => structuredClone(request))
   }
 
-  decide(id: string, check?: string, admit?: (request: LinkRequest, accountId?: string) => { deviceId: string } | undefined): boolean {
+  decide(id: string, check?: string, admit?: (request: Request, accountId?: string) => { deviceId: string } | undefined): LinkDecision {
     this.expire()
     const pending = this.pending.get(id)
-    if (pending === undefined) return false
+    if (pending === undefined) return 'unavailable'
     const { request, channel, accountId } = pending
-    const admitted = sameSecret(request.check, check) ? admit?.(request, accountId) : undefined
+    const matches = sameSecret(channel.check, check)
+    const admitted = matches ? admit?.(request, accountId) : undefined
     const grant = admitted === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
     this.pending.delete(id)
     this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant })
-    this.journal(grant === undefined ? 'denied' : 'approved', id, request.fingerprint)
-    return grant !== undefined || admit === undefined
+    this.journal(grant === undefined ? 'denied' : 'approved', id, request.fingerprint, request)
+    if (grant !== undefined) return 'approved'
+    return admit !== undefined && !matches ? 'wrong-check' : 'denied'
   }
 
   hasAccountRequests(): boolean {
