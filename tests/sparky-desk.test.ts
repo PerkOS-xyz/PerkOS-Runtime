@@ -15,6 +15,8 @@ import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import type { WorkloadCharts } from '../src/shared/sparky-workload'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { activeMergeStalls } from '../src/main/merge-stall'
+import { overview } from '../src/coordinator/overview'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
@@ -2222,6 +2224,26 @@ describe('Sparky proposals', () => {
       expect(ctx.sparkyDesk.history(project.id)).toEqual([])
       const act = createApi(ctx, { ...host, scope: 'act' }).handlers
       expect(() => act['projects.sparky.overview']!(project.id)).toThrow()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('returns the active window merge stall to a connected coordinator', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const alert = { since: Date.now() - 31 * 60_000, at: Date.now(), text: 'The merge turn cannot be read.' }
+      activeMergeStalls(ctx).set(project.id, alert)
+      const host: ApiHost = { openExternal: async () => {}, pickFolder: async () => undefined, scope: 'coordinate', local: false }
+      const api = createApi(ctx, host).handlers
+      const readOverview = () => overview({
+        call: async <T>(method: string, args: unknown[] = []) => await api[method]!(...args) as T,
+      })
+      expect((await readOverview()).needsPerson).toContainEqual({
+        project: { id: project.id, name: project.name },
+        name: 'Merge turn stalled', reason: alert.text, since: alert.since, action: 'Check the project merge turn.',
+      })
+      activeMergeStalls(ctx).delete(project.id)
+      expect((await readOverview()).needsPerson.some(item => item.reason === alert.text)).toBe(false)
     } finally { await ctx.fiber.dispose() }
   })
 

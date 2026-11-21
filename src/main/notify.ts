@@ -6,7 +6,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, Notification } from 'electron'
-import type { ApprovalView, CoreEvent, MergeStall } from '../shared/contract'
+import type { ApprovalView, CoreEvent } from '../shared/contract'
 import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
@@ -15,7 +15,7 @@ import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import type {} from './milestones'
-import { MergeStallWatch } from './merge-stall'
+import { activeMergeStalls, MergeStallWatch } from './merge-stall'
 import { Told, waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
@@ -95,7 +95,7 @@ export function notifyClosedLinks(ctx: Context, window: BrowserWindow): () => vo
  */
 export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const stalls = new Map<string, MergeStallWatch>()
-  const shownStalls = new Map<string, MergeStall>()
+  const shownStalls = activeMergeStalls(ctx)
   const checkStall = (projectId: string, now: number, replay = false): void => {
     const alert = stalls.get(projectId)?.current(now)
     const previous = shownStalls.get(projectId)
@@ -202,6 +202,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   window.webContents.on('did-finish-load', ready)
   look(true)
   return () => {
+    shownStalls.clear()
     clearInterval(timer)
     clearTimeout(pending)
     window.webContents.removeListener('did-finish-load', ready)
