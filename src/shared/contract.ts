@@ -1334,6 +1334,8 @@ export interface NodeView extends ComputerVersion {
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
   permissionEnded?: number
+  /** Omitted when the connected computer does not advertise remote builder-limit changes. */
+  builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1529,6 +1531,7 @@ export interface LinkShare {
   projects: LinkPermission['projects']
   roster?: RosterNode
   syncWrites: boolean
+  builderLimitEditable?: boolean
 }
 
 export type CoreEvent =

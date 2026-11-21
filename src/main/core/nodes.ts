@@ -423,6 +423,7 @@ export class Nodes extends Service {
   list(): NodeView[] {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
+      const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
       const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       return {
         ...computer,
@@ -435,6 +436,7 @@ export class Nodes extends Service {
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
         ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
+        ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
@@ -585,8 +587,8 @@ export class Nodes extends Service {
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
-    // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
+    // These calls are live and never stored in the linked-computer cache.
+    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -829,6 +831,10 @@ export class Nodes extends Service {
       disconnected: reason => journal?.disconnect(reason),
       state: open => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
+        else {
+          const share = this.shares.get(nodeId)
+          if (share !== undefined) delete share.builderLimitEditable
+        }
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
@@ -912,8 +918,10 @@ export class Nodes extends Service {
     const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
+    // Editing support belongs to this connection. A reconnect may be to an older version.
+    const { builderLimitEditable: _live, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
-      ...node, share, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
     } : node))
     if (changed) {
       this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
@@ -928,7 +936,7 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed) this.changed()
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
     return changed
   }
 
