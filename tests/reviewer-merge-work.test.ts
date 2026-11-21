@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -21,6 +22,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
+import { mergeCardState, mergeTurnLine, ownerMergeLine } from '../src/shared/merges'
 import { MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, PERSON_SENT_BACK, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
@@ -54,7 +56,13 @@ beforeAll(() => {
 })
 afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
 
-it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' }, { change: 'send back', phase: 'in turn' }, ...['check time', 'acceptance', 'branch files', 'send back'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+it.each([
+  { change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' },
+  ...(['window', 'coordinator', 'reviewer'] as const).map(origin => ({ change: 'send back', phase: `in turn from ${origin}`, origin })),
+  ...['check time', 'acceptance', 'branch files', 'send back'].map(change => ({ change, phase: 'running' })),
+  ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))),
+  ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase })),
+])('reviewer approval through Work: $change ($phase)', async ({ change, phase, origin: sendBackOrigin }: { change: string; phase: string; origin?: 'window' | 'coordinator' | 'reviewer' }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
@@ -62,7 +70,8 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
   const { base, head, tree } = approvalRefs
-  const inTurn = phase === 'in turn'
+  const inTurn = sendBackOrigin !== undefined
+  const sentBackNotice = sendBackOrigin === 'reviewer' ? undefined : PERSON_SENT_BACK
   const movedBase = inTurn ? git(repo, 'commit-tree', base + '^{tree}', '-p', base, '-m', 'Advance main') : base
   scratchPush(dir, origin)
   let merged = false
@@ -178,25 +187,47 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     if (inTurn) {
       await expect.poll(() => existsSync(checking) && readFileSync(checking, 'utf8'), mergeWait).toBe('xx')
       expect(journal).toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
-      mutate()
+      const heldTurn = () => git(origin, 'for-each-ref', '--format=%(refname)', 'refs/tags/perkos-merge-turn/')
+      expect(heldTurn()).not.toBe('')
+      const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
+      expect(process.kill(pid, 0)).toBe(true)
+      const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {
+        ctx!.projects.record(task.id, { status: 'In progress', dispatchState: 'queued' })
+      })
+      try {
+        if (sendBackOrigin === 'reviewer') {
+          ctx.work.sendBack(task.id, 'Please change this', 'reviewer')
+        } else {
+          const host = sendBackOrigin === 'window' ? { local: true } : {
+            local: false, peer: 'node-studio',
+            asking: { for: { kind: 'coordinator' as const, name: 'Helper' }, scope: 'coordinate' as const },
+          }
+          const api = createApi(ctx, { ...host, pickFolder: async () => undefined, openExternal: async () => undefined })
+          try { await api.handlers['tasks.sendBack']!(task.id, 'Please change this') } finally { api.dispose() }
+        }
+      } finally { start.mockRestore() }
+      await expect.poll(() => {
+        expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+        return heldTurn()
+      }, { timeout: 5_000 }).toBe('')
     }
     const shouldMerge = ['none', 'update', 'diff limit', 'check time', 'unreadable turn'].includes(change)
     const notices: Record<string, string> = {
       stop: 'Merge stopped by the person.',
-      'send back': PERSON_SENT_BACK,
       'review mode': 'Waiting for you: person review required',
       'sensitive paths': 'Needs a manual merge on GitHub: changes feature.txt (a sensitive path)',
       'line limit': 'Needs a manual merge on GitHub: 1 changed lines, over the 0-line limit',
       'branch files': 'Waiting for you: task branch changed during checks',
       'branch head': 'Waiting for you: task branch changed during checks',
     }
-    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(shouldMerge
-      ? "Merged by PerkOS Runtime after Reviewer's review" : notices[change] ?? 'Waiting for you: task changed during checks')
+    const expectedNotice = change === 'send back' ? sentBackNotice : shouldMerge
+      ? "Merged by PerkOS Runtime after Reviewer's review" : notices[change] ?? 'Waiting for you: task changed during checks'
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(expectedNotice)
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
     expect(merged).toBe(shouldMerge)
     if (change === 'send back') {
-      if (phase === 'running' || inTurn) {
+      if (phase === 'running') {
         const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
         expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
       }
@@ -214,6 +245,16 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
       expect(ctx.projects.task(task.id)?.mergeAgain).toBeUndefined()
       expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.again', expect.anything())
       expect(merged).toBe(false)
+      if (inTurn) {
+        const returned = ctx.projects.task(task.id)!
+        expect(returned.feedbackBy).toBe(sendBackOrigin === 'reviewer' ? 'reviewer' : 'person')
+        expect(returned.reviewNotice).toBe(sentBackNotice)
+        expect(returned.mergeRequest).toBeUndefined()
+        expect(mergeCardState(project, returned)).toBeUndefined()
+        expect(mergeTurnLine(returned)).toBeUndefined()
+        expect(ownerMergeLine(project, returned)).toBeUndefined()
+        expect(readFileSync(checking, 'utf8')).toBe('xx')
+      }
     }
     if (change === 'unreadable turn') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
