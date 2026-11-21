@@ -2003,6 +2003,44 @@ describe('agents working their tasks', () => {
     await ctx.fiber.dispose()
   })
 
+  it('returns an In progress task without a run to Backlog and logs who stopped it', async () => {
+    const ctx = await core(undefined, undefined, undefined, true)
+    try {
+      const item = setup(ctx).task('Write the menu')
+      ctx.projects.record(item.id, { status: 'In progress', waitNotice: 'Waiting for the builder.' })
+      expect(ctx.work.states()).toEqual([])
+      const changed = vi.fn()
+      ctx.on('work/changed', changed)
+
+      ctx.work.stop(item.id, { kind: 'computer', nodeId: 'studio', for: { kind: 'coordinator', name: 'Helper' } })
+
+      const stopped = ctx.projects.task(item.id)
+      expect(stopped).toMatchObject({ status: 'Backlog', dispatchState: 'held', reviewNotice: 'Stopped by the person.' })
+      expect(stopped?.waitNotice).toBeUndefined()
+      expect(changed).toHaveBeenCalled()
+      expect((await ctx.log.query({ eventPrefix: 'task.stopped' })).entries).toMatchObject([
+        { taskId: item.id, projectId: item.projectId, by: 'computer:studio/coordinator:Helper' },
+      ])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('leaves a task in another column unchanged when there is no run', async () => {
+    const ctx = await core(undefined, undefined, undefined, true)
+    try {
+      const item = setup(ctx).task('Write the menu')
+      const before = ctx.projects.record(item.id, { status: 'Review', reviewNotice: 'Ready for review.' })
+
+      ctx.work.stop(item.id)
+
+      expect(ctx.projects.task(item.id)).toEqual(before)
+      expect((await ctx.log.query({ eventPrefix: 'task.stopped' })).entries).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('asks Sparky for a plan for the project\'s team and adds nothing until the person accepts', async () => {
     const ctx = await core()
     const { scout } = setup(ctx)
