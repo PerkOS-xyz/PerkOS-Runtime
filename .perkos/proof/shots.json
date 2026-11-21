@@ -1,4 +1,6 @@
 [
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-merge-turn"},
+  {"chat":"closed","density":"compact","size":"1280x800","view":"board-merge-turn"},
   {"density":"full","size":"1280x800","view":"board"},
   {"density":"full","size":"1280x800","team":"minimized","view":"board"},
   {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
@@ -77,8 +79,6 @@
   {"chat":"closed","size":"2000x960","view":"nodes-map"},
   {"chat":"open","size":"1440x960","view":"nodes-map"},
   {"chat":"closed","size":"1440x960","view":"nodes-map"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board-merge-turn"},
-  {"chat":"closed","density":"compact","size":"1280x800","view":"board-merge-turn"},
   {"chat":"closed","density":"full","size":"1280x800","team":"minimized","view":"board"},
   {"chat":"closed","density":"compact","size":"1280x800","team":"minimized","view":"board"},
   {"size":"1440x1050","view":"themes"},
