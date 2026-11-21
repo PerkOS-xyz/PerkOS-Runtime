@@ -11,6 +11,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { modelEffort } from '../../shared/model'
 import type { ApprovalView, CommandOutcome, ToolView } from '../../shared/contract'
+import { connectionDrop } from '../../shared/runtime-exits'
 import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime, EngineRoute } from './runtime'
@@ -42,6 +43,7 @@ export interface EngineTurn {
   /** The conversation before the folder was set, for a session that starts now. */
   earlier: string
   signal: AbortSignal
+  retryConnectionDrops?: boolean
   onIdentity?(model: string, effort?: string): void
   onStatus(text: string): void
   onText(delta: string): void
@@ -187,6 +189,7 @@ export class Engine extends Service {
       })
       // A provider that failed before answering rests, and the turn moves to the next one.
       if (outcome.kind !== 'error' || produced || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
+      if (turn.retryConnectionDrops && connectionDrop(outcome.message) !== undefined) break
       const busy = isBusy(outcome)
       runtime.cool(answering.id, busy ? 'busy (rate limited)' : 'not answering')
       avoid.push(answering.id)

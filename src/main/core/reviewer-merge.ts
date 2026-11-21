@@ -125,7 +125,8 @@ export interface MergeOptions {
   /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
   idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
-  runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
+  runAttempt?: (project: Project, run: (turn?: import('./merge-turn').MergeTurn) => Promise<string>) => Promise<string>
+  assertMergeTurn?: () => void
   waitingToRetry?: (notice: string) => void
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
@@ -236,21 +237,29 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         retryAt: retryMs === undefined ? null : Date.now() + retryMs,
       })
     }
-    let result: Awaited<ReturnType<typeof mergeOnce>>
+    let outcome: Awaited<ReturnType<typeof mergeOnce>>['outcome'] = 'blocked'
+    let notice: string
     try {
-      const run = () => {
+      const run = async (turn?: import('./merge-turn').MergeTurn) => {
         startedAt = performance.now()
-        const attemptOptions = retryingBaseMove && options.checkTurn
-          ? { ...options, checkTurn: { ...options.checkTurn, waiting: undefined, ready: undefined } } : options
-        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
+        const checkTurn = options.checkTurn || turn ? {
+          code: task.code ?? task.id,
+          ...options.checkTurn,
+          ...(retryingBaseMove ? { waiting: undefined, ready: undefined } : {}),
+          ...(turn ? { signal: turn.signal } : {}),
+        } : undefined
+        const attemptOptions = { ...options, checkTurn, ...(turn ? { assertMergeTurn: turn.assertHeld } : {}) }
+        const result = await mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
           if (branch && (localHead !== branch.head || diff !== branch.diff)) throw new Error(BRANCH_CHANGED)
           branch ??= { head: localHead, diff }
         })
+        outcome = result.outcome
+        return result.notice
       }
-      result = await (options.runAttempt ? options.runAttempt(run) : run())
+      notice = await (options.runAttempt ? options.runAttempt(project, run) : run())
     } catch (error) {
       if (signal?.aborted) {
         finished('stopped', 'Merge stopped by the person.')
@@ -334,8 +343,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       attempt += 1
       continue
     }
-    finished(result.outcome, result.outcome === 'blocked' ? result.notice : null)
-    return result.notice
+    finished(outcome, outcome === 'blocked' ? notice : null)
+    return notice
   }
 }
 
@@ -368,6 +377,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (!acceptedHead && task.reviewDiffCut) wait('diff too large for the reviewer')
     if (!acceptedHead && review.agentId === task.agentId) wait('reviewer is the author')
     if (!task.pushRepo || !task.branch || !task.pr) wait('no GitHub destination')
+    validate()
     const repo = task.pushRepo!
     const prRoute = `repos/${repo}/pulls/${task.pr!.split('/').pop()}`
     const pr = JSON.parse(await github(['api', prRoute]))
@@ -551,12 +561,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     await validateChecks()
     if (current.object.sha !== base) wait('default branch changed during checks')
     options.checkTurn?.signal?.throwIfAborted()
+    options.assertMergeTurn?.()
     const raw = await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]).catch(error => {
-      if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
+      if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved(MERGE_BASE_MOVED)
       throw error
     })
     const result = JSON.parse(raw)
-    if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved()
+    if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved(MERGE_BASE_MOVED)
     if (result.merged !== true) wait('GitHub refused the merge')
     return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
   } finally {

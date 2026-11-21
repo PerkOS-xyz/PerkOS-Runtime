@@ -738,7 +738,7 @@ export class Chats extends Service {
    */
   async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
     const own = this.ctx.runtimes.get(bot.runtime)
-    const ownStatus = own === undefined ? undefined : await own.status()
+    const ownStatus = own === undefined ? undefined : await this.ctx.runtimes.read(own)
     if (this.disposed) return { error: 'Chat stopped.' }
     if (own !== undefined && ownStatus !== undefined && answers(ownStatus)) {
       // Codex resolves an empty model itself when launched without -m.
@@ -748,7 +748,7 @@ export class Chats extends Service {
     if (LOCAL_RUNTIMES.includes(bot.runtime)) {
       for (const id of LOCAL_RUNTIMES) {
         const other = id === bot.runtime ? undefined : this.ctx.runtimes.get(id)
-        const otherStatus = other === undefined ? undefined : await other.status()
+        const otherStatus = other === undefined ? undefined : await this.ctx.runtimes.read(other)
         if (this.disposed) return { error: 'Chat stopped.' }
         if (other !== undefined && otherStatus !== undefined && otherStatus.state === 'ready' && otherStatus.defaultModel !== '') {
           return { runtime: other, status: otherStatus, model: otherStatus.defaultModel }
