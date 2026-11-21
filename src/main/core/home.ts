@@ -251,9 +251,10 @@ export class Home extends Service {
       return inside?.code === 0 && inside.stdout.trim() === 'true' ? folder : undefined
     }))).filter(folder => folder !== undefined))
     const desks = this.ctx.get('desks')
+    const runningTasks = new Set(this.ctx.get('work')?.states().map(run => run.taskId))
     const progress: ProjectProgress[] = projects.map(project => {
       const tasks = boards.get(project.id) ?? []
-      const building = tasks.filter(task => task.status === 'In progress').map(task => {
+      const building = tasks.filter(task => runningTasks.has(task.id) || task.dispatchState === 'working' || task.dispatchState === 'queued').map(task => {
         const ownerNode = task.ownerNode ?? task.createdOn ?? localNode
         const agentName = task.agentName ?? agentsById.get(task.agentId ?? '')
         return {
