@@ -8,6 +8,7 @@ const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const boardTheme = /^board-(ethereum|base|solana|robinhood-chain|stellar|stacks)$/.exec(view)?.[1]
+const idleBuilders = view === 'board-idle-builders' || view === 'home-idle-builders'
 const maximized = view === 'board-maximized'
 const mergeTurn = view === 'board-merge-turn'
 const boardCycle = view === 'board-cycle-closed' || view === 'board-cycle-open'
@@ -19,7 +20,7 @@ const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const homeComposer = /^home-composer-(420|560|900)-(empty|draft|knowledge)$/.exec(view)
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-voice-listening|settings-voice-silent|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-idle-builders|home-idle-builders|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-voice-listening|settings-voice-silent|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -45,9 +46,10 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle || mergeTurn ? 'board' : homeKnowledge || homeComposer ? 'home' : view
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(mergeTurn ? { mergeTurn: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer ? composer[2] : homeComposer[1] } : {}) } })
-      const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
+      const shot = idleBuilders ? view.split('-')[0] : composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle || mergeTurn ? 'board' : homeKnowledge || homeComposer ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(mergeTurn ? { mergeTurn: 'true' } : {}), ...(idleBuilders ? { idleBuilders: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer ? composer[2] : homeComposer[1] } : {}) } })
+      const readySelector = idleBuilders ? '[data-shot-ready] .builder-idle-notice'
+        : notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-updates-waiting' || view === 'settings-updates-current' ? '[data-shot-ready] .settings-update-status'
         : view === 'settings-models' ? '[data-shot-ready] .models li'

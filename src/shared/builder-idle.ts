@@ -110,6 +110,32 @@ export function explainBuilderIdle(boards: readonly Board[], computers: readonly
   }
 }
 
+export type BuilderIdleProject = Board['project'] & Pick<Project, 'name' | 'router'>
+
+export function builderIdleNotice(
+  idle: BuilderIdleReason,
+  projects: readonly BuilderIdleProject[],
+  computers: readonly { id: string; name: string }[],
+): string {
+  const count = (kind: WaitingGroup['kind']) => idle.waitingGroups.reduce(
+    (total, group) => total + (group.kind === kind ? group.count : 0), 0)
+  const waits = (total: number, reason: string) => `${total} ${total === 1 ? 'task waits' : 'tasks wait'} for ${reason}`
+  const exclusions: string[] = []
+  for (const project of projects) {
+    const settings = project.router?.settings
+    for (const { id, name } of computers) {
+      const scope = projects.length > 1 ? ` for ${project.name}` : ''
+      if (settings?.excluded?.includes(id)) {
+        exclusions.push(`${name} is excluded from building${scope} by project settings.`)
+      } else if (id === project.merger?.nodeId && settings?.mergerBuilds !== 'any') {
+        const fallback = project.router !== undefined && settings?.mergerBuilds !== 'never'
+        exclusions.push(`${name} is reserved for merges and merge checks${scope}${fallback ? ' and builds only as a fallback' : ''}.`)
+      }
+    }
+  }
+  return [idle.idleReason, `${waits(count('parent'), 'another task')}, and ${waits(count('person'), 'you')}.`, ...exclusions].join(' ')
+}
+
 export function builderIdleLine(free: number): string {
   return `${free} ${free === 1 ? 'builder' : 'builders'} free: no task is ready to build`
 }
