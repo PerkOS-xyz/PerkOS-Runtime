@@ -620,3 +620,20 @@ it('ends Answering when the proposal arrives and only runs it after Do it', asyn
   expect(button('Do it')).toBeUndefined()
   expect(container.textContent).toContain('Done: Close Cycle 2.')
 })
+
+it('replaces the project merge-stall message on a reminder and removes it on settlement', async () => {
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const text = '2 approved tasks have been waiting for the merge turn.'
+  const render = mergeStall => act(async () => root.render(<SparkyPanel project={project} sparky={sparky}
+    tasks={[]} computers={2} mergeStall={mergeStall} onNotice={() => {}} onRead={() => {}} />))
+  const alerts = () => [...container.querySelectorAll('.msg.assistant')].filter(message => message.textContent.includes(text))
+
+  await render({ text, since: NOW, at: NOW + 31 * 60_000 })
+  expect(alerts()).toHaveLength(1)
+  await render({ text, since: NOW, at: NOW + 91 * 60_000 })
+  expect(alerts()).toHaveLength(1)
+  await render(undefined)
+  expect(alerts()).toHaveLength(0)
+})

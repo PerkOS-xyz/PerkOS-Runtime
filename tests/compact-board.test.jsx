@@ -905,3 +905,23 @@ it.each([
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task [role="status"]').textContent).toBe(reason)
 })
+
+it('shows one project merge-stall item in Needs you and removes it when it clears', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  const text = '2 approved tasks have been waiting for the merge turn. TASK-343 holds the merge turn.'
+  const render = mergeStall => act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews}
+    agents={[]} work={[]} onEdit={() => {}} mergeStall={mergeStall} />))
+
+  await render({ text, since: 0, at: 31 * 60_000 })
+  const bell = host.querySelector('[aria-label="1 item needs you"]')
+  expect(bell).not.toBeNull()
+  await act(async () => bell.click())
+  expect(host.querySelector('[aria-label="Merge turn stalled"]').textContent).toContain(text)
+  await render(undefined)
+  expect(host.querySelector('[aria-label="Merge turn stalled"]')).toBeNull()
+  expect(host.querySelector('[aria-label="Notifications"]')).not.toBeNull()
+})
