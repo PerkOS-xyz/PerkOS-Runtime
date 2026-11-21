@@ -69,6 +69,7 @@ if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get
   } satisfies Partial<Task>)
   Object.assign(tasks[2]!, {
     reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.',
+    notes: [{ id: 'demo-note', text: 'Keep the title', author: 'Person', at: now, state: 'queued' }],
   } satisfies Partial<Task>)
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   Object.assign(tasks[4]!, {
