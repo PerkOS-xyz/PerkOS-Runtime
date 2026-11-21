@@ -17,9 +17,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
   ['closed', undefined, 'sparky-chat-dark'], ['closed', undefined, 'sparky-chat-light'],
   ['closed', 'full', 'board', false, 'closed'],
+  ['closed', undefined, 'board', false, 'closed', undefined, false, true],
+  ['closed', undefined, 'home', false, 'closed', undefined, false, true],
+  ['closed', undefined, 'home', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}`)
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}`)
   const previousApi = window.perkos
   const previousSpeech = window.runtimeSpeech
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -41,10 +44,17 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   const root = createRoot(host)
   try {
     vi.resetModules()
-    if (view === 'home-sparky-recovery') {
+    if (view.startsWith('home')) {
       window.perkos = undefined
       const { ShotHome } = await import('../src/renderer/src/ShotHome')
       await act(async () => { root.render(<ShotHome />) })
+      if (view === 'home') {
+        const notice = host.querySelector('.home-dashboard .builder-idle-notice')
+        expect(notice?.textContent).toBe(idleBuilders
+          ? 'Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.'
+          : undefined)
+        return
+      }
       expect(host.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
       expect(host.querySelector('.home-model button').textContent).toBe('Sign in under Settings, Models')
       return
@@ -52,6 +62,11 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
     if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
+    const idleNotice = host.querySelector('.project-head .builder-idle-notice')
+    if (idleBuilders) {
+      expect(idleNotice?.textContent).toBe('Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.')
+      return
+    } else expect(idleNotice).toBeNull()
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
@@ -139,8 +154,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     if (view === 'sparky-task-stop') {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       expect(panel.querySelector('.msg-reply')).toBeNull()
-      expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
-      expect(panel.querySelector('.sparky-proposal-buttons .primary').textContent).toBe('Do it')
+      expect(panel.querySelector('.project-composer .sparky-pinned-proposal')).toBeNull()
+      const notifications = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
+      expect(notifications).toBeTruthy()
+      expect(notifications.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
+      expect([...notifications.querySelectorAll('.sparky-proposal-buttons button')].map(button => button.textContent))
+        .toEqual(['Do it', 'Dismiss'])
       return
     }
     if (view.startsWith('sparky-workload')) {

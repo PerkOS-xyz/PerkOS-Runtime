@@ -20,8 +20,10 @@ import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
-import { isSafeSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
+import { checkJournal, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
+
+import type { CheckCache } from './check-cache'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
 
@@ -120,6 +122,8 @@ export interface MergeAttempt {
 }
 
 export interface MergeOptions {
+  checkCache?: CheckCache
+  reusedChecks?: (note: string) => void
   currentProject?: () => Project | undefined
   attemptFinished?: (result: MergeAttempt) => void
   checkTurn?: CheckTurn
@@ -214,7 +218,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   const compared = new Set<string>()
   let retryingBaseMove = isMergeBaseMoved(task.reviewNotice) || task.reviewNotice === MERGE_BASE_MOVED
     || task.mergeRequest?.reason === MERGE_BASE_MOVED
-  let rerunChecks = retryingBaseMove
+  let settingsRerun = false
   let branch: { head: string; diff: string } | undefined
   const validate = () => {
     signal?.throwIfAborted()
@@ -253,7 +257,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           turn?.assertHeld()
           validate()
         }
-        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
+        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -283,7 +287,6 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         finished('blocked', MERGE_BASE_MOVED, 0)
         options.waitingToRetry?.(MERGE_BASE_MOVED)
         retryingBaseMove = true
-        rerunChecks = true
         attempt += 1
         limit += 1 // A host merge race has its own retry budget.
         continue
@@ -295,7 +298,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
         log?.write('info', 'merge.retried', { ...fields, msg: reason, data: { attempt, settings: error.settings } })
         project = error.project
-        rerunChecks = true
+        settingsRerun = true
         compared.clear()
         continue
       }
@@ -355,7 +358,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, rerunChecks: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<{ outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<{ outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -458,106 +461,91 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (checksToRun.length === 0) wait('checks: no project checks configured')
     const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
-    // When the base is an ancestor, a merge commit has exactly the head's tree.
-    const proof = ancestor === base ? (task.proof ?? []).filter(check => check.tree === headTree) : []
-    const proofMatches = !rerunChecks && proof.length === checksToRun.length && checksToRun.every(({ label, command }, index) => {
-      const checked = proof[index]
-      return checked?.status === 'passed' && checked.label === label && checked.command === command && (full || isSafeCheck(command))
-    })
-    const setupCommand = proofMatches && !full ? await readSetupCommand(folder, project.folder ?? folder, async () => {
-      const result = await runGit(folder, ['show', head + ':perkos.json'])
-      return result.code === 0 ? result.stdout : undefined
-    }) : undefined
-    if (proofMatches && (setupCommand === undefined || isSafeSetup(setupCommand))) {
+    await command(['worktree', 'prune'])
+    temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
+    await command(['worktree', 'add', '--detach', temporary, base])
+    const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
+    if (merged.code !== 0) conflict('conflicts with the default branch')
+    const tree = await command(['write-tree'], temporary)
+    const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
+    const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
+    options.reusedChecks?.('')
+    const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
-      for (const check of proof) {
-        checkJournal(log, fields, { kind: 'merge', tree: headTree, reused: true, proofAt: check.at })(check, 0)
-      }
-    } else {
-      await command(['worktree', 'prune'])
-      temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
-      await command(['worktree', 'add', '--detach', temporary, base])
-      const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
-      if (merged.code !== 0) conflict('conflicts with the default branch')
-      const tree = await command(['write-tree'], temporary)
-      const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-      const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
-      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
-        await validateChecks()
-        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
-        await validateChecks()
-        if (setup === 'skipped') wait('checks: dependency setup needs permission')
-        const checks = await runChecks({
-          folder: temporary!, base, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
-          ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
-          onFinished: (check, duration, output, files, startLoad, outsideTest) => {
-            onFinished(check, duration, output, files, startLoad)
-            if (check.status === 'failed') failures.set(check, { output, files, outsideTest })
-          },
+      const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
+      await validateChecks()
+      if (setup === 'skipped') wait('checks: dependency setup needs permission')
+      const checks = await runChecks({
+        folder: temporary!, base, cache: options.checkCache, fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
+        ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
+        onFinished: (check, duration, output, files, startLoad, outsideTest) => {
+          onFinished(check, duration, output, files, startLoad)
+          if (check.status === 'failed') failures.set(check, { output, files, outsideTest })
+        },
+      })
+      await validateChecks()
+      options.reusedChecks?.(checks.flatMap(check => check.reusedFrom === undefined ? [] : [`${check.label} · ${check.note}`]).join('\n'))
+      retryTimedOutCheck(checks, 'Merge checks')
+      const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
+      if (failed.length === 0) return undefined
+      const outsideTest = failed[0]?.outsideTest
+      if (outsideTest && failed.every(failure => failure.outsideTest !== undefined)) {
+        throw new MergeChecksOutsideTest({
+          error: String(redact(outsideTest.error)).replace(/[.!?]+$/, ''),
+          file: String(redact(outsideTest.file)),
         })
-        await validateChecks()
-        retryTimedOutCheck(checks, 'Merge checks')
-        const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
-        if (failed.length === 0) return undefined
-        const outsideTest = failed[0]?.outsideTest
-        if (outsideTest && failed.every(failure => failure.outsideTest !== undefined)) {
-          throw new MergeChecksOutsideTest({
-            error: String(redact(outsideTest.error)).replace(/[.!?]+$/, ''),
-            file: String(redact(outsideTest.file)),
+      }
+      options.failed?.(failed.map(({ index: _index, outsideTest: _outsideTest, ...failure }) => failure))
+      const labels = failed.map(({ check }) => check.label)
+      if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
+        const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))
+        throw new MergeChecksNeedIdleRetry(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
+      }
+      const failedCommands = failed.map(({ index }) => checksToRun[index]!)
+      const comparison = JSON.stringify([base, failedCommands])
+      if (!compared.has(comparison) && failed.every(({ check, files }) => check.status === 'failed' && !files?.own.length)) {
+        baseWorktree = await mkdtemp(join(tmpdir(), 'perkos-merge-base-'))
+        await command(['worktree', 'add', '--detach', baseWorktree, base])
+        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
+        if (setup !== 'skipped') {
+          let currentError: ReturnType<typeof errorLine>
+          let firstError: string | undefined
+          let firstOutput: string | undefined
+          const considerLine = (line: string) => {
+            const candidate = errorLine(line)
+            if (candidate && (!currentError || candidate.priority > currentError.priority)) currentError = candidate
+          }
+          const baseline = await runChecks({
+            folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
+            retryUntouchedInPlace: false, workers, signal,
+            onLine: considerLine,
+            onFinished: (check, _duration, raw) => {
+              if (check.status === 'failed') {
+                for (const line of (raw ?? '').split('\n')) considerLine(line)
+                if (currentError?.priority) firstError ??= currentError.line
+                firstOutput ??= currentError?.line
+              }
+              currentError = undefined
+            },
           })
-        }
-        options.failed?.(failed.map(({ index: _index, outsideTest: _outsideTest, ...failure }) => failure))
-        const labels = failed.map(({ check }) => check.label)
-        if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
-          const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))
-          throw new MergeChecksNeedIdleRetry(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
-        }
-        const failedCommands = failed.map(({ index }) => checksToRun[index]!)
-        const comparison = JSON.stringify([base, failedCommands])
-        if (!compared.has(comparison) && failed.every(({ check, files }) => check.status === 'failed' && !files?.own.length)) {
-          baseWorktree = await mkdtemp(join(tmpdir(), 'perkos-merge-base-'))
-          await command(['worktree', 'add', '--detach', baseWorktree, base])
-          const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
-          if (setup !== 'skipped') {
-            let currentError: ReturnType<typeof errorLine>
-            let firstError: string | undefined
-            let firstOutput: string | undefined
-            const considerLine = (line: string) => {
-              const candidate = errorLine(line)
-              if (candidate && (!currentError || candidate.priority > currentError.priority)) currentError = candidate
-            }
-            const baseline = await runChecks({
-              folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
-              retryUntouchedInPlace: false, workers, signal,
-              onLine: considerLine,
-              onFinished: (check, _duration, raw) => {
-                if (check.status === 'failed') {
-                  for (const line of (raw ?? '').split('\n')) considerLine(line)
-                  if (currentError?.priority) firstError ??= currentError.line
-                  firstOutput ??= currentError?.line
-                }
-                currentError = undefined
-              },
-            })
-            await validateChecks()
-            retryTimedOutCheck(baseline, 'Merge checks without this change')
-            compared.add(comparison)
-            if (baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
-              const line = firstError ?? firstOutput ?? 'No check output'
-              const diagnostic = redact(line) === '[redacted]' ? '[redacted]' : line
-              const summary = diagnostic.slice(0, 160)
-              const key = createHash('sha256').update(JSON.stringify([[...labels].sort(), causeOf(diagnostic)])).digest('hex').slice(0, 16)
-              options.failedWithout?.({ checks: labels, firstError: summary, base, key })
-              return `${CHECKS_WITHOUT_CHANGE} ${labels.join(', ')}: ${summary}`
-            }
+          await validateChecks()
+          retryTimedOutCheck(baseline, 'Merge checks without this change')
+          compared.add(comparison)
+          if (baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
+            const line = firstError ?? firstOutput ?? 'No check output'
+            const diagnostic = redact(line) === '[redacted]' ? '[redacted]' : line
+            const summary = diagnostic.slice(0, 160)
+            const key = createHash('sha256').update(JSON.stringify([[...labels].sort(), causeOf(diagnostic)])).digest('hex').slice(0, 16)
+            options.failedWithout?.({ checks: labels, firstError: summary, base, key })
+            return `${CHECKS_WITHOUT_CHANGE} ${labels.join(', ')}: ${summary}`
           }
         }
-        return wait(`checks: ${labels.join(', ')}`)
-      })
-      signal?.throwIfAborted()
-      if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
-      if ((await runGit(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
-    }
+      }
+      return wait(`checks: ${labels.join(', ')}`)
+    })
+    signal?.throwIfAborted()
+    if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
+    if ((await runGit(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
     // Never merge a different head, or knowingly merge against a newer base.
     const current = JSON.parse(await github(['api', `repos/${repo}/git/ref/heads/${baseName}`]))
     if (acceptedHead) await requireGithubChecks(repo, head, github)

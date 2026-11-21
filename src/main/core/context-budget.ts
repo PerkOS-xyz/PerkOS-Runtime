@@ -13,6 +13,8 @@ export interface ContextPart {
   text: string
   required?: boolean
   count?: number
+  /** A complete compact record to use in place of a partial text prefix. */
+  shortened?: string
 }
 
 export async function modelWindow(runtime: BotRuntime, model: string): Promise<number | undefined> {
@@ -40,9 +42,16 @@ export function buildContext(parts: readonly ContextPart[], window: number | und
   for (const part of order) {
     if (contextSize(render(texts)) <= budget) break
     if (!part.text) continue
+    if (part.shortened !== undefined && part.shortened.length < part.text.length) {
+      texts[part.index] = part.shortened
+      if (contextSize(render(texts)) <= budget) {
+        cut.push({ name: part.name, characters: part.text.length - part.shortened.length })
+        break
+      }
+    }
     removed.set(part.index, 0)
     notices()
-    if (contextSize(render(texts)) <= budget) {
+    if (part.shortened === undefined && contextSize(render(texts)) <= budget) {
       let low = 0, high = part.text.length
       while (low < high) {
         const mid = Math.ceil((low + high) / 2)

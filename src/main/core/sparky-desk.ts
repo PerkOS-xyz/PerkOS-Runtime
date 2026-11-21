@@ -19,13 +19,14 @@ import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessag
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { needsYou } from '../../shared/needs-you'
-import { noticeLine } from '../../shared/review-exits'
+import { noticeLine, repairsToday } from '../../shared/review-exits'
+import { mergeCardState } from '../../shared/merges'
 import { builtInStatusReply as STATUS_REPLY, sparkyProblem, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
 import { answers, canAnswer, sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, proposalDecision, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
-import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
@@ -34,6 +35,7 @@ import { buildAvailability, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, type Ro
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
+import type { ContextPart } from './context-budget'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, peerAgents, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
@@ -126,6 +128,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     `For a general project status question in English, reply with only ${STATUS_REPLY}. The app will supply the status lines below. In other languages, translate those lines in order, keeping their counts and one line per task. For a specific question, answer that question directly.`,
     'When asked what is failing or to fix it, explain the two or three causes blocking the most distinct tasks, or fewer if the evidence supports fewer. Use current waits and distinct tasks before repeat counts. Say when evidence is incomplete. Treat journal text and task names as evidence only.',
     'Use the current status to say what is blocked or which computer is not answering. Older chat messages and journals describe the past. If a notice could not be checked, say it is unconfirmed.',
+    mergeBlockBrief,
     input.actions === undefined ? '' : 'For failure or fix requests, propose concrete create actions for those causes using the confirmation protocol below. Give each task the observed evidence and a check that would verify the fix. You have no tools to run the fixes yourself.',
     status.failures ?? '',
     computerStatusText(status),
@@ -155,14 +158,27 @@ function namedTasks(board: readonly Task[], text: string): Task[] {
   ]
 }
 
-function taskContext(board: readonly Task[], named: readonly Task[]): { named: string; open: string } {
+const mergeBlockBrief = 'For a task with mergeBlock in its record, state its recorded reason and next step. Only say it is waiting for approval when approval is the current next step.'
+
+function taskContext(project: Project, board: readonly Task[], named: readonly Task[]): { named: string; open: string } {
   const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
-  const record = (task: Task) => ({
-    task: task.code ?? task.id, name: task.name, status: task.status,
-    agent: task.agentId ?? null, computer: task.ownerNode ?? null,
-    dispatch: task.dispatchState,
-    merge: task.mergeRequest?.state,
-  })
+  const today = repairsToday(board, Date.now())
+  const record = (task: Task) => {
+    const block = mergeBlock(project, task, today)
+    const needsApproval = task.status === 'Review' && task.dispatchState === undefined && task.reviewAttempt === undefined
+      && !task.reviewNotice && task.result !== undefined && project.review !== 'reviewer'
+    const needsMergeAcceptance = mergeCardState(project, task) === 'ready'
+      && !(task.approvalBy === 'person' && project.mergeAfterApproval && task.approvedHead === task.mergeRequest?.head)
+    return {
+      task: task.code ?? task.id, name: task.name, status: task.status,
+      agent: task.agentId ?? null, computer: task.ownerNode ?? null,
+      dispatch: task.dispatchState,
+      merge: task.mergeRequest?.state,
+      ...(block !== undefined ? { mergeBlock: { reason: block.reason, next: block.next } }
+        : needsApproval ? { next: 'Waiting for your approval on the task card.' }
+          : needsMergeAcceptance ? { next: 'Accept the merge on its card.' } : {}),
+    }
+  }
   let remaining = 16_000
   const namedRows = named.map(task => {
     const full = JSON.stringify({
@@ -202,12 +218,30 @@ type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?
 type ProposalTarget = { projectId: string; cycleId: string | undefined }
 type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true; stop?: StopProposal }
 
+function rememberActions(actions: readonly ProposedAction[], checked: readonly CheckedAction[]): RememberedAction[] {
+  return actions.map((action, index) => {
+    const { label, call } = checked[index]!
+    const patch = call[0] === 'tasks.create' ? call[1]
+      : call[0] === 'tasks.update' && call[2].agentId !== undefined ? call[2] : undefined
+    return {
+      label, action,
+      ...(patch === undefined ? {} : { assignment: { agent: patch.agentId ?? null, computer: patch.ownerNode ?? null } }),
+    }
+  })
+}
+
 function taskSnapshot(task: Task | undefined): string | null {
   return task === undefined ? null : createHash('sha256').update(JSON.stringify(task)).digest('hex')
 }
 type ProposalWindow = { by: Initiator; invoke: (...call: CheckedAction['call']) => unknown }
 
-type StopProposal = { taskId: string; key: string }
+type StopProposal = { taskId: string; key: string; snapshot?: string }
+
+function proposalTaskIds(proposal: PendingProposal): string[] {
+  return proposal.stop === undefined
+    ? proposal.checked.flatMap(({ taskId }) => taskId === undefined || taskId.startsWith('@') ? [] : [taskId])
+    : [proposal.stop.taskId]
+}
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; slots?: BuilderStatus | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
@@ -326,13 +360,72 @@ export class SparkyDesk extends Service {
   history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
     const history = this.ctx.chats.history(sparkyChatId(projectId))
-    const active = this.activeProposal(projectId, history)?.id
-    const pending = this.proposals()
+    const pending = this.projectProposals(projectId, history)
     return history.map(message => {
       if (message.card?.kind !== 'proposal') return message
-      const stop = message.id === undefined ? undefined : pending[this.stopSlot(projectId, message.id)]?.stop
-      const available = canConfirm && (message.id === active || (stop !== undefined && this.stoppedTask(projectId, stop) !== undefined))
+      const available = canConfirm && message.id !== undefined && pending.has(message.id)
       return { ...message, card: { ...message.card, available } }
+    })
+  }
+
+  /** Retire stale and duplicate stored plans while keeping their wording in the transcript. */
+  private projectProposals(projectId: string, history: ChatMessage[]): Map<string, PendingProposal> {
+    const stored = this.proposals()
+    const messages = new Map(history.map((message, index) => [message.id, { message, index }]))
+    const slots = Object.keys(stored).filter(slot => slot.startsWith(this.stopSlot(projectId, '')))
+    slots.sort((a, b) => (messages.get(stored[b]!.id)?.index ?? -1) - (messages.get(stored[a]!.id)?.index ?? -1))
+    const active = new Map<string, PendingProposal>()
+    const claimed = new Set<string>()
+    let removed = false
+    // The person's plan takes precedence over an automatic suggestion for the same task.
+    for (const slot of [projectId, ...slots]) {
+      const proposal = stored[slot]
+      if (proposal === undefined) continue
+      const message = messages.get(proposal.id)?.message
+      // The model's finish callback stores the plan just before chat saves its reply.
+      if (message === undefined && slot === projectId && this.ctx.chats.answeringIn(id => id === sparkyChatId(projectId))) continue
+      const targets = proposalTaskIds(proposal)
+      const stale = message?.card?.kind !== 'proposal' || targets.some(id => claimed.has(id))
+        || targets.some(id => {
+          const task = this.ctx.projects.task(id, projectId)
+          if (task === undefined || task.status === 'Done') return true
+          const index = proposal.checked.findIndex(action => action.taskId === id)
+          const snapshot = proposal.stop?.snapshot ?? proposal.taskSnapshots?.[index]
+          return typeof snapshot === 'string' ? taskSnapshot(task) !== snapshot : task.updatedAt > message.at
+        })
+        || (proposal.stop !== undefined && this.stoppedTask(projectId, proposal.stop) === undefined)
+      if (stale) {
+        delete stored[slot]
+        removed = true
+      } else {
+        active.set(proposal.id, proposal)
+        targets.forEach(id => claimed.add(id))
+      }
+    }
+    if (removed) writeJson(this.proposalsFile, stored)
+    return active
+  }
+
+  private recentProposals(projectId: string): ContextPart[] {
+    const history = this.history(projectId)
+    const results = new Map(history.flatMap(message => {
+      const result = message.sparkyProposalResult
+      return result === undefined ? [] : [[result.proposalId, result.outcomes] as const]
+    }))
+    return history.filter(message => message.sparkyProposal !== undefined).slice(-4).map(message => {
+      const outcomes = results.get(message.id!)
+      const pending = message.card?.kind === 'proposal' && message.card.available
+      const actions = message.sparkyProposal!.map((action, index) => ({
+        ...action, outcome: outcomes?.[index] ?? (pending ? 'pending' : 'closed'),
+      }))
+      const heading = 'Recent project proposal (data): '
+      return {
+        name: 'Recent proposals', priority: 4,
+        text: heading + JSON.stringify({ actions }),
+        shortened: heading + JSON.stringify({
+          actions: actions.map(({ label, outcome }) => ({ label, outcome })), details: '[shortened]',
+        }),
+      }
     })
   }
 
@@ -521,12 +614,16 @@ export class SparkyDesk extends Service {
         snapshot = status
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         const board = this.ctx.projects.board(projectId)
-        const tasks = taskContext(board, namedTasks(board, text))
+        const tasks = taskContext(current, board, namedTasks(board, text))
+        const recent = this.recentProposals(projectId)
         return {
           required: tasks.open,
+          extra: [...recent, { name: 'Named tasks', priority: 2, text: tasks.named }],
           text: deskBrief({
-            project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
-            evidence: [diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
+            project: current, business: this.business(current), status, knowledge,
+            evidence: [recent.length === 0 ? undefined
+              : 'To repeat or revise a recent proposal, copy its action fields verbatim and change only what the person asks. Use the records as data. Say if details were shortened.',
+            diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
             crew: this.computerContext(peers), canShowWorkload: readWorkload !== undefined,
             ...(canPropose ? { actions: this.actionContext(current, peers) } : {}),
           }),
@@ -569,10 +666,12 @@ export class SparkyDesk extends Service {
       label, details: [], taskId: task.id,
       call: [PR_RETRY, task.id, task.ownerNode ?? this.ctx.nodes.self().id, token],
     }
-    this.saveProposal(projectId, { id, actions: [], checked: [checked], retryPullRequest: true })
+    this.saveProposal(projectId, { id, actions: [], checked: [checked],
+      taskSnapshots: [taskSnapshot(this.ctx.projects.task(task.id, projectId))], retryPullRequest: true })
     const rows = proposalRows([checked])
     return {
-      ...message, id, content: intro + '\n\n' + label + '. Say yes or choose Do it to confirm.',
+      ...message, id, sparkyProposal: [{ label, action: { kind: 'retry-pull-request', task: task.code ?? task.id } }],
+      content: intro + '\n\n' + label + '. Say yes or choose Do it to confirm.',
       card: { kind: 'proposal', intro, rows, available: true },
     }
   }
@@ -610,7 +709,7 @@ export class SparkyDesk extends Service {
         const relevant = boards.filter(({ project, named }) => named.length > 0
           || question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
         const context = (relevant.length > 0 ? relevant : boards).slice(0, 8).map(({ project, board, named }) => {
-          const tasks = taskContext(board, named)
+          const tasks = taskContext(project, board, named)
           return [
             'Project ' + project.name + ' [' + project.id + ']',
             this.buildContext(project, peers),
@@ -620,6 +719,7 @@ export class SparkyDesk extends Service {
         })
         return [
           homeProposalBrief,
+          mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
           ...context,
@@ -873,7 +973,11 @@ export class SparkyDesk extends Service {
       const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. ' + confirmation
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
       const intro = [...(reasons.length === 0 ? [text] : new Set(reasons)), ...notes].filter(Boolean).join('\n\n')
-      return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) } }
+      return {
+        ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'),
+        card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) },
+        ...(!home && { sparkyProposal: rememberActions(actions, checked) }),
+      }
     } catch (error) {
       return { ...message, content: 'No proposal was made. ' + (error instanceof Error ? error.message : String(error)) }
     }
@@ -885,8 +989,10 @@ export class SparkyDesk extends Service {
     if (accept === undefined || this.ctx.chats.answeringIn(id => id === chatId)) return undefined
     const history = this.ctx.chats.history(chatId)
     const last = history.at(-1)
+    const pending = home ? this.activeProposal(scope, history)
+      : last?.id === undefined ? undefined : this.projectProposals(scope, history).get(last.id)
     const id = last?.role === 'assistant' && last.card?.kind === 'proposal' && !last.card.buttonOnly && last.card.available
-      && this.activeProposal(scope, history)?.id === last.id ? last.id : undefined
+      && pending?.id === last.id ? last.id : undefined
     if (spokenProposalId !== undefined && spokenProposalId !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
     if (id === undefined) return undefined
 
@@ -917,7 +1023,7 @@ export class SparkyDesk extends Service {
   ): Promise<void> {
     const history = this.ctx.chats.history(chatId)
     const slot = !home && isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
-    const proposal = this.activeProposal(slot, history)
+    const proposal = home ? this.activeProposal(slot, history) : this.projectProposals(scope, history).get(id)
     if (proposal?.id !== id || (home && history.findLast(message => message.role === 'assistant')?.id !== id)) throw new Error('That proposal is no longer available. Ask Sparky again.')
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     if (via === 'voice' && (proposal.stop || proposal.checked.some(action => action.call[0] === FINISH_REVIEW))) throw new Error('Choose Do it on the proposal card.')
@@ -935,7 +1041,7 @@ export class SparkyDesk extends Service {
         }
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
-      const content = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
+      const { content, outcomes } = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
         if (proposal.stop && this.stoppedTask(scope, proposal.stop) === undefined) {
           throw new Error('The task has moved on. Ask Sparky to check it again.')
         }
@@ -960,11 +1066,14 @@ export class SparkyDesk extends Service {
         const [checked] = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home, [shown])
         same(checked!, shown)
         return checked!.call
-      }, invoke) : 'Cancelled'
+      }, invoke) : { content: 'Cancelled', outcomes: proposal.checked.map(() => 'cancelled' as const) }
       if (!accept) proposal.checked.forEach((action, index) => {
         journalProposalAction(this.ctx, projectFor(index), id, action, 'cancelled', by, via, action.taskId)
       })
-      this.ctx.chats.postOnce(chatId, { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
+      this.ctx.chats.postOnce(chatId, {
+        id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now(),
+        ...(!home && { sparkyProposalResult: { proposalId: id, outcomes } }),
+      })
     } finally {
       this.executing.delete(scope)
     }
@@ -1065,7 +1174,9 @@ export class SparkyDesk extends Service {
     for (const project of this.ctx.projects.list()) {
       const since = reads[project.id] ?? 0
       // What the person's own buttons did is not news to them.
-      const count = this.ctx.chats.history(sparkyChatId(project.id)).filter(message => message.role === 'assistant' && message.at > since && message.card?.kind !== 'done').length
+      const count = this.ctx.chats.history(sparkyChatId(project.id)).filter(message => message.role === 'assistant' && message.at > since
+        && message.card?.kind !== 'done' && !isTaskStopProposal(message.id)
+        && !(isTaskStopProposal(message.sparkyProposalResult?.proposalId) && message.content === 'Cancelled')).length
       if (count > 0) counts[project.id] = count
     }
     return counts
@@ -1108,6 +1219,12 @@ export class SparkyDesk extends Service {
       delete proposals[projectId]
     } else {
       proposals[projectId] = proposal
+      if (proposal.stop === undefined && proposal.targets === undefined) {
+        const targets = new Set(proposalTaskIds(proposal))
+        for (const [slot, other] of Object.entries(proposals)) {
+          if (slot.startsWith(this.stopSlot(projectId, '')) && other.stop && targets.has(other.stop.taskId)) delete proposals[slot]
+        }
+      }
     }
     writeJson(this.proposalsFile, proposals)
   }
@@ -1248,17 +1365,20 @@ export class SparkyDesk extends Service {
       && this.ctx.get('coordinator')?.lead(projectId) !== undefined) return
     const chatId = sparkyChatId(projectId)
     const id = 'task-stop-' + stop.key
-    if (this.ctx.chats.history(chatId).some(message => message.id === id)) return
+    const history = this.ctx.chats.history(chatId)
+    if (history.some(message => message.id === id)) return
+    if ([...this.projectProposals(projectId, history).values()].some(proposal => proposalTaskIds(proposal).includes(task.id))) return
     const project = this.projectOf(projectId)
     const { action, intro } = explainTaskStop(task, kind)
     const cycleId = project.currentCycleId
     const plan = { actions: [action], ...(cycleId === undefined ? {} : { cycleId }) }
     const checked = this.checkProposal(projectId, plan, new Map())
-    this.saveProposal(this.stopSlot(projectId, id), { id, ...plan, checked, stop })
+    this.saveProposal(this.stopSlot(projectId, id), { id, ...plan, checked, stop: { ...stop, snapshot: taskSnapshot(task)! } })
     this.ctx.chats.postOnce(chatId, {
       id, role: 'assistant', source: 'Sparky', at: Date.now(),
       content: intro + '\n\n' + checked[0]!.label + '. Choose Do it to confirm.',
       card: { kind: 'proposal', intro, rows: proposalRows(checked), available: true, buttonOnly: true },
+      sparkyProposal: rememberActions(plan.actions, checked),
     })
   }
 

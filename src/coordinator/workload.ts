@@ -1,5 +1,5 @@
-import { builderIdleLine, builderIdleText, explainBuilderIdle, freeBuilderSlots, hasReadyBuild } from '../shared/builder-idle'
-import type { Bot, BuilderStatus, CoordinationMessage, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
+import { builderIdleLine, builderIdleNotice, builderIdleText, explainBuilderIdle, freeBuilderSlots, hasReadyBuild, type BuilderIdleProject } from '../shared/builder-idle'
+import type { Bot, BuilderStatus, CoordinationMessage, NodeLoad, NodeView, Task, TaskStatus, WorkState } from '../shared/contract'
 import type { RouterStatus } from '../shared/routing'
 import type { Coordinator } from './client'
 
@@ -123,8 +123,7 @@ export async function readComputers(client: Pick<Coordinator, 'call'>, withActiv
 
 export async function workload(client: Pick<Coordinator, "call">, project?: string, includeOpenTasks = false) {
   const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
-  type BoardProject = Pick<Project, 'id' | 'merger' | 'selfRepair' | 'mergeAfterApproval'>
-  const allProjects = project === undefined ? client.call<BoardProject[]>('projects.list') : undefined
+  const allProjects = project === undefined ? client.call<BuilderIdleProject[]>('projects.list') : undefined
   const projectIds = allProjects !== undefined
     ? allProjects.then(projects => projects.map(p => p.id))
     : Promise.resolve([project!])
@@ -142,12 +141,13 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     id, online: online && !buildsPaused, ...builderSlots,
     queued: work?.some(run => run.state === 'queued' && run.phase === undefined) ? 1 : buildQueue,
   }))
+  let idleNotice: string | undefined
   let idled: ReturnType<typeof explainBuilderIdle>
   if (capacity.some(computer => freeBuilderSlots(computer) > 0) && !boards.some(board => hasReadyBuild(board))) {
-    const projects = await (allProjects ?? client.call<BoardProject[]>('projects.list').catch(() => undefined))
+    const projects = await (allProjects ?? client.call<BuilderIdleProject[]>('projects.list').catch(() => undefined))
     if (projects !== undefined) {
       const metadata = new Map(projects.map(each => [each.id, each]))
-      if (project !== undefined && !metadata.has(project)) metadata.set(project, { id: project })
+      if (project !== undefined && !metadata.has(project)) metadata.set(project, { id: project, name: project })
       const knownBoards = new Map(ids.map((id, index) => [id, boards[index]!]))
       const inputs = await Promise.all([...metadata.values()].map(async each => ({
         project: each,
@@ -158,6 +158,9 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
       })))
       if (inputs.every(input => input.tasks !== undefined)) {
         idled = explainBuilderIdle(inputs.map(input => ({ ...input, tasks: input.tasks! })), capacity, nodes[0]!.id, project)
+        if (idled !== undefined && includeOpenTasks) {
+          idleNotice = builderIdleNotice(idled, projects.filter(each => project === undefined || each.id === project), nodes)
+        }
       }
     }
   }
@@ -234,6 +237,7 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
   return {
     project: project ?? null, computers, tasks: totals, charts,
     ...(idled === undefined ? {} : { idleReason: idled.idleReason, waitingGroups: idled.waitingGroups, idleSummary: builderIdleText(idled) }),
+    ...(idleNotice === undefined ? {} : { idleNotice }),
     ...(openTaskGroups && { openTaskGroups }),
     ...(activityBoardErrors.length > 0 && { activityBoardErrors }),
   }

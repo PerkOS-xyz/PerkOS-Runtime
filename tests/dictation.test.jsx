@@ -2,6 +2,9 @@
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import { MicrophoneTest } from '../src/renderer/src/settings/VoiceTests'
+import { useLiveTalk } from '../src/renderer/src/chat/useLiveTalk'
+import { setMicrophoneChoice } from '../src/renderer/src/chat/voice-settings'
 import { DictationButton } from '../src/renderer/src/chat/DictationButton'
 
 it('delivers queued PCM before manual stop and inserts text without sending', async () => {
@@ -59,6 +62,51 @@ it('delivers queued PCM before manual stop and inserts text without sending', as
   }
 })
 
+it.each(['test', 'dictation', 'live conversation'])('opens the selected microphone for %s', async use => {
+  const { getUserMedia } = bridge()
+  setMicrophoneChoice('usb-mic')
+  const Live = () => {
+    const talk = useLiveTalk({ name: 'Sparky', history: [], live: undefined, onDraft: vi.fn(), onSend: vi.fn() })
+    return createElement('button', { onClick: talk.toggle }, 'Live')
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    const component = use === 'test' ? MicrophoneTest : use === 'dictation' ? DictationButton : Live
+    await act(async () => { root.render(createElement(component, { onText: vi.fn() })) })
+    const start = use === 'test' ? [...container.querySelectorAll('button')].find(button => button.textContent === 'Start the test')
+      : container.querySelector('button')
+    await act(async () => { start.click() })
+    expect(getUserMedia).toHaveBeenCalledExactlyOnceWith({
+      audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true, deviceId: { exact: 'usb-mic' } }, video: false,
+    })
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+    window.localStorage.clear()
+    delete window.runtimeSpeech
+    vi.unstubAllGlobals()
+  }
+})
+
+it('uses the named default microphone if the chosen one has disappeared', async () => {
+  const { getUserMedia } = bridge()
+  setMicrophoneChoice('missing-mic')
+  const track = { label: 'Built-in Microphone', stop: vi.fn() }
+  getUserMedia.mockRejectedValueOnce(new DOMException('Disconnected', 'OverconstrainedError'))
+    .mockResolvedValueOnce({ getTracks: () => [track], getAudioTracks: () => [track] })
+  try {
+    await held(async hold => {
+      await act(async () => { hold.dictation.begin() })
+      expect(getUserMedia).toHaveBeenCalledTimes(2)
+      expect(getUserMedia.mock.calls[0][0].audio.deviceId).toEqual({ exact: 'missing-mic' })
+      expect(getUserMedia.mock.calls[1][0].audio.deviceId).toBeUndefined()
+      expect(hold.dictation.microphone).toBe('Built-in Microphone')
+      expect(hold.dictation.microphoneFallback).toBe(true)
+    })
+  } finally { window.localStorage.clear() }
+})
+
 // The recording as something other than the button holds it: a live conversation starts it, drops it and hears it.
 const { useDictation } = await import('../src/renderer/src/chat/useDictation')
 
@@ -81,7 +129,11 @@ function bridge() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   // Each microphone the window opens: its one track, which a test may end as an unplugged device does.
   const opened = []
-  const getUserMedia = vi.fn(async () => { const track = { stop: trackStop, readyState: 'live' }; opened.push(track); return { getTracks: () => [track] } })
+  const getUserMedia = vi.fn(async () => {
+    const track = Object.assign(new EventTarget(), { stop: trackStop, readyState: 'live' })
+    opened.push(track)
+    return { getTracks: () => [track] }
+  })
   const closed = vi.fn()
   vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
   vi.stubGlobal('AudioContext', class { audioWorklet = { addModule: async () => {} }; destination = {}; resume = async () => {}; close = async () => { closed() }; createMediaStreamSource = () => ({ connect: () => {} }) })
@@ -107,6 +159,21 @@ async function held(run) {
   }
 }
 const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+
+it('finishes the current recording when a kept microphone disconnects', async () => {
+  const { opened, waiting, getUserMedia } = bridge()
+  await held(async hold => {
+    await act(async () => { hold.dictation.keep(true); hold.dictation.begin() })
+    const track = opened[0]
+    track.readyState = 'ended'
+    await act(async () => { track.dispatchEvent(new Event('ended')) })
+    expect(hold.shown()).toBe('Transcribing|')
+    await act(async () => { waiting.stop.shift()('') })
+    await act(async () => { hold.dictation.begin() })
+    expect(getUserMedia).toHaveBeenCalledTimes(2)
+    expect(hold.shown()).toBe('Recording|')
+  })
+})
 
 it('drops a recording, waits for the one being read before the next, and stays quiet about frames nobody waits for', async () => {
   const { api, port, waiting, trackStop } = bridge()

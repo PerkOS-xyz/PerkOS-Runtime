@@ -1,6 +1,6 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
-import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
@@ -160,9 +160,33 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
   const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
 
+  const [workload, setWorkload] = useState<HomeWorkload | 'failed'>()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    let active = true
+    let pending = false
+    const refresh = async (): Promise<void> => {
+      const read = window.perkos.home?.workload
+      if (pending || read === undefined) return
+      pending = true
+      setNow(Date.now())
+      try {
+        const result = await read()
+        if (active) setWorkload(result)
+      } catch {
+        if (active) setWorkload('failed')
+      } finally {
+        pending = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 15_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [summary])
+  const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <HomeDataPanel projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (
         <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}
@@ -211,6 +235,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   return (
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
       <div className="home-dashboard" ref={dashboard}>
+        {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
         {!knowledge && (
           <aside className="home-map-rail" aria-label="What this computer knows">
             <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
@@ -308,7 +333,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               card={message => {
                 const id = message.id
                 if (message.card?.kind !== 'proposal') return undefined
-                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && id === taskProposalId}
                   blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}
