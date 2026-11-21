@@ -1,3 +1,4 @@
+import { legacyComputer } from './link-fixture'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
@@ -286,7 +287,11 @@ describe('remote access', () => {
       const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
       return (await response.json() as { token: string }).token
     }
-    const computer = await pairAs({ name: 'Studio', node: { id: 'node-studio' } })
+    const computer = legacyComputer(dataDir, 'Studio', 'node-studio').token
+    const bypass = await fetch(base + '/pair', { method: 'POST', body: JSON.stringify({
+      code: remote.pair().pairing?.code, name: 'Other computer', node: { id: 'another-node' },
+    }) })
+    expect(bypass.status).toBe(403)
     const phone = await pairAs({ name: 'Phone' })
     expect(await refused(`ws://127.0.0.1:${port}/ws?token=${computer}`)).toBe(101)
 

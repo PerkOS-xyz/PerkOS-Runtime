@@ -3,6 +3,7 @@
  * what that someone could do at it: a phone that may only look only looks, a phone never does what a computer
  * does, an agent's run does not decide what a person decides, and a call is never carried on to a third computer.
  */
+import { legacyComputer } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -302,6 +303,10 @@ describe('over the link itself', () => {
 
   /** Pair, connect and ask, saying with each call whatever the test wants said. */
   const connect = async (body: Record<string, unknown>) => {
+    if (body.node !== undefined) {
+      const { deviceId, token } = legacyComputer(dataDir, String(body.name), (body.node as { id: string }).id)
+      return { deviceId, token, ...await reconnect(token) }
+    }
     const paired = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
     expect(paired.status).toBe(200)
     const { token, deviceId } = await paired.json() as { token: string; deviceId: string }

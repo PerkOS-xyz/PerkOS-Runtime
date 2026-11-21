@@ -1,6 +1,6 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
-import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, personApprovalLine, PERSON_STOPPED, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, isReviewAfterMain, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, personApprovalLine, PERSON_STOPPED, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 import { missingCaptureSummary } from './proof'
 
@@ -72,7 +72,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number, roundLimit = REVIEW_ROUND_CAP): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
   if (task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)) return task.reviewNotice
-  if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
+  if (isReviewAfterMain(task.reviewNotice)) return task.reviewNotice
   if (task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
     const conflict = manualMergeLine(task, sparky, today)
     if (conflict !== undefined) return conflict

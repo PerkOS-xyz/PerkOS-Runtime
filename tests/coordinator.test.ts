@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -106,7 +107,7 @@ it('changes the proposed reviewer’s model and runtime in place', async () => {
 it('adds the reviewer in the linked computer’s business, once even if the question is pressed twice', async () => {
   const studio = await machine(true)
   const laptop = await machine()
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, studio.remote?.pair().pairing?.code ?? '')
+  const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
   await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'), { timeout: 3000 })
   const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Reviews' })
   laptop.ctx.projects.adopt({ id: project.id, name: project.name })
@@ -226,8 +227,7 @@ describe('the lead of a project', () => {
   it('has the lead plan when another computer asks for a plan and can reach it', async () => {
     const studio = await machine(true)
     const laptop = await machine()
-    const code = studio.remote?.pair().pairing?.code ?? ''
-    const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, code)
+    const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
     for (let i = 0; i < 200 && laptop.ctx.nodes.list()[0]?.state !== 'online'; i++) await new Promise(resolve => setTimeout(resolve, 15))
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Cafe site' })
     studio.ctx.projects.adopt({ id: project.id, name: project.name })

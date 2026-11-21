@@ -125,8 +125,10 @@ it('updates the card and needs-you count as approval opens the pull request', as
   expect(host.querySelector('.needs-you')).toBeNull()
 })
 
-it('shows the merge queue position in place of the review notice after approval', async () => {
-  const reviewNotice = 'Waiting for the project merge turn for 12s (held by Studio).'
+it.each([
+  'Waiting for the project merge turn for 12s (held by TASK-343 for 30s).',
+  'Merge checks on Omarchy exceeded the project merge turn limit after 3m 10s. The merge will try again.',
+])('shows the merge turn notice after approval: %s', async reviewNotice => {
   await render({ result: 'Done', approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice })
   expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
   expect(host.querySelector('.board-card-review')).toBeNull()

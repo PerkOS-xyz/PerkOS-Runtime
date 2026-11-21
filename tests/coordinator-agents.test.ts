@@ -11,9 +11,9 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Stats } from '../src/main/core/stats'
+import { Stats, StatsReader } from '../src/main/core/stats'
 import { fromJson, RemoteAccess } from '../src/main/remote'
-import type { Bot, NodeView } from '../src/shared/contract'
+import type { Bot, NodeView, ReviewRecord } from '../src/shared/contract'
 import { askingOf, type Asking } from '../src/shared/initiator'
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator } from '../src/coordinator/client'
@@ -299,12 +299,49 @@ describe('the coordinator self-repair score', () => {
     })
   })
 
-  it('shares statistics for the same range and refreshes after journal or board changes', async () => {
+  it('returns the same statistics as reading the journal and project data in process', async () => {
+    const self = here.nodes.self()
+    const task = here.projects.createTask({ projectId, name: 'Finished task', status: 'Done', ownerNode: self.id })
+    const review: ReviewRecord = {
+      id: 'review', taskId: task.id, projectId, round: 1, agentId: 'reviewer', agentName: 'Reviewer',
+      nodeId: self.id, nodeName: self.name, source: 'test', prompt: '', state: 'queued', note: '', createdAt: Date.now(),
+    }
+    here.projects.createReview(review)
+    here.projects.recordReview(review, { state: 'failed', note: 'Review timed out', finishedAt: Date.now() })
+    here.log.write('info', 'check.finished', { taskId: task.id, data: { durationMs: 9 } })
+    // Let the board publish its queued Done journal entry before taking the snapshot.
+    await Promise.resolve()
+    const now = Date.now()
+    const range = { from: now - 60_000, to: now, projectId, todayFrom: now - 60_000 }
+    here.log.flush()
+    const expected = new StatsReader(dirs[0]!).facts({
+      range, revision: 0, self,
+      agents: here.bots.list().map(({ id, name }) => ({ id, name })),
+    }, () => ({ projects: here.projects, oplog: here.oplog }))
+    const actual = await here.stats.facts(range)
+    const figures = ({ readMs, dayMs, coldDayMs, ...facts }: typeof actual) => facts
+    expect(figures(actual)).toEqual(figures(expected))
+    expect(actual).toMatchObject({
+      done: [expect.objectContaining({ taskId: task.id, name: task.name })],
+      repairs: [expect.objectContaining({ taskId: 'local-task' })],
+      reviews: [expect.objectContaining({ id: review.id, timedOut: true })],
+      steps: expect.arrayContaining([expect.objectContaining({ step: 'check.finished', projectId, ms: 9 })]),
+    })
+  })
+
+  it('shares nearby calls and refreshes changed statistics without reading sources on the main thread', async () => {
     const now = Date.now()
     const range = { from: now - 60_000, to: now, projectId }
     const local = createApi(here, helper(false)).handlers['stats.get']!
     const peer = createApi(here, { ...helper(false), peer: 'node-studio' }).handlers['stats.get']!
-    const reads = vi.spyOn(here.projects, 'reviews')
+    const reads = [
+      vi.spyOn(StatsReader.prototype, 'facts'),
+      vi.spyOn(here.projects, 'list'),
+      vi.spyOn(here.projects, 'board'),
+      vi.spyOn(here.projects, 'reviews'),
+      vi.spyOn(here.projects, 'task'),
+      vi.spyOn(here.oplog, 'history'),
+    ]
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
     try {
       const [first, second] = await Promise.all([
@@ -312,7 +349,6 @@ describe('the coordinator self-repair score', () => {
         Promise.resolve().then(() => peer({ ...range })),
       ])
       expect(second).toBe(first)
-      expect(reads).toHaveBeenCalledTimes(1)
       expect(first).toMatchObject({ repairs: [expect.objectContaining({ taskId: 'local-task' })] })
 
       const ts = new Date(now).toISOString()
@@ -320,27 +356,24 @@ describe('the coordinator self-repair score', () => {
         ts, event: 'repair.retried', projectId, taskId: 'another-task',
       }) + '\n')
       clock.mockReturnValue(now + 4_999)
-      expect(peer(range)).toBe(first)
+      expect(await peer(range)).toBe(first)
       clock.mockReturnValue(now + 5_000)
-      const updated = peer(range)
+      const updated = await peer(range)
       expect(updated).toMatchObject({ repairs: [
         expect.objectContaining({ taskId: 'local-task' }),
         expect.objectContaining({ taskId: 'another-task' }),
       ] })
-      expect(reads).toHaveBeenCalledTimes(2)
-      expect(local({ ...range, from: now })).not.toBe(updated)
-      expect(reads).toHaveBeenCalledTimes(3)
+      expect(await local({ ...range, from: now })).toMatchObject({ from: now })
 
       clock.mockReturnValue(now + 10_000)
-      expect(local(range)).toBe(updated)
-      expect(reads).toHaveBeenCalledTimes(3)
+      expect(await local(range)).toEqual(updated)
+      for (const read of reads) expect(read).toHaveBeenCalledTimes(0)
       here.projects.create({ orgId: here.orgs.active(), name: 'Another project' })
       clock.mockReturnValue(now + 15_000)
-      expect(local(range)).toMatchObject({ projects: expect.arrayContaining([expect.objectContaining({ name: 'Another project' })]) })
-      expect(reads).toHaveBeenCalledTimes(4)
+      expect(await local(range)).toMatchObject({ projects: expect.arrayContaining([expect.objectContaining({ name: 'Another project' })]) })
     } finally {
       clock.mockRestore()
-      reads.mockRestore()
+      for (const read of reads) read.mockRestore()
     }
   })
 

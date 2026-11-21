@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -81,8 +82,7 @@ async function until(check: () => boolean): Promise<void> {
 async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
   const laptop = await machine(false)
-  const code = home.remote?.pair().pairing?.code ?? ''
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.knowledgeSync.sync(node.id)
   return { laptop, home, homeId: node.id }

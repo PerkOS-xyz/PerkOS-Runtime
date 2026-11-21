@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -58,7 +59,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
   source.ctx.on('work/activity', (_id, text, age) => { if (text !== undefined) { ages.push(age) } })
   const store = new ActivityStore(); const events: CoreEvent[] = []; const arrivals: number[] = []
   target.ctx.on('nodes/event', (nodeId, event) => { events.push(event); if (event.type === 'activity' && event.text !== undefined) arrivals.push(Date.now()); store.handle({ type: 'node/event', nodeId, event }) })
-  await laptop.ctx.nodes.link(`127.0.0.1:${home.remote.status().port}`, home.remote.pair().pairing!.code)
+  await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   const skewedNow = Date.now() - 5 * 60_000
   source.ctx.emit('work/activity', 'clock-skew', 'Reading clock.ts', skewedNow - (skewedNow - 1000))
