@@ -1007,6 +1007,10 @@ button { cursor: pointer; }
 
 .task-dialog-main #task-prompt { min-height: 160px; }
 
+.task-agent-note textarea { width: 100%; min-height: 0; }
+
+.task-agent-note-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+
 .task-dialog-side { grid-area: side; overflow-y: auto; padding: 16px 20px; border-left: 1px solid var(--line); min-width: 0; }
 
 .task-dialog-footer { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--line); background: var(--bg-raised); }
