@@ -216,6 +216,55 @@ it('replaces an unknown lease after observing it for one lease period', async ()
   expect(sh(origin, 'tag', '--list', name)).toBe('')
 })
 
+it('takes over a turn whose expiry was written with a fraction of a millisecond, once it has passed', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const name = 'perkos-merge-turn/' + createHash('sha256').update(project.id).digest('hex')
+  const start = Date.now()
+  const expiry = start + 60_000
+  const tree = sh(origin, 'hash-object', '-w', '-t', 'tree', '/dev/null')
+  const abandoned = execFileSync('git', ['commit-tree', tree, '-m', `PerkOS merge turn v1 ${expiry}.5 58beb25d-c692-44fd-98b9-3bcada0fb888`], {
+    cwd: origin, encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 'PerkOS merge turn TASK-424', GIT_AUTHOR_EMAIL: 'merge-turn@perkos.invalid', GIT_COMMITTER_NAME: 'PerkOS', GIT_COMMITTER_EMAIL: 'merge-turn@perkos.invalid' },
+  }).trim()
+  sh(origin, 'tag', name, abandoned)
+  const stop = AbortSignal.timeout(10_000)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(expiry - 1)
+  const holders: unknown[] = []
+  expect(await gitMergeTurnStore('a/b', project.id).take(expiry + 60_000, stop, holder => { holders.push(holder) })).toBeUndefined()
+  expect(holders).toEqual([expect.objectContaining({ code: 'TASK-424' })])
+  now.mockReturnValue(expiry)
+  const journal = vi.fn()
+  const check = vi.fn()
+  await withMergeTurn(gitMergeTurnStore('a/b', project.id), stop, () => {}, vi.fn(), journal, check, { pollMs: 10 })
+  expect(check).toHaveBeenCalledOnce()
+  expect(journal.mock.calls[0]).toEqual(['merge.turn_expired', { version: abandoned, expiresAt: expiry }])
+  expect(sh(origin, 'tag', '--list', name)).toBe('')
+})
+
+it('replaces a turn nobody can read after one lease period, though each merge attempt has its own store', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const name = 'perkos-merge-turn/' + createHash('sha256').update(project.id).digest('hex')
+  const tree = sh(origin, 'hash-object', '-w', '-t', 'tree', '/dev/null')
+  const unknown = sh(origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit-tree', tree, '-m', 'A turn written in a form no computer reads')
+  sh(origin, 'tag', name, unknown)
+  const stop = AbortSignal.timeout(10_000)
+  const start = Date.now()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(start)
+  expect(await gitMergeTurnStore('a/b', project.id).take(start + MERGE_TURN_LEASE_MS, stop)).toBeUndefined()
+  const expiry = start + MERGE_TURN_LEASE_MS
+  now.mockReturnValue(expiry - 1)
+  expect(await gitMergeTurnStore('a/b', project.id).take(expiry + MERGE_TURN_LEASE_MS, stop)).toBeUndefined()
+  now.mockReturnValue(expiry)
+  const journal = vi.fn()
+  const check = vi.fn()
+  await withMergeTurn(gitMergeTurnStore('a/b', project.id), stop, () => {}, vi.fn(), journal, check, { pollMs: 10 })
+  expect(check).toHaveBeenCalledOnce()
+  expect(journal.mock.calls[0]).toEqual(['merge.turn_expired', { version: unknown, expiresAt: expiry }])
+  expect(sh(origin, 'tag', '--list', name)).toBe('')
+})
+
 it('recovers its own lease when the server wrote the tag but the push reply was lost', async () => {
   const origin = join(dir, 'origin')
   scratchPush(dir, origin, { loseTurnReply: true })

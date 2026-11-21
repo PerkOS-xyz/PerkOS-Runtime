@@ -9,11 +9,12 @@ afterEach(() => {
   act(() => root?.unmount())
   document.body.replaceChildren()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 async function mount(link) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = {
-    nodes: { self: vi.fn().mockResolvedValue({ id: 'laptop', name: 'Laptop', version: 'a44330c' }), link },
+    nodes: { self: vi.fn().mockResolvedValue({ id: 'laptop', name: 'Laptop', version: 'a44330c' }), link, finishLink: vi.fn().mockResolvedValue({ id: 'studio' }) },
     onEvent: () => () => {},
   }
   const container = document.createElement('div')
@@ -32,7 +33,8 @@ async function type(element, value) {
 const button = container => container.querySelector('.computer-link-form button[type="submit"]')
 
 it('links with no code when the two computers share the account, and with six digits otherwise', async () => {
-  const link = vi.fn().mockResolvedValue({})
+  vi.useFakeTimers()
+  const link = vi.fn().mockResolvedValue({ id: 'request', check: '064821' })
   const container = await mount(link)
   expect(container.querySelector('.computer-link-text').textContent).toContain('leave the code empty')
   // No address, nothing to link.
@@ -47,6 +49,10 @@ it('links with no code when the two computers share the account, and with six di
   expect(button(container).disabled).toBe(false)
   await act(async () => button(container).click())
   expect(link).toHaveBeenLastCalledWith('studio.local:3170', '123456')
+  expect(container.querySelector('.computer-link-form [role="status"]').textContent).toContain('064821')
+  expect(button(container).disabled).toBe(true)
+  await act(async () => vi.advanceTimersByTimeAsync(1500))
+  expect(window.perkos.nodes.finishLink).toHaveBeenCalledWith('request')
 
   await type(container.querySelector('#link-address'), 'studio.local:3170')
   await act(async () => button(container).click())

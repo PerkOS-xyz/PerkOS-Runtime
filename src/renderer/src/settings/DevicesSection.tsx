@@ -26,6 +26,7 @@ const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], [
 export function DevicesSection() {
   const [status, setStatus] = useState<RemoteStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [invitation, setInvitation] = useState<{ code: string; expiresAt: number }>()
   const [qr, setQr] = useState<string | undefined>()
   const [now, setNow] = useState(Date.now())
 
@@ -50,11 +51,11 @@ export function DevicesSection() {
     return () => { current = false }
   }, [link, themeRevision])
   useEffect(() => {
-    if (status?.pairing === undefined) return
+    if (status?.pairing === undefined && invitation === undefined) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [status?.pairing])
+  }, [status?.pairing, invitation])
 
   const run = (action: () => Promise<RemoteStatus>): void => {
     setError(undefined)
@@ -112,6 +113,11 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
+          <button type="button" className="ghost" disabled={status.urls.length === 0} onClick={() => {
+            setError(undefined)
+            void window.perkos.remote.invite(status.urls[0]!).then(setInvitation, (failure: unknown) => setError(String(failure)))
+          }}>Invite a computer</button>
+          {invitation !== undefined && invitation.expiresAt > now && <p>Computer invitation code <strong>{invitation.code}</strong></p>}
           <p className="devices-warning">New devices can talk to your agents and approve their work. Choose Coordinate (no approvals) for a coordinator program, or Only look for a device that should just watch.</p>
         </>
       )}

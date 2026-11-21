@@ -113,6 +113,7 @@ it.each([
   { label: 'an explicit need for part two', needs: [1, 2, 2, 99], waitsForSecond: true },
 ])('splits a task without losing its work, with $label', async ({ needs, waitsForSecond }) => {
   const ctx = await machine(); const { project, task, worktree } = board(ctx)
+  ctx.projects.updateTask(task.id, { prompt: 'First half\nSecond half\nThe rest', acceptance: 'Tests pass' })
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { files: ['package.json'], name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
@@ -160,6 +161,7 @@ it('bounds and filters the proposed file lists', () => {
 
 it('never splits a part again, and does not offer it to Sparky', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
+  ctx.projects.updateTask(task.id, { prompt: 'First half\nSecond half', acceptance: 'Tests pass' })
   const split = '{"action":"split","tasks":[{"files":["package.json"],"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"files":["package.json"],"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(split)
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
@@ -420,6 +422,7 @@ it('sends only the focused note back as Sparky and grants one more round', async
 it('splits at a configured limit and restarts the rounds', async () => {
   const ctx = await machine()
   const { project, task } = board(ctx)
+  ctx.projects.updateTask(task.id, { prompt: 'Change the parser. Change the caller.', acceptance: 'Parser tests pass. Caller tests pass.' })
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
     action: 'split', note: 'Too large for one review.',

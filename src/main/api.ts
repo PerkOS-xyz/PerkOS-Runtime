@@ -102,7 +102,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -1107,13 +1107,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return host.saveLogs(lines())
     },
-    'stats.get': range => {
+    'stats.get': async range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
       try {
-        return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+        return await ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
       } catch (error) {
         // The computer that requested a linked read journals its failure.
         if (host.peer === undefined) ctx.get('log')?.error('stats.read', 'api.ts stats.get', error)
@@ -1217,7 +1217,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.work.getBuilderLimit()
     },
     'nodes.setBuilderLimit': limit => {
-      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) throw new Error(NOT_AT_THE_WINDOW)
       if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
         throw new Error('Choose Auto or 1 to 8 builder runs.')
       }
@@ -1290,6 +1290,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
     },
+    'nodes.finishLink': id => {
+      linksHere()
+      return ctx.nodes.finishLink(text(id, 'request'))
+    },
     'nodes.unlink': nodeId => {
       linksHere()
       ctx.nodes.unlink(text(nodeId, 'computer'))
@@ -1351,6 +1355,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),
+    'remote.invite': (address, permission) => remoteOf(host).invite(text(address, 'address'), permission),
+    'remote.linkRequests': () => remoteOf(host).linkRequests(),
+    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number')),
+    'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')

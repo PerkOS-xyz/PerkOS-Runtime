@@ -86,8 +86,10 @@ export async function withMergeTurn<T>(
     const budget = prepare && canTake() ? await prepare(waitSignal) : undefined
     validateWait()
     const started = Date.now()
-    const expiresAt = started + (budget?.limitMs ?? MERGE_TURN_LEASE_MS)
-    const margin = budget ? Math.min(5_000, budget.limitMs / 10) : STOP_MARGIN_MS
+    // A fraction of a millisecond here once made the release throw and left a turn no computer could read.
+    const limitMs = budget && Math.max(1, Math.ceil(budget.limitMs))
+    const expiresAt = started + (limitMs ?? MERGE_TURN_LEASE_MS)
+    const margin = limitMs ? Math.min(5_000, Math.floor(limitMs / 10)) : STOP_MARGIN_MS
     const deadline = performance.now() + expiresAt - started - margin
     let taken: Awaited<ReturnType<MergeTurnStore['take']>>
     const reportHolder = (current: string | MergeTurnHolder | undefined) => {
@@ -162,7 +164,7 @@ export async function withMergeTurn<T>(
         clearTimeout(timer)
         if (store && lease.version && Date.now() < lease.expiresAt) {
           // A late release cannot clear a successor's turn.
-          const releaseSignal = budget ? AbortSignal.timeout(Math.max(0, lease.expiresAt - Date.now())) : undefined
+          const releaseSignal = budget ? AbortSignal.timeout(Math.max(0, Math.ceil(lease.expiresAt - Date.now()))) : undefined
           const release = store.release(lease, releaseSignal)
           const released = await (releaseSignal ? untilStopped(release, releaseSignal) : release).then(() => true).catch(error => {
             storeError?.('release', error)

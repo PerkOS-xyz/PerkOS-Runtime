@@ -29,6 +29,7 @@ beforeEach(() => {
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {
+    if (method === 'nodes.builderStatus') return { limit: 2, setting: 2 }
     if (method === 'runtimes.refresh') return
     if (method === 'runtimes.list') return [runtime]
     if (method === 'bots.create') return { id: 'new-agent', ...args[0], createdAt: 1 }
@@ -45,6 +46,42 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+
+it.each(['list', 'map'])('shows the confirmed linked builder limit in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  let confirm
+  const previousCall = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'nodes.setBuilderLimit'
+    ? new Promise(resolve => { confirm = resolve })
+    : previousCall(id, method, args))
+  await act(async () => root.render(<NodesView nodes={[{ ...nodes[0], builderLimitEditable: true }]} teams={teams} onChat={() => {}} />))
+  if (mode === 'map') await act(async () => container.querySelector('input[value="studio"]').click())
+  const section = container.querySelector('section[aria-label="Builder limit"]')
+  const trigger = section.querySelector('button')
+  expect(trigger.textContent).toBe('2')
+  await act(async () => trigger.click())
+  const option = [...section.querySelectorAll('[role="option"]')].find(item => item.textContent === '4')
+  await act(async () => option.click())
+  expect(call).toHaveBeenCalledWith('studio', 'nodes.setBuilderLimit', [4])
+  expect(trigger.disabled).toBe(true)
+  expect(trigger.textContent).toBe('2')
+  await act(async () => confirm(4))
+  expect(trigger.disabled).toBe(false)
+  expect(trigger.textContent).toBe('4')
+})
+
+it.each([
+  [false, 'This link does not allow changing the builder limit.'],
+  [undefined, 'This version does not support changing the limit from Nodes.'],
+])('shows a read-only limit when edit support is %s', async (builderLimitEditable, note) => {
+  await act(async () => root.render(<NodesView nodes={[{ ...nodes[0], builderLimitEditable }]} teams={teams} onChat={() => {}} />))
+  const section = container.querySelector('section[aria-label="Builder limit"]')
+  expect(section.querySelector('.setting-control').textContent).toBe('2')
+  expect(section.textContent).toContain(note)
+  expect(section.querySelector('button')).toBeNull()
+  expect(call.mock.calls.map(([, method]) => method)).not.toContain('nodes.setBuilderLimit')
+})
 
 it.each(['list', 'map'])('shows each computer’s update answer in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
@@ -280,11 +317,12 @@ it('reads the overview on open and every 15 seconds until Nodes closes', async (
 
 it('keeps Nodes unchanged when the router plugin is off', async () => {
   await render()
-  const original = container.innerHTML
+  const markup = () => container.innerHTML.replace(/id="_r_\w+_"/g, '')
+  const original = markup()
   await act(async () => root.render(null))
   window.perkos.router = { overview: vi.fn().mockResolvedValue({ projects: [], statuses: {}, decisionsLastHour: 0 }) }
   await render()
-  expect(container.innerHTML).toBe(original)
+  expect(markup()).toBe(original)
   expect(container.querySelector('[role="alert"]')).toBeNull()
 })
 

@@ -11,6 +11,7 @@ import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, reviewSource } from '../src/main/core/work'
+import { Repair } from '../src/main/core/repair'
 import { checkLine } from '../src/main/core/check-line'
 import { Coordinator } from '../src/main/core/coordinator'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
@@ -20,7 +21,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
-import { MERGE_TURN_WAITING, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
+import { MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
 
@@ -400,12 +401,21 @@ it('sends a real conflict to its builder, leaves the merge open, counts it and s
 }, 60_000)
 
 /** A conflict sent to its builder, who has not resolved it yet; a reviewer that gives `verdict` to what it reads is added by `review`. */
-async function conflicted(verdict = 'Checked the resolution.\nVERDICT: approve') {
+async function conflicted(verdict = 'Checked the resolution.\nVERDICT: approve', personApproved = false) {
   const fixture = await approved({ conflict: true })
   const { ctx: work, task, project, repo, now } = fixture
   // A builder start puts the task in progress, as it does for real.
   vi.spyOn(work.work, 'start').mockImplementation(id => { work.projects.record(id, { status: 'In progress' }) })
-  await work.work.catchUp(task.id)
+  if (personApproved) {
+    await work.plugin(Repair, { everyMs: 0 })
+    work.projects.setMerger(project.id, { nodeId: work.nodes.self().id, agentId: 'merger', name: 'Merger' })
+    const approved = work.projects.record(task.id, { approvalBy: 'person', reviewNotice: 'Person decided.' })
+    work.projects.recordMerge(approved, {
+      id: 'person-card', pr: approved.pr!, head: approved.approvedHead!, state: 'blocked',
+      summary: '', reason: MERGE_CARD_CONFLICT, blockedAt: Date.now() - 6 * 60_000,
+    })
+    await work.repair.pass()
+  } else await work.work.catchUp(task.id)
   const asked: string[] = []
   const reviews = () => work.projects.reviews(project.id).filter(record => record.id !== 'review')
   /** The builder resolves the file (and changes `also`) and finishes the merge; the task waits for review. */
@@ -454,6 +464,21 @@ it('reviews only the files its builder resolved, names the earlier reviewer, and
   await expect.poll(() => now().reviewNotice, mergeWait).toBe("Merged by PerkOS Runtime after Reviewer's review")
   expect(puts).toHaveLength(1)
   expect(now().catchUp).toBeUndefined()
+}, 90_000)
+
+it('records and pushes a person-approved conflict resolution, then reviews and merges it', async () => {
+  const fixture = await conflicted(undefined, true)
+  const { ctx: work, task, repo, now, puts } = fixture
+  expect(now()).toMatchObject({ status: 'In progress', agentId: task.agentId, conflictFiles: ['shared.txt'] })
+  expect(git(repo, 'rev-parse', 'MERGE_HEAD')).toBe(fixture.mainSha())
+  writeFileSync(join(repo, 'shared.txt'), 'one\ntask\nmain\nthree\n')
+  const finisher = work.work as unknown as { finishMerge(id: string, folder: string, fields: object): Promise<unknown> }
+  expect(await finisher.finishMerge(task.id, repo, {})).toEqual([expect.objectContaining({ status: 'passed', label: 'Latest main' })])
+  expect(git(fixture.origin, 'rev-parse', 'task^2')).toBe(fixture.mainSha())
+  work.projects.record(task.id, { status: 'Review', dispatchState: null, result: 'Resolved shared.txt' })
+  await fixture.review(1)
+  await expect.poll(() => now().reviewNotice, mergeWait).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(puts).toHaveLength(1)
 }, 90_000)
 
 it('reviews in full, journals why and clears the catch-up when the builder changed another file too', async () => {

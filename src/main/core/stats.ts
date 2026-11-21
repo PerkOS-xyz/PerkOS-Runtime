@@ -8,19 +8,21 @@
 import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { Worker, type WorkerOptions } from 'node:worker_threads'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RepairStep, repairStepOf } from '../../shared/self-repair'
 import { firstDone, heldTime } from '../../shared/recap'
 import { projectScope, scopeProject, TASK } from './board'
 import { READ_CACHE_MS } from '../../shared/read-cache'
-import type {} from './oplog'
+import type { Oplog } from './oplog'
+import type {} from './db'
 import type { StatDone, StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
 import { activityStats, type ActivityReview } from '../../shared/activity-stats'
 import { causeOf } from './health'
 import type {} from './bots'
 import type {} from './log'
 import type {} from './nodes'
-import type {} from './projects'
+import type { Projects } from './projects'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -41,7 +43,7 @@ const TIMED_OUT = /timed out|before the deadline/i
 interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[]; repairs: RepairStep[] }
 
 interface FactsRange { from: number; to: number; projectId?: string; todayFrom?: number }
-interface CachedFacts { facts: StatFacts; revision: number; sampledAt: number; checkedAt: number }
+interface CachedFacts { facts: StatFacts; revision: number; sampledAt: number }
 const MAX_CACHED_RANGES = 32
 
 /** @returns the line as the self-repair score reads it, or undefined when it does not. */
@@ -86,51 +88,144 @@ export function stepOf(line: string): StatStep | undefined {
   } catch { return undefined }
 }
 
+export interface StatsRequest {
+  range: FactsRange
+  revision: number
+  self: { id: string; name: string }
+  agents: StatFacts['agents']
+}
+
+type StatsSource = { projects: Pick<Projects, 'list' | 'task' | 'reviews' | 'board'>; oplog?: Pick<Oplog, 'history'> }
+export type StatsWorker = (options: WorkerOptions) => Worker
+export type StatsReply = { id: number; facts: StatFacts } | { id: number; error: unknown }
+
 export class Stats extends Service {
-  static readonly inject = ['projects', 'nodes', 'bots']
+  static readonly inject = ['projects', 'nodes', 'bots', 'db']
 
-  private readonly dir: string
-  private readonly kept = new Map<string, Kept>()
-  private readonly answers = new Map<string, CachedFacts>()
+  private readonly answers = new Map<string, { pending: Promise<StatFacts>; checkedAt?: number }>()
+  private readonly requests = new Map<number, { resolve: (facts: StatFacts) => void; reject: (error: unknown) => void }>()
+  private worker?: Worker
+  private disposed = false
+  private nextId = 0
   private revision = 0
-  private unreadKey = ''
-  /** The longest time a whole file took to read from its first byte, in milliseconds. */
-  private coldMs = 0
-  /** The first UTC day the journal holds. */
-  private journalFrom: number | undefined
+  private readonly memoryReader: StatsReader | undefined
+  private readonly databaseFile: string | null
 
-  constructor(ctx: Context, config: { dataDir: string }) {
+  constructor(ctx: Context, private readonly config: { dataDir: string; worker?: StatsWorker }) {
     super(ctx, 'stats')
-    this.dir = join(config.dataDir, 'logs')
+    this.databaseFile = ctx.db.database.location()
+    if (this.databaseFile === null) this.memoryReader = new StatsReader(config.dataDir)
     const changed = (): void => { this.revision++ }
     ctx.on('oplog/changed', scope => { if (scopeProject(scope) !== undefined) changed() })
     ctx.on('projects/changed', changed)
     ctx.on('bots/changed', changed)
     ctx.on('nodes/renamed', changed)
+    ctx.effect(() => async () => {
+      this.disposed = true
+      if (this.worker !== undefined) await this.worker.terminate()
+    })
   }
 
-  /**
-   * @param range - the range in milliseconds, and one project when given.
-   * @returns this computer's facts for the table.
-   */
-  facts(range: FactsRange): StatFacts {
-    const key = JSON.stringify([range.from, range.to, range.projectId, range.todayFrom])
+  facts(range: FactsRange): Promise<StatFacts> {
+    const key = rangeKey(range)
     const cached = this.answers.get(key)
-    if (cached !== undefined && Date.now() - cached.checkedAt < READ_CACHE_MS) return cached.facts
+    if (cached !== undefined && (cached.checkedAt === undefined || Date.now() - cached.checkedAt < READ_CACHE_MS)) return cached.pending
 
+    const pending = Promise.resolve().then(() => {
+      if (this.disposed) throw new Error('Statistics are shutting down.')
+      this.ctx.get('log')?.flush()
+      const { id, name } = this.ctx.nodes.self()
+      const request: StatsRequest = {
+        range, revision: this.revision, self: { id, name },
+        agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
+      }
+      if (this.memoryReader !== undefined) return this.memoryReader.facts(request, () => ({ projects: this.ctx.projects, oplog: this.ctx.get('oplog') }))
+      return this.send(request)
+    })
+    const entry: NonNullable<typeof cached> = { pending }
+    this.answers.delete(key)
+    this.answers.set(key, entry)
+    void pending.then(() => {
+      entry.checkedAt = Date.now()
+      if (this.answers.size <= MAX_CACHED_RANGES) return
+      for (const [oldKey, oldEntry] of this.answers) {
+        if (oldEntry.checkedAt === undefined) continue
+        this.answers.delete(oldKey)
+        break
+      }
+    }, () => { this.answers.delete(key) })
+    return pending
+  }
+
+  private send(request: StatsRequest): Promise<StatFacts> {
+    const worker = this.worker ?? this.startWorker()
+    const id = ++this.nextId
+    return new Promise((resolve, reject) => {
+      this.requests.set(id, { resolve, reject })
+      try { worker.postMessage({ id, request }) }
+      catch (error) { this.requests.delete(id); reject(error) }
+    })
+  }
+
+  private startWorker(): Worker {
+    const options: WorkerOptions = { workerData: { dataDir: this.config.dataDir, databaseFile: this.databaseFile } }
+    const worker = this.config.worker?.(options)
+      ?? new Worker(new URL('./stats-worker.ts', import.meta.url), { ...options, execArgv: ['--import', 'tsx'] })
+    this.worker = worker
+    worker.on('message', (reply: StatsReply) => {
+      const request = this.requests.get(reply.id)
+      if (request === undefined) return
+      this.requests.delete(reply.id)
+      if ('facts' in reply) request.resolve(reply.facts)
+      else request.reject(reply.error)
+    })
+    const failed = (error: Error): void => {
+      if (this.worker !== worker) return
+      this.worker = undefined
+      for (const request of this.requests.values()) request.reject(error)
+      this.requests.clear()
+    }
+    worker.on('error', failed)
+    worker.on('exit', code => failed(new Error(`Statistics worker exited (${code}).`)))
+    return worker
+  }
+}
+
+function rangeKey(range: FactsRange): string {
+  return JSON.stringify([range.from, range.to, range.projectId, range.todayFrom])
+}
+
+/** Incremental journal reader and range calculations, run by the statistics worker. */
+export class StatsReader {
+  private readonly dir: string
+  private readonly kept = new Map<string, Kept>()
+  private readonly answers = new Map<string, CachedFacts>()
+  private revision = 0
+  private sourceRevision = -1
+  private unreadKey = ''
+  private coldMs = 0
+  private journalFrom: number | undefined
+
+  constructor(dataDir: string) {
+    this.dir = join(dataDir, 'logs')
+  }
+
+  facts({ range, revision, self, agents }: StatsRequest, source: () => StatsSource): StatFacts {
+    const key = rangeKey(range)
+    const cached = this.answers.get(key)
+    if (this.sourceRevision !== revision) {
+      this.sourceRevision = revision
+      this.revision++
+    }
     const began = performance.now()
-    this.ctx.get('log')?.flush()
     const { dayMs, unread } = this.refresh()
     const readMs = performance.now() - began
     const sampledAt = Date.now()
     // Held time can grow while the requested range still extends into the future.
-    if (cached !== undefined && cached.revision === this.revision && cached.sampledAt >= range.to) {
-      cached.checkedAt = sampledAt
-      return cached.facts
-    }
-    const facts = this.collect(range, unread, readMs, dayMs, sampledAt)
+    if (cached !== undefined && cached.revision === this.revision && cached.sampledAt >= range.to) return cached.facts
+    const facts = this.collect(range, unread, readMs, dayMs, sampledAt, source(), self, agents)
     this.answers.delete(key)
-    this.answers.set(key, { facts, revision: this.revision, sampledAt, checkedAt: Date.now() })
+    this.answers.set(key, { facts, revision: this.revision, sampledAt })
     if (this.answers.size > MAX_CACHED_RANGES) {
       const oldest = this.answers.keys().next()
       if (!oldest.done) this.answers.delete(oldest.value)
@@ -138,7 +233,7 @@ export class Stats extends Service {
     return facts
   }
 
-  private collect({ from, to, projectId, todayFrom }: FactsRange, unread: Array<number | ''>, readMs: number, dayMs: number, now: number): StatFacts {
+  private collect({ from, to, projectId, todayFrom }: FactsRange, unread: Array<number | ''>, readMs: number, dayMs: number, now: number, { projects: source, oplog }: StatsSource, self: StatsRequest['self'], agents: StatFacts['agents']): StatFacts {
     const steps: StatStep[] = []
     const scheduler: StatStep[] = []
     const repairs: RepairStep[] = []
@@ -155,7 +250,7 @@ export class Stats extends Service {
     const resolved: StatStep[] = []
     for (const step of steps) {
       if (step.projectId === '') {
-        if (!onBoard.has(step.taskId)) onBoard.set(step.taskId, this.ctx.projects.task(step.taskId)?.projectId)
+        if (!onBoard.has(step.taskId)) onBoard.set(step.taskId, source.task(step.taskId)?.projectId)
         // The board no longer has the task: the check is left out, even when other lines of the task remain.
         const board = onBoard.get(step.taskId)
         if (board === undefined) continue
@@ -167,12 +262,12 @@ export class Stats extends Service {
     const inRange = new Set<string>()
     for (const step of resolved) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) inRange.add(step.taskId)
 
-    const projects = this.ctx.projects.list()
+    const projects = source.list()
     const reviews: StatReview[] = []
     const activityReviews: ActivityReview[] = []
     for (const project of projects) {
       if (projectId !== undefined && project.id !== projectId) continue
-      for (const record of this.ctx.projects.reviews(project.id)) {
+      for (const record of source.reviews(project.id)) {
         const at = record.finishedAt ?? record.createdAt
         if (todayFrom !== undefined && at <= to) {
           const { id, agentId, nodeId, taskId, projectId, state, createdAt, startedAt, finishedAt } = record
@@ -198,7 +293,7 @@ export class Stats extends Service {
     }
     const tasks: StatTaskState[] = []
     for (const taskId of new Set(reviews.map(record => record.taskId))) {
-      const task = this.ctx.projects.task(taskId)
+      const task = source.task(taskId)
       if (task === undefined) continue
       tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(task.code === undefined || task.code === '' ? {} : { code: task.code }) })
     }
@@ -206,11 +301,10 @@ export class Stats extends Service {
     // Tasks that went to Done in the range and are still Done, from the shared status history: it holds what the
     // journal only writes since task.done existed, and what a computer that is now offline did.
     const done: StatDone[] = []
-    const oplog = this.ctx.get('oplog')
     if (oplog !== undefined) {
       for (const project of projects) {
         if (projectId !== undefined && project.id !== projectId) continue
-        const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+        const board = new Map(source.board(project.id).map(task => [task.id, task]))
         const history = oplog.history(projectScope(project.id), TASK, 'status').map(change => ({ taskId: change.entityId, status: String(change.value), at: change.at }))
         for (const [taskId, at] of firstDone(history, new Map([...board].map(([id, task]) => [id, task.status])), { from, to })) {
           const task = board.get(taskId)!
@@ -222,16 +316,15 @@ export class Stats extends Service {
     const own = resolved.filter(step => inRange.has(step.taskId))
     const held = heldTime(scheduler.filter(step => projectId === undefined || step.projectId === projectId), { from, to }, now)
 
-    const self = this.ctx.nodes.self()
     return {
       nodeId: self.id, nodeName: self.name, from, to,
       projects: projects.map(project => ({ id: project.id, name: project.name, ...(project.review === undefined ? {} : { review: project.review }) })),
-      agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
+      agents,
       steps: own, reviews, tasks, repairs, done, held,
       ...(this.journalFrom === undefined ? {} : { journalFrom: this.journalFrom }),
       ...(todayFrom === undefined ? {} : {
         activity: activityStats(self.id, { from, to, todayFrom },
-          projects.filter(project => projectId === undefined || project.id === projectId).flatMap(project => this.ctx.projects.board(project.id)),
+          projects.filter(project => projectId === undefined || project.id === projectId).flatMap(project => source.board(project.id)),
           projectId === undefined ? steps : resolved.filter(step => step.projectId === projectId),
           activityReviews, !unread.some(day => day === '' || (day <= to && day + 86400_000 > todayFrom))),
       }),

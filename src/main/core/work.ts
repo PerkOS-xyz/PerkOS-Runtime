@@ -846,7 +846,12 @@ export class Work extends Service {
   }
 
   private mergeScanBusy(): boolean {
-    return this.checking !== undefined && (this.checkingMergeTask === undefined || !this.mergeTurnParked(this.checkingMergeTask))
+    return this.activeMergeScans().length > 0
+  }
+
+  private activeMergeScans(): string[] {
+    // Pull request polling does not start a merge. Only scanMerge registers the work it waits for here.
+    return [...this.mergeWaitNotifications.keys()].filter(id => !this.mergeTurnParked(id))
   }
 
   private mergeOrReviewBusy(ignoreQueuedReviews = false): boolean {
@@ -877,7 +882,7 @@ export class Work extends Service {
       ...checkLine.runningCodes().map(taskCode => 'check ' + taskCode),
       ...named('check', [...this.mergeCheckStops.keys()].filter(id => !this.mergeTurnParked(id))),
       ...named('check', this.freshChecks.keys()),
-      ...(!this.mergeScanBusy() ? [] : [this.checkingMergeTask ? 'check ' + code(this.checkingMergeTask) : 'pull request scan']),
+      ...named('check', this.activeMergeScans()),
       ...named('merge', [...this.mergeBusy].filter(id => !this.mergeTurnParked(id))),
       ...named('merge', [...this.merging].filter(id => !this.mergeTurnParked(id))),
       ...named('approval', this.shipping.keys()),
@@ -1853,7 +1858,6 @@ export class Work extends Service {
     // One look at a time; a look asked for during one shares it.
     this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
-      this.checkingMergeTask = undefined
       this.workFinished()
       for (const folder of this.updatedRepositories) {
         if (this.gone()) break
@@ -1866,7 +1870,6 @@ export class Work extends Service {
     return this.checking
   }
 
-  private checkingMergeTask?: string
   private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
   private readonly mergeLookedAt = new Map<string, number>()
@@ -2415,7 +2418,7 @@ export class Work extends Service {
 
   /**
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
-   * checks and nothing else in it: only then the reviewer's approval still covers it.
+   * checks and nothing else in it.
    */
   private async ownMerge(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
     const read = async (args: string[]): Promise<string | undefined> => {
@@ -2435,6 +2438,25 @@ export class Work extends Service {
     if (merge.code !== 0 || merge.stdout.split('\n')[0]?.trim() !== tree) return undefined
     if (await reviewedTree(folder) !== tree) return undefined
     return { from: first, to: head, main, tree }
+  }
+
+  /** Verify that a clean update preserves the change the person approved. */
+  async approvalAfterMain(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ approvedHead: string; diffBase: string } | null | undefined> {
+    const base = task.diffBase ?? task.diffStart
+    if (base === undefined || !/^[a-f0-9]{40,64}$/.test(base)) return undefined
+    const merged = await this.ownMerge(task, folder, repair)
+      .catch(this.caught('merge.prepare', 'work.ts approvalAfterMain', undefined, { taskId: task.id }))
+    if (merged === undefined) return undefined
+    const patch = async (from: string, to: string): Promise<string | undefined> => {
+      const diff = await git(folder, ['diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--no-color', '--no-indent-heuristic', '--ignore-submodules=none', '--submodule=short', '--unified=0', from, to, '--'])
+      if (diff.code !== 0 || diff.stdout.includes('\uFFFD')) return undefined
+      // Ignore text blob IDs and line offsets. Keep file names, modes, binary patches and exact edited lines.
+      return diff.stdout.replace(/^index [^\n]*\n(?=--- )/gm, '').replace(/^@@ [^\n]* @@[^\n]*$/gm, '@@')
+    }
+    const [before, after] = await Promise.all([patch(base, merged.from), patch(merged.main, merged.to)])
+    if (before === undefined || after === undefined) return undefined
+    return before === after ? { approvedHead: merged.to, diffBase: merged.main } : null
   }
 
   /**
@@ -2602,7 +2624,7 @@ export class Work extends Service {
     const folder = this.pullRequestFolder(task)
     if (folder === undefined) return undefined
     const pr = await this.pullRequests.view(folder, url).catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest view'))
-    if (this.gone()) return undefined
+    if (this.gone() || this.ctx.nodes.updater?.applying) return undefined
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
       if (current === undefined) return 'MERGED'
@@ -2677,7 +2699,6 @@ export class Work extends Service {
       const noticeAt = project.review === 'reviewer' && board.some(task => task.status === 'Review') ? this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice') : new Map<string, string>()
       for (let task of board) {
         if (this.gone()) return merged
-        this.checkingMergeTask = task.id
         if (this.mergeTurnParked(task.id)) continue
         const since = this.mergeAgainSince(project, task, noticeAt)
         const updater = this.ctx.nodes.updater
@@ -2707,7 +2728,7 @@ export class Work extends Service {
           continue
         }
         const state = await this.reconcilePullRequest(task)
-        if (this.gone()) return merged
+        if (this.gone() || updater?.applying) return merged
         if (state === 'MERGED') { merged += 1; continue }
         // A state this computer could not read still gets its merge prepared: the task may be another computer's and the merger this one.
         if (state === 'CLOSED') continue
@@ -4501,7 +4522,8 @@ export class Work extends Service {
         await gitExclude(folder, '/.perkos/.perkos-*-tmp-*/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
-        if (task.connectionRetry === undefined && task.editRetries === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
+        if (task.connectionRetry === undefined && task.editRetries === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized'
+          && (await git(folder, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code !== 0) {
           try {
             let current: MergeBaseResult | undefined
             try {

@@ -22,13 +22,13 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { canRepairTask, CHANGED_AFTER_MAIN, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_AFTER_MAIN, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
-import { git } from './git'
+import { git, type TaskPushRepair } from './git'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './chats'
@@ -180,10 +180,10 @@ export class Repair extends Service {
     const card = task.mergeRequest
     if (card?.state !== 'blocked' || card.head !== task.approvedHead || card.pr !== task.pr
       || task.agentId === undefined || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return
+    if (this.ctx.nodes.updater?.updating) return
     const since = Math.max(card.blockedAt ?? this.ctx.work.mergeCardReasonSince(task), task.mergeApproval?.at ?? 0)
     if (!Number.isFinite(since) || now - since < 5 * 60_000) return
     const signature = repairSignature(card.id, card.head, String(task.mergeApproval?.at ?? since))
-    if (task.conflictCardRepair === signature) return
     const stillApproved = (): boolean => {
       const current = this.ctx.projects.task(task.id)
       return current?.status === 'Review' && this.ctx.projects.owns(current)
@@ -193,33 +193,43 @@ export class Repair extends Service {
     if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
     const currentCard = this.ctx.projects.task(task.id)?.mergeRequest
     if (currentCard?.id !== card.id || currentCard.state !== 'blocked' || currentCard.reason !== MERGE_CARD_CONFLICT
-      || this.ctx.projects.project(project.id)?.selfRepair === false || this.ctx.get('brakes')?.stopped) return
-    // The owner remembers this approval even when the merge cannot finish or the app restarts.
-    this.ctx.projects.record(task.id, { conflictCardRepair: signature })
+      || this.ctx.projects.project(project.id)?.selfRepair === false || this.ctx.get('brakes')?.stopped
+      || this.ctx.nodes.updater?.updating) return
     const reason = 'the pull request has conflicts'
     this.journal('repair.merging_main', task, reason, since, { data: { card: true } })
     try {
-      const result = await this.ctx.work.bringUpToDate(task.id, true)
+      let pushRepair: TaskPushRepair | undefined
+      const result = await this.ctx.work.bringUpToDate(task.id, true, repair => { pushRepair = repair })
       if (result.kind === 'conflicts' && result.kept) {
         let sent = false
         try {
           if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
           this.ctx.work.sendBack(task.id, resolveConflictsNote(result.files), 'sparky', { kind: 'sparky' }, result.files)
           sent = true
+          this.ctx.projects.record(task.id, { conflictCardRepair: signature })
           this.journal('repair.sent_back', task, reason, since, { data: { card: true, files: result.files } })
         } finally {
           if (!sent) await git(task.worktree, ['merge', '--abort'])
         }
       } else if ((result.kind === 'merged' || result.kind === 'current') && stillApproved()) {
-        const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null } as const
+        const updated = result.kind === 'merged' ? await this.ctx.work.approvalAfterMain(task, task.worktree, pushRepair) : undefined
+        if (!stillApproved()) return
+        if (updated != null) {
+          this.ctx.projects.record(task.id, updated)
+          await this.ctx.work.checkMerges()
+          return
+        }
+        const notice = updated === null ? CHANGED_AFTER_MAIN : REVIEW_AFTER_MAIN
+        const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null, conflictCardRepair: signature } as const
         if (this.ctx.projects.project(project.id)?.review === 'reviewer') {
           const repair = task.repair ?? this.fresh(this.version())
-          const started = this.ctx.work.repairReview(task.id, { ...repair, note: 'The latest main was merged into it, so it is reviewed again.' }, true)
+          const started = this.ctx.work.repairReview(task.id, { ...repair, note: notice }, true)
           this.ctx.projects.record(task.id, {
             ...approval,
-            ...(started ? {} : { reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewRounds: null, uncountedReviews: null }),
+            reviewNotice: notice,
+            ...(started ? {} : { reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewRounds: null, uncountedReviews: null }),
           })
-        } else this.ctx.projects.record(task.id, { ...approval, reviewNotice: APPROVE_AFTER_MAIN })
+        } else this.ctx.projects.record(task.id, { ...approval, reviewNotice: notice })
       }
     } catch (error) {
       this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: error })

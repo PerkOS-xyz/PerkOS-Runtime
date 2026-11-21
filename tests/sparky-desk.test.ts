@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -1554,7 +1555,7 @@ describe('Sparky proposals', () => {
       studio.bots.create({ ...source, name: 'Codex 6' })
       await studio.chats.setFolder(source.id, studioDir)
       await remote.enable()
-      const computer = await ctx.nodes.link('127.0.0.1:' + port, remote.pair().pairing!.code)
+      const computer = await linkComputers(ctx.nodes, remote)
       await until(() => ctx.nodes.list().some(node => node.id === computer.id && node.state === 'online'))
       await ctx.nodes.call(computer.id, 'bots.list', [], AT_THE_WINDOW)
       await expect(ctx.nodes.call(computer.id, 'bots.copy', [source.id, ['Background copy']], BY_ITSELF)).rejects.toThrow(NOT_FROM_A_DEVICE)

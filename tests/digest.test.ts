@@ -94,7 +94,7 @@ it('preserves the protected call lists', () => {
     'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
     'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
     'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
-    'desks.create', 'desks.pickFolder', 'desks.look',
+    'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'projects.setRouter', 'router.takes', 'router.setTakes',

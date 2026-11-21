@@ -48,6 +48,27 @@ it('gives recent suites a margin inside the project cap', async () => {
   expect(checkBudget(3_600_000, 60)).toBeLessThan(3_600_000)
 })
 
+it('keeps the turn in whole milliseconds when past check times carry a fraction', async () => {
+  // A check time read from the journal, such as 243633 ms, gives a limit of 365449.5 ms.
+  expect(checkBudget(243_633, 60)).toBe(365_450)
+  expect(Number.isInteger(checkBudget(5902.976844999939, 60))).toBe(true)
+  const store: MergeTurnStore = {
+    take: vi.fn(async expiresAt => ({ lease: { version: 'turn', expiresAt } })),
+    release: vi.fn(async () => {}),
+  }
+  const journal = vi.fn()
+  const deadlines: Array<number | undefined> = []
+  const merged = await withMergeTurn(store, new AbortController().signal, () => {}, vi.fn(), journal,
+    async turn => { deadlines.push(turn?.expiresAt); return 'merged' },
+    { prepare: async () => ({ computer: 'Studio', limitMs: 365_449.5 }) })
+  expect(merged).toBe('merged')
+  expect(Number.isInteger(vi.mocked(store.take).mock.calls[0]?.[0])).toBe(true)
+  expect(deadlines.map(Number.isInteger)).toEqual([true])
+  // The turn is given back: a fraction once made this step throw and left the turn taken.
+  expect(store.release).toHaveBeenCalledOnce()
+  expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])
+})
+
 it('releases an overlong turn and preserves the holder and waiting card notices', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] })
   try {

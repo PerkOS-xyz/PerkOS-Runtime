@@ -1812,6 +1812,9 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
   })
 }
 
+/** When a turn no computer can read gives way. Each merge attempt makes its own store, so the deadline is kept here. */
+const unreadableTurns = new Map<string, MergeTurnLease>()
+
 /** Atomic compare-and-swap on GitHub, using an isolated repository with no task code or config. */
 export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: string): MergeTurnStore {
   const url = 'https://github.com/' + repo + '.git'
@@ -1819,7 +1822,6 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
   const stale = new Error('Another computer updated the project merge turn.')
   // Keep the v1 message readable by older computers and put the holder in the author field.
   const holderPrefix = 'PerkOS merge turn '
-  let unreadable: MergeTurnLease | undefined
   let pending: { lease: MergeTurnLease; expired?: MergeTurnLease } | undefined
   type Command = (args: string[], remote?: boolean, author?: string) => Promise<string>
   async function isolated<T>(job: (command: Command, dir: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -1871,12 +1873,15 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
         const metadataEnd = commit.indexOf('\n', newline + 1)
         const started = Number(commit.slice(newline + 1, metadataEnd)) * 1_000
         const message = metadataEnd < 0 ? '' : commit.slice(metadataEnd + 1)
-        const match = /^PerkOS merge turn v1 (\d{13}) [a-f0-9-]{36}$/.exec(message)
+        // Some builds wrote the expiry with a fraction of a millisecond: read its whole part.
+        const match = /^PerkOS merge turn v1 (\d{13})(?:\.\d+)? [a-f0-9-]{36}$/.exec(message)
         let until: number
         if (match) {
           until = Number(match[1])
         } else {
-          if (unreadable?.version !== version) unreadable = { version, expiresAt: Date.now() + MERGE_TURN_LEASE_MS }
+          const key = url + ' ' + ref
+          let unreadable = unreadableTurns.get(key)
+          if (unreadable?.version !== version) unreadableTurns.set(key, unreadable = { version, expiresAt: Date.now() + MERGE_TURN_LEASE_MS })
           until = unreadable.expiresAt
         }
         if (until > Date.now()) {
@@ -1890,7 +1895,7 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
       const empty = join(dir, 'empty')
       await writeFile(empty, '')
       const tree = await command(['hash-object', '-w', '-t', 'tree', empty])
-      const version = await command(['commit-tree', tree, '-m', 'PerkOS merge turn v1 ' + expiresAt + ' ' + randomUUID()], false, taskCode ? holderPrefix + taskCode : undefined)
+      const version = await command(['commit-tree', tree, '-m', 'PerkOS merge turn v1 ' + Math.ceil(expiresAt) + ' ' + randomUUID()], false, taskCode ? holderPrefix + taskCode : undefined)
       const acquired = { lease: { version, expiresAt }, expired }
       // Keep the candidate until the reply or a later ref listing confirms the write.
       pending = acquired

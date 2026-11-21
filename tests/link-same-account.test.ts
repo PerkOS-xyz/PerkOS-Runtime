@@ -3,6 +3,7 @@
  * shows the sign-in service's statement that it belongs to the account and
  * signs a number the other just made up.
  */
+import { approvePending, linkComputers } from './link-fixture'
 import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -195,7 +196,11 @@ it('links two computers of the same account with no code, and they connect', asy
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
 
-  const node = await laptop.ctx.nodes.link(home.address, '')
+  const waiting = await laptop.ctx.nodes.link(home.address, '')
+  expect(letIn(home)).toEqual([])
+  expect(await laptop.ctx.nodes.finishLink(waiting.id)).toBeUndefined()
+  expect(home.remote?.linkRequests()).toMatchObject([{ id: waiting.id, check: waiting.check, nodeId: laptop.ctx.nodes.self().id }])
+  const node = await approvePending(laptop.ctx.nodes, home.remote!, waiting)
   expect(node.id).toBe(home.ctx.nodes.self().id)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // The other computer let this one in as the computer its account knows, with no code ever opened there.
@@ -218,7 +223,7 @@ it('links with nothing but what the two computers already hold, when neither can
   const laptopAgain = await computer({ dataDir: laptop.dataDir })
   expect(laptopAgain.ctx.account.get()).toMatchObject({ wallet: JULIA })
 
-  await laptopAgain.ctx.nodes.link(homeAgain.address, '')
+  await linkComputers(laptopAgain.ctx.nodes, homeAgain.remote!, true)
   await until(() => laptopAgain.ctx.nodes.list()[0]?.state === 'online')
   expect(letIn(homeAgain)).toHaveLength(1)
 })
@@ -269,8 +274,7 @@ it('says what to do when one of the two is not signed in, or does not know this 
     await new Promise(resolve => old.close(resolve))
   }
   // And a code still links two computers, whatever their accounts.
-  const code = home.remote?.pair().pairing?.code ?? ''
-  expect((await nobody.ctx.nodes.link(home.address, code)).id).toBe(home.ctx.nodes.self().id)
+  expect((await linkComputers(nobody.ctx.nodes, home.remote!)).id).toBe(home.ctx.nodes.self().id)
 })
 
 it('lets nobody in with a statement alone: the key it names has to sign', async () => {
@@ -397,7 +401,7 @@ it('does not link to a computer that cannot show it is one of the account and ho
     .toEqual({ asked: ['/pair/account'], error: 'That computer did not show a PerkOS account this one can check. Link it with a code.' })
 
   // Only one that shows the account and signs this computer's number is asked to finish.
-  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, right(nonce)) }))).toEqual({ asked: ['/pair/account', '/pair/account/finish'], error: 'That computer did not finish the link. Try again.' })
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, right(nonce)) }))).toEqual({ asked: ['/pair/account'], error: 'That computer did not finish the link. Try again.' })
   expect(laptop.ctx.nodes.list()).toEqual([])
 })
 
@@ -412,7 +416,7 @@ it('renews a statement that ran out before showing it, and says so when it canno
   expect(letIn(home)).toEqual([])
 
   up = true
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   expect((await laptop.ctx.account.linking())!.certificate).not.toBe(first)
   expect(letIn(home)).toHaveLength(1)
 })
@@ -502,7 +506,7 @@ const closedOn = (machine: Computer): Array<[string, LinkClosed]> => {
 }
 /** Link `from` to `to` with the code `to` shows. */
 const linkWithCode = async (from: Computer, to: Computer): Promise<void> => {
-  await from.ctx.nodes.link(to.address, to.remote?.pair().pairing?.code ?? '')
+  await linkComputers(from.ctx.nodes, to.remote!)
 }
 /** Whether `home` still takes the token it gave `machine` for their link. */
 const served = async (machine: Computer, home: Computer): Promise<boolean> => {
@@ -519,7 +523,7 @@ it('notes with a link made by the account which computer of the account the othe
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const desk = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await linkWithCode(desk, home)
   expect(linkedBy(laptop)[0]?.account?.deviceId).toBe(home.ctx.account.device()!.deviceId)
   expect(letInBy(home).find(each => each.nodeId === laptop.ctx.nodes.self().id)?.account?.deviceId).toBe(laptop.ctx.account.device()!.deviceId)
@@ -537,7 +541,7 @@ it('puts out a computer that was taken out of the account, on the computer that 
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const desk = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await linkWithCode(desk, home)
   const said = closedOn(home)
   expect(await served(laptop, home)).toBe(true)
@@ -555,7 +559,7 @@ it('closes its link to a computer that was taken out of the account, on the comp
   const home = await computer({ wallet: JULIA, serve: true })
   const den = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await linkWithCode(laptop, den)
   const said = closedOn(laptop)
   takeOut(home)
@@ -572,9 +576,9 @@ it('closes the links it made by the account when the computer itself is taken ou
     const den = await computer({ wallet: JULIA, serve: true })
     const laptop = await computer({ wallet: JULIA, serve: true })
     const desk = await computer({ wallet: JULIA })
-    await laptop.ctx.nodes.link(home.address, '')
+    await linkComputers(laptop.ctx.nodes, home.remote!, true)
     await linkWithCode(laptop, den)
-    await desk.ctx.nodes.link(laptop.address, '')
+    await linkComputers(desk.ctx.nodes, laptop.remote!, true)
     const said = closedOn(laptop)
     if (leave === 'taken out') {
       takeOut(laptop)
@@ -597,7 +601,7 @@ it('reads the account\'s computers for the links only where a link depends on th
   await laptop.ctx.account.checkLinks()
   await home.ctx.account.checkLinks()
   expect(listAsked).toBe(0)
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   listAsked = 0
   await laptop.ctx.account.checkLinks()
   await home.ctx.account.checkLinks()
@@ -610,7 +614,7 @@ it('reads the account\'s computers for the links only where a link depends on th
 it('pauses a link made by the account that the account could not confirm for 7 days, keeps it, and resumes it when the list has that computer again', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  const node = await laptop.ctx.nodes.link(home.address, '')
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // Seven days pass with no connection on either computer.
   up = false
@@ -636,7 +640,7 @@ it('pauses a link made by the account that the account could not confirm for 7 d
 it('does not pause a link the account confirmed a minute less than 7 days ago, on either side', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   up = false
   aged(join(laptop.dataDir, 'nodes.json'), UNCHECKED_MS - 60_000)
@@ -650,7 +654,7 @@ it('does not pause a link the account confirmed a minute less than 7 days ago, o
 it('does not connect a link made by the account that went unconfirmed for 7 days while the app was closed', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await laptop.ctx.fiber.dispose()
   running.splice(running.indexOf(laptop), 1)
   aged(join(laptop.dataDir, 'nodes.json'), UNCHECKED_MS + 60_000)
@@ -669,7 +673,7 @@ it.each([
 ])('closes nothing when the service answers %s: that is no list to judge a link by', async (_name, answer) => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  const node = await laptop.ctx.nodes.link(home.address, '')
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!, true)
   laptop.ctx.nodes.send(node.id, 'some-agent', 'Keep this for when you are back.', AT_THE_WINDOW)
   const said = [...closedOn(laptop), ...closedOn(home)]
   listAnswer = answer
@@ -686,8 +690,8 @@ it('judges a link by a computer\'s id alone: an entry the app cannot show still 
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const desk = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
-  await desk.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
+  await linkComputers(desk.ctx.nodes, home.remote!, true)
   // The other computers' entries come with no name: the list the person sees leaves them out.
   listAnswer = (entries, mine) => ({ devices: entries.map(each => (each['device_id'] === mine ? each : { device_id: each['device_id'] })) })
   takeOut(desk)
@@ -698,7 +702,7 @@ it('judges a link by a computer\'s id alone: an entry the app cannot show still 
 it('resumes a paused link by itself whichever computer reads the list first: the one that let it in answers that it waits, not that it forgot', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   up = false
   aged(join(home.dataDir, 'devices.json'), UNCHECKED_MS + 60_000)
@@ -729,7 +733,7 @@ it('resumes a paused link by itself whichever computer reads the list first: the
 it('ends a connection a computer taken out already has open, without waiting for it to agree', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   // As the laptop asks: with its token, and its key's proof that it is the one asking.
   const dpop = await laptop.ctx.account.proof({ method: 'POST', url: `http://${home.address}/ticket`, for: home.ctx.nodes.self().id }) ?? ''
@@ -747,7 +751,7 @@ it('keeps a computer let in with a code when the computer that let it in signs o
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const desk = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await linkWithCode(desk, home)
   await home.ctx.account.signOut()
   expect(letInBy(home).map(each => each.nodeId)).toEqual([desk.ctx.nodes.self().id])
@@ -757,7 +761,7 @@ it('keeps a computer let in with a code when the computer that let it in signs o
 it('does not judge a link by a reading that was asked for before the link was made', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   const mine = laptop.ctx.account.device()!.deviceId
   // An answer that left before the other computer signed in arrives now: it does not have it.
   laptop.ctx.emit('account/listed', [mine], Date.now() - 60_000)
@@ -773,7 +777,7 @@ it('does not judge a link by a reading that was asked for before the link was ma
 it('reads the list once when a link made by the account connects after a restart, and not again for the same link within a minute', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // Linking read the list on each side, to see that the other is in the account: connecting right after does not read it again.
   expect(listAsked).toBe(2)
@@ -789,7 +793,7 @@ it('reads the list once when a link made by the account connects after a restart
 it('reads the list once on the computer that let the other in, when that one restarts and the link connects again', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   expect(listAsked).toBe(2)
   await home.remote?.dispose()
@@ -812,7 +816,7 @@ it('reads the list by itself, again and again, while a link depends on the accou
   listAsked = 0
   await new Promise(resolve => setTimeout(resolve, 400))
   expect(listAsked).toBe(0)
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   listAsked = 0
   await until(() => listAsked >= 4)
   // A computer taken out is found by those readings, with nobody asking.
@@ -823,7 +827,7 @@ it('reads the list by itself, again and again, while a link depends on the accou
 it('does nothing more with the account\'s list once the computer stopped serving others', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await home.remote?.dispose()
   home.ctx.emit('account/listed', [home.ctx.account.device()!.deviceId], Date.now())
   home.ctx.emit('account/changed', undefined)
@@ -841,7 +845,7 @@ const opens = async (url: string, headers?: Record<string, string>): Promise<boo
 it('opens a link made by the account only for the computer that made it: its token alone opens nothing', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // The computer that let it in kept the key it showed, the public half.
   const kept = (letIn(home)[0] as { key?: Record<string, string> }).key
@@ -909,7 +913,7 @@ it('opens a link made by the account only for the computer that made it: its tok
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
 })
 
-it('admits a computer linked with a code by token even when its key is recorded', async () => {
+it('requires the pinned key for computer invitation credentials', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
   await linkWithCode(laptop, home)
@@ -917,17 +921,15 @@ it('admits a computer linked with a code by token even when its key is recorded'
   expect(letIn(home)[0]).toMatchObject({ key: laptop.ctx.nodes.key?.jwk })
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   const answer = await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
-  expect(answer.status).toBe(200)
-  const { ticket } = await answer.json() as { ticket: string }
-  expect(await opens(`ws://${home.address}/ws?ticket=${ticket}`)).toBe(true)
-  expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
-  expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)
+  expect(answer.status).toBe(403)
+  expect(await opens('ws://' + home.address + '/ws?token=' + token)).toBe(false)
+  expect(await opens('ws://' + home.address + '/ws', { authorization: 'Bearer ' + token })).toBe(false)
 })
 
 it('keeps the link of a computer whose proof is not taken, says why on that computer, and lets it back in when it can prove its key', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   // As a version from before this would do, or a computer that lost its key: it asks with its token alone.
   const silent = vi.spyOn(laptop.ctx.nodes.key!, 'proof').mockReturnValue('')
@@ -958,7 +960,7 @@ it('sends each linked computer a proof made for that one alone', async () => {
     sent.push({ url: request.url, ...(request.for === undefined ? {} : { for: request.for }) })
     return real(request)
   })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await linkWithCode(laptop, other)
   await until(() => laptop.ctx.nodes.list().every(node => node.state === 'online'))
   // One for each, including the computer linked with a code.
@@ -973,7 +975,7 @@ it('remembers each computer\'s proofs apart, forgets them when they are out of t
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const third = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   const homeId = home.ctx.nodes.self().id
   const page = `http://${home.address}/ticket`
@@ -1001,7 +1003,7 @@ it('remembers each computer\'s proofs apart, forgets them when they are out of t
     expect(let_in).toBeGreaterThanOrEqual(490)
     expect(let_in).toBeLessThan(500)
     expect(await ask(made(now))).toBe(403)
-    await third.ctx.nodes.link(home.address, '')
+    await linkComputers(third.ctx.nodes, home.remote!, true)
     await until(() => third.ctx.nodes.list()[0]?.state === 'online')
     // Once those are out of time they are forgotten, and the laptop is let in again.
     ahead = 250_000
@@ -1024,33 +1026,30 @@ it('proves code links with the startup key even when the account proof is unavai
   expect(accountProof).not.toHaveBeenCalled()
 })
 
-it('keeps no key of a computer that does not say it will prove it, and lets that one in by its token as it expects', async () => {
+it('refuses a new same-account link without signed support for key proofs', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   // As a version from before this links: what it signs says nothing of proving its key.
   const sign = NodeKey.prototype.sign
-  vi.spyOn(NodeKey.prototype, 'sign').mockImplementation(function (this: NodeKey, typ: string, claims: Record<string, unknown>) {
+  const older = vi.spyOn(NodeKey.prototype, 'sign').mockImplementation(function (this: NodeKey, typ: string, claims: Record<string, unknown>) {
     const { proves: _proves, ...rest } = claims
     return sign.call(this, typ, rest)
   })
-  vi.spyOn(laptop.ctx.nodes.key!, 'proof').mockReturnValue('')
-  await laptop.ctx.nodes.link(home.address, '')
-  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
-  expect(letIn(home)[0]).not.toHaveProperty('key')
-  expect(letInBy(home)[0]?.account).toBeDefined()
-  const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
-  expect((await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })).status).toBe(200)
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('That computer could not accept the link exchange.')
+  older.mockRestore()
+  expect(home.remote?.linkRequests()).toEqual([])
+  expect(letIn(home)).toEqual([])
 })
 
 it('does not serve a paused link by its token either, with a key kept or without', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
-  await laptop.ctx.nodes.link(home.address, '')
+  await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   const file = join(home.dataDir, 'devices.json')
   // A link from before keys were kept: the account's computer, with no key written down.
-  const unkeyed = (JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>).map(({ key: _key, ...rest }) => rest)
+  const unkeyed = (JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>).map(({ key: _key, proofRequired: _proofRequired, ...rest }) => rest)
   writeFileSync(file, JSON.stringify(unkeyed))
   expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
   expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)
