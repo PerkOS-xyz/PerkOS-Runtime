@@ -67,5 +67,7 @@ expectations in a neighboring `*.test.mjs` file.
 For task proof, add a uniquely named JSON array to `.perkos/proof/shots/`.
 The app reads groups in filename order and captures the first eight requests.
 Use `01-<task-code>.json` for the current task and a `90-inherited-` prefix
-for retained proof groups. Older tasks' `shots.json` is read at the position
-of `50-legacy.json` if present.
+for retained proof groups. Keep the capture registry proof under
+`90-inherited-00-capture-registry.json`. The old `01-capture-registry.json`
+name is reserved and sorts at the same inherited position so task proof takes
+priority. Older tasks' `shots.json` sorts at the position of `50-legacy.json`.

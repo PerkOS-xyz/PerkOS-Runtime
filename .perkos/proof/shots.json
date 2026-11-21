@@ -100,5 +100,7 @@
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-closed"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"},
   {"chat":"closed","size":"1440x900","view":"board-idle-builders"},
-  {"chat":"closed","size":"1600x950","view":"home-idle-builders"}
+  {"chat":"closed","size":"1600x950","view":"home-idle-builders"},
+  {"size":"1440x960","view":"settings-voice-listening"},
+  {"size":"1440x960","view":"settings-voice-silent"}
 ]
