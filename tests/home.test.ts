@@ -18,6 +18,7 @@ import { sparkyOf } from '../src/shared/setup'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Desks } from '../src/main/plugins/desks'
 import { readDesk } from '../src/shared/desks'
+import type { WorkState } from '../src/shared/contract'
 
 let dataDir: string
 
@@ -93,6 +94,37 @@ describe('home', () => {
       expect(statuses).not.toHaveBeenCalled()
     } finally {
       clock.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('counts tasks with a run or active dispatch state as building', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    try {
+      const project = ctx.projects.create({ name: 'Build status', orgId: ctx.orgs.active() })
+      const manual = ctx.projects.createTask({ projectId: project.id, name: 'Moved by hand', status: 'Backlog' })
+      ctx.projects.decide(manual.id, { status: 'In progress' })
+      const running = ctx.projects.createTask({ projectId: project.id, name: 'Has a run', status: 'In progress' })
+      const working = ctx.projects.createTask({ projectId: project.id, name: 'Dispatched', status: 'In progress' })
+      const queued = ctx.projects.createTask({ projectId: project.id, name: 'Queued', status: 'In progress' })
+      ctx.projects.record(working.id, { dispatchState: 'working' })
+      ctx.projects.record(queued.id, { dispatchState: 'queued' })
+      const run: WorkState = { taskId: running.id, projectId: project.id, agentId: 'builder', state: 'working', text: '' }
+      ctx.provide('work')
+      ctx.set('work', { states: () => [run] })
+
+      const summary = await ctx.home.summary()
+      const progress = summary.projects.find(item => item.projectId === project.id)
+      expect(progress?.working).toBe(3)
+      expect(progress?.building?.map(task => task.id).sort()).toEqual([running.id, working.id, queued.id].sort())
+    } finally {
       await ctx.fiber.dispose()
     }
   })
@@ -361,6 +393,7 @@ it('reads the desk’s Home cards, checks for a repository, and summarizes waiti
     const notes = add('Research', research, repository)
     const withoutDesk = ctx.projects.create({ name: 'Without a desk', orgId: ctx.orgs.active() })
     const building = ctx.projects.createTask({ projectId: dev, name: 'Build the card', status: 'In progress' })
+    ctx.projects.record(building.id, { dispatchState: 'working' })
     const done = ctx.projects.createTask({ projectId: dev, name: 'Finish the layout', status: 'Done' })
     // Keep the plain folder outside a Git worktree even when the test temp directory is inside one.
     const bare = join(dataDir, 'bare')
