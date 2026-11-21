@@ -15,7 +15,7 @@
 import type { BoardSnapshot } from '../../shared/board-events'
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -30,6 +30,7 @@ import { computerName } from './computer'
 import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
+import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
 import { NodeLink, type LinkOptions } from './node-link'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
@@ -63,6 +64,8 @@ const systemName = (): string => cleanComputerName(computerName()) || 'This comp
 
 export interface NodesConfig {
   dataDir: string
+  /** A desktop waits until it can show an end notice and ask about unsent messages. */
+  linksReady?: Promise<void> | undefined
   /** Reconnect pauses, for tests. */
   link?: LinkOptions
 }
@@ -82,7 +85,7 @@ const AFTER_TURN_MS = 250
 const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit'])
 
 /** Why a link made by the account was closed. */
-export type LinkClosed = 'taken-out' | 'signed-out'
+export type LinkClosed = 'taken-out' | 'signed-out' | 'peer-ended'
 
 /**
  * How long a link made by the account stands without the account's list being read: as long as the statement a
@@ -103,12 +106,14 @@ export interface ByAccount {
  * @param why - why it was closed.
  */
 export function closedNotice(name: string, why: LinkClosed): string {
+  if (why === 'peer-ended') return `${name} ended the link`
   return why === 'taken-out'
     ? `${name} was taken out of your PerkOS Cloud account, so its link was closed.`
     : `This computer is no longer signed in to PerkOS Cloud, so its link with ${name} was closed.`
 }
 
 interface Linked {
+  grant?: string
   key?: PublicJwk
   computer?: ComputerVersion
   id: string
@@ -252,6 +257,9 @@ export class Nodes extends Service {
 
   private readonly file: string
   private readonly dir: string
+  private readonly linkEnds: LinkEndNotes
+  private readonly sendingEnds = new Set<string>()
+  confirmDiscardOutbox?: (name: string, count: number, ended: boolean) => Promise<boolean>
   private readonly identity: { id: string; name: string }
   private readonly nodeFile: string
   private readonly storedId: string | undefined
@@ -291,6 +299,7 @@ export class Nodes extends Service {
     this.file = join(config.dataDir, 'nodes.json')
     for (const node of this.linked()) if (node.share !== undefined) this.shares.set(node.id, node.share)
     this.dir = join(config.dataDir, 'nodes')
+    this.linkEnds = new LinkEndNotes(join(config.dataDir, 'outgoing-link-ends.json'))
     const nodeFile = join(config.dataDir, 'node.json')
     const stored = readJson(nodeFile, {}) as Record<string, unknown>
     this.storedId = typeof stored['id'] === 'string' ? stored['id'] : undefined
@@ -310,8 +319,19 @@ export class Nodes extends Service {
       writeJson(this.nodeFile, { ...stored, id: this.identity.id })
     }
     this.ctx.effect(() => {
-      void this.connectAll()
+      let disposed = false
+      let retry: NodeJS.Timeout | undefined
+      const start = (): void => {
+        if (disposed) return
+        void this.connectAll()
+        void this.deliverLinkEnds()
+        retry = setInterval(() => void this.deliverLinkEnds(), this.config.link?.retryMaxMs ?? 15_000).unref()
+      }
+      if (this.config.linksReady === undefined) start()
+      else void this.config.linksReady.then(start)
       return () => {
+        disposed = true
+        clearInterval(retry)
         for (const link of this.links.values()) link.stop()
         this.links.clear()
         for (const timer of this.busyRetry.values()) clearTimeout(timer)
@@ -593,7 +613,7 @@ export class Nodes extends Service {
       const others = this.linked().filter(each => each.id !== id)
       // A link made again with a code no longer depends on the account.
       const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
-      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }) }])
+      this.save([...others, { id, name, url, grant: grantId(tokenHash(body.token)), linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }) }])
     } finally {
       this.adopting.delete(id)
     }
@@ -606,12 +626,74 @@ export class Nodes extends Service {
     return this.list().find(each => each.id === id) as NodeView
   }
 
-  /**
-   * Unlink a computer: close the link, forget its token, its queue and what was saved from it.
-   * @param nodeId - the computer.
-   */
-  unlink(nodeId: string): void {
-    this.find(nodeId)
+  /** End this grant locally before trying to tell the other computer. */
+  async unlink(nodeId: string): Promise<void> {
+    const node = this.find(nodeId)
+    const ref = `node/${nodeId}`
+    const token = node.grant === undefined ? await this.ctx.secrets.get(ref) : undefined
+    const grant = node.grant ?? (token === undefined ? undefined : grantId(tokenHash(token)))
+    const messages = this.outbox(nodeId).length
+    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return
+    const current = this.linked().find(each => each.id === nodeId)
+    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return
+    const note = grant === undefined || this.key === undefined ? undefined
+      : this.linkEnds.keep(this.key, { from: this.identity.id, to: nodeId, grant }, { url: node.url, key: current.key })
+    this.removeLink(nodeId)
+    if (note !== undefined) await this.deliverLinkEnds(note.proof)
+  }
+
+  private async deliverLinkEnds(first?: string): Promise<void> {
+    await Promise.all(this.linkEnds.active().map(async note => {
+      if (note.target === undefined || this.sendingEnds.has(note.proof)) return
+      this.sendingEnds.add(note.proof)
+      try {
+        const reply = await fetch(`${note.target.url}${LINK_END_PATH}`, {
+          method: 'POST',
+          headers: {
+            [LINK_GRANT]: note.grant,
+            [LINK_ENDED]: note.proof,
+            [LINK_END_DELIVERY]: note.proof === first ? 'told-now' : 'told-at-next-contact',
+          },
+          redirect: 'error',
+          signal: AbortSignal.timeout(3000),
+        })
+        if (reply.status === 204 && verifiesEndAck(reply.headers.get(LINK_END_ACK), note)) this.linkEnds.forget(note.proof)
+        await reply.body?.cancel()
+      } catch {
+        // The signed notice stays on disk for the next attempt.
+      } finally {
+        this.sendingEnds.delete(note.proof)
+      }
+    }))
+  }
+
+  private receiveLinkEnd(nodeId: string, grant: string, proof: unknown, delivery: EndDelivery): boolean {
+    const node = this.linked().find(each => each.id === nodeId)
+    if (node === undefined || (node.grant !== undefined && node.grant !== grant) || !verifiesEnd(proof, node.key, { from: nodeId, to: this.identity.id, grant })) return false
+    const messages = this.outbox(nodeId)
+    // Detach unsent messages from the grant before removing its cache. They can never be sent by a new link.
+    let saved: string | undefined
+    if (messages.length > 0) {
+      const dir = join(this.config.dataDir, 'ended-link-messages')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      saved = join(dir, `${nodeId}-${grant}.json`)
+      renameSync(join(this.folder(nodeId), 'outbox.json'), saved)
+    }
+    this.removeLink(nodeId)
+    heardLinkEnd(this.ctx, node.name, nodeId, delivery)
+    if (saved !== undefined) void this.askToDiscard(node.name, messages.length, saved)
+    return true
+  }
+
+  private async askToDiscard(name: string, count: number, file: string): Promise<void> {
+    try {
+      if (await this.confirmDiscardOutbox?.(name, count, true)) rmSync(file, { force: true })
+    } catch (error) {
+      this.ctx.get('log')?.error('link.outbox', 'discard ended link outbox', error)
+    }
+  }
+
+  private removeLink(nodeId: string): void {
     this.links.get(nodeId)?.stop()
     this.links.delete(nodeId)
     this.problems.delete(nodeId)
@@ -619,8 +701,13 @@ export class Nodes extends Service {
     this.ctx.secrets.delete(`node/${nodeId}`)
     this.shares.delete(nodeId)
     this.sharingRevisions.delete(nodeId)
+    this.builderWaits.delete(nodeId)
+    clearTimeout(this.busyRetry.get(nodeId))
+    this.busyRetry.delete(nodeId)
+    this.again.delete(nodeId)
     this.save(this.linked().filter(each => each.id !== nodeId))
     rmSync(this.folder(nodeId), { recursive: true, force: true })
+    this.ctx.emit('roster/reviewCapability')
     this.changed()
   }
 
@@ -740,6 +827,7 @@ export class Nodes extends Service {
         try {
           // One that waited since before computers said who asks has nobody named, and goes as before.
           await link.call('chats.send', [item.botId, item.text, item.id], item.asking)
+          if (this.links.get(nodeId) !== link) return
           this.writeOutbox(nodeId, this.outbox(nodeId).filter(each => each.id !== item.id))
         } catch (error) {
           const reason = reasonOf(error)
@@ -829,13 +917,18 @@ export class Nodes extends Service {
 
   /** Close a link made by the account, as Unlink does, and say why. */
   private close(node: Linked, why: LinkClosed): void {
-    this.unlink(node.id)
+    this.removeLink(node.id)
     this.ctx.get('log')?.write('info', 'node.closed', { data: { peerNodeId: node.id, why } })
     this.ctx.emit('nodes/closed', node.name, why)
   }
 
   private async connectAll(): Promise<void> {
+    const ended = new Set(this.linkEnds.active().map(note => note.grant))
     for (const node of this.linked()) {
+      if (node.grant !== undefined && ended.has(node.grant)) {
+        this.removeLink(node.id)
+        continue
+      }
       if (this.unchecked(node)) {
         this.pause(node)
         continue
@@ -845,7 +938,10 @@ export class Nodes extends Service {
         this.problems.set(node.id, `The key for ${node.name} could not be read on this computer. Link it again with a new code.`)
         continue
       }
-      this.connect(node.id, node.url, token)
+      const current = this.linked().find(each => each.id === node.id)
+      if (current === undefined || current.grant !== node.grant || this.links.has(node.id)) continue
+      if (ended.has(grantId(tokenHash(token)))) this.removeLink(node.id)
+      else this.connect(node.id, node.url, token)
     }
     this.changed()
   }
@@ -880,7 +976,8 @@ export class Nodes extends Service {
 
   private connect(nodeId: string, url: string, token: string): void {
     let journal: PeerLinkJournal | undefined
-    const link = new NodeLink(url, token, {
+    const grant = grantId(tokenHash(token))
+    const link: NodeLink = new NodeLink(url, token, {
       connected: handshake => journal?.connect(handshake),
       disconnected: reason => journal?.disconnect(reason),
       state: open => {
@@ -913,6 +1010,7 @@ export class Nodes extends Service {
       },
       failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
       reset: sharingChanged => this.ctx.emit('nodes/reset', nodeId, sharingChanged),
+      ended: (proof, delivery) => this.links.get(nodeId) === link && this.receiveLinkEnd(nodeId, grant, proof, delivery),
       unpaired: () => {
         this.links.delete(nodeId)
         const node = this.linked().find(each => each.id === nodeId)
@@ -1106,5 +1204,6 @@ export class Nodes extends Service {
   /** Try every link again now, such as after the computer wakes from sleep. */
   wake(): void {
     for (const link of this.links.values()) link.wake()
+    void this.deliverLinkEnds()
   }
 }

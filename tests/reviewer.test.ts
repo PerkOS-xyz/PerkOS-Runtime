@@ -417,7 +417,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   expect(a.projects.reviews(project.id)[0]).toMatchObject({ nodeId: c.nodes.self().id, agentId: remote.id, state: 'approved' })
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   // The outgoing link is still open; removing the only live first hop removes the route.
-  a.nodes.unlink(b.nodes.self().id)
+  await a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
 it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a refused edit from a %s', async kind => {

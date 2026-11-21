@@ -1,6 +1,6 @@
 import { approvePending, linkComputers } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,6 +12,7 @@ import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
 import { KEY_CHANGED, NodeKey, type PublicJwk } from '../src/main/core/node-key'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
+import { grantId, LINK_ENDED, LINK_END_MS, LINK_END_PATH, LINK_GRANT, tokenHash } from '../src/main/core/link-ended'
 import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -634,18 +635,124 @@ describe('linked computers', () => {
     await until(() => laptop.ctx.nodes.list()[0]?.queued.length === 0)
   })
 
-  it('says so when the other computer unpairs this one, and keeps the queue for a new link', async () => {
+  const ticket = (home: Computer, token: string) => fetch(`http://127.0.0.1:${home.port}/ticket`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}` },
+  })
+
+  it.each(['sharing', 'linking'])('closes both connections and deletes the grant when the %s computer ends it', async side => {
     const home = await computer({ serve: true })
     const laptop = await computer()
     const nodeId = await linkTo(laptop, home)
-    const deviceId = home.remote?.status().devices[0]?.id ?? ''
-    home.remote?.revoke(deviceId)
-    await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
-    await until(() => laptop.ctx.nodes.list()[0]?.problem !== undefined)
-    expect(laptop.ctx.nodes.list()[0]?.problem).toMatch(/no longer knows this computer/)
-    laptop.ctx.nodes.send(nodeId, 'some-agent', 'waits for the new link', AT_THE_WINDOW)
-    laptop.ctx.nodes.unlink(nodeId)
+    const clientId = laptop.ctx.nodes.self().id
+    const token = (await laptop.ctx.secrets.get(`node/${nodeId}`))!
+    const told = vi.fn()
+    const offline = vi.fn()
+    const journal = vi.spyOn((side === 'sharing' ? laptop : home).ctx.log, 'write')
+    const receiver = side === 'sharing' ? laptop : home
+    receiver.ctx.on('nodes/closed', told)
+    home.ctx.on('nodes/event', (id, event) => {
+      if (id === clientId && event.type === 'activity/link' && !event.online) offline()
+    })
+    const folder = join(laptop.dataDir, 'nodes', nodeId)
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'position.json'), '{}')
+    const confirm = vi.fn()
+    laptop.ctx.nodes.confirmDiscardOutbox = confirm
+    if (side === 'sharing') home.remote!.revoke(home.remote!.status().devices[0]!.id)
+    else await laptop.ctx.nodes.unlink(nodeId)
+
+    await until(() => told.mock.calls.length === 1 && offline.mock.calls.length === 1)
+    expect(told).toHaveBeenCalledWith('Test Mac', 'peer-ended')
+    expect(journal).toHaveBeenCalledWith('info', 'link.ended', { data: { endedBy: side === 'sharing' ? nodeId : clientId, delivery: 'told-now' } })
+    expect(confirm).not.toHaveBeenCalled()
     expect(laptop.ctx.nodes.list()).toEqual([])
+    expect(laptop.ctx.nodes.onlineIds()).toEqual([])
+    expect(home.remote!.status().devices).toEqual([])
+    expect(await laptop.ctx.secrets.get(`node/${nodeId}`)).toBeUndefined()
+    expect(existsSync(folder)).toBe(false)
+    expect((await ticket(home, token)).status).toBe(401)
+    await linkTo(laptop, home)
+    expect(await laptop.ctx.secrets.get(`node/${nodeId}`)).not.toBe(token)
+  })
+
+  it('returns a signed end notice when the offline linking computer next asks for a ticket', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const nodeId = await linkTo(laptop, home)
+    const token = (await laptop.ctx.secrets.get(`node/${nodeId}`))!
+    const folder = join(laptop.dataDir, 'nodes', nodeId)
+    const retained = join(laptop.dataDir, 'ended-link-messages')
+    await home.remote!.disable()
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+    laptop.ctx.nodes.send(nodeId, 'agent', 'unsent', AT_THE_WINDOW)
+    const discard = vi.fn(async () => true)
+    laptop.ctx.nodes.confirmDiscardOutbox = discard
+    const told = vi.fn()
+    laptop.ctx.on('nodes/closed', told)
+    const journal = vi.spyOn(laptop.ctx.log, 'write')
+    home.remote!.revoke(home.remote!.status().devices[0]!.id)
+    await home.remote!.enable()
+    const refused = await ticket(home, token)
+    expect(refused.status).toBe(401)
+    expect(refused.headers.get(LINK_ENDED)).toBeTruthy()
+    await until(() => laptop.ctx.nodes.list().length === 0)
+    expect(told).toHaveBeenCalledExactlyOnceWith('Test Mac', 'peer-ended')
+    expect(discard).toHaveBeenCalledExactlyOnceWith('Test Mac', 1, true)
+    expect(journal).toHaveBeenCalledWith('info', 'link.ended', { data: { endedBy: nodeId, delivery: 'told-at-next-contact' } })
+    expect(existsSync(folder)).toBe(false)
+    expect(readdirSync(retained)).toEqual([])
+    expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(false)
+
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + LINK_END_MS + 1)
+    const expired = await ticket(home, token)
+    expect(expired.status).toBe(401)
+    expect(expired.headers.get(LINK_ENDED)).toBeNull()
+  })
+
+  it('asks before discarding a local outbox and retries the signed notice when the sharing computer is reachable', async () => {
+    const home = await computer({ serve: true })
+    let laptop = await computer()
+    const nodeId = await linkTo(laptop, home)
+    const token = (await laptop.ctx.secrets.get(`node/${nodeId}`))!
+    const grant = grantId(tokenHash(token))
+    await home.remote!.disable()
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+    laptop.ctx.nodes.send(nodeId, 'agent', 'unsent', AT_THE_WINDOW)
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    laptop.ctx.nodes.confirmDiscardOutbox = confirm
+    await laptop.ctx.nodes.unlink(nodeId)
+    expect(laptop.ctx.nodes.list()[0]?.queued).toHaveLength(1)
+    expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(true)
+    await laptop.ctx.nodes.unlink(nodeId)
+    expect(confirm.mock.calls).toEqual([['Test Mac', 1, false], ['Test Mac', 1, false]])
+    expect(laptop.ctx.nodes.list()).toEqual([])
+    expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(false)
+    const file = join(laptop.dataDir, 'outgoing-link-ends.json')
+    const [note] = JSON.parse(readFileSync(file, 'utf8')) as { proof: string }[]
+    const told = vi.fn()
+    home.ctx.on('nodes/closed', told)
+    const journal = vi.spyOn(home.ctx.log, 'write')
+    const dataDir = laptop.dataDir
+    await laptop.ctx.fiber.dispose()
+    running.splice(running.indexOf(laptop), 1)
+    await home.remote!.enable()
+    laptop = await computer({ dataDir })
+    await until(() => told.mock.calls.length === 1 && readFileSync(file, 'utf8').trim() === '[]')
+    expect(journal).toHaveBeenCalledWith('info', 'link.ended', { data: { endedBy: laptop.ctx.nodes.self().id, delivery: 'told-at-next-contact' } })
+    expect(home.remote!.status().devices).toEqual([])
+    expect(laptop.ctx.nodes.list()).toEqual([])
+    expect((await ticket(home, token)).status).toBe(401)
+
+    await linkTo(laptop, home)
+    const post = (id: string, proof: string) => fetch(`http://127.0.0.1:${home.port}${LINK_END_PATH}`, {
+      method: 'POST', headers: { [LINK_GRANT]: id, [LINK_ENDED]: proof },
+    })
+    const nextToken = (await laptop.ctx.secrets.get(`node/${nodeId}`))!
+    expect((await post(grantId(tokenHash(nextToken)), note!.proof)).status).toBe(403)
+    expect((await post(grant, note!.proof)).status).toBe(204)
+    expect(home.remote!.status().devices).toHaveLength(1)
+    expect(told).toHaveBeenCalledTimes(1)
   })
 
   it('closes a turn the app closed on, so nobody waits for an answer that will not come', async () => {

@@ -7,6 +7,7 @@
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
 import { randomBytes } from 'node:crypto'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, type PublicJwk } from './node-key'
+import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
@@ -36,6 +37,7 @@ export interface LinkEvents {
   reset(sharingChanged?: true): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
+  ended?(proof: unknown, delivery: EndDelivery): boolean
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
   refused?(reason: string): void
   /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
@@ -64,6 +66,7 @@ interface Message {
   event?: CoreEvent
   peerLink?: { version?: string; at?: number }
   permissionEnded?: number | null
+  linkEnded?: unknown
   hello?: { seq: number; boot?: string }
   reset?: boolean
   boot?: string
@@ -220,7 +223,7 @@ export class NodeLink {
    *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
    *   did not answer.
    */
-  private async admission(): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | 'unpaired' | undefined> {
+  private async admission(): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', this.url)
     const nonce = randomBytes(24).toString('base64url')
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
@@ -232,7 +235,10 @@ export class NodeLink {
     // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
     }).catch(() => undefined)
     if (answer === undefined) return undefined
-    if (answer.status === 401) return 'unpaired'
+    if (answer.status === 401) {
+      const ended = answer.headers.get(LINK_ENDED)
+      return ended === null ? 'unpaired' : { ended }
+    }
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
@@ -257,6 +263,8 @@ export class NodeLink {
       if (key === 'unpaired') {
         this.stop()
         this.on.unpaired()
+      } else if (key !== undefined && 'ended' in key) {
+        if (!this.on.ended?.(key.ended, 'told-at-next-contact')) this.schedule()
       } else if (key === undefined) this.schedule()
       else if ('refused' in key) {
         // Said only for the try that is still the link's: one that was stopped meanwhile has nothing to say.
@@ -366,6 +374,7 @@ export class NodeLink {
       return
     }
     if (typeof data !== 'object' || data === null) return
+    if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
       this.on.permissionEnded?.(data.permissionEnded)

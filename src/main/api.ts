@@ -1296,7 +1296,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.unlink': nodeId => {
       linksHere()
-      ctx.nodes.unlink(text(nodeId, 'computer'))
+      return ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)

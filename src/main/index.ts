@@ -77,9 +77,12 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
+  let startLinks = (): void => undefined
+  const linksReady = new Promise<void>(resolve => { startLinks = resolve })
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
+    linksReady,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
@@ -87,7 +90,6 @@ async function main(): Promise<void> {
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))
   journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
-  void remote.start()
   const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
   const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
@@ -187,6 +189,21 @@ async function main(): Promise<void> {
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
+  ctx.nodes.confirmDiscardOutbox = async (name, count, ended) => {
+    if (window.isDestroyed()) return false
+    const messages = `${count} unsent ${count === 1 ? 'message' : 'messages'}`
+    const choice = await dialog.showMessageBox(window, {
+      type: 'question',
+      message: ended ? `Discard ${messages} for ${name}?` : `Unlink from ${name} and discard ${messages}?`,
+      ...(ended ? { detail: 'Kept messages stay on this computer and will not be sent.' } : {}),
+      buttons: [ended ? 'Keep messages' : 'Keep link', ended ? 'Discard messages' : 'Unlink'],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    return choice.response === 1
+  }
+  startLinks()
+  void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.
   const stopWatching = ctx.chats.watching(() => !window.isDestroyed())
   const stopNotices = (): void => {
