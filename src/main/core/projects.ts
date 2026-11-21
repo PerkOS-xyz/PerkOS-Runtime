@@ -30,7 +30,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -96,6 +96,7 @@ export type WorkRecord = Partial<{
   healthCause: string | null
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
+  mergeTurnOverruns: Task['mergeTurnOverruns'] | null
   reviewRounds: number | null
   catchUps: number | null
   reviewRoundLimit: number | null
@@ -516,8 +517,9 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, ...card } = value
-    return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
+    const overruns = readMergeTurnOverruns(mergeTurnOverruns)
+    return { ...card, ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
       ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
@@ -528,7 +530,7 @@ export class Projects extends Service {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-      ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
+      ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
@@ -1246,7 +1248,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'mergeTurnOverruns', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {

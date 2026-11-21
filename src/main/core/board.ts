@@ -1,5 +1,7 @@
 import { readTaskAttempt } from './attempt-journal'
 import { readProofShot, validProofImage } from '../../shared/proof'
+import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
+import { isCheckMinutes } from '../../shared/review'
 import { readRuntimeIdentity } from '../../shared/model'
 /**
  * The project board as shared data. Each task is an entity `task` in its
@@ -16,6 +18,15 @@ import { readRuntimeIdentity } from '../../shared/model'
 import type { ConflictView } from './oplog'
 import { MAX_VALUE } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
+
+export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
+  if (!value || typeof value !== 'object') return undefined
+  const { nodeId, head, base, count, checkMinutes } = value as Record<string, unknown>
+  if (typeof nodeId !== 'string' || typeof head !== 'string' || typeof count !== 'number'
+    || !Number.isSafeInteger(count) || count < 1 || count > MERGE_TURN_OVERRUN_LIMIT
+    || !isCheckMinutes(checkMinutes)) return undefined
+  return { nodeId, head, count, checkMinutes, ...(typeof base === 'string' ? { base } : {}) }
+}
 
 export const TASK = 'task'
 export const BUILD_MOVE = 'buildMove'
@@ -216,6 +227,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       ...(typeof checksWithout.since === 'number' && Number.isFinite(checksWithout.since) ? { since: checksWithout.since } : {}),
     }
   }
+  const overruns = readMergeTurnOverruns(fields['mergeTurnOverruns'])
+  if (overruns) optional.mergeTurnOverruns = overruns
   const again = fields['mergeAgain'] as Record<string, unknown> | null | undefined
   if (again && typeof again.tries === 'number' && typeof again.at === 'number') optional.mergeAgain = { tries: again.tries, at: again.at }
   for (const key of ['reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {

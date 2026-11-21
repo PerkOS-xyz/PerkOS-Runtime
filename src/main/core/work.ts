@@ -57,7 +57,7 @@ import { CheckCache } from './check-cache'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
-import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RETRY_MS, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, scopeProject, TASK, type BuildMove } from './board'
 import { PAUSED } from './brakes'
 import { CATCH_UP_NOTICE, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -1038,7 +1038,7 @@ export class Work extends Service {
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
-      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void,
+      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false,
     ): Promise<Result> => {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
@@ -1091,7 +1091,11 @@ export class Work extends Service {
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
                 computer = await findCheckComputer(untilStopped(this.mergeCheckComputer(task.projectId, false), probe), peers, id =>
                   untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
-                budget = { computer: computer?.name ?? self.name, limitMs: checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes) }
+                budget = {
+                  computer: computer?.name ?? self.name, fullTime,
+                  limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
+                    : checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes),
+                }
                 return budget
               },
               canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying,
@@ -1916,6 +1920,7 @@ export class Work extends Service {
     const fields = { ...mergeJournal(task), by }
     const automaticMerge = automatic && (!resumeTurnWait || project.mergeAfterApproval === true)
     const history = this.mergeHistory(task, automaticMerge ? 'automatic' : 'manual', fields)
+    let mergeTurnOverruns: Task['mergeTurnOverruns']
     let mergeCheckOutput = request.mergeCheckOutput
     let mergeCheckReuse = ''
     this.ctx.projects.recordMerge(task, { ...request, state: accept ? 'merging' : 'dismissed', mergeCheckReuse: '', ...(resumeTurnWait ? { reason: '', blockedAt: undefined } : {}) }, by)
@@ -1946,6 +1951,7 @@ export class Work extends Service {
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, stillApproved, request.head, {
           ...options,
           reusedChecks: note => { mergeCheckReuse = note },
+          turnOverruns: value => { mergeTurnOverruns = value },
           checkTurn: options.checkTurn && {
             ...options.checkTurn,
             ready: () => {
@@ -1975,14 +1981,14 @@ export class Work extends Service {
         if (this.gone()) return
         if (isMergeTurnRetry(notice)) {
           if (stillApproved() && this.ctx.projects.merger(task.projectId)?.nodeId === this.ctx.nodes.self().id) {
-            this.ctx.projects.recordMerge(task, { ...request, state: 'retry', reason: notice, blockedAt: Date.now(), mergeCheckOutput, mergeCheckReuse }, by)
+            this.ctx.projects.recordMerge(task, { ...request, state: 'retry', reason: notice, blockedAt: Date.now(), mergeCheckOutput, mergeCheckReuse, mergeTurnOverruns }, by)
           }
           return
         }
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
         this.ctx.projects.recordMerge(task, {
-          ...request, state: merged ? 'merged' : 'blocked', checksPassed, checksWithout, mergeCheckReuse, resumeManualMerge: checksWithout && !automaticMerge ? true : undefined,
+          ...request, state: merged ? 'merged' : 'blocked', mergeTurnOverruns, checksPassed, checksWithout, mergeCheckReuse, resumeManualMerge: checksWithout && !automaticMerge ? true : undefined,
           blockedAt: merged ? undefined : Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput: merged ? '' : mergeCheckOutput } : {}),
           reason: merged ? '' : notice.replace(/^Waiting for you: /, ''),
           ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automaticMerge ? ' after your approval' : ' after you clicked Merge'}` } : {}),
@@ -1993,7 +1999,7 @@ export class Work extends Service {
       if (this.gone()) return
       const reason = error instanceof Error ? error.message : String(error)
       history.blockedBeforeChecks(request.head, reason)
-      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', blockedAt: Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput } : {}), reason, mergeCheckReuse }, by)
+      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', mergeTurnOverruns: undefined, blockedAt: Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput } : {}), reason, mergeCheckReuse }, by)
     } finally {
       this.mergeBusy.delete(taskId)
       this.workFinished()
@@ -2011,6 +2017,16 @@ export class Work extends Service {
   private ownerHandlesMerge(project: Project, task: Task): boolean {
     return task.ownerNode !== undefined && ownerMergeLine(project, task) !== undefined
       && (task.reviewNotice === 'Merge stopped by the person.' || this.ctx.projects.owns(task) || this.ctx.nodes.reachable().has(task.ownerNode))
+  }
+
+  private async mergeOverrunsChanged(project: Project, task: Task, overruns: Task['mergeTurnOverruns']): Promise<boolean> {
+    if (!overruns) return false
+    if (overruns.nodeId !== this.ctx.nodes.self().id || task.approvedHead !== overruns.head
+      || (project.checkMinutes ?? DEFAULT_CHECK_MINUTES) > overruns.checkMinutes) return true
+    if (!overruns.base || !task.pushRepo) return false
+    const repo = JSON.parse(await this.github(['api', `repos/${task.pushRepo}`]))
+    const main = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/git/ref/heads/${repo.default_branch}`]))
+    return typeof main.object?.sha === 'string' && main.object.sha !== overruns.base
   }
 
   private async prepareTaskMerge(project: Project, task: Task): Promise<void> {
@@ -2035,6 +2051,9 @@ export class Work extends Service {
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       if (sameHead && mergeTurnCardNotice(old) !== undefined && task.approvedHead === old.head && pr.state === 'open') return
+      const overrunBlock = sameHead && old.state === 'blocked' && old.reason.startsWith(MERGE_TURN_STOP)
+        && task.approvedHead === old.head && pr.state === 'open'
+      if (overrunBlock && !await this.mergeOverrunsChanged(project, task, old.mergeTurnOverruns)) return
       let tries = sameHead ? old.tries : undefined
       let retrying = false
       if (sameHead && old.state === 'blocked' && task.approvalBy === 'person' && task.approvedHead === old.head && (UNTOUCHED_FAILURES.test(old.reason) || MERGE_CHECK_TIMEOUT.test(old.reason))) {
@@ -2083,6 +2102,11 @@ export class Work extends Service {
           if (looksSecret(file.patch.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n'))) throw new Error('Added lines may contain a secret')
         }
         request.summary = `${pr.title} · ${files.length} files, +${pr.additions}/-${pr.deletions}`
+        if (overrunBlock) {
+          request.state = 'retry'
+          request.reason = MERGE_TURN_RESTART
+          request.blockedAt = Date.now() - MERGE_TURN_RETRY_MS
+        }
         if (this.gone()) return
         const merger = this.ctx.bots.get(project.merger.agentId)
         if (merger && supportsReview(merger.runtime)) {
@@ -2117,6 +2141,7 @@ export class Work extends Service {
     const { fields } = history
     const source = reviewSource(shipped)
     const folder = shipped.worktree!
+    let mergeTurnOverruns: Task['mergeTurnOverruns']
     let checksPassed: number | undefined
     let mergeCheckReuse = ''
     const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
@@ -2129,6 +2154,7 @@ export class Work extends Service {
     }, undefined, {
       ...options, currentProject: () => this.ctx.projects.project(project.id),
       reusedChecks: note => { mergeCheckReuse = note },
+      turnOverruns: value => { mergeTurnOverruns = value },
       attemptFinished: history.attemptFinished, checksMerged: passed => { checksPassed = passed }, ...(idle ? { idle } : {}),
     }), undefined, fields)
     if (this.gone()) return undefined
@@ -2144,7 +2170,7 @@ export class Work extends Service {
       if (mergeChecks && !current.reviewClosed) this.ctx.projects.record(taskId, { mergeChecks })
       return undefined
     }
-    const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, mergeCheckReuse: mergeCheckReuse || null, ...(merged ? { mergeChecks, mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
+    const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, mergeTurnOverruns: mergeTurnOverruns ?? null, mergeCheckReuse: mergeCheckReuse || null, ...(merged ? { mergeChecks, mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
     this.ctx.get('projectChat')?.manualMerge(shipped, notice)
     if (merged) await this.reconcileReviewerMerge(recorded).catch(this.caught('work.merge_check', 'work.ts reconcileReviewerMerge', undefined, { taskId }))
     return notice
@@ -2688,11 +2714,17 @@ export class Work extends Service {
       for (let task of board) {
         if (this.gone()) return merged
         if (this.mergeTurnParked(task.id)) continue
-        const since = this.mergeAgainSince(project, task, noticeAt)
+        let since = this.mergeAgainSince(project, task, noticeAt)
         const updater = this.ctx.nodes.updater
         if (updater?.holdForGap?.()) {
           if (task.dispatchState === 'awaiting_merge' || since !== undefined) updater.holdMergeCheck(task.id)
           continue
+        }
+        if (since === undefined && project.review === 'reviewer' && task.dispatchState === 'awaiting_merge'
+          && task.approvalBy === 'reviewer' && task.reviewNotice?.startsWith(MERGE_TURN_STOP) && this.ctx.projects.owns(task)) {
+          const changed = await this.mergeOverrunsChanged(project, task, task.mergeTurnOverruns)
+            .catch(this.caught('work.merge_check', 'work.ts mergeOverrunsChanged', false, { taskId: task.id }))
+          if (changed) since = Date.now()
         }
         if (since !== undefined) {
           const tried = await this.scanMerge(task.id, () => this.mergeAgain(task.id, since)

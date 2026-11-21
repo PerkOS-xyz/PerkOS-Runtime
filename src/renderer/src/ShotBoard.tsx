@@ -96,6 +96,16 @@ if (shotOptions.has('mergeTurn')) {
     } satisfies Partial<Task>)
   }
 }
+if (shotOptions.has('mergeOverrun')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  const task = tasks[4]!
+  const pr = 'https://github.com/perkos/runtime/pull/416'
+  Object.assign(task, { code: 'TASK-416', pr, dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'approved',
+    mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', summary: '',
+      reason: 'Merge checks take longer than the project allows on Mac mini. The last try ran for 15m 0s. Raise the check time in Project settings or move the task to another computer.',
+    },
+  } satisfies Partial<Task>)
+}
 if (shotOptions.has('mergeConflict')) {
   const task = tasks[4]!
   const pr = 'https://github.com/perkos/runtime/pull/367'
