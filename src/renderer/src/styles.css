@@ -703,6 +703,8 @@ button { cursor: pointer; }
 
 .notice { align-self: flex-start; font-family: var(--font-mono); font-size: 12px; color: var(--warn); border-left: 2px solid var(--warn); padding: 2px 10px; }
 .work-notice { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; max-width: 100%; flex: none; }
+.work-notice-open { display: inherit; -webkit-box-orient: inherit; -webkit-line-clamp: inherit; overflow: hidden; border: 0; padding: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.work-notice-open:focus-visible { outline-offset: -1px; }
 
 .notice.error { color: var(--danger); border-color: var(--danger); }
 
@@ -1659,7 +1661,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .parent-chip-link:hover { text-decoration: underline; }
 .parent-chip-status { flex-shrink: 0; color: var(--text-muted); }
 
-/* What the lead's Sparky needs from the person, above the columns: amber, like everything waiting for them. */
+/* What the lead's Sparky needs from the person. */
 .sparky-notes {
   container-type: inline-size;
   flex: none;
@@ -1682,11 +1684,38 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .sparky-notes-fold { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; font-size: 12px; }
 .sparky-notes-fold svg { width: 14px; height: 14px; transition: transform 180ms ease; }
 .sparky-notes[data-folded='true'] .sparky-notes-fold svg { transform: rotate(-90deg); }
-.sparky-notes-list {
-  list-style: none; margin: 0; padding: 0 2px 2px; display: flex; flex-direction: column; gap: 6px;
+.sparky-notes-groups {
   min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   mask-image: linear-gradient(180deg, var(--black) calc(100% - 18px), var(--transparent));
 }
+.sparky-notes-list {
+  list-style: none; margin: 0; padding: 0 2px 2px; display: flex; flex-direction: column; gap: 6px;
+}
+.project-notifications-panel {
+  --notifications-width: min(560px, calc(100vw - 24px));
+  position: fixed;
+  inset: auto;
+  top: anchor(bottom);
+  left: clamp(12px, anchor(center) - var(--notifications-width) / 2, 100vw - var(--notifications-width) - 12px);
+  width: var(--notifications-width);
+  max-height: 70dvh;
+  box-sizing: border-box;
+  margin: 6px 0 0;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--bg-raised);
+  color: var(--text);
+  white-space: normal;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.project-notifications-panel .sparky-notes { margin: 0; max-height: none; border: 0; }
+.project-notifications-panel .sparky-notes-groups { overflow: visible; mask-image: none; }
+.project-notifications-panel .sparky-note { animation-delay: 0ms; }
+.sparky-notes-group, .sparky-notes-empty { margin: 8px 4px; font-size: 12px; color: var(--text-muted); }
+.project-control-needsYou { display: flex; align-items: center; gap: 4px; }
+.project-notifications-button[data-highlight='true'] { background: var(--warn-26); color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
 .sparky-note {
   --accent: var(--warn);
   display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; column-gap: 12px; align-items: start;
@@ -3270,7 +3299,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-head .board-name { display: block; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-head .board-progress { padding: 3px 6px; font-size: 10px; }
 .project-head .board-progress-bar { display: none; }
-.project-head-row button, .project-more .ghost, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
+.project-head-row > .project-control > button, .project-more .ghost, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
 .project-head .icon-label { gap: 4px; }
 .project-head .icon-label svg { width: 13px; height: 13px; flex: none; }
 .project-head .project-control-description { flex: 1 1 0; overflow: hidden; }
