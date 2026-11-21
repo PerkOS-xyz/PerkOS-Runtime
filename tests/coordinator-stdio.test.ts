@@ -22,6 +22,7 @@ let connections: string[]
 let initialSeq: number
 const router = { nodeId: 'router-id', name: 'Router', moves: true }
 let projectRouter: typeof router | undefined
+let stoppingTask: (typeof task & { ownerNode: string; ownerName?: string }) | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
 const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
@@ -44,6 +45,7 @@ beforeEach(async () => {
   pairs = []; calls = []; connections = []
   initialSeq = 1
   projectRouter = undefined
+  stoppingTask = undefined
   directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
   server = createServer(async (req, res) => {
     let body = ''
@@ -62,6 +64,7 @@ beforeEach(async () => {
       const message = JSON.parse(String(raw))
       calls.push(message)
       if (message.method === 'nodes.call' && message.args[1] === 'bots.update') return
+      if (message.method === 'tasks.stop' && message.args[0] === stoppingTask?.id) return
       const results: Record<string, unknown> = {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
@@ -79,7 +82,7 @@ beforeEach(async () => {
         } : { merged: [], running: [], groups: [] },
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
-        'tasks.list': message.args[0] === 'project' ? [capturedTask, movedTask] : [],
+        'tasks.list': message.args[0] === 'project' ? [stoppingTask ?? capturedTask, movedTask] : [],
         'coordination.get': { messages: [
           { ...question, to: 'person' },
           { ...ruleProposal, to: 'person' },
@@ -119,6 +122,28 @@ it('names the linked computer when a forwarded request times out', async () => {
     const notice = await message
     expect(notice).toBe("Other computer did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying.")
     expect(notice).not.toMatch(/This computer|PerkOS/)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each([
+  ['other-id', 'Other computer', 'Other computer'],
+  ['other-id', undefined, 'other-id'],
+  ['local-id', 'This computer', undefined],
+])('reports a task stop timeout for owner %s with name %s', async (ownerNode, ownerName, computer) => {
+  stoppingTask = { ...task, ownerNode, ownerName }
+  await client.pair('123456')
+  await client.connect()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const message = callTool(client, 'task_stop', { project: 'project', task: task.code })
+      .catch((error: Error) => error.message)
+    await vi.waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.stop', args: [task.id] })))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(await message).toBe(computer
+      ? `${computer} did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying.`
+      : 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.')
   } finally {
     vi.useRealTimers()
   }
