@@ -28,7 +28,7 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState, mergeFailureOutput, mergeTurnWaiting, ownerMergeLine } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -895,7 +895,6 @@ const TaskCard = memo(function TaskCard({
   </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
-  const turnWaiting = mergeTurnWaiting(task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
   const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false, today, project.reviewRoundLimit) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
   // A finished card says one thing: that it was merged, where and by whom.
@@ -963,7 +962,7 @@ const TaskCard = memo(function TaskCard({
     const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
       : !connectionWait && queuedNotice ? <span className="board-card-live" role="status">{queuedNotice}</span>
       : !connectionWait && boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-      : quiet && (turnWaiting ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnWaiting ?? ownerMerge}</span>
+      : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
       : (task.reviewNotice === REVIEW_AGAIN || task.reviewNotice === APPROVE_AFTER_MAIN) ? <span className="board-card-review">{reviewText}</span>
       : attention && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : attention && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
@@ -999,7 +998,7 @@ const TaskCard = memo(function TaskCard({
         {slowStatus}
         {buildWaitLine}
         {connectionWait}
-        {ownerMerge === undefined && (task.reviewNotice?.startsWith('Waiting for checks on ') || (turnWaiting && task.mergeRequest === undefined)) && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
+        {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
         {!connectionWait && queuedNotice && <span className="board-card-live" role="status">{queuedNotice}</span>}
@@ -1016,7 +1015,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-        {ownerMerge === undefined && !turnWaiting && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
