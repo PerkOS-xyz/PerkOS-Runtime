@@ -16,6 +16,7 @@ import { fileBox } from '../src/main/core/file-box'
 import { NodeKey, nodeKey } from '../src/main/core/node-key'
 import { Secrets } from '../src/main/core/secrets'
 import { writeJson } from '../src/main/core/store'
+import { nodeFingerprint } from '../src/shared/key'
 
 const WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
 const CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -393,19 +394,24 @@ it('makes one key and reads it back, and makes none when it is only asked to rea
   contexts.push(ctx)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
 
-  expect(await nodeKey(ctx.secrets, false)).toBeUndefined()
-  const made = (await nodeKey(ctx.secrets, true))!
-  expect((await nodeKey(ctx.secrets, false))!.thumbprint).toBe(made.thumbprint)
-  expect((await nodeKey(ctx.secrets, true))!.thumbprint).toBe(made.thumbprint)
+  const log = { write: vi.fn() }
+  expect(await nodeKey(ctx.secrets, false, log)).toBeUndefined()
+  const [made, concurrent] = await Promise.all([nodeKey(ctx.secrets, true, log), nodeKey(ctx.secrets, true, log)])
+  expect(concurrent).toBe(made)
+  expect(await nodeKey(ctx.secrets, true, log)).toMatchObject({ jwk: made!.jwk })
+  expect(log.write.mock.calls).toEqual([['info', 'node.key_created', { data: { fingerprint: nodeFingerprint(made!.jwk) } }]])
+  expect((await nodeKey(ctx.secrets, false))!.thumbprint).toBe(made!.thumbprint)
 
   // Something that is not a key where the key should be: not used, and replaced when a key is asked for.
   await ctx.secrets.set('account/node-key', 'not a key')
   expect(await nodeKey(ctx.secrets, false)).toBeUndefined()
-  expect((await nodeKey(ctx.secrets, true))!.thumbprint).not.toBe(made.thumbprint)
+  expect((await nodeKey(ctx.secrets, true))!.thumbprint).not.toBe(made!.thumbprint)
 
   // A keychain that cannot keep a key gives none: a key gone at the next start would tie nothing.
   const none = { get: async () => undefined, set: async () => { throw new Error('This computer has no system keychain.') } }
-  expect(await nodeKey(none, true)).toBeUndefined()
+  log.write.mockClear()
+  expect(await nodeKey(none, true, log)).toBeUndefined()
+  expect(log.write).not.toHaveBeenCalled()
 })
 
 it('signs a proof for one request: which one, when, once, and for which access token', () => {

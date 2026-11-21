@@ -270,9 +270,7 @@ export class Nodes extends Service {
   }
 
   async [Service.init](): Promise<void> {
-    const key = await nodeKey(this.ctx.secrets, true, created => {
-      this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
-    })
+    const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
     if (key !== undefined) this.key = key
     // Existing IDs index local and shared records. New computers use the full key hash.
     if (this.storedId === undefined) {

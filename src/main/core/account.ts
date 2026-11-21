@@ -515,7 +515,7 @@ export class Account extends Service {
    * @param make - make one when there is none. Sign-in can initialize a missing key; renewal only reads it.
    */
   private async proving(make: boolean): Promise<NodeKey | undefined> {
-    this.key ??= await nodeKey(this.ctx.secrets, make)
+    this.key ??= await nodeKey(this.ctx.secrets, make, this.ctx.get('log'))
     return this.key
   }
 

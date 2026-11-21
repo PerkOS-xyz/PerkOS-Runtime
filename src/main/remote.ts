@@ -1048,14 +1048,12 @@ export class RemoteAccess {
     })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
     const devices = this.devices()
-    const learned = key !== undefined && devices.some(device => device.id === deviceId && device.key === undefined)
+    const learnedKey = devices.some(device => device.id === deviceId && device.key === undefined) ? key : undefined
     writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
-      ...device, lastSeenAt: Date.now(), ...(learned ? { key } : {}),
+      ...device, lastSeenAt: Date.now(), ...(learnedKey === undefined ? {} : { key: learnedKey }),
     } : device))
-    if (key !== undefined) {
-      this.keyMismatches.delete(deviceId)
-      if (learned) this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(key) } })
-    }
+    if (key !== undefined) this.keyMismatches.delete(deviceId)
+    if (learnedKey !== undefined) this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(learnedKey) } })
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
