@@ -1,8 +1,8 @@
 import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { canRetryMergeCard, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
-import { isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_TURN_WAITING } from '../../../shared/review-exits'
+import { canRetryMergeCard, mergeCardState, mergeFailureOutput, mergeTurnCardNotice } from '../../../shared/merges'
+import { isMergeBaseMoved, MERGE_BASE_MOVED } from '../../../shared/review-exits'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
@@ -19,16 +19,16 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     finally { setBusy(false) }
   }
   const movingBase = request.reason === MERGE_BASE_MOVED || isMergeBaseMoved(request.reason)
-  const waitingForTurn = request.state === 'merging' && request.reason === MERGE_TURN_WAITING
-  const reason = movingBase || waitingForTurn ? '' : request.reason.includes('Unsupported host GitHub operation')
+  const turnNotice = mergeTurnCardNotice(request)
+  const reason = movingBase || turnNotice !== undefined ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
-  const state = waitingForTurn ? MERGE_TURN_WAITING : movingBase ? MERGE_BASE_MOVED : request.state === 'merged' ? (request.mergedBy || 'Already merged')
+  const state = turnNotice ?? (movingBase ? MERGE_BASE_MOVED : request.state === 'merged' ? (request.mergedBy || 'Already merged')
     : request.state === 'ready' ? `Ready to merge ${pr}`
     : request.state === 'blocked' ? 'Merge blocked'
     : request.state === 'merging' ? `Merging ${pr}`
     : request.state === 'dismissed' ? `Waiting to merge ${pr}`
-    : `${project.merger?.name ?? 'The merger'} is getting ${pr} ready`
+    : `${project.merger?.name ?? 'The merger'} is getting ${pr} ready`)
   return <div className="merge-approval" role="group" aria-label="Merge approval" onClick={event => event.stopPropagation()}>
     <span className="board-card-live" role="status" title={mergeFailureOutput(task)}>{named && task.code !== undefined && <strong className="merge-task-code">{task.code}</strong>}{state}{request.state === 'blocked' && reason ? ':' : ''}{reason && <span className="board-card-error merge-reason">{reason}</span>}</span>
     {request.summary && <span className="board-card-prompt">{request.summary}</span>}

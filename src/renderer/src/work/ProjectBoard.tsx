@@ -29,7 +29,7 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -960,6 +960,7 @@ const TaskCard = memo(function TaskCard({
     </span>
   )
   const mergeOutput = mergeFailureOutput(task)
+  const turnNotice = mergeTurnLine(task)
   if (compact) {
     const quiet = run === undefined && away === undefined
     // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
@@ -973,7 +974,7 @@ const TaskCard = memo(function TaskCard({
     const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
       : !connectionWait && queuedNotice ? <span className="board-card-live" role="status">{queuedNotice}</span>
       : !connectionWait && boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-      : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
+      : quiet && (turnNotice ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnNotice ?? ownerMerge}</span>
       : (task.reviewNotice === REVIEW_AGAIN || task.reviewNotice === APPROVE_AFTER_MAIN) ? <span className="board-card-review">{reviewText}</span>
       : attention && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : attention && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
@@ -1026,6 +1027,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
+        {ownerMerge === undefined && turnNotice !== undefined && mergeCardState(project, task) === undefined && <span className="board-card-live" role="status">{turnNotice}</span>}
         {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {

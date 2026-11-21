@@ -1813,13 +1813,15 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
 }
 
 /** Atomic compare-and-swap on GitHub, using an isolated repository with no task code or config. */
-export function gitMergeTurnStore(repo: string, projectId: string): MergeTurnStore {
+export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: string): MergeTurnStore {
   const url = 'https://github.com/' + repo + '.git'
   const ref = 'refs/tags/perkos-merge-turn/' + createHash('sha256').update(projectId).digest('hex')
   const stale = new Error('Another computer updated the project merge turn.')
+  // Keep the v1 message readable by older computers and put the holder in the author field.
+  const holderPrefix = 'PerkOS merge turn '
   let unreadable: MergeTurnLease | undefined
   let pending: { lease: MergeTurnLease; expired?: MergeTurnLease } | undefined
-  type Command = (args: string[], remote?: boolean) => Promise<string>
+  type Command = (args: string[], remote?: boolean, author?: string) => Promise<string>
   async function isolated<T>(job: (command: Command, dir: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (githubRepo(url) !== repo) throw new Error('Invalid merge turn repository.')
     const dir = await hostTemp('perkos-merge-turn-')
@@ -1833,10 +1835,10 @@ export function gitMergeTurnStore(repo: string, projectId: string): MergeTurnSto
     try {
       const helper = '!"' + ghBinary().replaceAll('"', '\\"') + '" auth git-credential'
       const binary = gitBinary()
-      const command: Command = async (args, remote = false) => {
+      const command: Command = async (args, remote = false, author) => {
         const result = await runOnce(operation(binary, args), binary, [
           '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper, ...args,
-        ], dir, LOCAL_MS, env, signal, 1024 * 1024, remote)
+        ], dir, LOCAL_MS, author ? { ...env, GIT_AUTHOR_NAME: author } : env, signal, 1024 * 1024, remote)
         if (result.code !== 0) {
           if (args[0] === 'push' && /^!\t[^\n]*\[rejected\] \(stale info\)$/m.test(result.stdout)) throw stale
           throw new Error('The project merge turn could not be read or updated.')
@@ -1849,7 +1851,7 @@ export function gitMergeTurnStore(repo: string, projectId: string): MergeTurnSto
   }
   const push = (expected: string, next: string) => ['push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + expected, url, next + ':' + ref]
   return {
-    take: (expiresAt, signal) => isolated(async (command, dir) => {
+    take: (expiresAt, signal, heldBy) => isolated(async (command, dir) => {
       const listing = await command(['ls-remote', '--refs', url, ref], true)
       let expired: MergeTurnLease | undefined
       if (listing) {
@@ -1863,7 +1865,10 @@ export function gitMergeTurnStore(repo: string, projectId: string): MergeTurnSto
         await command(['fetch', '--depth=1', '--no-tags', url, ref], true)
         if (await command(['rev-parse', 'FETCH_HEAD']) !== version) return undefined
         const kind = await command(['cat-file', '-t', version])
-        const message = kind === 'commit' ? await command(['show', '-s', '--format=%B', version]) : ''
+        const commit = kind === 'commit' ? await command(['show', '-s', '--format=%an%n%B', version]) : ''
+        const newline = commit.indexOf('\n')
+        const author = newline < 0 ? '' : commit.slice(0, newline)
+        const message = newline < 0 ? '' : commit.slice(newline + 1)
         const match = /^PerkOS merge turn v1 (\d{13}) [a-f0-9-]{36}$/.exec(message)
         let until: number
         if (match) {
@@ -1872,13 +1877,16 @@ export function gitMergeTurnStore(repo: string, projectId: string): MergeTurnSto
           if (unreadable?.version !== version) unreadable = { version, expiresAt: Date.now() + MERGE_TURN_LEASE_MS }
           until = unreadable.expiresAt
         }
-        if (until > Date.now()) return undefined
+        if (until > Date.now()) {
+          heldBy?.(match && author.startsWith(holderPrefix) ? author.slice(holderPrefix.length) : undefined)
+          return undefined
+        }
         expired = { version, expiresAt: until }
       }
       const empty = join(dir, 'empty')
       await writeFile(empty, '')
       const tree = await command(['hash-object', '-w', '-t', 'tree', empty])
-      const version = await command(['commit-tree', tree, '-m', 'PerkOS merge turn v1 ' + expiresAt + ' ' + randomUUID()])
+      const version = await command(['commit-tree', tree, '-m', 'PerkOS merge turn v1 ' + expiresAt + ' ' + randomUUID()], false, taskCode ? holderPrefix + taskCode : undefined)
       const acquired = { lease: { version, expiresAt }, expired }
       // Keep the candidate until the reply or a later ref listing confirms the write.
       pending = acquired
