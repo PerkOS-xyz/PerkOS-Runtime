@@ -196,7 +196,8 @@ it('links two computers of the same account with no code, and they connect', asy
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
 
-  const waiting = await laptop.ctx.nodes.link(home.address, '')
+  await expect(laptop.ctx.nodes.link(home.address, '', 'another-account-computer')).rejects.toThrow('That address belongs to a different computer')
+  const waiting = await laptop.ctx.nodes.link(home.address, '', home.ctx.account.device()!.deviceId)
   expect(letIn(home)).toEqual([])
   expect(await laptop.ctx.nodes.finishLink(waiting.id)).toBeUndefined()
   expect(home.remote?.linkRequests()).toMatchObject([{ id: waiting.id, nodeId: laptop.ctx.nodes.self().id }])
@@ -259,7 +260,7 @@ it('says what to do when one of the two is not signed in, or does not know this 
 
   const home = await computer({ wallet: JULIA, serve: true })
   const nobody = await computer()
-  await expect(nobody.ctx.nodes.link(home.address, '')).rejects.toThrow('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
+  await expect(nobody.ctx.nodes.link(home.address, '')).rejects.toThrow('Use an invitation, or sign in to PerkOS on both computers.')
   // A computer in no account vouches for nobody, whatever it is shown.
   const shown = (await laptop.ctx.account.linking())!
   expect(await nobody.ctx.account.peer(shown.certificate, shown.key.jwk)).toEqual({ refused: 'signed-out' })
@@ -269,7 +270,7 @@ it('says what to do when one of the two is not signed in, or does not know this 
   const old = createServer((_request, response) => { response.writeHead(404).end() })
   await new Promise<void>(resolve => old.listen(0, '127.0.0.1', () => resolve()))
   try {
-    await expect(laptop.ctx.nodes.link(`127.0.0.1:${(old.address() as AddressInfo).port}`, '')).rejects.toThrow('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
+    await expect(laptop.ctx.nodes.link(`127.0.0.1:${(old.address() as AddressInfo).port}`, '')).rejects.toThrow('That computer runs an older PerkOS Runtime. Update it before joining.')
   } finally {
     await new Promise(resolve => old.close(resolve))
   }
@@ -412,7 +413,7 @@ it('renews a statement that ran out before showing it, and says so when it canno
   // Eight days with the apps closed: both statements ran out.
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 8 * 24 * 3600_000 })
   up = false
-  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer could not show its PerkOS account right now. Check the connection, or use an invitation.')
   expect(letIn(home)).toEqual([])
 
   up = true
@@ -440,7 +441,7 @@ it('answers a few links at a time, and only so many asks a minute', async () => 
 
   // Anyone on the network can ask, so the asks themselves are counted, whatever they carry.
   for (let n = 0; n < 60 - 18; n += 1) await post(home, '/pair/account', { nonsense: true })
-  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer was asked to link too many times. Try again in a minute, or type the code it shows.' } })
+  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer was asked to link too many times. Try again in a minute, or ask for an invitation.' } })
   expect(await post(home, '/pair/account/finish', { challenge: waiting[0] })).toMatchObject({ status: 429 })
 
   // A minute later it answers again, and the links that waited are gone.

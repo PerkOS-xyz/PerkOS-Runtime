@@ -95,7 +95,7 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
   await chmod(join(directory, 'token.json'), 0o644)
   const second = await client.pair('123456', 'My helper')
   expect(JSON.stringify([first, second])).not.toContain(secret)
-  expect(pairs).toEqual([{ code: '123456', name: 'Claude coordinator', scope: 'coordinate' }, { code: '123456', name: 'My helper', scope: 'coordinate' }])
+  expect(pairs).toEqual([{ code: '123456', name: 'Claude coordinator', scope: 'coordinate', mcp: true }, { code: '123456', name: 'My helper', scope: 'coordinate', mcp: true }])
   expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
   expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
 })

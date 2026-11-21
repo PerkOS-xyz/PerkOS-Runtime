@@ -93,6 +93,7 @@ export const journalEvents = {
   'link.approved': ['id', 'fingerprint', 'approvedBy'],
   'link.denied': ['id', 'fingerprint'],
   'link.expired': ['id', 'fingerprint'],
+  'link.cancelled': ['id', 'fingerprint'],
   'link.filtered': ['agentsSent', 'agentsWithheld', 'projectsSent', 'projectsWithheld'],
   'link.refused': ['peerNodeId', 'action'],
   'link.permission_migrated': ['peerNodeId'],

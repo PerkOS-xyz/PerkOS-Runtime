@@ -5,7 +5,7 @@ import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, ComputerUpdateAnswer, LinkWaiting, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -23,6 +23,8 @@ import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkL
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 import { useBuilderIdle } from './useBuilderIdle'
+import { JoinComputer } from './JoinComputer'
+import { InviteComputer } from '../settings/InviteComputer'
 import { LinkedBuilderLimit } from './LinkedBuilderLimit'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -149,12 +151,13 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     <ComputerRouting overview={overview} id={id} computer={online ? workload?.computers.find(node => node.id === id) : undefined} />
   const statsFor = useActivityStats(nodes)
   const localUpdate = <LocalUpdate computer={computer} />
-  const [adding, setAdding] = useState(false)
+  const [linkScreen, setLinkScreen] = useState<'invite' | 'join' | null>()
   const [linkMode, setLinkMode] = useState<NodesMode>()
   const linking = linkMode !== undefined
+  const activeLinkScreen = linkScreen === undefined && nodes.length === 0 ? 'join' : linkScreen
   const [linkedNotice, setLinkedNotice] = useState<string>()
   const finishAdding = useCallback((name: string) => {
-    setAdding(false)
+    setLinkScreen(null)
     setLinkedNotice(`Linked to ${name}.`)
   }, [])
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
@@ -183,6 +186,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   // The first approval can update the roster before its poll returns. Keep the form mounted until it does.
   const mode: NodesMode = linkMode ?? chosen ?? (nodes.length > 0 ? 'map' : 'list')
   const setLinking = useCallback((busy: boolean) => setLinkMode(busy ? mode : undefined), [mode])
+  const linkPanel = onDevice ? null : activeLinkScreen === 'invite' ? <InviteComputer standalone />
+    : (activeLinkScreen === 'join' || linking) ? <JoinComputer busy={linking} setBusy={setLinking} onLinked={finishAdding} /> : null
   const choose = (next: NodesMode): void => {
     setChosen(next)
     try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
@@ -263,18 +268,20 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 }}>{item === 'list' ? 'List' : 'Map'}</button>
             ))}
           </div>
-          {nodes.length > 0 && (
-            <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding} disabled={linking}>
-              <Link2 size={14} aria-hidden="true" /> {adding ? 'Close' : 'Link a node'}
+          {!onDevice && (['invite', 'join'] as const).map(screen => (
+            <button key={screen} type="button" className={activeLinkScreen === screen ? 'primary' : 'ghost'}
+              onClick={() => setLinkScreen(activeLinkScreen === screen ? null : screen)}
+              aria-expanded={activeLinkScreen === screen} disabled={linking}>
+              {screen === 'invite' && <Link2 size={14} aria-hidden="true" />} {screen === 'invite' ? 'Invite a computer' : 'Join a computer'}
             </button>
-          )}
+          ))}
         </div>
       </header>
       {mode === 'map' ? (
         <div className="overview-scroll">
           {updateReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
-          {(adding || linking || nodes.length === 0) && <LinkForm first={nodes.length === 0} busy={linking} setBusy={setLinking} onLinked={finishAdding} />}
+          {linkPanel}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
               onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
@@ -327,7 +334,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
-        {(adding || linking || nodes.length === 0) && <LinkForm first={nodes.length === 0} busy={linking} setBusy={setLinking} onLinked={finishAdding} />}
+        {linkPanel}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
@@ -435,94 +442,5 @@ function UnlinkButton({ node }: { node: NodeView }) {
       <button type="button" className="ghost danger" onClick={() => void window.perkos.nodes.unlink(node.id)}>Unlink</button>
       <button type="button" className="ghost" onClick={() => setAsking(false)}>Keep</button>
     </span>
-  )
-}
-
-function LinkForm({ first, busy, setBusy, onLinked }: {
-  first: boolean; busy: boolean; setBusy: (busy: boolean) => void; onLinked: (name: string) => void
-}) {
-  const [address, setAddress] = useState('')
-  const [code, setCode] = useState('')
-  const [error, setError] = useState<string | undefined>()
-  const [waiting, setWaiting] = useState<LinkWaiting>()
-  const [cancelling, setCancelling] = useState(false)
-  useEffect(() => {
-    if (waiting === undefined) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout>
-    const poll = (): void => {
-      void window.perkos.nodes.finishLink(waiting.id).then(node => {
-        if (!active) return
-        if (node === undefined) {
-          timer = setTimeout(poll, 1500)
-          return
-        }
-        setWaiting(undefined)
-        setBusy(false)
-        setAddress('')
-        setCode('')
-        onLinked(waiting.name)
-      }, (failure: unknown) => {
-        if (!active) return
-        setWaiting(undefined)
-        setBusy(false)
-        setError(reason(failure))
-      })
-    }
-    timer = setTimeout(poll, 1500)
-    return () => { active = false; clearTimeout(timer) }
-  }, [waiting, onLinked, setBusy])
-  const submit = (): void => {
-    if (busy) return
-    setBusy(true)
-    setError(undefined)
-    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(setWaiting, (failure: unknown) => {
-      setError(reason(failure))
-      setBusy(false)
-    })
-  }
-  return (
-    <section className="computer-link" aria-labelledby="link-title">
-      <div className="computer-link-text">
-        <h2 id="link-title">{first ? 'Use your other computers from here' : 'Link a node'}</h2>
-        <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
-        <ol>
-          <li>On the other computer, open PerkOS Runtime, then Settings, Devices.</li>
-          <li>Choose <b>Turn on</b>, then <b>Invite a computer</b>.</li>
-          <li>Type the address and the code it shows here.</li>
-        </ol>
-        <p className="computer-link-account"><b>Same PerkOS account on both?</b> Turn Devices on there, type its address here and leave the code empty. The two computers know each other by the account.</p>
-      </div>
-      <form className="computer-link-form" onSubmit={event => { event.preventDefault(); submit() }}>
-        <div className="field">
-          <label htmlFor="link-address">Address or name</label>
-          <input id="link-address" value={address} disabled={busy} placeholder="http://100.64.0.2:3170" autoComplete="off" spellCheck={false} onChange={event => setAddress(event.target.value)} />
-        </div>
-        <div className="field">
-          <label htmlFor="link-code">Code</label>
-          <input id="link-code" value={code} disabled={busy} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
-        </div>
-        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {waiting !== undefined && <div className="link-waiting">
-          <p role="status">Waiting for approval on {waiting.name}. Give it this number: <strong>{waiting.check.slice(0, 3)} {waiting.check.slice(3)}</strong></p>
-          <p>Inviting computer’s fingerprint <code>{waiting.fingerprint}</code></p>
-          <button type="button" className="ghost" disabled={cancelling} onClick={async () => {
-            setCancelling(true)
-            try {
-              if (await window.perkos.nodes.cancelLink(waiting.id)) {
-                setWaiting(undefined)
-                setBusy(false)
-                setError(undefined)
-              }
-            } catch (failure) {
-              setError(reason(failure))
-            } finally {
-              setCancelling(false)
-            }
-          }}>Cancel</button>
-        </div>}
-        <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
-      </form>
-    </section>
   )
 }

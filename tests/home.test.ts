@@ -210,7 +210,7 @@ describe('home', () => {
     await until(() => ctx.chats.history(sparky.id).length === 2)
     expect(told(0)).toContain('You are inside PerkOS Runtime')
     expect(told(0)).toContain('About More computers, and phones:')
-    expect(told(0)).toContain('press Link a node')
+    expect(told(0)).toContain('choose Join a computer')
     expect(told(0)).not.toContain('About Knowledge:')
     // He is still told where every business stands.
     expect(told(0)).toContain('You are on Home')

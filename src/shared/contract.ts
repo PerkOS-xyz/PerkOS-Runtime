@@ -1256,6 +1256,7 @@ export interface LinkRequest {
   fingerprint: string
   permission: LinkPermission
   permissionSource: 'invitation' | 'account link'
+  invitationId?: string
 }
 
 export interface LinkPermissionDraft {
@@ -1291,6 +1292,8 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  invitationId?: string
+  linkedByAccount?: boolean
   permission?: LinkPermission
 }
 
@@ -1928,6 +1931,8 @@ export interface PerkosApi {
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
     invite(address: string, permission?: LinkPermissionDraft): Promise<LinkInvitation>
+    currentInvitation(): Promise<LinkInvitation | undefined>
+    cancelInvitation(id: string): Promise<boolean>
     linkRequests(): Promise<LinkRequest[]>
     approveLink(id: string, check: string): Promise<boolean>
     denyLink(id: string): Promise<boolean>
@@ -1959,8 +1964,8 @@ export interface PerkosApi {
     load(): Promise<NodeLoad>
     /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
     watchLoad(open: boolean): Promise<void | false>
-    /** Link a computer with the one-time code it shows in Settings, under Devices. */
-    link(address: string, code: string): Promise<LinkWaiting>
+    /** Join by invitation or ask a computer on the same account to approve. */
+    link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
     unlink(nodeId: string): Promise<void>

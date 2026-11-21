@@ -1,11 +1,10 @@
 import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
-import QRCode from 'qrcode'
-import type { CoreEvent, DeviceScope, LinkRequest, RemoteStatus } from '../../../shared/contract'
+import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
-import { LinkRequestCard } from './LinkRequestCard'
+import { InviteComputer } from './InviteComputer'
+import { usePairingQr } from './usePairingQr'
 import { LinkPermissionRow } from './LinkPermissionRow'
 
 function ago(at: number | undefined): string {
@@ -25,51 +24,29 @@ const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], [
  * agents on this one, pair it with a one-time code, and unpair it.
  */
 export function DevicesSection() {
-  const [requests, setRequests] = useState<LinkRequest[]>([])
-  const [decision, setDecision] = useState<string>()
   const [status, setStatus] = useState<RemoteStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
-  const [invitation, setInvitation] = useState<{ code: string; expiresAt: number }>()
-  const [qr, setQr] = useState<string | undefined>()
-  const [now, setNow] = useState(Date.now())
+  const [now, setNow] = useState(Date.now)
 
   useEffect(() => {
-    window.perkos.remote.status().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
     let active = true
-    let revision = 0
-    const refresh = (): void => {
-      const read = ++revision
-      void window.perkos.remote.linkRequests?.().then(value => {
-        if (active && read === revision) setRequests(value)
-      }, failure => { if (active && read === revision) setError(String(failure)) })
-    }
     const off = window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'remote') setStatus(event.remote)
-      if (event.type === 'link/requests') refresh()
     })
-    refresh()
+    void window.perkos.remote.status().then(value => { if (active) setStatus(value) },
+      failure => { if (active) setError(String(failure)) })
     return () => { active = false; off() }
   }, [])
 
-  const themeRevision = useThemeRevision()
   const pairing = status?.pairing !== undefined && status.pairing.expiresAt > now ? status.pairing : undefined
-  const link = pairing === undefined || status?.urls[0] === undefined ? undefined : `${status.urls[0]}/?pair=${pairing.code}`
+  const link = pairing === undefined || status?.urls[0] === undefined ? undefined : new URL('/?pair=' + pairing.code, status.urls[0]).href
+  const qr = usePairingQr(link)
   useEffect(() => {
-    if (link === undefined) {
-      setQr(undefined)
-      return
-    }
-    const color = readTheme()
-    let current = true
-    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(url => { if (current) setQr(url) })
-    return () => { current = false }
-  }, [link, themeRevision])
-  useEffect(() => {
-    if (status?.pairing === undefined && invitation === undefined) return
+    if (status?.pairing === undefined) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [status?.pairing, invitation])
+  }, [status?.pairing])
 
   const run = (action: () => Promise<RemoteStatus>): void => {
     setError(undefined)
@@ -91,8 +68,7 @@ export function DevicesSection() {
         <p>Open your agents from your phone or another computer on this network, or on your Tailscale network. Your agents, chats and keys stay on this computer; the other device shows them.</p>
       </div>
 
-      {decision !== undefined && <p className="notice" role="status">{decision}</p>}
-      {requests.map(request => <LinkRequestCard key={request.id} request={request} onDecision={setDecision} />)}
+      <InviteComputer />
       <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>
@@ -129,11 +105,6 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
-          <button type="button" className="ghost" disabled={status.urls.length === 0} onClick={() => {
-            setError(undefined)
-            void window.perkos.remote.invite(status.urls[0]!).then(setInvitation, (failure: unknown) => setError(String(failure)))
-          }}>Invite a computer</button>
-          {invitation !== undefined && invitation.expiresAt > now && <p>Computer invitation code <strong>{invitation.code}</strong></p>}
           <p className="devices-warning">New devices can talk to your agents and approve their work. Choose Coordinate (no approvals) for a coordinator program, or Only look for a device that should just watch.</p>
         </>
       )}
@@ -141,14 +112,18 @@ export function DevicesSection() {
       {window.runtimeAgentConnection && <ConnectAgent connection={window.runtimeAgentConnection} enabled={status.enabled} />}
 
       {status.devices.length > 0 && (
-        <ul className="devices-list" aria-label="Paired devices">
+        <ul className="devices-list" aria-label="Linked computers and paired devices">
           {status.devices.map(device => (
             <li key={device.id}>
               <span className="devices-dot" data-online={device.online} aria-label={device.online ? 'Connected' : 'Not connected'} />
               <div>
                 <b>{device.name}</b>
-                <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
-                {device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
+                {device.computer ? <>
+                  <span>Fingerprint {device.fingerprint === undefined ? 'unavailable' : <code>{device.fingerprint}</code>}</span>
+                  <span>Linked {new Date(device.pairedAt).toLocaleString()} · {device.invitationId !== undefined
+                    ? <>Invitation <code>{device.invitationId}</code></> : device.linkedByAccount ? 'Same account' : 'Invitation unavailable'}</span>
+                  <span>Last seen {device.lastSeenAt === undefined ? (device.online ? 'just now' : 'unavailable') : ago(device.lastSeenAt)}</span>
+                </> : <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>}
                 {device.problem !== undefined && <span role="alert">{device.problem}</span>}
                 {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
@@ -166,7 +141,7 @@ export function DevicesSection() {
                     onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
                 </div>
               )}
-              <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
+              {device.permission === undefined && <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>{device.computer ? 'End link' : 'Unpair'}</button>}
             </li>
           ))}
         </ul>

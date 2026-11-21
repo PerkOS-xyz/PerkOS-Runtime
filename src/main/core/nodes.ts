@@ -483,7 +483,7 @@ export class Nodes extends Service {
   }
 
   /** Start linking and return the number to read at the sharing computer. */
-  async link(address: string, code: string): Promise<LinkWaiting> {
+  async link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting> {
     let fingerprint: string | undefined
     if (address.trim().startsWith('perkos-link:')) {
       const invite = new URL(address.trim())
@@ -494,7 +494,7 @@ export class Nodes extends Service {
     }
     const url = nodeAddress(address)
     code = code.trim()
-    if (code === '') return this.byAccount(url)
+    if (code === '') return this.byAccount(url, accountComputerId)
     if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit invitation code.')
     if (this.key === undefined) throw new Error('Unlock this computer’s key before linking.')
     const exchange = startExchange(this.key)
@@ -580,12 +580,12 @@ export class Nodes extends Service {
    * @returns what a code would have brought (this computer's token there, and which node that is), and the
    *   other computer's id in the account, kept with the link.
    */
-  private async byAccount(url: string): Promise<LinkWaiting> {
+  private async byAccount(url: string, expectedComputerId?: string): Promise<LinkWaiting> {
     const account = this.ctx.get('account')
-    if (account === undefined || account.get() === undefined) throw new Error('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
+    if (account === undefined || account.get() === undefined) throw new Error('Use an invitation, or sign in to PerkOS on both computers.')
     const own = await account.linking()
     // Signed in, with nothing to show for it: no key of its own, or a statement that ran out and no connection to renew it.
-    if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
+    if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or use an invitation.')
     const nonce = randomBytes(32).toString('base64url')
     const exchange = startExchange(own.key)
     const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce, exchange: exchange.hello })
@@ -593,11 +593,12 @@ export class Nodes extends Service {
     const shown = await first.json().catch(() => ({})) as { challenge?: unknown; exchange?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
     if (!first.ok) {
       // A computer that does not know this way of linking answers as for any unknown page.
-      if (first.status === 404 || first.status === 405) throw new Error('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
-      throw new Error(typeof shown.error === 'string' ? shown.error : 'That computer could not link without a code. Type the code it shows.')
+      if (first.status === 404 || first.status === 405) throw new Error('That computer runs an older PerkOS Runtime. Update it before joining.')
+      throw new Error(typeof shown.error === 'string' ? shown.error : 'That computer could not link through the account. Ask for an invitation.')
     }
     const peer = await account.peer(shown.certificate, shown.jwk)
     if ('refused' in peer) throw new Error(NOT_LINKED[peer.refused])
+    if (expectedComputerId !== undefined && peer.deviceId !== expectedComputerId) throw new Error('That address belongs to a different computer on your account.')
     // Its signature over this computer's number: it holds the key its statement names, and it meant this computer.
     const said = signedBy(shown.proof, peer.jwk, 'link+jwt')
     if (typeof shown.challenge !== 'string' || typeof shown.nonce !== 'string' || said === undefined || said['use'] !== 'perkos-link' || said['nonce'] !== nonce || said['from'] !== peer.deviceId || said['to'] !== own.deviceId) {

@@ -24,7 +24,7 @@ export class Coordinator {
   async pair(code: string, name = this.defaultName): Promise<string> {
     if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit code from Settings, Devices.')
     let response: Response
-    try { response = await fetch(`http://127.0.0.1:${this.port}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, scope: 'coordinate' }), signal: AbortSignal.timeout(10000) }) }
+    try { response = await fetch(`http://127.0.0.1:${this.port}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, scope: 'coordinate', mcp: true }), signal: AbortSignal.timeout(10000) }) }
     catch { throw new Error('Open PerkOS and enable access in Settings, Devices, then try again.') }
     if (!response.ok) throw new Error('Open a new code in Settings, Devices, then pair again.')
     const data = await response.json() as { token: string }

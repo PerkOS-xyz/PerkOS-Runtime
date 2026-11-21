@@ -100,11 +100,14 @@ const TICK_MS = 10_000
 /** How long a device's terminals and session outlive its last connection. */
 const SESSION_GRACE_MS = 5 * 60_000
 
+type Pairing = { code: string; expiresAt: number; tries: number }
+
 interface Device {
   id: string
   name: string
   tokenHash: string
   pairedAt: number
+  invitationId?: string
   mcp?: boolean
   lastSeenAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
@@ -229,11 +232,14 @@ export class RemoteAccess {
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
-  private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
+  private pairing?: Pairing
+  private agentPairing?: Pairing & { id: string }
   private readonly invitations = new LinkRequests((step, id, fingerprint, request) => {
     const approvedBy = step === 'approved' ? this.permissionGiver() : undefined
     this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint, ...(approvedBy === undefined ? {} : { approvedBy }) } })
-    if (request !== undefined) this.ctx.emit('link/requests', this.invitations.count, step === 'requested')
+    if (request !== undefined || step === 'invited' || step === 'expired' || step === 'cancelled') {
+      this.ctx.emit('link/requests', this.invitations.count, step === 'requested')
+    }
   })
   private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
@@ -653,7 +659,7 @@ export class RemoteAccess {
       reach: this.reach(),
       port: this.port,
       urls,
-      ...(this.pairing !== undefined && this.pairing.agentId === undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
+      ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
       devices: this.devices().map((device): DeviceView => ({
         id: device.id,
         name: device.name,
@@ -663,7 +669,7 @@ export class RemoteAccess {
         ...(device.mcp === true ? { mcp: true } : {}),
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
-        ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true, permission: device.permission }),
+        ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true, permission: device.permission, invitationId: device.invitationId, linkedByAccount: device.account !== undefined }),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
@@ -717,25 +723,31 @@ export class RemoteAccess {
 
   /** Open a new one-time pairing code. */
   pair(): RemoteStatus {
-    this.openPairing()
+    this.pairing = this.newPairing()
     this.changed()
     return this.status()
   }
 
-  private openPairing(agentId?: string): { code: string; expiresAt: number } {
-    const code = this.invitations.deviceCode()
-    const expiresAt = Date.now() + PAIR_TTL_MS
-    this.pairing = { code, expiresAt, tries: 0, ...(agentId === undefined ? {} : { agentId }) }
-    return { code, expiresAt }
+  private newPairing(): Pairing {
+    return { code: this.invitations.deviceCode(this.pairing?.code, this.agentPairing?.code), expiresAt: Date.now() + PAIR_TTL_MS, tries: 0 }
   }
 
   invite(address: string, draft?: unknown): LinkInvitation {
     const key = this.ctx.get('nodes')?.key
-    if (this.server === undefined || key === undefined) throw new Error('Turn on Devices and unlock this computer’s key first.')
+    if (this.server === undefined) throw new Error('This computer could not open network access for the invitation.')
+    if (key === undefined) throw new Error('Unlock this computer’s key before inviting another computer.')
     const target = new URL(address)
     if (!['http:', 'https:'].includes(target.protocol) || target.origin !== address) throw new Error('Use the computer’s HTTP or HTTPS address.')
     const permission = { ...this.fullPermission(), ...(draft === undefined ? {} : permissionDraft(draft)) }
-    return this.invitations.invite(key, address, permission, this.pairing?.code)
+    return this.invitations.invite(key, address, permission, this.pairing?.code, this.agentPairing?.code)
+  }
+
+  currentInvitation(): LinkInvitation | undefined {
+    return this.invitations.current()
+  }
+
+  cancelInvitation(id: string): boolean {
+    return this.invitations.cancel(id)
   }
 
   linkRequests(): LinkRequest[] {
@@ -747,7 +759,7 @@ export class RemoteAccess {
     let joined: string | undefined
     const decision = this.invitations.decide(id, check, (request, accountId) => {
       if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) return undefined
-      const admitted = this.letIn(request.name, { id: request.nodeId, key: request.key, permission: request.permission, accountId })
+      const admitted = this.letIn(request.name, { id: request.nodeId, key: request.key, permission: request.permission, accountId, invitationId: request.invitationId })
       if ('error' in admitted) return undefined
       joined = request.name
       return admitted
@@ -768,10 +780,10 @@ export class RemoteAccess {
   pairAgent(): AgentPairing {
     if (this.server === undefined) throw new Error('Turn on access in Settings, Devices first.')
     const id = randomUUID()
-    const pairing = this.openPairing(id)
+    const pairing = this.newPairing()
+    this.agentPairing = { id, ...pairing }
     this.agentReceipt = undefined
-    this.changed()
-    return { id, ...pairing }
+    return { id, code: pairing.code, expiresAt: pairing.expiresAt }
   }
 
   testAgent(id: unknown): boolean {
@@ -1415,6 +1427,7 @@ export class RemoteAccess {
       }
     }
     let coordinate = false
+    let mcp = false
     let code = ''
     let name = ''
     try {
@@ -1424,32 +1437,41 @@ export class RemoteAccess {
         return
       }
       coordinate = parsed.scope === 'coordinate'
+      mcp = parsed.mcp === true
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
     } catch {
       json(400, { error: 'Send the code as JSON.' })
       return
     }
-    const pairing = this.pairing
+    const agent = this.agentPairing
+    // The terminal's device code also pairs coordinators. Keep that exact match for headless installs.
+    const matchesAgent = agent !== undefined && agent.expiresAt > Date.now() && sameSecret(agent.code, code)
+    const useAgentCode = matchesAgent || (mcp && !sameSecret(this.pairing?.code ?? '', code))
+    const pairing = useAgentCode ? agent : this.pairing
     if (pairing === undefined || pairing.expiresAt <= Date.now()) {
       json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
       return
     }
-    if (pairing.agentId !== undefined && (!coordinate || !loopback(request.socket.remoteAddress))) {
+    if (useAgentCode && (!coordinate || !loopback(request.socket.remoteAddress))) {
       json(403, { error: 'Use this code from an MCP client on the computer itself.' })
       return
     }
+    const clear = (): void => {
+      if (useAgentCode) this.agentPairing = undefined
+      else this.pairing = undefined
+    }
     if (!sameSecret(pairing.code, code)) {
       pairing.tries += 1
-      if (pairing.tries >= PAIR_TRIES) this.pairing = undefined
+      if (pairing.tries >= PAIR_TRIES) clear()
       this.changed()
       json(401, { error: pairing.tries >= PAIR_TRIES ? 'Too many wrong codes. Open a new one on the computer.' : 'That code does not match.' })
       return
     }
-    this.pairing = undefined
-    const admitted = this.letIn(name, undefined, coordinate, pairing.agentId !== undefined)
+    clear()
+    const admitted = this.letIn(name, undefined, coordinate, useAgentCode)
     if ('error' in admitted) return json(403, admitted)
-    if (pairing.agentId !== undefined) this.agentReceipt = { id: pairing.agentId, deviceId: admitted.deviceId }
+    if (useAgentCode && agent !== undefined) this.agentReceipt = { id: agent.id, deviceId: admitted.deviceId }
     this.changed()
     json(200, admitted)
   }
@@ -1458,7 +1480,7 @@ export class RemoteAccess {
    * Let a device in: give it its own token and write it down.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string },
+  private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string },
     coordinate = false, mcp = false): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
     const devices = this.devices()
     const replaced = node === undefined ? [] : devices.filter(each => each.nodeId === node.id)
@@ -1469,6 +1491,7 @@ export class RemoteAccess {
       device.nodeId = node.id
       device.key = node.key
       device.permission = node.permission
+      if (node.invitationId !== undefined) device.invitationId = node.invitationId
       device.proofRequired = true
       if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
     } else if (coordinate) device.scope = 'coordinate'
@@ -1512,7 +1535,7 @@ export class RemoteAccess {
     this.linkAsks = this.linkAsks.filter(at => asked - at < 60_000)
     if (this.linkAsks.length >= LINK_ASKS_PER_MINUTE) {
       request.resume()
-      json(429, { error: 'That computer was asked to link too many times. Try again in a minute, or type the code it shows.' })
+      json(429, { error: 'That computer was asked to link too many times. Try again in a minute, or ask for an invitation.' })
       return
     }
     this.linkAsks.push(asked)
