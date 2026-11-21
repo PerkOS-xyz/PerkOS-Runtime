@@ -1598,14 +1598,18 @@ describe('agents working their tasks', () => {
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
         expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
         for (const attempt of [firstAttempt, secondAttempt]) {
-          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
-          const lifecycle = [
+          const expected = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
             ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
           ]
+          // Log lines are written after the work they describe, so under load wait for them.
+          await expect.poll(async () => {
+            const found = (await reloaded.log.query({ attemptId: attempt.attemptId })).entries.map(line => line.event)
+            return expected.filter(event => !found.includes(event))
+          }, { timeout: workTimeout }).toEqual([])
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
           const events = entries.map(line => line.event).reverse()
-          expect(events).toEqual(expect.arrayContaining(lifecycle))
           expect(events.filter(event => event === 'task.started')).toEqual(['task.started'])
           expect(events.indexOf('task.started')).toBeLessThan(events.indexOf('task.finished'))
           for (const line of entries) {
