@@ -11,6 +11,7 @@ import { performanceReport } from './performance'
 import { overview } from './overview'
 import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
+import { linkedTimeout } from '../shared/linked-timeout'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -210,7 +211,15 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   }
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')
-  await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+  try {
+    await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+  } catch (error) {
+    if (task.ownerNode && error instanceof Error && error.message === 'PerkOS did not answer. Read the board before retrying.') {
+      const self = await client.call<{ id: string }>('nodes.self').catch(() => undefined)
+      if (self && task.ownerNode !== self.id) throw new Error(linkedTimeout(task.ownerName || task.ownerNode))
+    }
+    throw error
+  }
   if (name === 'task_note') return 'Note saved.'
   return name === 'task_send_back' ? 'Sent back with your note.' : name === 'task_start' ? 'Start requested.' : 'Stop requested.'
 }
