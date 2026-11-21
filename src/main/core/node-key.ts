@@ -18,7 +18,7 @@
  * or not anyone signs in.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
-import { publicKeyHash, type PublicJwk } from '../../shared/node-fingerprint'
+import { publicKeyHash, type PublicJwk } from '../../shared/key'
 import type { Secrets } from './secrets'
 
 /** Where the private half is kept in the keychain. */
@@ -27,7 +27,7 @@ const KEY = 'account/node-key'
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 
 /** The public half as a proof carries it: what the key is made of and nothing else. */
-export type { PublicJwk } from '../../shared/node-fingerprint'
+export type { PublicJwk } from '../../shared/key'
 
 export const KEY_CHANGED = "This computer's key changed"
 export const TICKET_PROOF = 'perkos-ticket+jwt'

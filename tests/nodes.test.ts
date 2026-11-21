@@ -111,6 +111,7 @@ function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json'
 it('creates one persistent key on the first run and journals only its fingerprint', async () => {
   const first = await computer()
   const key = first.ctx.nodes.key!
+  expect(first.ctx.nodes.self().id).toBe(key.thumbprint)
   const fingerprint = first.ctx.nodes.self().fingerprint
   expect(fingerprint).toMatch(/^[0-9A-F]{4}(-[0-9A-F]{4}){3}$/)
   const secretsFile = join(first.dataDir, 'secrets.json')
@@ -120,6 +121,7 @@ it('creates one persistent key on the first run and journals only its fingerprin
 
   const second = await computer({ dataDir: first.dataDir })
   expect(second.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(second.ctx.nodes.self().id).toBe(key.thumbprint)
   expect(second.ctx.nodes.self().fingerprint).toBe(fingerprint)
   expect(readFileSync(secretsFile, 'utf8')).toBe(stored)
   const { entries } = await second.ctx.log.query({ eventPrefix: 'node.key_created' })

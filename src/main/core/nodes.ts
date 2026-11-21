@@ -27,7 +27,7 @@ import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
-import { nodeFingerprint } from '../../shared/node-fingerprint'
+import { nodeFingerprint } from '../../shared/key'
 import { NodeLink, type LinkOptions } from './node-link'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
@@ -224,6 +224,7 @@ export class Nodes extends Service {
   private readonly dir: string
   private readonly identity: { id: string; name: string }
   private readonly nodeFile: string
+  private readonly storedId: string | undefined
   key?: NodeKey
   private readonly links = new Map<string, NodeLink>()
   private readonly adopting = new Set<string>()
@@ -261,12 +262,11 @@ export class Nodes extends Service {
     this.dir = join(config.dataDir, 'nodes')
     const nodeFile = join(config.dataDir, 'node.json')
     const stored = readJson(nodeFile, {}) as Record<string, unknown>
-    const id = typeof stored['id'] === 'string' ? stored['id'] : randomUUID()
-    if (stored['id'] !== id) writeJson(nodeFile, { id })
+    this.storedId = typeof stored['id'] === 'string' ? stored['id'] : undefined
     this.nodeFile = nodeFile
     // The name the person gave it here, if they did; else the system's own.
     const given = typeof stored['name'] === 'string' ? cleanComputerName(stored['name']) : ''
-    this.identity = { id, name: given === '' ? systemName() : given }
+    this.identity = { id: this.storedId ?? '', name: given === '' ? systemName() : given }
   }
 
   async [Service.init](): Promise<void> {
@@ -274,6 +274,12 @@ export class Nodes extends Service {
       this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
     })
     if (key !== undefined) this.key = key
+    // Existing IDs index local and shared records. New computers use the full key hash.
+    if (this.storedId === undefined) {
+      this.identity.id = key?.thumbprint ?? randomUUID()
+      const stored = readJson(this.nodeFile, {}) as Record<string, unknown>
+      writeJson(this.nodeFile, { ...stored, id: this.identity.id })
+    }
     this.ctx.effect(() => {
       void this.connectAll()
       return () => {

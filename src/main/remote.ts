@@ -21,7 +21,7 @@ import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
-import { nodeFingerprint } from '../shared/node-fingerprint'
+import { nodeFingerprint } from '../shared/key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
@@ -970,17 +970,17 @@ export class RemoteAccess {
     return true
   }
 
+  private needsProof(device: Device): boolean {
+    return device.account !== undefined && device.key !== undefined
+  }
+
   private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
     const shown = device.nodeId === undefined ? undefined : proofKey(request.headers['dpop'])
-    let proved = device.key
-    if (device.key !== undefined) {
-      if (!this.proves(request, { ...device, key: device.key }, '/ticket')) {
-        const changed = shown !== undefined && this.proves(request, { ...device, key: shown }, '/ticket') && this.refusesKey(device, shown)
-        return { error: changed ? KEY_CHANGED : NEEDS_KEY, proof: true }
-      }
-    } else if (shown !== undefined && this.proves(request, { ...device, key: shown }, '/ticket')) {
-      proved = shown
-    }
+    const expected = device.key
+    const candidate = shown ?? expected
+    const proved = candidate !== undefined && this.proves(request, { ...device, key: candidate }, '/ticket') ? candidate : undefined
+    if (proved !== undefined && this.refusesKey(device, proved)) return { error: KEY_CHANGED, proof: true }
+    if (this.needsProof(device) && proved === undefined) return { error: NEEDS_KEY, proof: true }
     const ticket = this.ticket(device.id, proved)
     const key = this.ctx.get('nodes')?.key
     const nonce = request.headers[TICKET_NONCE]
@@ -1024,17 +1024,17 @@ export class RemoteAccess {
       // The device may have been unpaired or pinned to a key since this ticket was issued.
       const device = this.devices().find(each => each.id === found.deviceId)
       if (device === undefined) return undefined
-      if (device.key !== undefined && (found.key === undefined || this.refusesKey(device, found.key))) return undefined
+      if (found.key === undefined ? this.needsProof(device) : this.refusesKey(device, found.key)) return undefined
       return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: found.key }) }
     }
-    // A computer that proves its key comes in with a ticket only: asking for the ticket is where it proves it.
+    // Account links that require a proof come in with a ticket only.
     const sent = this.named(request)
-    if (sent !== undefined) return this.unconfirmed(sent) || sent.key !== undefined ? undefined : { deviceId: sent.id, reload: false }
+    if (sent !== undefined) return this.unconfirmed(sent) || this.needsProof(sent) ? undefined : { deviceId: sent.id, reload: false }
     // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) || this.needsProof(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean): void {

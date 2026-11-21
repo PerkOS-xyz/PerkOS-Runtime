@@ -1,4 +1,6 @@
 [
+  {"size":"1280x800","view":"devices"},
+  {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
@@ -7,8 +9,6 @@
   {"size":"1280x800","view":"usage"},
   {"size":"1280x800","view":"health"},
   {"size":"1280x800","view":"logs"},
-  {"size":"1280x800","view":"devices"},
-  {"size":"1280x800","view":"nodes"},
   {"size":"520x900","view":"nodes"},
   {"size":"1440x960","view":"nodes-map"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-empty"},

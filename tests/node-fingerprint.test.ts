@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { nodeFingerprint } from '../src/shared/node-fingerprint'
+import { nodeFingerprint } from '../src/shared/key'
 
 it('formats the canonical public key hash as four groups of four hex digits', () => {
   const key = { kty: 'EC', crv: 'P-256', x: 'A'.repeat(43), y: 'B'.repeat(42) + 'A' } as const

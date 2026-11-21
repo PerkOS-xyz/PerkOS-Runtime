@@ -909,7 +909,7 @@ it('opens a link made by the account only for the computer that made it: its tok
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
 })
 
-it('requires proof from a computer linked with a code', async () => {
+it('admits a computer linked with a code by token even when its key is recorded', async () => {
   const home = await computer({ serve: true })
   const laptop = await computer()
   await linkWithCode(laptop, home)
@@ -917,9 +917,11 @@ it('requires proof from a computer linked with a code', async () => {
   expect(letIn(home)[0]).toMatchObject({ key: laptop.ctx.nodes.key?.jwk })
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   const answer = await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
-  expect(answer.status).toBe(403)
-  expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(false)
-  expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(false)
+  expect(answer.status).toBe(200)
+  const { ticket } = await answer.json() as { ticket: string }
+  expect(await opens(`ws://${home.address}/ws?ticket=${ticket}`)).toBe(true)
+  expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
+  expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)
 })
 
 it('keeps the link of a computer whose proof is not taken, says why on that computer, and lets it back in when it can prove its key', async () => {
