@@ -90,6 +90,10 @@ export function personApprovalLine(task: Pick<Task, 'reviewNotice' | 'dispatchSt
 }
 
 export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
+export const REVIEW_AFTER_MAIN = 'The task’s changes could not be verified as unchanged after bringing in main. Review it again.'
+export const CHANGED_AFTER_MAIN = 'Bringing in main changed the task’s diff. The task needs a fresh review.'
+export const isReviewAfterMain = (notice: string | undefined): notice is typeof APPROVE_AFTER_MAIN | typeof REVIEW_AFTER_MAIN | typeof CHANGED_AFTER_MAIN =>
+  notice === APPROVE_AFTER_MAIN || notice === REVIEW_AFTER_MAIN || notice === CHANGED_AFTER_MAIN
 export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
 export const MERGE_CHECK_TIMEOUT = /^Merge checks(?: without this change)?: Stopped after \d+ minutes \(/
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
@@ -272,7 +276,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   if (isMergeTurnWaiting(notice) || notice === MERGE_TURN_TIMED_OUT) return { kind: 'none', reason: 'waiting for the project merge turn' }
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === PERSON_APPROVED || notice === PERSON_SENT_BACK) return { kind: 'none', reason: 'nothing' }
-  if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
+  if (isReviewAfterMain(notice)) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
   // Failed checks name which ones failed, so the builder knows where to look.

@@ -22,13 +22,13 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { canRepairTask, CHANGED_AFTER_MAIN, commitSecretDetails, isWorkRetryNotice, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_AFTER_MAIN, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
-import { git } from './git'
+import { git, type TaskPushRepair } from './git'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './chats'
@@ -199,7 +199,8 @@ export class Repair extends Service {
     const reason = 'the pull request has conflicts'
     this.journal('repair.merging_main', task, reason, since, { data: { card: true } })
     try {
-      const result = await this.ctx.work.bringUpToDate(task.id, true)
+      let pushRepair: TaskPushRepair | undefined
+      const result = await this.ctx.work.bringUpToDate(task.id, true, repair => { pushRepair = repair })
       if (result.kind === 'conflicts' && result.kept) {
         let sent = false
         try {
@@ -211,15 +212,24 @@ export class Repair extends Service {
           if (!sent) await git(task.worktree, ['merge', '--abort'])
         }
       } else if ((result.kind === 'merged' || result.kind === 'current') && stillApproved()) {
+        const updated = result.kind === 'merged' ? await this.ctx.work.approvalAfterMain(task, task.worktree, pushRepair) : undefined
+        if (!stillApproved()) return
+        if (updated != null) {
+          this.ctx.projects.record(task.id, updated)
+          await this.ctx.work.checkMerges()
+          return
+        }
+        const notice = updated === null ? CHANGED_AFTER_MAIN : REVIEW_AFTER_MAIN
         const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null } as const
         if (this.ctx.projects.project(project.id)?.review === 'reviewer') {
           const repair = task.repair ?? this.fresh(this.version())
-          const started = this.ctx.work.repairReview(task.id, { ...repair, note: 'The latest main was merged into it, so it is reviewed again.' }, true)
+          const started = this.ctx.work.repairReview(task.id, { ...repair, note: notice }, true)
           this.ctx.projects.record(task.id, {
             ...approval,
-            ...(started ? {} : { reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewRounds: null, uncountedReviews: null }),
+            reviewNotice: notice,
+            ...(started ? {} : { reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewRounds: null, uncountedReviews: null }),
           })
-        } else this.ctx.projects.record(task.id, { ...approval, reviewNotice: APPROVE_AFTER_MAIN })
+        } else this.ctx.projects.record(task.id, { ...approval, reviewNotice: notice })
       }
     } catch (error) {
       this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: error })

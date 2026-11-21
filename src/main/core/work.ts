@@ -2283,7 +2283,7 @@ export class Work extends Service {
 
   /**
    * Whether the folder's head is git's own merge of the latest main into the approved head, with the tree the app
-   * checks and nothing else in it: only then the reviewer's approval still covers it.
+   * checks and nothing else in it.
    */
   private async ownMerge(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ from: string; to: string; main: string; tree: string } | undefined> {
     const read = async (args: string[]): Promise<string | undefined> => {
@@ -2303,6 +2303,25 @@ export class Work extends Service {
     if (merge.code !== 0 || merge.stdout.split('\n')[0]?.trim() !== tree) return undefined
     if (await reviewedTree(folder) !== tree) return undefined
     return { from: first, to: head, main, tree }
+  }
+
+  /** Verify that a clean update preserves the change the person approved. */
+  async approvalAfterMain(task: Task, folder: string, repair?: TaskPushRepair): Promise<{ approvedHead: string; diffBase: string } | null | undefined> {
+    const base = task.diffBase ?? task.diffStart
+    if (base === undefined || !/^[a-f0-9]{40,64}$/.test(base)) return undefined
+    const merged = await this.ownMerge(task, folder, repair)
+      .catch(this.caught('merge.prepare', 'work.ts approvalAfterMain', undefined, { taskId: task.id }))
+    if (merged === undefined) return undefined
+    const patch = async (from: string, to: string): Promise<string | undefined> => {
+      const diff = await git(folder, ['diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--no-color', '--no-indent-heuristic', '--ignore-submodules=none', '--submodule=short', '--unified=0', from, to, '--'])
+      if (diff.code !== 0 || diff.stdout.includes('\uFFFD')) return undefined
+      // Ignore text blob IDs and line offsets. Keep file names, modes, binary patches and exact edited lines.
+      return diff.stdout.replace(/^index [^\n]*\n(?=--- )/gm, '').replace(/^@@ [^\n]* @@[^\n]*$/gm, '@@')
+    }
+    const [before, after] = await Promise.all([patch(base, merged.from), patch(merged.main, merged.to)])
+    if (before === undefined || after === undefined) return undefined
+    return before === after ? { approvedHead: merged.to, diffBase: merged.main } : null
   }
 
   /**
