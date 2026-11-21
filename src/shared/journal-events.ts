@@ -91,6 +91,7 @@ export const journalEvents = {
   'link.requested': ['id', 'fingerprint'],
   'link.wrong_code': ['id', 'fingerprint'],
   'link.approved': ['id', 'fingerprint', 'approvedBy'],
+  'link.encrypted': ['nodeId', 'direction'],
   'link.denied': ['id', 'fingerprint'],
   'link.expired': ['id', 'fingerprint'],
   'link.filtered': ['agentsSent', 'agentsWithheld', 'projectsSent', 'projectsWithheld'],

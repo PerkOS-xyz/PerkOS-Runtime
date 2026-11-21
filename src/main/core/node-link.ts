@@ -6,7 +6,7 @@
  */
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
 import { randomBytes } from 'node:crypto'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, type PublicJwk } from './node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
@@ -14,6 +14,7 @@ import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } fro
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
+import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -25,7 +26,7 @@ const CALL_MS = 60_000
 
 export interface LinkEvents {
   /** The link opened or closed. */
-  state(open: boolean): void
+  state(open: boolean, encrypted?: boolean): void
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
@@ -40,6 +41,7 @@ export interface LinkEvents {
   refused?(reason: string): void
   /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
   failed?(error: Error): void
+  wrongComputer?(shown?: PublicJwk): void
 }
 
 export interface LinkOptions {
@@ -52,6 +54,8 @@ export interface LinkOptions {
   acceptKey?: (key: PublicJwk | undefined) => boolean
   /** Remember a verified key when the socket opens. */
   learnKey?: (key: PublicJwk) => void
+  pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
+  requireTls?: (port: number) => void
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
@@ -200,8 +204,8 @@ export class NodeLink {
    * @param key - what lets this computer in: a ticket, or on an older version there, the token itself.
    * @returns the address of the other computer's socket.
    */
-  private target(key: { ticket: string } | { token: string }): string {
-    const target = new URL('/ws', this.url)
+  private target(key: { ticket: string } | { token: string }, base: string): string {
+    const target = new URL('/ws', base)
     target.searchParams.set('boardVersion', String(BOARD_VERSION))
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
     if ('ticket' in key) target.searchParams.set('ticket', key.ticket)
@@ -220,20 +224,17 @@ export class NodeLink {
    *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
    *   did not answer.
    */
-  private async admission(): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | 'unpaired' | undefined> {
-    const page = new URL('/ticket', this.url)
+  private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | 'unpaired' | undefined> {
+    const page = new URL('/ticket', base)
     const nonce = randomBytes(24).toString('base64url')
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
-    const answer = await fetch(page, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) },
-      signal: AbortSignal.timeout(15_000),
-    // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
-    }).catch(() => undefined)
-    if (answer === undefined) return undefined
+    const headers = { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) }
+    const answer = agent === undefined
+      ? await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(15_000) })
+      : await pinnedPost(page, agent, headers)
     if (answer.status === 401) return 'unpaired'
-    if (answer.status === 404 || answer.status === 405) return { token: this.token }
+    if (answer.status === 404 || answer.status === 405) return agent === undefined ? { token: this.token } : undefined
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
@@ -252,8 +253,52 @@ export class NodeLink {
     if (this.stopped) return
     // Only the latest try dials: a link stopped and started again while one was asking must not open twice.
     const round = ++this.round
-    void this.admission().then(key => {
-      if (this.stopped || round !== this.round) return
+    const current = (): boolean => !this.stopped && round === this.round
+    const attempt = async (): Promise<void> => {
+      const pin = this.options.pin?.()
+      let expected = pin?.key
+      if (expected === undefined && pin?.tlsRequired === true) return this.schedule()
+      let base = this.url
+      let agent: PinnedLinkAgent | undefined
+      let learnedPort: number | undefined
+      const encryptedAdmission = (key: PublicJwk, port: number) => {
+        if (pin?.key === undefined) learnedPort = port
+        else this.options.requireTls?.(port)
+        base = tlsAddress(this.url, port)
+        agent = new PinnedLinkAgent(key)
+        return this.admission(base, agent)
+      }
+      const discover = async (key: PublicJwk, previousPort?: number) => {
+        const port = await discoverTls(this.url, key)
+        if (!current()) return undefined
+        if (port !== undefined && port !== previousPort) return encryptedAdmission(key, port)
+        if (pin?.tlsRequired === true || previousPort !== undefined) throw new Error('The encrypted link port is unavailable.')
+        return this.admission(this.url)
+      }
+      let key
+      if (expected !== undefined && pin?.tlsPort !== undefined) {
+        try {
+          key = await encryptedAdmission(expected, pin.tlsPort)
+        } catch (error) {
+          if (error instanceof WrongComputer || !current()) throw error
+          key = await discover(expected, pin.tlsPort)
+        }
+      } else {
+        key = expected === undefined ? await this.admission(this.url) : await discover(expected)
+      }
+      if (!current()) return
+      if (this.options.pin !== undefined && expected === undefined && key !== undefined && typeof key === 'object' && 'ticket' in key && key.key !== undefined) {
+        // Bootstrap older records using the existing signed ticket reply. If TLS is available, discard the plain ticket.
+        expected = key.key
+        const port = await discoverTls(this.url, expected)
+        if (!current()) return
+        if (port !== undefined) {
+          key = await encryptedAdmission(expected, port)
+        }
+      }
+      if (!current()) return
+      if (agent !== undefined && expected !== undefined && typeof key === 'object' && 'ticket' in key
+        && key.key !== undefined && thumbprintOf(expected) !== thumbprintOf(key.key)) throw new WrongComputer(key.key)
       if (key === 'unpaired') {
         this.stop()
         this.on.unpaired()
@@ -265,7 +310,13 @@ export class NodeLink {
       } else if (this.options.acceptKey?.('ticket' in key ? key.key : undefined) === false) {
         this.on.refused?.(KEY_CHANGED)
         this.schedule()
-      } else this.dial(this.target(key), 'token' in key, 'ticket' in key ? key.key : undefined)
+      } else this.dial(this.target(key, base), 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+    }
+    void attempt().catch((error: Error) => {
+      if (!current()) return
+      if (error instanceof WrongComputer) this.on.wrongComputer?.(error.shown)
+      else this.on.failed?.(error)
+      this.schedule()
     })
   }
 
@@ -275,10 +326,10 @@ export class NodeLink {
    *   refused ticket only means it was too late, and the next try asks for another.
    * @param key - the verified public key the other computer attached to its ticket.
    */
-  private dial(target: string, byToken: boolean, key?: PublicJwk): void {
+  private dial(target: string, byToken: boolean, key?: PublicJwk, agent?: PinnedLinkAgent, learnedPort?: number): void {
     const startedAt = Date.now()
     const started = performance.now()
-    const socket = new WebSocket(target, { handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
+    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -314,11 +365,12 @@ export class NodeLink {
     }
     socket.on('open', () => {
       if (key !== undefined) this.options.learnKey?.(key)
+      if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
       opened = true
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = Date.now()
       this.attempt = 0
-      this.on.state(true)
+      this.on.state(true, agent !== undefined)
     })
     socket.on('message', raw => {
       if (this.socket !== socket) return
@@ -350,7 +402,10 @@ export class NodeLink {
     socket.on('error', error => {
       if (ended) return
       reason ??= 'socket-error'
-      try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ }
+      try {
+        if (error instanceof WrongComputer) this.on.wrongComputer?.(error.shown)
+        else this.on.failed?.(error)
+      } catch { /* Reporting must not stop the retry. */ }
     })
     socket.on('close', code => {
       if (code === 4401) reason ??= 'revoked'

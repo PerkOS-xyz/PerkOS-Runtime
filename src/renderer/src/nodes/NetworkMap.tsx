@@ -1,4 +1,5 @@
 import { NodeFingerprint } from './NodeFingerprint'
+import { encryptionLine } from './nodeLine'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -396,7 +397,8 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
               const isMerger = model.mergerNamed && computer.id === model.mergerId
               const numbers = cardNumbers(flows?.nodes.find(node => node.nodeId === computer.id), isMerger)
               const showState = computer.online && !computer.agents.some(agent => agent.state === undefined)
-              const summary = [computer.name, isMerger ? 'Merger' : '', subLine(computer),
+              const encryption = computer.node === undefined ? undefined : encryptionLine(computer.node)
+              const summary = [computer.name, isMerger ? 'Merger' : '', subLine(computer), encryption,
                 showState ? countsText(stateCounts(computer.agents)) : '',
                 ...(nodes === undefined ? [] : numbers.map(([label, value]) => `${label} ${value === '—' ? 'unavailable' : value}`)),
               ].filter(Boolean).join(', ')
@@ -410,6 +412,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
                       {isMerger && <span className="netmap-pill">MERGER</span>}
                     </span>
                     <span className="netmap-sub">{subLine(computer)}</span>
+                    {encryption !== undefined && <span className="netmap-encryption" title={encryption}>{encryption}</span>}
                     {showState && <StateBar agents={computer.agents} />}
                     {nodes !== undefined && <span className="netmap-card-numbers" aria-hidden="true">
                       {numbers.map(([label, value]) => <span key={label}><strong>{value}</strong> {label}</span>)}
@@ -580,6 +583,7 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat,
         <div>
           <h2>{computer.name}{merger && <span className="netmap-pill">MERGER</span>}</h2>
           <p data-problem={computer.notice !== undefined}>{computer.notice ?? status}</p>
+          {computer.node !== undefined && <p>{encryptionLine(computer.node)}</p>}
         </div>
       </header>
       {chips.length > 0 && <ul className="netmap-facts" aria-label="Facts">{chips.map(chip => <li key={chip}>{chip}</li>)}</ul>}
