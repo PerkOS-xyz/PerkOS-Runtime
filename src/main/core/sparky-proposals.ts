@@ -42,6 +42,7 @@ export type SettingCall =
   | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
   | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
   | ['projects.setRouter', string, true | null | { moves: boolean }]
+  | ['projects.update', string, { excludedBuildAgents: string[] }]
   | ['projects.setMerger', string, Project['merger']]
   | ['projects.setMergePolicy', string, string[], number, number?, number?]
 
@@ -240,6 +241,11 @@ export function checkSetting(project: Project, computers: readonly Assignment[],
       if (current === undefined) throw new Error('Choose a routing computer first.')
       project.router = { ...current, moves: value }
       return row('whether the router moves tasks', routerLabel(current), routerLabel(project.router), ['projects.setRouter', id, { moves: value }], current)
+    }
+    case 'excludedBuildAgents': {
+      const current = project.excludedBuildAgents ?? []
+      const label = (ids: string[]) => ids.join(', ') || 'None'
+      return row('which agents are kept out of builds', label(current), label(value), ['projects.update', id, { excludedBuildAgents: value }])
     }
     case 'merger': {
       let next: Project['merger']

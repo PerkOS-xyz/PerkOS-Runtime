@@ -268,6 +268,7 @@ function projectSettings(project: Project) {
     reviewRoundLimit: project.reviewRoundLimit ?? REVIEW_ROUND_CAP,
     router: router === undefined ? null : { nodeId: router.nodeId, name: router.name },
     routerMoves: router?.moves === true,
+    excludedBuildAgents: project.excludedBuildAgents ?? [],
     merger: project.merger ?? null,
     mergeAfterApproval: project.mergeAfterApproval === true,
     autoRun: project.autoRun === true,
@@ -471,7 +472,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
   }, projectId, includeOpenTasks)
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
-  const projectActions: Record<SettingCall[0] | 'projects.closeCycle', (...args: unknown[]) => Project> = {
+  const updateProject = (id: unknown, patch: unknown) => ctx.projects.update(text(id, 'project'), projectPatch(patch))
+  const projectActions: Record<Exclude<SettingCall[0], 'projects.update'> | 'projects.closeCycle', (...args: unknown[]) => Project> = {
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
@@ -609,7 +611,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       name: text(field(value, 'name'), 'name'),
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
     }),
-    'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
+    'projects.update': updateProject,
     'projects.remove': id => {
       if (coordinate) {
         if (!paired) throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
@@ -673,7 +675,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const project = projectForAction(id)
       const computers = action.field === 'merger' || action.field === 'router' ? assignments(ctx, project) : []
       const [method, ...args] = checkSetting({ ...project }, computers, action).call
-      const updated = projectActions[method](...args)
+      const updated = method === 'projects.update' ? updateProject(args[0], args[1]) : projectActions[method](...args)
       ctx.get('log')?.write('info', 'project.setting_changed', {
         projectId: project.id, by, data: { field: action.field, value: action.value },
       })
