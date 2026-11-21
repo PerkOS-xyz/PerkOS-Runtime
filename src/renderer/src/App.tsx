@@ -935,11 +935,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
             onPickNode={pickNode}
-            onSend={text => {
+            onSend={(text, proposalId) => {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text)
+              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text, proposalId)
               return send.then(() => true, (error: unknown) => {
                 setNotice({ chatId: sparky.id, text: reason(error) })
                 return false
