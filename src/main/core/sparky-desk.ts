@@ -86,6 +86,12 @@ const RECOVERY_RETRY_MS = 60_000
 
 type SparkyRetry = { requestId: string; choice?: SparkyModelChoice }
 const generalStatus = /^(?:status(?: update)?(?: please)?|(?:(?:what(?:'s| is)|(?:show|give) me) (?:the |our |a )?(?:project )?status(?: update)?)|(?:how (?:are we|is the project) doing)|where (?:do we stand|does the project stand))[?.!]*$/i
+const statusInWords = [
+  generalStatus,
+  /^(?:(?:can|could) you (?:show|give) me (?:the |our |a )?(?:project )?status(?: update)?|project status(?: update)?|where are we (?:with|on) (?:this|the) project)(?:,? please)?[?.!]*$/i,
+  /^what needs (?:me|my attention)(?: today)?[?.!]*$/i,
+  /^¿?(?:qu[eé] me necesita(?: hoy)?|c[oó]mo va (?:el|este) proyecto|cu[aá]l es el estado del proyecto)[?.!]*$/i,
+]
 
 const aboutRuntime = /\b(?:build(?:er)?s?|merg(?:e[sd]?|ing)|pull[ -]requests?|PRs?|computers?|machines?|nodes?|Mac(?:s| Studio| mini)?)\b/i
 
@@ -530,7 +536,7 @@ export class SparkyDesk extends Service {
   }
 
   /**
-   * Ask Sparky. Its answer can show workload, or include the project status when it changed.
+   * Ask Sparky. Its answer can show workload or a requested project status.
    * @returns the answer's turn id.
    */
   send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry): { turnId: string } {
@@ -548,7 +554,9 @@ export class SparkyDesk extends Service {
     }
     const wantsBuilders = builderQuestion.test(text)
     const wantsDashboard = dashboardRequested.test(text)
-    const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || generalStatus.test(text.trim())
+    const wantsGeneralStatus = generalStatus.test(text.trim())
+    const wantsStatus = statusInWords.some(pattern => pattern.test(text.trim()))
+    const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || wantsStatus
     let snapshot: SparkyStatus | undefined
     let peers = new Map<string, PeerStatus>()
     let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
@@ -581,14 +589,14 @@ export class SparkyDesk extends Service {
         }
         message = { ...message, content }
         if (builders) return answered(withLocalUpdate({ ...message, id }, update))
-        if (message.content.trim() === STATUS_REPLY && !generalStatus.test(text.trim())) {
+        if (message.content.trim() === STATUS_REPLY && !wantsStatus) {
           throw new Error(snapshot === undefined ? STATUS_REPLY : STATUS_REPLY + '\n' + statusText(snapshot))
         }
-        if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
-        if (snapshot !== undefined && message.partial !== true
-          && (message.content.trim() === STATUS_REPLY || generalStatus.test(text.trim()))) {
+        if (snapshot !== undefined && message.partial !== true && wantsStatus) {
           this.post(projectId, snapshot, 'status-refresh-' + id)
-          return answered({ ...message, content: statusText(snapshot) })
+          if (wantsGeneralStatus || message.content.trim() === STATUS_REPLY) {
+            return answered({ ...message, content: statusText(snapshot) })
+          }
         }
         const result = pullRequest === undefined || message.partial === true
           ? await this.propose(projectId, message, id, canPropose, peers, text, signal)
@@ -799,13 +807,6 @@ export class SparkyDesk extends Service {
         return '- ' + agent.name + ' [' + agent.id + '] (' + (agent.runtime ?? 'runtime unknown') + '): ' + activity
       }),
     ])].join('\n')
-  }
-
-  private postChanged(projectId: string, status: SparkyStatus, id: string): void {
-    const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
-    const board = ({ at, failures, merged, summary, ...snapshot }: SparkyStatus) =>
-      JSON.stringify({ ...snapshot, summary: summary && { ...summary, since: undefined, mergedCount: undefined } })
-    if (previous?.card?.kind !== 'status' || status.summary?.mergedCount || board(previous.card.status) !== board(status)) this.post(projectId, status, id)
   }
 
   private statusPeriod(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
