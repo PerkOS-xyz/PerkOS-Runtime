@@ -1,7 +1,9 @@
 [
-  {"size":"1440x960","view":"settings-voice"},
-  {"size":"1440x960","view":"settings-voice-listening"},
-  {"size":"1440x960","view":"settings-voice-silent"},
+  {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
+  {"chat":"open","size":"1440x900","view":"sparky-pinned-proposal"},
+  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"},
+  {"chat":"closed","size":"1440x900","view":"board-idle-builders"},
+  {"chat":"closed","size":"1600x950","view":"home-idle-builders"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
@@ -48,6 +50,7 @@
   {"chat":"open","size":"1440x960","view":"nodes-map"},
   {"chat":"closed","size":"1440x960","view":"nodes-map"},
   {"chat":"open","size":"1440x1000","view":"home"},
+  {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
   {"chat":"open","size":"1440x960","view":"knowledge"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-merge-turn"},
@@ -74,7 +77,6 @@
   {"size":"520x760","view":"theme-proposal"},
   {"size":"420x900","view":"home"},
   {"chat":"open","size":"1024x1400","view":"sparky-workload-light"},
-  {"chat":"open","size":"1280x800","view":"sparky-task-stop"},
   {"chat":"open","density":"full","size":"1440x960","view":"desk-sparky"},
   {"size":"1280x800","view":"settings-computer"},
   {"size":"1280x800","view":"settings-computer-held"},
@@ -92,12 +94,10 @@
   {"chat":"open","size":"1440x960","view":"sparky-search"},
   {"chat":"open","size":"1440x900","view":"sparky-chat-dark"},
   {"chat":"open","size":"1440x900","view":"sparky-chat-light"},
-  {"chat":"open","size":"1440x900","view":"sparky-pinned-proposal"},
-  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"},
   {"chat":"open","size":"1440x900","view":"home-sparky-recovery"},
   {"chat":"open","size":"1280x800","view":"project-sparky-recovery"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-closed"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"},
-  {"chat":"closed","size":"1440x900","view":"board-idle-builders"},
-  {"chat":"closed","size":"1600x950","view":"home-idle-builders"}
+  {"size":"1440x960","view":"settings-voice-listening"},
+  {"size":"1440x960","view":"settings-voice-silent"}
 ]
