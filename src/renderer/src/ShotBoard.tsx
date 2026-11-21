@@ -163,18 +163,24 @@ const statusMessage: ChatMessage = {
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const recoveryShot = shot === 'project-sparky-recovery'
-const sparkyShot = workloadShot || stopShot || recoveryShot
+const searchShot = shot === 'sparky-search'
+const pinnedShot = shot === 'sparky-pinned-proposal'
+const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
+const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
 const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
+  if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
+  const narrow = window.matchMedia('(max-width: 1279px)').matches
+  const shotWidth = pinnedShot ? (narrow ? 320 : 480) : shot === 'sparky-workload-light' ? 320 : 360
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
-    files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
+    files: !sparkyShot && !narrow,
     center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
-    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? (shot === 'sparky-workload-light' ? 320 : 360) : Number(composerWidth),
+    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? shotWidth : Number(composerWidth),
   }))
   if (composerWidth !== null) {
     window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
@@ -227,8 +233,32 @@ if (shot === 'board' || deskShot) {
             ...message,
             sparkyFailure: { ...message.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen 4B' } },
           })
+          if (chatToneShot) return [
+            { role: 'user', content: 'What should we check before the release?', at: now - 60_000 },
+            { role: 'assistant', content: 'The demo is ready. Please check the runtime notes and the board layout before we ship.', at: now },
+          ]
           if (stopShot) return [stopMessage]
+          if (pinnedShot) return [{
+            id: 'proposal-demo', role: 'assistant', at: now - 120_000, content: 'Review the release checks.',
+            card: { kind: 'proposal', available: true, intro: 'I can create a task to review the release checks.',
+              rows: [{ label: 'Create Review the release checks', details: ['Compare the runtime checks across both computers.'] }] },
+          }, ...[
+            'Device pairing checks passed.',
+            'The release notes are ready for review.',
+            'The checkout tests finished on both computers.',
+            'The runtime checks finished on Mac Studio.',
+            'The update flow changes merged.',
+          ].map((line, i): ChatMessage => ({
+            id: 'news-' + i, role: 'assistant', at: now - (5 - i) * 10_000, content: line,
+            card: { kind: 'news', items: [{ what: 'sparky', name: 'Sparky', line }] },
+          }))]
           if (workloadShot) return [workloadMessage]
+          if (searchShot) return [
+            { role: 'user', content: 'What is left on TASK-384?', at: now - 4 * 60_000 },
+            { role: 'assistant', content: 'TASK-384 is ready for review. The builder added the empty state and checked the layout on a phone.', at: now - 3 * 60_000 },
+            { role: 'user', content: 'Thanks. Anything else waiting on me?', at: now - 2 * 60_000 },
+            { role: 'assistant', content: 'The release notes are ready for your approval.', at: now - 60_000 },
+          ]
           if (waitStatus) return [{
             id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
           }]
