@@ -17,7 +17,7 @@ const shorten = (text: string, length = 34): string => (text.length <= length ? 
  * or the person names with @Name answer after it. Then one chat per agent,
  * about the work that agent does in this project.
  */
-export function ProjectChat({ project, sparky, team, tasks, work, speaker, answering, history, live, notice, onSpeaker, onSend, onCleared }: {
+export function ProjectChat({ project, sparky, team, tasks, work, speaker, answering, history, live, completed, notice, onSpeaker, onSend, onCleared }: {
   project: Project
   sparky: Bot | undefined
   /** The business's agents, Sparky aside. */
@@ -29,6 +29,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   answering: (botId: string) => boolean
   history: ChatMessage[]
   live: LiveTurn | undefined
+  completed?: ChatMessage | undefined
   notice: string | undefined
   onSpeaker: (botId: string | undefined) => void
   onSend: (text: string) => void
@@ -145,11 +146,14 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               key={speaker ?? 'team'}
               draftKey={'team:' + projectChatId(project.id, speaker)}
               compact
+              multilineComposer
+              liveTalk
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}
               lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP}</p>)}
               history={shown}
               live={live}
+              completed={completed}
               notice={notice}
               placeholder={agent === undefined ? 'Message the team or @Name' : `Ask ${agent.name} about this project`}
               onSend={onSend}

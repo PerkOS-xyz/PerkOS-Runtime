@@ -12,6 +12,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat } from '../src/main/core/project-chat'
+import { needsYou } from '../src/shared/needs-you'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, splitReviewDiff, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
@@ -417,7 +419,44 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it.each(['configured check', 'denied command', 'failed launch'])('routes blocked proof from a %s', async kind => {
+it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a refused edit from a %s', async kind => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  await ctx.plugin(Coordinator)
+  const command = "cd worktree && git diff origin/main -- src/main/core/sparky-desk.ts | head\npython3 - <<'PY'\nfrom pathlib import Path\nPath('src/main/core/sparky-desk.ts').write_text('changed')\nPY"
+  const refusal: RuntimeChunk = kind === 'sandbox tool result'
+    ? { type: 'tool', tool: { id: 'edit', name: 'bash', title: '$ cd worktree', command, state: 'failed', output: '[sandbox: command denied]' } }
+    : { type: 'command', outcome: 'denied', input: { command } }
+  const questions = () => ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')
+  const refused = 'The builder could not run ' + command
+  buildReports = [refusal]
+  buildResult = refused
+  const cards: unknown[] = []
+  ctx.on('tasks/changed', (_projectId, tasks) => {
+    const card = tasks.find(task => task.id === t.id)
+    if (card) cards.push([card.result, card.error, card.reviewNotice, card.blockedProof])
+    if (kind !== 'retry limit' && card?.attempt?.runNumber === 2) {
+      buildReports = []
+      buildResult = 'Made the change with the editing tool.'
+    }
+  })
+
+  ctx.work.start(t.id, { kind: 'person' })
+  if (kind === 'retry limit') {
+    const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
+    await expect.poll(questions).toEqual([expect.objectContaining({ taskId: t.id, text: question })])
+    expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: question })
+    expect(asked.map(request => request.bot.id)).toEqual([author.id, author.id, author.id])
+  } else {
+    await expect.poll(() => ctx.projects.task(t.id)?.result).toBe('Made the change with the editing tool.')
+    expect(asked.map(request => request.bot.id)).toEqual([author.id, author.id])
+    expect(questions()).toEqual([])
+  }
+  expect(asked[1]?.messages[0]?.content).toContain('use your editing tool to make the change')
+  expect(JSON.stringify([asked[1]?.messages[0]?.content, cards, questions()])).not.toContain('git diff origin/main')
+})
+
+it.each(['configured check', 'denied check', 'failed launch'])('routes blocked proof from a %s', async kind => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
   reviewer(ctx)
@@ -427,7 +466,7 @@ it.each(['configured check', 'denied command', 'failed launch'])('routes blocked
   mkdirSync(folder)
   ctx.projects.setFolder(project.id, folder)
   const configured = kind === 'configured check'
-  const command = configured ? 'npm run verify' : kind === 'denied command' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
+  const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
   writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { verify: 'echo repeated-proof-output' } }))
   writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: kind === 'failed launch' ? [] : [{ command, label: 'Repeat test' }] }))
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
@@ -464,7 +503,7 @@ it.each(['configured check', 'denied command', 'failed launch'])('routes blocked
   } else {
     expect(current.reviewAttempt).toBeUndefined()
     expect(current.reviewRounds).toBe(1)
-    if (kind === 'denied command') expect(current.proof).toEqual([expect.objectContaining({ command, status: 'skipped' })])
+    if (kind === 'denied check') expect(current.proof).toEqual([expect.objectContaining({ command, status: 'skipped' })])
     expect(current.status).toBe('Review')
     expect(current.reviewNotice).toContain('Run it here, approve without it, or change the task.')
     expect(review).toContain('The person will decide about the blocked proof.')
@@ -1011,7 +1050,7 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   const approved = ctx.work.approve(t.id)
   await expect.poll(() => finishShip).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
-  expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Person decided.')
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Approved by the person.')
   releaseReview('Redo it.\nVERDICT: send back')
   await ctx.work.reviewTasks()
   finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
@@ -1022,12 +1061,47 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
   expect(asked.filter(request => !request.reviewOnly)).toHaveLength(0)
 })
+it('approves a task stopped at the reviewer round limit and publishes both approval stages', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  await ctx.plugin(ProjectChat)
+  const folder = machines.at(-1)!.dir
+  ctx.projects.record(t.id, {
+    status: 'Review', result: 'Result', worktree: folder, reviewRounds: 3,
+    reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.',
+  })
+  const question = { id: 'q', kind: 'question', from: 'sparky', fromName: 'Sparky', to: 'person', taskId: t.id, text: 'Review the change', ts: Date.now() } as const
+  const count = () => needsYou(project, ctx.projects.board(project.id), [question]).length
+  const board = () => callTool({ call: async () => ctx.projects.board(project.id) } as unknown as CoordinatorClient, 'board', { project: project.id })
+  let finishShip!: (value: Awaited<ReturnType<typeof shipping.shipTask>>) => void
+  vi.spyOn(shipping, 'shipTask').mockImplementation(() => new Promise(resolve => { finishShip = resolve }))
+
+  expect(count()).toBe(1)
+  const approving = ctx.work.approve(t.id)
+  await expect.poll(() => finishShip).toBeDefined()
+  expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('You approved it. Opening the pull request.')
+  expect(await board()).toEqual([expect.objectContaining({ notice: 'Approved by the person.' })])
+  expect(count()).toBe(0)
+  finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
+
+  expect(reviewCardLine('reviewer', await approving)).toBe('You approved it. Waiting for its merge turn.')
+  expect(count()).toBe(0)
+  const lines = ctx.projectChat.history(project.id).map(line => line.content)
+  expect(lines).toEqual(expect.arrayContaining([
+    expect.stringContaining('You approved it. Opening the pull request.'),
+    expect.stringContaining('You approved it. Waiting for its merge turn.'),
+  ]))
+  expect(lines.join(' ')).not.toContain('The person stopped it')
+})
+
 it('person send back aborts the pending reviewer', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => asked.length).toBe(1)
-  ctx.work.sendBack(t.id, 'Person note')
+  ctx.work.sendBack(t.id, 'Person note', 'person')
+  const board = await callTool({ call: async () => ctx.projects.board(project.id) } as unknown as CoordinatorClient, 'board', { project: project.id })
+  expect(board).toEqual([expect.objectContaining({ notice: 'Sent back by the person.' })])
   await expect.poll(() => asked[0]?.signal.aborted).toBe(true)
   ctx.projects.setReview(project.id, 'person')
   await expect.poll(() => ctx.work.states().length).toBe(0)
@@ -1338,7 +1412,7 @@ it('API send back cancels locally before forwarding to an offline owner', async 
   } finally { api.dispose() }
 })
 it('Stop aborts a running review and leaves no person-decided notice', async () => {
-  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => asked.length).toBe(1)
@@ -1346,7 +1420,9 @@ it('Stop aborts a running review and leaves no person-decided notice', async () 
   expect(asked[0]?.signal.aborted).toBe(true)
   await expect.poll(() => ctx.work.states().length).toBe(0)
   expect(asked[0]?.signal.aborted).toBe(true)
-  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Review stopped')
+  expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('The person stopped it. Review it yourself, or start it again.')
+  const board = await callTool({ call: async () => ctx.projects.board(project.id) } as unknown as CoordinatorClient, 'board', { project: project.id })
+  expect(board).toEqual([expect.objectContaining({ notice: 'Stopped by the person.' })])
 })
 it('a queued review is removed on cancellation without waiting for a busy agent', async () => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx); reviewer(ctx)
@@ -1761,7 +1837,7 @@ it('runs merges on one computer one after another, and does not count a failed c
   const order: string[] = []
   let release!: () => void
   const work = ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: (options: mergePolicy.MergeOptions) => Promise<T>): Promise<T> }
-  const attempt = <T>(run: () => Promise<T>) => work.inMergeLine(t, options => options.runAttempt!(run))
+  const attempt = <T>(run: () => Promise<T>) => work.inMergeLine(t, options => options.runAttempt!(run, () => {}))
   const first = attempt(async () => { order.push('first starts'); await new Promise<void>(resolve => { release = resolve }); order.push('first ends'); return 1 })
   const second = attempt(async () => { order.push('second starts'); return 2 })
   await expect.poll(() => order).toEqual(['first starts'])
@@ -2131,7 +2207,7 @@ it('saves the reported review identity independently of later agent changes', as
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
 })
 
-it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+it('records an unnamed default when the reviewer runtime names no model', async () => {
   const ctx = await machine()
   const { task: t } = task(ctx)
   reviewer(ctx)
@@ -2140,7 +2216,7 @@ it('keeps a new review model unknown when the runtime has no default and names n
   vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '', modelSource: 'default' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
@@ -3376,10 +3452,12 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   const usage = vi.spyOn(ctx.usage, 'record')
   runtimeTelemetry = true
   const { task: t, author, project } = task(ctx)
-  const reader = reviewer(ctx)
+  const builtin = ctx.runtimes.get('builtin')!
+  ctx.effect(() => ctx.runtimes.add({ ...builtin, id: 'claude-code', status: async () => ({ ...await builtin.status(), id: 'claude-code', defaultModel: 'sonnet', models: ['sonnet'] }) }))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')!
   ctx.work.start(t.id)
   await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
+  const reader = reviewer(ctx, 'Reviewer', 'claude-code')
   const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id })
   await ctx.work.reviewTasks()
   const { turnId } = ctx.chats.send(author.id, 'Say hello')
@@ -3392,12 +3470,17 @@ it('journals one run per build, review, chat and coordinator turn and links usag
     expect(entries.filter(entry => (entry.data as { kind: string }).kind === kind)).toEqual([expect.objectContaining({
       agentId, attemptId: expect.any(String), runId: expect.any(String),
       data: expect.objectContaining({
-        runtime: expect.any(String), model: 'actual-model-20261118', cliVersion: '1.2.3', effort: 'high',
+        runtime: expect.any(String), model: 'actual-model-20261118', modelSource: 'reported', cliVersion: '1.2.3', effort: 'high',
         firstOutputMs: expect.any(Number), durationMs: expect.any(Number), outcome: 'done', turns: 1,
         tokens: { input: 1200, output: 30, cached: 100 },
       }),
     })])
   }
+  const started = (await ctx.log.query({ eventPrefix: 'review.started' })).entries.find(entry => entry.reviewId === review.id)
+  expect(started?.data).toMatchObject({ runtime: 'claude-code', modelSource: 'default' })
+  expect(started?.data).not.toHaveProperty('model')
+  await expect.poll(async () => (await ctx.log.query({ eventPrefix: 'review.verdict' })).entries.find(entry => entry.reviewId === review.id)?.data)
+    .toMatchObject({ runtime: 'claude-code', model: 'actual-model-20261118', modelSource: 'reported' })
   const build = entries.find(entry => (entry.data as { kind: string }).kind === 'build')!
   expect(usage).toHaveBeenCalledWith(expect.objectContaining({
     taskId: t.id, projectId: project.id, attemptId: build.attemptId, runId: build.runId, model: 'actual-model-20261118',
@@ -3405,7 +3488,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   expect(usage).toHaveBeenCalledWith(expect.objectContaining({ chatId: author.id, runId: turnId }))
 })
 
-it('journals an unknown model and omits counts when the runtime reports neither', async () => {
+it('omits the model and counts when the runtime reports neither', async () => {
   const ctx = await machine()
   await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
   vi.spyOn(ctx.runtimes.get('builtin')!, 'status').mockResolvedValue({
@@ -3414,7 +3497,7 @@ it('journals an unknown model and omits counts when the runtime reports neither'
   await ctx.work.consult('Pick an agent')
   const { entries } = await ctx.log.query({ eventPrefix: 'run.finished' })
   expect(entries).toHaveLength(1)
-  expect(entries[0]?.data).toMatchObject({ model: 'unknown' })
+  expect(entries[0]?.data).not.toHaveProperty('model')
   expect(entries[0]?.data).not.toHaveProperty('tokens')
 })
 

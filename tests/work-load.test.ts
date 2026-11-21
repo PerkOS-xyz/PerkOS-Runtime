@@ -1,4 +1,7 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+import type { Task } from '../src/shared/contract'
+import type { MergeOptions } from '../src/main/core/reviewer-merge'
+import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge-turn'
 import { Work } from '../src/main/core/work'
 
 it('reports builder capacity using executing builds while queued work waits', () => {
@@ -32,8 +35,10 @@ it('holds queued reviews for the gap while builder reservations and active merge
   const updater = { takingGap: false }
   const runs = new Map([['review', { review: true, state: { state: 'queued' } }]])
   const merging = new Set<string>()
+  const mergeCheckStops = new Map<string, Set<AbortController>>()
+  const waitingForMergeTurn = new Set<AbortController>()
   const work: Work = Object.assign(Object.create(Work.prototype), {
-    ctx: { nodes: { updater } }, runs, merging, reviewing: new Set(), mergeBusy: new Set(),
+    ctx: { nodes: { updater } }, runs, merging, mergeCheckStops, waitingForMergeTurn, reviewing: new Set(), mergeBusy: new Set(),
     baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
   })
 
@@ -51,4 +56,48 @@ it('holds queued reviews for the gap while builder reservations and active merge
   runs.get('review')!.state.state = 'queued'
   merging.add('approved-task')
   expect(work.computerBusy()).toBe(true)
+  const merge = new AbortController()
+  mergeCheckStops.set('approved-task', new Set([merge]))
+  waitingForMergeTurn.add(merge)
+  expect(work.computerBusy()).toBe(false)
+  waitingForMergeTurn.delete(merge)
+  expect(work.computerBusy()).toBe(true)
+})
+
+it('times out in the local merge queue and skips the expired job when its holder finishes', async () => {
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes: {}, projects: { task: () => undefined }, get: () => undefined, emit: vi.fn() },
+    mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
+    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
+    mergeOptions: () => ({}),
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+  const task = (code: string) => ({ id: code, code, projectId: 'project' }) as Task
+  let markReady!: () => void
+  let releaseHolder!: () => void
+  const ready = new Promise<void>(resolve => { markReady = resolve })
+  const holder = new Promise<void>(resolve => { releaseHolder = resolve })
+  const first = work.inMergeLine(task('TASK-343'), options => options.runAttempt!(() => {
+    markReady()
+    return holder
+  }, () => {}))
+  await ready
+
+  const timeout = new AbortController()
+  const clock = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeout.signal)
+  const waiting = vi.fn()
+  const run = vi.fn(async () => {})
+  try {
+    const second = work.inMergeLine(task('TASK-344'), options => options.runAttempt!(run, () => {}, waiting))
+    expect(clock).toHaveBeenCalledWith(MERGE_TURN_WAIT_MS)
+    expect(waiting).toHaveBeenCalledWith('Waiting for the project merge turn for 0s (held by TASK-343).')
+    const rejected = expect(second).rejects.toBeInstanceOf(MergeTurnWaitExpired)
+    timeout.abort()
+    await rejected
+  } finally {
+    clock.mockRestore()
+    releaseHolder()
+    await first
+  }
+  await work.inMergeLine(task('TASK-345'), options => options.runAttempt!(async () => {}, () => {}))
+  expect(run).not.toHaveBeenCalled()
 })

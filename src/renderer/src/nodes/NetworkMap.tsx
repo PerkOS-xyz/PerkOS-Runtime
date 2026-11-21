@@ -1,3 +1,4 @@
+import { NodeFingerprint } from './NodeFingerprint'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -351,6 +352,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
     ? phoneRings(model)
     : networkLayout(model.computers, model.mergerId, JSON.parse(orderKey)), [model, orderKey, phone])
   const scale = width === undefined || layout.width === 0 ? 1 : Math.min(1, width / layout.width)
+  const left = phone || width === undefined ? undefined : Math.max(0, (width - layout.width) / 2)
   const agents = model.computers.flatMap(computer => computer.agents)
   const working = agents.filter(agent => agent.state === 'working').length
   const byId = new Map(model.computers.map(computer => [computer.id, computer]))
@@ -373,7 +375,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
         {(['builder', 'reviewer', 'coordinator'] as const).map(role => <li key={role}><RoleBadge role={role} />{ROLE_NAME[role]}</li>)}
       </ul>
       <div className="netmap-frame" data-phone={phone} ref={frame} style={{ height: layout.height * scale }}>
-        <div className="netmap-stage" style={{ width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
+        <div className="netmap-stage" style={{ left, width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
           <svg className="netmap-lines" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} aria-hidden="true">
             {layout.lines.map(line => <line key={line.id} className="netmap-link" data-offline={byId.get(line.id)?.online === false} x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />)}
             {layout.agents.map(point => {
@@ -399,19 +401,22 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
                 ...(nodes === undefined ? [] : numbers.map(([label, value]) => `${label} ${value === '—' ? 'unavailable' : value}`)),
               ].filter(Boolean).join(', ')
               return (
-                <label key={card.id} className="netmap-card" data-selected={computer.id === selectedId} data-merger={isMerger} data-online={computer.online} data-problem={computer.notice !== undefined} style={{ left: card.x, top: card.y, width: card.w, height: card.h }}>
-                  <input className="netmap-sr" type="radio" name={group} value={computer.id} aria-label={summary} checked={computer.id === selectedId} onChange={() => onSelect(computer.id)} />
-                  <span className="netmap-card-top">
-                    <DeviceTile device={computer.device} />
-                    <span className="netmap-card-name">{computer.name}</span>
-                    {isMerger && <span className="netmap-pill">MERGER</span>}
-                  </span>
-                  <span className="netmap-sub">{subLine(computer)}</span>
-                  {showState && <StateBar agents={computer.agents} />}
-                  {nodes !== undefined && <span className="netmap-card-numbers" aria-hidden="true">
-                    {numbers.map(([label, value]) => <span key={label}><strong>{value}</strong> {label}</span>)}
-                  </span>}
-                </label>
+                <div key={card.id} className="netmap-card" data-selected={computer.id === selectedId} data-merger={isMerger} data-online={computer.online} data-problem={computer.notice !== undefined} style={{ left: card.x, top: card.y, width: card.w, height: card.h }}>
+                  <label className="netmap-card-choice">
+                    <input className="netmap-sr" type="radio" name={group} value={computer.id} aria-label={summary} checked={computer.id === selectedId} onChange={() => onSelect(computer.id)} />
+                    <span className="netmap-card-top">
+                      <DeviceTile device={computer.device} />
+                      <span className="netmap-card-name">{computer.name}</span>
+                      {isMerger && <span className="netmap-pill">MERGER</span>}
+                    </span>
+                    <span className="netmap-sub">{subLine(computer)}</span>
+                    {showState && <StateBar agents={computer.agents} />}
+                    {nodes !== undefined && <span className="netmap-card-numbers" aria-hidden="true">
+                      {numbers.map(([label, value]) => <span key={label}><strong>{value}</strong> {label}</span>)}
+                    </span>}
+                  </label>
+                  <NodeFingerprint value={computer.fingerprint} local={computer.here} />
+                </div>
               )
             })}
           </fieldset>

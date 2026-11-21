@@ -43,6 +43,8 @@ Event cursors live for this coordinator process; a new process starts with the c
 
 ## Board screenshots
 
+Before a release build, run `npm run build:desk-snapshot` to refresh the bundled public desk catalogue from PerkOS, then run `npm run build`. The generated `public-snapshot.json` seeds offline first runs. Local builds can use the checked-in snapshot when offline.
+
 To capture the board for a layout change, run `npm run build`, then:
 
 ```sh
@@ -52,3 +54,20 @@ npm run shot -- --size 1280x800 --view board --chat open --out .perkos/proof/boa
 `--chat closed` hides the chat. The command opens the built board with demo data in an offscreen
 window, so it never touches your own projects. It needs a desktop session: an agent cannot run it,
 and Linux without a display needs `xvfb-run -a`.
+
+To register a capture view, add a `*.shot.mjs` file in
+`src/renderer/src/capture-views/` exporting an array of view definitions.
+Each definition has a `name` and a `component` matching a named export in a
+`Shot*.tsx` file. Set `componentFile` to the filename without its extension
+when it differs from the export name. Set `ready` when the view needs a selector other than
+`[data-shot-ready]`. The runner forwards `--chat`, `--team`, and `--density`;
+a definition can set additional query values with `query`. Put fixture
+expectations in a neighboring `*.test.mjs` file.
+
+For task proof, add a uniquely named JSON array to `.perkos/proof/shots/`.
+The app reads groups in filename order and captures the first eight requests.
+Use `01-<task-code>.json` for the current task and a `90-inherited-` prefix
+for retained proof groups. Keep the capture registry proof under
+`90-inherited-00-capture-registry.json`. The old `01-capture-registry.json`
+name is reserved and sorts at the same inherited position so task proof takes
+priority. Older tasks' `shots.json` sorts at the position of `50-legacy.json`.

@@ -80,12 +80,24 @@ it('renders only the current work and Review lines in both views and uses the mo
   expect(review().getAttribute('aria-label')).toBe(reviewLabel(reviewLine(input)))
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   checkLines()
-  const cycle = host.querySelector('select[aria-label="Cycle"]')
-  await act(async () => {
-    cycle.value = 'earlier'
-    cycle.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  const cycle = host.querySelector('button[aria-label="Cycle"]')
+  expect(cycle.textContent).toBe('Cycle 2')
+  expect(cycle.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => cycle.click())
+  const options = host.querySelectorAll('[role="listbox"][aria-label="Cycle"] [role="option"]')
+  expect([...options].map(option => option.textContent)).toEqual([
+    expect.stringMatching(/^Cycle 1 · closed .+ · \d+ done$/), 'Cycle 2',
+  ])
+  expect(options[1].getAttribute('aria-selected')).toBe('true')
+  await act(async () => options[0].click())
+  expect(cycle.textContent).toBe(options[0].textContent)
+  expect(cycle.getAttribute('aria-expanded')).toBe('false')
+  expect(host.querySelector('.board-progress').textContent).toContain('Read only')
   expect(host.querySelectorAll('.column-progress')).toHaveLength(0)
+  await act(async () => cycle.click())
+  await act(async () => host.querySelector('[role="listbox"][aria-label="Cycle"] [role="option"]:last-child').click())
+  expect(cycle.textContent).toBe('Cycle 2')
+  checkLines()
 })
 
 it('draws cells in crews order with this computer first and agrees with both Compact heads', async () => {

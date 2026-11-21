@@ -1,6 +1,6 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type MergePath } from './task-journal'
-import { journalModel } from './run-journal'
+import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -13,6 +13,7 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
+import { type DeskOrigin, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
@@ -27,9 +28,9 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
-import { CHECKS_OUTSIDE_TEST, isReviewDecision } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -82,8 +83,10 @@ export type WorkRecord = Partial<{
   commandAttempt: Task['commandAttempt']
   blockedProof: NonNullable<Task['blockedProof']> | null
   commandBlockId: string | null
+  editRetries: number | null
   attempt: Task['attempt']
   waitNotice: string | null
+  connectionRetry: Task['connectionRetry'] | null
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
@@ -133,6 +136,7 @@ export type WorkRecord = Partial<{
   diffStart: string | null
   diffBase: string | null
   mergeCheckOutput: string | null
+  mergeCheckReuse: string | null
   pr: string | null
   dispatchState: DispatchState | null
   proof: TaskProof[] | null
@@ -372,9 +376,18 @@ export class Projects extends Service {
   private desk(id: string): Pick<Project, 'desk' | 'team'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const desk = saved?.['desk']
-    const origin = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
+    const origin: DeskOrigin | undefined = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
       ? { id: (desk as { id: string }).id, version: (desk as { version: number }).version, name: (desk as { name: string }).name }
       : undefined
+    const descriptor = field(desk, 'descriptor')
+    if (origin !== undefined && descriptor !== undefined) {
+      try {
+        const checked = readDesk(descriptor)
+        if (checked.id === origin.id && checked.version === origin.version) origin.descriptor = checked
+      } catch {
+        // A project with an unreadable descriptor can still use its original catalogue version.
+      }
+    }
     const team = Array.isArray(saved?.['team'])
       ? saved['team'].flatMap((seat): import('../../shared/desks').ProjectSeat[] => {
         const each = seat as Record<string, unknown> | null
@@ -392,7 +405,7 @@ export class Projects extends Service {
    */
   setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name, ...(origin.descriptor === undefined ? {} : { descriptor: origin.descriptor }) }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
     return this.project(id)!
   }
 
@@ -489,9 +502,10 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, ...card } = value
+    const { tries, blockedAt, checksWithout, resumeManualMerge, mergeCheckReuse, ...card } = value
     return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
-      ...(checksWithout ? { checksWithout } : {}), ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
+      ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
+      ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
@@ -500,7 +514,7 @@ export class Projects extends Service {
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
       ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
-      resumeManualMerge: value.resumeManualMerge ?? null,
+      resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     })
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
@@ -756,11 +770,18 @@ export class Projects extends Service {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const creators = this.ctx.oplog.creators(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope, TASK)
+    let noticeDates: Map<string, string> | undefined
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
+        if (task === undefined) return []
+        if (task.reviewNotice && (UNTOUCHED_FAILURES.test(task.reviewNotice) || MERGE_CHECK_TIMEOUT.test(task.reviewNotice))) {
+          noticeDates ??= this.ctx.oplog.changedAt(scope, TASK, 'reviewNotice')
+          const at = Date.parse(noticeDates.get(task.id) ?? '')
+          if (Number.isFinite(at)) task.reviewNoticeAt = at
+        }
         const createdOn = creators.get(each.id)
-        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
+        return [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -1037,7 +1058,10 @@ export class Projects extends Service {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
         verdict: patch.state, reason: patch.note,
-        ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
+        ...(patch.state === 'reviewing' && { runtime: record.runtime, ...journalIdentity(patch.observedRuntime ?? { model: '' }, record.runtime, true) }),
+        ...(patch.finishedAt !== undefined && progress.state === 'reviewing' && {
+          runtime: record.runtime, ...journalIdentity(readRuntimeIdentity(progress.observedRuntime) ?? { model: '' }, record.runtime),
+        }),
         ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
         ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
           reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? this.reviewRoundLimit(record.projectId), metadata)),
@@ -1081,6 +1105,18 @@ export class Projects extends Service {
     const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
     const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode) : current
+    const waiting = current.dispatchState === 'queued' || current.dispatchState === 'after_update'
+    const move: BuildMove | undefined = reassigned && current.status === 'In progress'
+      && (waiting || current.dispatchState === 'working')
+      && (assignment.ownerNode !== current.ownerNode || (assignment.agentId ?? undefined) !== current.agentId)
+      ? {
+          id: randomUUID(),
+          from: { ownerNode: current.ownerNode ?? this.ctx.nodes.self().id, agentId: current.agentId ?? null },
+          to: { ownerNode: assignment.ownerNode ?? null, agentId: assignment.agentId ?? null },
+          state: waiting ? 'waiting' : 'running',
+        }
+      : undefined
+    const transfer = move?.state === 'waiting' && move.to.agentId !== null && (patch.status ?? current.status) === 'In progress'
     this.ctx.oplog.write(scope, TASK, id, {
       ...(place ? { pin: null, placement: { at: Date.now() } } : pinFields(patch.pin, reassigned, assignment, by)),
       ...(!place && current.placement !== undefined && (reassigned || patch.pin === true || (patch.status ?? current.status) !== 'Backlog')
@@ -1092,10 +1128,13 @@ export class Projects extends Service {
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
       ...(reassigned || place ? assignment : {}),
-      ...(reassigned ? { error: null, waitNotice: null } : {}),
+      ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
+      ...(current.connectionRetry !== undefined && patch.status !== undefined && patch.status !== 'In progress' ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
+      ...(transfer && move !== undefined ? { dispatchState: 'queued', ...(move.from.ownerNode !== move.to.ownerNode ? { worktree: null } : {}) } : {}),
+      ...(move === undefined ? {} : { [BUILD_MOVE]: move }),
     })
     const updated = this.task(id, project.id)!
     this.transition(current, updated, by)
@@ -1160,17 +1199,21 @@ export class Projects extends Service {
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
+      if (current.connectionRetry !== undefined && record.status !== 'In progress') {
+        fields.connectionRetry = null
+        fields.waitNotice = null
+      }
       fields.status = record.status
       fields.statusAt = Date.now()
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1191,12 +1234,12 @@ export class Projects extends Service {
     this.record(task.id, {
       status: 'Done', reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
       reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
-      mergeCheckOutput: null, catchUps: null, catchUp: null, error: null,
+      mergeCheckOutput: null, mergeCheckReuse: null, catchUps: null, catchUp: null, error: null,
     }, by)
     const request = task.mergeRequest
     if (request !== undefined && request.state !== 'merged' && request.state !== 'dismissed') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null,
+        state: 'dismissed', reason: '', blockedAt: null, mergeCheckOutput: null, mergeCheckReuse: '',
       })
     }
     this.ctx.get('log')?.write('info', 'task.note', { ...mergeJournal(task), by, data: { noteId: note.id, text: reason } })
@@ -1208,16 +1251,18 @@ export class Projects extends Service {
    * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     const reviewAgain = !decision.approval && current.status === 'Review'
       && (decision.status === undefined || decision.status === current.status)
       && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
-      reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
+      reviewAttempt: null, reviewNotice: decision.approval ? PERSON_APPROVED : decision.stop ? PERSON_STOPPED : reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
+      ...(decision.status !== undefined && decision.status !== 'In progress' && current.connectionRetry !== undefined
+        ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
     this.transition(current, this.task(id)!, by)
@@ -1361,6 +1406,7 @@ export class Projects extends Service {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
+      else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)
       else if (event) this.step(after, event, by)
     }
   }

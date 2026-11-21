@@ -1,9 +1,11 @@
+import { NodeFingerprint } from './NodeFingerprint'
+import { LocalUpdate } from './LocalUpdate'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, ComputerVersion, NodeView, Project } from '../../../shared/contract'
+import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -16,38 +18,13 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { computerUpdateLine, nodeLine } from './nodeLine'
+import { nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
+import { useBuilderIdle } from './useBuilderIdle'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
-
-const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>, string> = {
-  settling: 'Waiting for merges to settle',
-  'merge gap': 'Updating after this merge check',
-  'merge check': 'Waiting for a running merge check',
-  'current work': 'Waiting for current work to finish',
-  sparky: 'Waiting for Sparky’s chat',
-  retry: 'Waiting to retry',
-  installing: 'Installing update',
-}
-
-function UpdateWait({ computer }: { computer: ComputerVersion }) {
-  const since = computer.updatePendingSince
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (since === undefined) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1_000)
-    return () => clearInterval(timer)
-  }, [since])
-  if (!computer.updatingTo) return null
-  const minutes = since === undefined ? undefined : Math.max(0, Math.floor((now - since) / 60_000))
-  const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer)
-  return <p>{minutes === undefined ? '' : `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · `}{waiting}</p>
-}
 
 interface SavedAgent {
   bot: Bot
@@ -158,17 +135,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const computer = useComputer()
   const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
+  const workload = useBuilderIdle()
+  const routing = (id: string | undefined, online: boolean) => id === undefined ? null :
+    <ComputerRouting overview={overview} id={id} computer={online ? workload?.computers.find(node => node.id === id) : undefined} />
   const statsFor = useActivityStats(nodes)
-  const [updateError, setUpdateError] = useState('')
-  const localUpdate = <>
-    <UpdateWait computer={computer} />
-    {computer.keepLatest && computer.updatingTo && computer.updateWaitReason !== 'installing' && <button type="button" className="ghost" onClick={() => {
-      setUpdateError('')
-      void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
-    }}>Update now</button>}
-    {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
-    {updateError && <p role="alert">{updateError}</p>}
-  </>
+  const localUpdate = <LocalUpdate computer={computer} />
   const [adding, setAdding] = useState(false)
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
@@ -188,6 +159,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     runtimes: local?.runtimes ?? [],
     activity: local?.activity,
     version: computer.version,
+    fingerprint: computer.fingerprint,
     versionCommit: computer.versionCommit,
   }
   const shownTeams = Object.fromEntries(Object.entries(teams).map(([id, team]) => [id, { ...team, bots: withSaved(team.bots, saved[id]) }]))
@@ -279,7 +251,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 today={<>
                   {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
-                  {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
+                  {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
@@ -300,11 +272,12 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', { version: computer.version })}</h2>
               <span>{buildStatus(computer.version, latestBuild)}</span>
               <span>This computer</span>
+              <NodeFingerprint value={computer.fingerprint} local />
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
               {localUpdate}
             </div>
             {loadPanel()}
-            {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
+            {routing(overview?.computer.id ?? local?.id, true)}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
           <div className="computer-empty">
@@ -321,13 +294,14 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
                 <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
+                <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
               {loadPanel(node.id, node.state !== 'online')}
-              {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
+              {routing(node.id, node.state === 'online')}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">

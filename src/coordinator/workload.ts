@@ -1,4 +1,5 @@
-import type { Bot, BuilderStatus, NodeLoad, NodeView, Project, Task, TaskStatus, WorkState } from '../shared/contract'
+import { builderIdleLine, builderIdleNotice, builderIdleText, explainBuilderIdle, freeBuilderSlots, hasReadyBuild, type BuilderIdleProject } from '../shared/builder-idle'
+import type { Bot, BuilderStatus, CoordinationMessage, NodeLoad, NodeView, Task, TaskStatus, WorkState } from '../shared/contract'
 import type { RouterStatus } from '../shared/routing'
 import type { Coordinator } from './client'
 
@@ -75,6 +76,8 @@ async function readComputer(client: Pick<Coordinator, 'call'>, computer: Compute
     ...(builderHold === undefined ? {} : { builderHold }),
     agents: bots ?? routing?.builders ?? [],
     work,
+    buildQueue: slots?.queued ?? routing?.queued,
+    buildsPaused: builderHold !== undefined || routing?.stopped === true || routing?.updating === true,
   }
 }
 
@@ -120,9 +123,10 @@ export async function readComputers(client: Pick<Coordinator, 'call'>, withActiv
 
 export async function workload(client: Pick<Coordinator, "call">, project?: string, includeOpenTasks = false) {
   const readBoard = (id: string) => client.call<Task[]>('tasks.list', [id])
-  const projectIds = project === undefined
-    ? client.call<Pick<Project, 'id'>[]>('projects.list').then(projects => projects.map(p => p.id))
-    : Promise.resolve([project])
+  const allProjects = project === undefined ? client.call<BuilderIdleProject[]>('projects.list') : undefined
+  const projectIds = allProjects !== undefined
+    ? allProjects.then(projects => projects.map(p => p.id))
+    : Promise.resolve([project!])
   const [ids, { nodes, readings }] = await Promise.all([projectIds, readComputers(client, true)])
   const liveProjects = new Set(readings.flatMap(({ work }) =>
     (work ?? []).filter(run => run.state === 'working').map(run => run.projectId)))
@@ -133,6 +137,34 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     Promise.allSettled(extraIds.map(readBoard)),
   ])
   const tasks = boards.flat()
+  const capacity = readings.map(({ id, online, builderSlots, buildQueue, buildsPaused, work }) => ({
+    id, online: online && !buildsPaused, ...builderSlots,
+    queued: work?.some(run => run.state === 'queued' && run.phase === undefined) ? 1 : buildQueue,
+  }))
+  let idleNotice: string | undefined
+  let idled: ReturnType<typeof explainBuilderIdle>
+  if (capacity.some(computer => freeBuilderSlots(computer) > 0) && !boards.some(board => hasReadyBuild(board))) {
+    const projects = await (allProjects ?? client.call<BuilderIdleProject[]>('projects.list').catch(() => undefined))
+    if (projects !== undefined) {
+      const metadata = new Map(projects.map(each => [each.id, each]))
+      if (project !== undefined && !metadata.has(project)) metadata.set(project, { id: project, name: project })
+      const knownBoards = new Map(ids.map((id, index) => [id, boards[index]!]))
+      const inputs = await Promise.all([...metadata.values()].map(async each => ({
+        project: each,
+        tasks: knownBoards.get(each.id) ?? await readBoard(each.id).catch(() => undefined),
+        messages: project === undefined || project === each.id
+          ? await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [each.id]).then(result => result?.messages ?? [], () => [])
+          : [],
+      })))
+      if (inputs.every(input => input.tasks !== undefined)) {
+        idled = explainBuilderIdle(inputs.map(input => ({ ...input, tasks: input.tasks! })), capacity, nodes[0]!.id, project)
+        if (idled !== undefined && includeOpenTasks) {
+          idleNotice = builderIdleNotice(idled, projects.filter(each => project === undefined || each.id === project), nodes)
+        }
+      }
+    }
+  }
+  const free = new Map(idled?.free.map(computer => [computer.id, freeBuilderSlots(computer)]))
   const activityTasks = [...tasks, ...activityBoards.flatMap(board => board.status === 'fulfilled' ? board.value : [])]
   const activityBoardErrors = activityBoards.flatMap((board, i) => board.status === 'rejected'
     ? [{ project: extraIds[i], reason: errorText(board.reason) }] : [])
@@ -142,10 +174,12 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     // Review runs use the review round's ID in tasks.work.
     for (const review of task.reviews ?? []) cards.set(review.id, task)
   }
-  const computers = readings.map(({ agents, work, ...computer }) => {
+  const computers = readings.map(({ agents, work, buildQueue, buildsPaused, ...computer }) => {
     const active = new Map(work?.filter(run => run.state === 'working').map(run => [run.agentId, run]))
+    const available = free.get(computer.id)
     return {
       ...computer,
+      ...(available === undefined ? {} : { idleReason: builderIdleLine(available) }),
       agents: agents.map(({ id, name, runtime, model }: Agent) => {
         const run = active.get(id)
         const task = run && cards.get(run.taskId)
@@ -202,6 +236,8 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
   }))
   return {
     project: project ?? null, computers, tasks: totals, charts,
+    ...(idled === undefined ? {} : { idleReason: idled.idleReason, waitingGroups: idled.waitingGroups, idleSummary: builderIdleText(idled) }),
+    ...(idleNotice === undefined ? {} : { idleNotice }),
     ...(openTaskGroups && { openTaskGroups }),
     ...(activityBoardErrors.length > 0 && { activityBoardErrors }),
   }

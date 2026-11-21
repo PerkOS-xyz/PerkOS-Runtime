@@ -2,20 +2,20 @@
 const { app, BrowserWindow } = require('electron')
 const { resolve, dirname } = require('node:path')
 const { mkdir, writeFile } = require('node:fs/promises')
+async function writeArtifact(path, bytes) {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, bytes)
+}
+
 const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
-const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
-const maximized = view === 'board-maximized'
-const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
-const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
-const settingsBottom = view === 'project-settings-bottom'
-const settingsLimits = view === 'project-settings-limits'
-const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
-const views = 'board|board-maximized|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard'
-if (!size || !option('--out') || !views.split('|').includes(view) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
+const { discoverViews } = require('./shot-views.cjs')
+const views = discoverViews()
+const capture = views.get(view)
+if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error(`Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -33,205 +33,28 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   console.log(`Starting ${view} capture at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
-    const window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
-    window.webContents.on('console-message', details => {
-      if (details.level === 'error') rendererErrors.push(details.message)
-    })
-    window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
+    let window
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: maximized || projectSettings ? 'board' : homeKnowledge ? 'home' : view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}) } })
-      const readySelector = view === 'editor' ? '[data-shot-ready] .cm-scroller'
-        : view === 'settings-models' ? '[data-shot-ready] .models li'
-        : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
-        : view === 'settings-computer-held' ? '[data-shot-ready] .computer-pressure-notice'
-        : view === 'settings-computer' ? '[data-shot-ready] .computer-load-card[data-measured="true"]'
-        : view === 'account' || view === 'settings-profile' ? '[data-shot-ready] #profile-name[value]:not([value=""])'
-        : view === 'knowledge' ? '[data-shot-ready] .brain canvas'
-        : view === 'desk-wizard' ? '.desk-theme .theme-preview'
-        : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
-        : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
-      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
-      if (homeKnowledge) {
-        await window.webContents.executeJavaScript(`(async () => {
-          const waitFor = async selector => {
-            let element = document.querySelector(selector)
-            while (!element) {
-              await new Promise(resolve => setTimeout(resolve, 50))
-              element = document.querySelector(selector)
-            }
-            return element
-          }
-          document.querySelector('[aria-label="Minimize the knowledge graph and notes"]')?.click()
-          const graph = await waitFor('.home-card .home-knowledge .brain canvas')
-          const card = graph.closest('.home-card')
-          if (${homeKnowledgeMaximized}) {
-            card.querySelector('[aria-label="Maximize Knowledge graph"]').click()
-            await waitFor('dialog[open] .brain canvas')
-          } else {
-            card.scrollIntoView({ block: 'center', behavior: 'instant' })
-          }
-          await document.fonts.ready
-          await new Promise(resolve => setTimeout(resolve, 450))
-        })()`)
-      }
-      if (view === 'editor') {
-        await window.webContents.executeJavaScript(`(() => {
-          const pane = document.querySelector('.board-area')
-          const tabs = pane.querySelector('.desk-center-tabs')
-          const editor = pane.querySelector('.desk-editor')
-          const header = editor.querySelector('.desk-editor-head')
-          const scroller = editor.querySelector('.cm-scroller')
-          const code = editor.querySelector('.code-view')
-          if (!scroller) throw new Error('Project code editor did not load')
-          const matches = (actual, expected) => Math.abs(actual - expected) <= 1
-          const checkLayout = () => {
-            const area = pane.getBoundingClientRect()
-            const outer = editor.getBoundingClientRect()
-            const inner = code.getBoundingClientRect()
-            const scroll = scroller.getBoundingClientRect()
-            const padding = getComputedStyle(editor)
-            if (!matches(outer.top, tabs.getBoundingClientRect().bottom) ||
-                !matches(area.bottom, innerHeight) ||
-                !matches(inner.left, area.left + parseFloat(padding.paddingLeft)) ||
-                !matches(inner.right, area.right - parseFloat(padding.paddingRight)) ||
-                !matches(inner.top, header.getBoundingClientRect().bottom) ||
-                !matches(inner.bottom, area.bottom - parseFloat(padding.paddingBottom)) ||
-                !matches(scroll.height, inner.height - code.clientTop * 2)) {
-              throw new Error('Code editor must fill the center pane below the tabs and file header')
-            }
-            return inner.width
-          }
-          const closedWidth = checkLayout()
-          if (scroller.scrollHeight <= scroller.clientHeight ||
-              !['auto', 'scroll'].includes(getComputedStyle(scroller).overflowY)) {
-            throw new Error('Long files must overflow inside the code editor')
-          }
-          scroller.scrollTop = scroller.scrollHeight
-          if (scroller.scrollTop <= 0 || document.scrollingElement.scrollHeight > innerHeight) {
-            throw new Error('Scrolling must move the code without growing the page')
-          }
-          scroller.scrollTop = 0
-          if (!${editorWithChat} && innerWidth >= 1280) {
-            for (const panel of document.querySelectorAll('.desk-side')) {
-              panel.dataset.open = 'true'
-              if (checkLayout() >= closedWidth) throw new Error('Editor must shrink when a side panel opens')
-              panel.dataset.open = 'false'
-              if (!matches(checkLayout(), closedWidth)) throw new Error('Editor must expand when a side panel closes')
-            }
-          }
-        })()`)
-      }
-      if ((editorWithChat || view === 'knowledge' || view === 'desk-sparky') && Number(size[1]) >= 1280) {
-        const layoutError = await window.webContents.executeJavaScript(`(() => {
-          const workspace = document.querySelector('.desk-workspace')
-          if (!workspace) return 'Project desk did not render'
-          const files = workspace.querySelector('.desk-left')
-          const chat = workspace.querySelector('.desk-right[data-open="true"]')
-          const center = workspace.querySelector('.board-area')
-          const editor = ${editorWithChat}
-          if (!chat) return 'Project chat panel must be open'
-          if (editor && files?.dataset.open !== 'true') return 'Files must be open on Editor'
-          if (!editor && files) return 'Files must appear only on Editor'
-          if (!center) return 'Project desk center did not render'
-          const left = editor ? files.getBoundingClientRect().right : workspace.getBoundingClientRect().left
-          const bounds = center.getBoundingClientRect()
-          const right = chat.getBoundingClientRect().left
-          if (Math.abs(bounds.left - left) > 1 || Math.abs(bounds.right - right) > 1) {
-            return 'The center must fill the space between the visible panels: expected ' + left + '–' + right +
-              ', measured ' + bounds.left + '–' + bounds.right
-          }
-        })()`)
-        if (layoutError) throw new Error(`${view} at ${size[0]}: ${layoutError}`)
-      }
-      if (view === 'devices') {
-        await window.webContents.executeJavaScript(`new Promise((resolve, reject) => {
-          const panel = document.querySelector('.devices-mcp')
-          const open = panel?.querySelector('button')
-          if (!open) return reject(new Error('Agent pairing button missing'))
-          const observer = new MutationObserver(() => {
-            if (panel.querySelector('pre')) { observer.disconnect(); resolve() }
-          })
-          observer.observe(panel, { childList: true, subtree: true })
-          open.click()
-        })`)
-      }
-      if (projectSettings) {
-        await window.webContents.executeJavaScript(`(async () => {
-          const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
-          const settingsButton = () => Array.from(document.querySelectorAll('.project-head button'))
-            .find(button => button.textContent === 'Project settings' && button.getClientRects().length)
-          if (!settingsButton()) document.querySelector('.project-control-more button')?.click()
-          settingsButton()?.click()
-          await frame()
-          const page = document.querySelector('main[aria-label="Project settings"]')
-          if (!page) throw new Error('Project settings did not open')
-          const section = ${settingsLimits} ? 'Review and merge' : ${settingsBottom} ? 'Board' : 'Workspace'
-          Array.from(page.querySelectorAll('nav button')).find(button => button.textContent === section)?.click()
-          await frame()
-          if (${settingsBottom}) {
-            const limit = page.querySelector('[data-review-limit]')
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(limit, '8')
-            limit.dispatchEvent(new Event('input', { bubbles: true }))
-            const content = page.querySelector('.project-settings-content')
-            content.scrollTop = content.scrollHeight
-          }
-          if (${settingsLimits}) {
-            const limits = page.querySelector('.project-merge-limits')
-            limits.open = true
-            limits.scrollIntoView({ block: 'center' })
-          }
-        })()`)
-      }
-      if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
-      if (view === 'nodes-map') {
-        await window.webContents.executeJavaScript(`(() => {
-          const row = document.querySelector('.netmap-panel [data-bot="l1"]')
-          const status = Array.from(row?.querySelectorAll('.netmap-doing') ?? [])
-            .find(label => label.textContent === 'Cannot run commands')
-          if (!status || !row.querySelector('.netmap-row-name')?.textContent.startsWith('Builder')) {
-            throw new Error('Builder command status did not render in the Nodes map')
-          }
-          row.scrollIntoView({ block: 'center', behavior: 'instant' })
-          const bounds = status.getBoundingClientRect()
-          if (bounds.height === 0 || bounds.top < 0 || bounds.bottom > innerHeight) {
-            throw new Error('Builder command status is outside the screenshot')
-          }
-        })()`)
-      }
-      if (view === 'board' && option('--chat') !== 'closed') {
-        const layout = await window.webContents.executeJavaScript(`(async () => {
-          const transcript = document.querySelector('.room-conversation > .transcript')
-          const composer = document.querySelector('.room-conversation > .composer')
-          const room = document.querySelector('.room')
-          const check = (ok, message) => { if (!ok) throw new Error(message) }
-          check(transcript && composer && room, 'Real project conversation must render')
-          check(transcript.querySelectorAll('.board-card-live').length === 24, 'Review notices must be inside transcript')
-          const bounds = () => { const r = composer.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height } }
-          const before = bounds()
-          check(before.height > 0 && before.top >= 0 && before.bottom <= innerHeight && before.left >= 0 && before.right <= innerWidth, 'Composer must be fully visible')
-          check(transcript.scrollHeight > transcript.clientHeight, 'Fixture must overflow transcript')
-          check(['auto', 'scroll'].includes(getComputedStyle(transcript).overflowY), 'Transcript must scroll')
-          const ancestors = []
-          for (let node = transcript.parentElement; node; node = node.parentElement) {
-            ancestors.push([node, node.scrollTop])
-            check(node.scrollHeight <= node.clientHeight + 1, 'Conversation ancestor overflows: ' + node.className)
-          }
-          transcript.scrollTop = 0
-          const first = transcript.firstElementChild.getBoundingClientRect().top
-          transcript.scrollTop = transcript.scrollHeight
-          await new Promise(resolve => requestAnimationFrame(resolve))
-          check(transcript.scrollTop > 0 && transcript.firstElementChild.getBoundingClientRect().top < first, 'Transcript contents must move')
-          check(JSON.stringify(bounds()) === JSON.stringify(before), 'Scrolling must not move composer')
-          check(ancestors.every(([node, top]) => node.scrollTop === top), 'Only transcript may scroll')
-          transcript.scrollTop = 0
-          return { composer: before, transcript: { height: transcript.clientHeight, scrollHeight: transcript.scrollHeight, scrollTop: transcript.scrollTop }, reviewNotices: 24, onlyTranscriptScrolls: true }
-        })()`)
-        await mkdir(dirname(resolve(option('--out'))), { recursive: true })
-        await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
-        console.log('Chat layout assertions passed:', JSON.stringify(layout))
-      }
+      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+      window.webContents.on('console-message', details => {
+        if (details.level === 'error') rendererErrors.push(details.message)
+      })
+      window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
+    } catch (error) {
+      return toolFailure("Capture window could not start: " + error)
+    }
+    try {
       const contents = window.webContents
-      const changedLayout = projectSettings || view === 'nodes-map'
+      const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query }
+      await window.loadFile(resolve('out/renderer/index.html'), { query })
+      const readySelector = capture.ready ?? '[data-shot-ready]'
+      await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      const out = resolve(option('--out'))
+      const context = { contents, view, size, option, out, writeArtifact }
+      await capture.prepare?.(context)
+      if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+      await capture.check?.(context)
+      const changedLayout = capture.paint
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
         ? await new Promise(resolve => {
@@ -243,9 +66,7 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
       if (image.isEmpty()) return toolFailure('Capture returned an empty image')
       const captured = image.getSize()
       if (captured.width !== Number(size[1]) || captured.height !== Number(size[2])) throw new Error(`Capture size was ${captured.width}x${captured.height}, expected ${size[1]}x${size[2]}`)
-      const png = image.toPNG()
-      const out = resolve(option('--out'))
-      await mkdir(dirname(out), { recursive: true }); await writeFile(out, png)
+      await writeArtifact(out, image.toPNG())
       console.log(`${out} (${size[1]}x${size[2]})`)
       clearTimeout(timeout); finish(0)
     } catch (error) {
@@ -253,5 +74,5 @@ if (!size || !option('--out') || !views.split('|').includes(view) || (option('--
       else if (/render frame (?:was )?disposed\b|object has been destroyed/i.test(String(error))) toolFailure(String(error))
       else checkFailure(String(error))
     }
-  }).catch(error => toolFailure('Capture window could not start: ' + error))
+  }, error => toolFailure('Capture window could not start: ' + error))
 }

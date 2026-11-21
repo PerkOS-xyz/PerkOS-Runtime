@@ -770,7 +770,7 @@ it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', a
 
 it('keeps a standing question across an app update', async () => {
   const ctx = await machine(); const { task, project } = board(ctx)
-  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  stuck(ctx, task.id, 'Review stopped.', STUCK_MS + 1)
   await ctx.repair.pass()
   const first = ctx.projects.task(task.id)!.repair!
   for (const message of questions(ctx, project.id)) ctx.coordinator.close(project.id, message.id, 'Read it')
@@ -833,7 +833,7 @@ it.each([true, false])('only skips Person decided when approved and awaiting mer
 
 it('recognizes a standing question saved with the old versioned signature', async () => {
   const ctx = await machine(); const { task, project } = board(ctx)
-  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  stuck(ctx, task.id, 'Review stopped.', STUCK_MS + 1)
   const since = ctx.oplog.changedAt(`project:${project.id}`, 'task', 'reviewNotice').get(task.id)!
   const done = [repairSignature(task.id, 'person', 'the person stopped it', 'version-A', since)]
   ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done, times: [], note: '' } })

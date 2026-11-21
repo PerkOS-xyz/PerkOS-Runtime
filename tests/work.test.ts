@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
@@ -68,7 +68,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs'>, log = false): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -92,6 +92,103 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('continues the same build after two drops without sending it to Backlog', async () => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [50, 100] }, true)
+  try {
+    const draft = setup(ctx).task('Recover this')
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
+    ctx.projects.setFolder(draft.projectId, folder)
+    ctx.projects.setAccess(draft.projectId, 'full')
+    const states: Task[] = []
+    ctx.on('tasks/changed', (_projectId, tasks) => {
+      const current = tasks.find(task => task.id === draft.id)
+      if (current !== undefined) states.push(current)
+    })
+    const folders: string[] = []
+    reply = async function* (request) {
+      const workspace = request.workspace!.folder
+      folders.push(workspace)
+      if (folders.length === 1) {
+        writeFileSync(join(workspace, 'kept.txt'), 'unfinished work')
+        throw new Error('Reconnecting... 2/5 (unexpected status 503 Service Unavailable)')
+      }
+      expect(readFileSync(join(workspace, 'kept.txt'), 'utf8')).toBe('unfinished work')
+      if (folders.length === 2) throw new Error('stream disconnected before completion')
+      yield 'Finished the work.'
+    }
+    ctx.work.start(draft.id, { kind: 'person' })
+    await until(() => ctx.projects.task(draft.id)?.status === 'Review' && ctx.work.states().length === 0)
+    expect(folders).toHaveLength(3)
+    expect(new Set(folders).size).toBe(1)
+    expect(states.every(task => task.status === 'In progress' || task.status === 'Review')).toBe(true)
+    expect(states.some(task => /Trying again at \d{2}:\d{2} \(2 of 5\)/.test(task.waitNotice ?? ''))).toBe(true)
+    expect(new Set(states.flatMap(task => task.attempt?.attemptId ?? [])).size).toBe(1)
+    expect(new Set(states.flatMap(task => task.attempt?.runId ?? [])).size).toBe(3)
+    expect(ctx.projects.task(draft.id)?.connectionRetry).toBeUndefined()
+    expect(ctx.projects.task(draft.id)?.waitNotice).toBeUndefined()
+    const finished = await ctx.log.query({ eventPrefix: 'task.run_finished' })
+    expect(finished.entries).toContainEqual(expect.objectContaining({
+      data: expect.objectContaining({ reason: 'stream disconnected before completion' }),
+    }))
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_' })
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: 'run.connection_dropped', data: expect.objectContaining({ reasonKind: 'server-error', tryNumber: 1, nextTryAt: expect.any(Number) }) }),
+      expect.objectContaining({ event: 'run.connection_dropped', data: expect.objectContaining({ reasonKind: 'stream-disconnected', tryNumber: 2, nextTryAt: expect.any(Number) }) }),
+      expect.objectContaining({ event: 'run.connection_recovered', data: expect.objectContaining({ tryNumber: 3 }) }),
+    ]))
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each([false, true])('rests the provider after five drops and tells the person once (alternate: %s)', async alternate => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5], connectionRestMs: 2_000 }, true)
+  try {
+    await ctx.plugin(ProjectChat)
+    const note = vi.spyOn(ctx.projectChat, 'note')
+    const { task, scout } = setup(ctx)
+    const draft = task('Wait for the service')
+    const spare = alternate ? ctx.bots.create({ name: 'Spare', role: 'builder', runtime: 'spare', model: '', instructions: '' }) : undefined
+    if (spare !== undefined) {
+      ctx.effect(() => ctx.runtimes.add({
+        ...fake, id: 'spare',
+        status: async () => ({ ...await fake.status(), id: 'spare', label: 'Spare' }),
+        async *chat() { yield { type: 'text', delta: 'Finished on the other provider.' } },
+      }))
+    }
+    let starts = 0
+    reply = async function* () {
+      starts++
+      if (starts <= 5) throw new Error('Connection reset without closing handshake')
+      yield 'Finished after the provider rested.'
+    }
+    ctx.work.start(draft.id, { kind: 'person' })
+    await until(() => alternate
+      ? ctx.projects.task(draft.id)?.status === 'Review'
+      : ctx.projects.task(draft.id)?.connectionRetry?.drops === 0)
+    expect(starts).toBe(5)
+    expect(ctx.projects.task(draft.id)).toMatchObject(alternate
+      ? { status: 'Review', agentId: spare?.id, result: 'Finished on the other provider.' }
+      : { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 0, at: expect.any(Number) } })
+    expect(await ctx.chats.pick(ctx.bots.get(scout)!)).toHaveProperty('status.state', 'busy')
+    expect(note).toHaveBeenCalledTimes(1)
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_dropped' })
+    expect(entries).toHaveLength(5)
+    expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ tryNumber: 5, nextTryAt: null }) }))
+    if (!alternate) {
+      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+      expect(ctx.projects.task(draft.id)).toMatchObject({ agentId: scout, result: 'Finished after the provider rested.' })
+      expect(starts).toBe(6)
+      expect(note).toHaveBeenCalledTimes(1)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
 
 it('journals the builder limit loaded at startup and each saved change', async () => {
   writeFileSync(join(dataDir, 'builder-settings.json'), JSON.stringify({ limit: 2 }))
@@ -401,7 +498,7 @@ exit 1
   let keepFailing = persistent
   let removedPath: string | undefined
   const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
-    if (!String(path).includes('/.perkos/.perkos-codex-tmp-')) return rm(path, options)
+    if (!basename(String(path)).startsWith('.perkos-codex-tmp-')) return rm(path, options)
     removedPath = String(path)
     expect(readFileSync(join(removedPath, 'scratch'), 'utf8')).toBe('temporary work')
     expect(options).toMatchObject({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
@@ -572,6 +669,29 @@ describe('builder slots', () => {
     return release
   }
 
+  it('holds queued builders with a temperature reason and resumes them when the computer cools', async () => {
+    const ctx = await core()
+    try {
+      const pressure = { pressure: true, thermalPressure: true }
+      ctx.provide('nodeLoad', pressure)
+      ctx.nodes.publishVersion()
+      expect(ctx.nodes.self()).toMatchObject({ pressure: true, thermalPressure: true })
+      const release = holdBuilders()
+      const queued = setup(ctx).task('Build after cooling')
+      ctx.work.start(queued.id)
+      await expect.poll(() => ctx.work.states().find(run => run.taskId === queued.id)).toMatchObject({
+        state: 'queued', activity: 'Waits for this computer to cool. It is too hot.',
+      })
+      expect(release.size).toBe(0)
+
+      pressure.pressure = pressure.thermalPressure = false
+      ctx.nodes.publishVersion()
+      expect(ctx.nodes.self()).not.toHaveProperty('thermalPressure')
+      await until(() => release.has(queued.agentId!))
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   function expectWaitLine(ctx: Context, task: Task, expected: string): void {
     const work = ctx.work.states()
     const run = work.find(each => each.taskId === task.id)
@@ -731,7 +851,7 @@ describe('builder slots', () => {
       await vi.advanceTimersByTimeAsync(0)
       ctx.work.start(queued.id)
       await vi.advanceTimersByTimeAsync(10_000)
-      ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+      ctx.nodes.updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true } as never
       ctx.work.start(deferred.id, { kind: 'person' })
       expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('after_update')
 
@@ -837,12 +957,97 @@ it('asks for focused builder tests when the app runs Tests', async () => {
   }
 })
 
+it('uses free builder slots until a forced turn and resumes held starts in request order after a newer update', async () => {
+  const updaterRoot = join(dataDir, 'runtime')
+  mkdirSync(join(updaterRoot, 'out'), { recursive: true })
+  let ctx = await core(undefined, undefined, undefined, true)
+  let release!: () => void
+  const working = new Promise<void>(resolve => { release = resolve })
+  reply = async function* () { await working; yield 'Done' }
+  const clock = vi.spyOn(Date, 'now')
+  let cleanup: string | undefined
+  try {
+    const long = setup(ctx).task('Long build')
+    const { task } = setup(ctx)
+    const duringWait = task('Starts while the update waits')
+    const first = task('First held start')
+    const second = task('Second held start')
+    const late = task('Held during installation')
+    ctx.work.start(long.id)
+    await until(() => ctx.projects.task(long.id)?.dispatchState === 'working')
+    let target = 'first-target'
+    const log = vi.fn()
+    const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
+    const updater = new AutoUpdate({
+      port: 0, recoveryLog: join(updaterRoot, 'recovery.log'), root: updaterRoot, version: 'old', enabled: true,
+      busy: () => ctx.work.computerBusy(true),
+      changed: () => ctx.nodes.publishVersion(),
+      drainForUpdate: pause => ctx.work.drainForUpdate(pause),
+      relaunch, log,
+      run: async (cwd, command, args) => {
+        if (command === 'npm') mkdirSync(join(cwd, 'out'))
+        if (args[0] === 'branch') return 'main'
+        if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
+        if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : target
+        if (args[0] === 'worktree' && args[1] === 'add') {
+          mkdirSync(args[3]!)
+          cleanup = join(args[3]!, '..')
+        }
+        return ''
+      },
+    })
+    ctx.nodes.updater = updater
+    const now = Date.now()
+    clock.mockReturnValue(now)
+    await updater.check(true)
+    clock.mockReturnValue(now + 10 * 60_000)
+    expect(await updater.beforeWork()).toBe(false)
+    expect(updater.updating).toBe(true)
+    ctx.work.start(duringWait.id)
+    await until(() => ctx.projects.task(duringWait.id)?.dispatchState === 'working')
+    expect(ctx.work.builderStatus().running).toBe(2)
+
+    clock.mockReturnValue(now + 40 * 60_000)
+    await updater.check(true)
+    expect(await updater.beforeWork()).toBe(true)
+    ctx.work.start(first.id)
+    ctx.work.start(second.id, { kind: 'person' })
+    expect([first, second].map(item => ctx.projects.task(item.id)?.dispatchState)).toEqual(['after_update', 'after_update'])
+    expect(relaunch).not.toHaveBeenCalled()
+
+    target = 'newer-target'
+    await updater.check(true, true)
+    release()
+    await until(() => !ctx.work.computerBusy(true))
+    await updater.workFinished()
+    expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target, heldStarts: 2 }))
+    expect(log.mock.calls.filter(([event]) => event === 'update.starts_allowed')).toHaveLength(1)
+    ctx.work.start(late.id)
+    expect(ctx.projects.task(late.id)?.dispatchState).toBe('after_update')
+
+    await ctx.fiber.dispose()
+    ctx = await core(undefined, undefined, undefined, true)
+    ctx.work.recover()
+    await until(() => [first, second, late].every(item => ctx.projects.task(item.id)?.status === 'Review'))
+    const starts = (await ctx.log.query({ eventPrefix: 'task.started' })).entries.reverse()
+    expect(starts.filter(entry => [first.id, second.id, late.id].includes(entry.taskId!)).map(entry => entry.taskId)).toEqual([first.id, second.id, late.id])
+    expect((await ctx.log.query({ eventPrefix: 'update.relaunched' })).entries).toEqual([
+      expect.objectContaining({ data: { target, waitedMs: expect.any(Number), heldStarts: 3, heldReviews: 0, beganStarts: 3 } }),
+    ])
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+    if (cleanup) rmSync(cleanup, { recursive: true, force: true })
+    clock.mockRestore()
+  }
+})
+
 it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
   let ctx = await core()
   try {
     await ctx.plugin(Log, { dataDir })
     const item = setup(ctx).task('After the update')
-    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    const updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true }
     ctx.nodes.updater = updater as never
     await ctx.work.assignAndStart(item.id, { kind: 'person' })
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
@@ -850,14 +1055,15 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     expect(ctx.work.computerBusy()).toBe(false)
     expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     updater.applying = true
-    expect(() => ctx.work.start(item.id)).toThrow('This computer is updating')
-    expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
+    ctx.work.start(item.id)
+    expect(ctx.projects.task(item.id)?.dispatchState).toBe('after_update')
+    expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries).toHaveLength(1)
     if (outcome === 'restart') {
       await ctx.fiber.dispose()
       ctx = await core()
       expect(ctx.work.recover()).toBe(0)
     } else {
-      updater.applying = updater.updating = false
+      updater.applying = updater.updating = updater.holdingStarts = false
       updater.beforeWork = async () => false
       ctx.nodes.publishVersion()
     }
@@ -898,7 +1104,7 @@ it('allows approval while an update waits for the computer', async () => {
   try {
     const item = setup(ctx).task('Ready for approval')
     ctx.projects.record(item.id, { status: 'Review', result: 'Result' })
-    ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+    ctx.nodes.updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true } as never
     await expect(ctx.work.approve(item.id)).resolves.toMatchObject({ status: 'Done' })
   } finally { await ctx.fiber.dispose() }
 })
@@ -1149,6 +1355,28 @@ describe('agents working their tasks', () => {
     }
   })
 
+  it('uses the current task when a merge retry declines to run', async () => {
+    const view = vi.fn()
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const item = setup(ctx).task('Approval withdrawn during retry')
+      ctx.projects.setReview(item.projectId, 'reviewer')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, {
+        status: 'Review', approvalBy: 'reviewer', reviewedBy: 'Reviewer', reviewedAt: Date.now() - 180_000,
+        pr: 'https://github.com/test/repo/pull/1',
+      })
+      const retry = vi.spyOn(ctx.work as unknown as { mergeAgain(taskId: string): Promise<boolean> }, 'mergeAgain')
+        .mockImplementation(async taskId => {
+          ctx.projects.record(taskId, { status: 'Backlog', approvalBy: null, pr: null })
+          return false
+        })
+      expect(await ctx.work.checkMerges()).toBe(0)
+      expect(retry).toHaveBeenCalledWith(item.id, expect.any(Number))
+      expect(view).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('reconciles merged work while an update waits', async () => {
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
@@ -1156,7 +1384,7 @@ describe('agents working their tasks', () => {
       const parent = setup(ctx).task('Merged during an update')
       ctx.projects.setFolder(parent.projectId, dataDir)
       ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
-      ctx.nodes.updater = { updating: true, beforeWork: async () => true } as AutoUpdate
+      ctx.nodes.updater = { updating: true, holdingStarts: true, beforeWork: async () => true } as AutoUpdate
       expect(await ctx.work.checkMerges()).toBe(1)
       expect(ctx.projects.task(parent.id)?.status).toBe('Done')
     } finally { await ctx.fiber.dispose() }
@@ -1231,7 +1459,7 @@ describe('agents working their tasks', () => {
     const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
     const ctx = await core({ view } as unknown as PullRequests)
     try {
-      ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+      ctx.nodes.updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true } as never
       const { task } = setup(ctx)
       const waiting = task('Approved')
       ctx.projects.setFolder(waiting.projectId, dataDir)
@@ -1454,6 +1682,8 @@ describe('agents working their tasks', () => {
       expect(existsSync(a.worktree!)).toBe(true)
       const firstAttempt = ctx.projects.task(a.id)!.attempt!
       expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
+      // Flush and close the original journal before the reloaded service uses it.
+      await ctx.fiber.dispose()
       const reloaded = await core()
       await reloaded.plugin(Log, { dataDir })
       try {
@@ -1487,12 +1717,23 @@ describe('agents working their tasks', () => {
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
         expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
         for (const attempt of [firstAttempt, secondAttempt]) {
-          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
-          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+          const expected = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
             ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
-          ]))
+          ]
+          // Log lines are written after the work they describe, so under load wait for them.
+          await expect.poll(async () => {
+            const found = (await reloaded.log.query({ attemptId: attempt.attemptId })).entries.map(line => line.event)
+            return expected.filter(event => !found.includes(event))
+          }, { timeout: workTimeout }).toEqual([])
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
+          const newestFirst = entries.map(line => line.event)
+          const sequence = ['review.verdict', 'review.queued', 'task.started']
+          expect(newestFirst.filter(event => sequence.includes(event))).toEqual(sequence)
+          const events = entries.map(line => line.event).reverse()
+          expect(events.filter(event => event === 'task.started')).toEqual(['task.started'])
+          expect(events.indexOf('task.started')).toBeLessThan(events.indexOf('task.finished'))
           for (const line of entries) {
             const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
             expect(line).toMatchObject({
@@ -1876,7 +2117,7 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     await until(() => ctx.projects.task(second.id)?.dispatchState === 'queued')
     const owns = ctx.projects.owns.bind(ctx.projects)
     const ownership = vi.spyOn(ctx.projects, 'owns').mockImplementation(item => item.id === second.id ? owned : owns(item))
-    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    const updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true }
     ctx.nodes.updater = updater as never
     ctx.nodes.publishVersion()
     expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
@@ -1886,7 +2127,7 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     expect(ctx.work.computerBusy()).toBe(!owned)
     expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
     ownership.mockRestore()
-    updater.updating = false
+    updater.updating = updater.holdingStarts = false
     updater.beforeWork = async () => false
     ctx.nodes.publishVersion()
     await until(() => ctx.projects.task(second.id)?.status === 'Review')
@@ -1918,7 +2159,7 @@ it('pauses a builder for an update and recovers its saved turn after restart', a
     ctx.work.start(item.id)
     await until(() => started)
     ctx.work.start(queued.id)
-    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    ctx.nodes.updater = { updating: true, holdingStarts: true, draining: true, applying: false, beforeWork: async () => true } as never
     expect(ctx.work.drainForUpdate()).toEqual([])
     expect(ctx.projects.task(queued.id)?.dispatchState).toBe('after_update')
     expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
@@ -1958,7 +2199,7 @@ it('posts one project chat line for each paused task in the same project', async
     ctx.work.start(first.id)
     ctx.work.start(second.id)
     await until(() => started === 2)
-    ctx.nodes.updater = { updating: true, draining: true, applying: false } as never
+    ctx.nodes.updater = { updating: true, holdingStarts: true, draining: true, applying: false } as never
     const codes = [first.code ?? first.id, second.code ?? second.id]
     expect(ctx.work.drainForUpdate(true)).toEqual(codes)
     expect(ctx.work.drainForUpdate(true)).toEqual([])

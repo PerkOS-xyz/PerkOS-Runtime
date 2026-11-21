@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -31,7 +31,7 @@ export interface BuilderStatus {
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default' | 'expected'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A runtime report about a command. */
 export type CommandOutcome = 'ran' | 'denied'
@@ -272,6 +272,8 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  reusedFrom?: number
+  savedMs?: number
   /** Reason the capture tool could not produce proof. */
   captureToolFailure?: string
   ownFailedFiles?: string[]
@@ -366,9 +368,13 @@ export interface TaskNote {
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
+  /** Automatic retries after a refused shell edit in the current build. */
+  editRetries?: number
   /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
+  /** Consecutive model connection drops in this build. A null time means retries are exhausted. */
+  connectionRetry?: { drops: number; at: number | null }
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -443,10 +449,11 @@ export interface Task {
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
+  mergeCheckReuse?: string
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -473,6 +480,8 @@ export interface Task {
   firstStartedAt?: number
   rebalanceNotice?: string
   reviewNotice?: string
+  /** When the current retryable merge notice was recorded. */
+  reviewNoticeAt?: number
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Captured diff size displayed while waiting for review. */
@@ -837,6 +846,9 @@ export interface HomeWorkload {
   openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
+  idleReason?: string
+  waitingGroups?: import('./builder-idle').WaitingGroup[]
+  idleNotice?: string
 }
 
 export interface ProjectHome {
@@ -1066,7 +1078,7 @@ export interface UsageRow {
   turns: number
 }
 
-/** How one of the person's computers is doing, as Settings shows it under Health. */
+/** How one of the person's computers is doing, as Activity shows it under Health. */
 export interface HealthComputer {
   nodeId: string
   name: string
@@ -1173,7 +1185,7 @@ export interface WindowErrorReport {
   components: string[]
 }
 
-/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1227,6 +1239,8 @@ export interface LinkPermission extends LinkPermissionDraft {
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  fingerprint?: string
+  problem?: string
   id: string
   name: string
   /** Paired from Connect your agent, with coordination as its highest scope. */
@@ -1272,7 +1286,9 @@ export interface CheckSlots {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  fingerprint?: string
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1285,6 +1301,7 @@ export interface ComputerVersion {
   keepLatest?: boolean
   updateDraining?: boolean
   updatePending?: boolean
+  updateForcedUntil?: number
   updatePendingSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
@@ -1312,6 +1329,7 @@ export interface NodeView extends ComputerVersion {
 export type RemoteReach = 'local' | 'network'
 
 export interface RemoteStatus {
+  fingerprint?: string
   reach?: RemoteReach
   enabled: boolean
   port: number
@@ -1365,6 +1383,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** Whether this Sparky request came from the local window and can produce proposals. */
+  sparkyRequest?: { canPropose: boolean }
+  replyTo?: string
+  sparkyFailure?: import('./sparky-recovery').SparkyFailure
   /** For assistant messages from the agent engine: the tools used on the way. */
   tools?: ToolView[]
   /** For assistant messages: runtime and model that answered. */
@@ -1375,6 +1397,9 @@ export interface ChatMessage {
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
   card?: import('./sparky-status').SparkyCard
+  /** Full actions on a project proposal card, and per-action outcomes on its result. */
+  sparkyProposal?: import('./sparky-proposal').RememberedAction[]
+  sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
 }
 
 /** Events the core pushes to clients. */
@@ -1470,6 +1495,8 @@ export interface NodeLoadSample {
   /** Available space on the volume holding the app data. */
   diskFreeBytes?: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
@@ -1481,6 +1508,14 @@ export interface NodeLoad {
   memoryPressure?: boolean
   latest: NodeLoadSample | null
   series: NodeLoadSample[]
+}
+
+/** A sharing computer replaces its previous view of this link with this one. */
+export interface LinkShare {
+  agents: LinkPermission['agents']
+  projects: LinkPermission['projects']
+  roster?: RosterNode
+  syncWrites: boolean
 }
 
 export type CoreEvent =
@@ -1509,6 +1544,7 @@ export type CoreEvent =
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; chatId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
+  | { type: 'turn/message'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
   // A tool started or finished; the same id comes again with its result.
@@ -1533,7 +1569,8 @@ export type CoreEvent =
   | { type: 'activity/link'; online: boolean }
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
-  | { type: 'node/reset'; nodeId: string }
+  | { type: 'node/reset'; nodeId: string; sharingChanged?: true }
+  | { type: 'link/share'; share: LinkShare }
 
 /** How a device chooses a folder on the computer that owns it. */
 export interface FolderInfo {
@@ -1571,13 +1608,14 @@ export interface PerkosApi {
   /** Desks: the templates a project starts from. Each is a file of data; the core reads it and applies the answers. */
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
-    get(id: string): Promise<import('./desks').Desk>
+    picker(): Promise<import('./desks').DeskPickerCatalogue>
+    get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>
@@ -1655,7 +1693,7 @@ export interface PerkosApi {
     sparky: {
       history(id: string): Promise<ChatMessage[]>
       /** Ask Sparky; the app shows where the project stands first when it changed. */
-      send(id: string, text: string): Promise<{ turnId: string }>
+      send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
@@ -1731,6 +1769,7 @@ export interface PerkosApi {
     file(id: string, path: string): Promise<TaskFileRead>
     writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     finishEditing(id: string): Promise<void>
+    runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
@@ -1740,7 +1779,8 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
-    send(text: string): Promise<{ turnId: string }>
+    retrySparky(chatId: string, requestId: string): Promise<void>
+    send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>

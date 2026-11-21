@@ -20,7 +20,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
-import { resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
+import { MERGE_TURN_WAITING, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
 
@@ -53,7 +53,7 @@ beforeAll(() => {
 })
 afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
 
-it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 'branch files'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' }, ...['check time', 'acceptance', 'branch files'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
@@ -63,6 +63,7 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
   const { base, head, tree } = approvalRefs
   scratchPush(dir, origin)
   let merged = false
+  let readable = false
   let mutate = () => {}
   ctx = new Context()
   await ctx.plugin(Log, { dataDir: dir })
@@ -71,6 +72,18 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
   await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
   const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: head }
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    ...(change === 'unreadable turn' ? {
+      mergeTurnStore: (repo: string, projectId: string) => {
+        const store = gitModule.gitMergeTurnStore(repo, projectId)
+        return {
+          ...store,
+          take: async (...args: Parameters<typeof store.take>) => {
+            if (!readable) throw new Error('Unreadable merge turn lease.')
+            return store.take(...args)
+          },
+        }
+      },
+    } : {}),
     pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
     github: async args => {
       if (args.includes('PUT')) { merged = true; return JSON.stringify({ merged: true }) }
@@ -94,6 +107,16 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
   const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
   try {
     await ctx.work.reviewTasks()
+    if (change === 'unreadable turn') {
+      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
+        taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
+      }))
+      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
+      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.blocked', expect.anything())
+      readable = true
+    }
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe('Waiting for checks on OTHER')
     mutate = () => {
       if (change === 'update') {
@@ -115,7 +138,7 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
         // Exercise the send-back writes without starting a builder in this merge fixture.
         const start = vi.spyOn(ctx!.work, 'start').mockImplementation(() => {})
         try { ctx!.work.sendBack(task.id, 'Please change this', 'person') } finally { start.mockRestore() }
-      } else if (change !== 'none') ctx!.projects.record(task.id, { [change]: change === 'status' ? 'Backlog' : 'Changed' } as Partial<Task>)
+      } else if (change !== 'none' && change !== 'unreadable turn') ctx!.projects.record(task.id, { [change]: change === 'status' ? 'Backlog' : 'Changed' } as Partial<Task>)
     }
     if (phase === 'queued') mutate()
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
@@ -126,7 +149,7 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
       mutate()
       writeFileSync(proceed, '')
     }
-    const shouldMerge = ['none', 'update', 'diff limit', 'check time'].includes(change)
+    const shouldMerge = ['none', 'update', 'diff limit', 'check time', 'unreadable turn'].includes(change)
     const notices: Record<string, string> = {
       stop: 'Merge stopped by the person.',
       'review mode': 'Waiting for you: person review required',
@@ -140,6 +163,10 @@ it.each([{ change: 'update', phase: 'queued' }, ...['check time', 'acceptance', 
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
     expect(merged).toBe(shouldMerge)
+    if (change === 'unreadable turn') {
+      expect(journal).toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
+      expect(journal).toHaveBeenCalledWith('info', 'merge.turn_released', expect.objectContaining({ taskId: task.id }))
+    }
     const setting = ({ 'review mode': 'review', 'sensitive paths': 'mergeSensitivePaths', 'line limit': 'mergeMaxLines', 'diff limit': 'mergeMaxDiff', 'check time': 'checkMinutes' } as Record<string, string>)[change]
     if (setting) {
       expect(journal).toHaveBeenCalledWith('info', 'merge.retried', expect.objectContaining({
@@ -550,6 +577,29 @@ const minute = 60_000
 type Inside = { reviewerMerge(...args: unknown[]): Promise<string | undefined>; mergeAgain(id: string): Promise<boolean>; merging: Set<string>; braked(): boolean }
 const inside = (work: Context) => work.work as unknown as Inside
 const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+
+it('resumes an approved merge with the saved GitHub refusal on the startup pass', async () => {
+  const notice = 'Waiting for you: GitHub could not merge pull request: Gh: Base branch was modified. Review and try the merge again. (HTTP 405)'
+  const { now, puts, runs } = await approved({ notice })
+  expect(now().reviewNotice).toBe(notice)
+  expect(puts).toHaveLength(0)
+  await expect.poll(() => now().reviewNotice, { timeout: 25_000 }).toBe(MERGED)
+  expect(puts).toHaveLength(1)
+  expect(runs()).toBe(1)
+  expect(now().approvalBy).toBe('reviewer')
+  noRepairTry(now())
+}, 30_000)
+
+it('keeps a reviewer-approved merge stopped after five base moves until the person retries', async () => {
+  const notice = 'Waiting for you: Main moved during five merge attempts.'
+  const { ctx: work, task, now, puts } = await approved({ notice })
+  await work.work.checkMerges()
+  expect(now().reviewNotice).toBe(notice)
+  expect(puts).toHaveLength(0)
+  await work.work.mergeDecision(task.id, task.id, true)
+  expect(now().reviewNotice).toBe(MERGED)
+  expect(puts).toHaveLength(1)
+}, 30_000)
 
 it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
   const { ctx: work, now, journal, puts, task, project } = await approved({ notice })

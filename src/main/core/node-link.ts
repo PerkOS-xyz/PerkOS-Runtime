@@ -5,6 +5,8 @@
  * and treats a silent socket as a dead one.
  */
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
+import { randomBytes } from 'node:crypto'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, type PublicJwk } from './node-key'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
@@ -26,10 +28,11 @@ export interface LinkEvents {
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
+  share?(share: Extract<CoreEvent, { type: 'link/share' }>['share']): boolean
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
-  reset(): void
+  reset(sharingChanged?: true): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
@@ -40,11 +43,14 @@ export interface LinkEvents {
 
 export interface LinkOptions {
   /**
-   * Sign a proof that this computer holds its key, for one request. A computer let in by the account is asked for
-   * one each time it opens a connection; one let in with a code is not, and what is sent is not read.
+   * Sign a proof that this computer holds its key for one request.
    * @returns the value of the `DPoP` header, or undefined when this computer has no key.
    */
   prove?: (request: { method: string; url: string }) => Promise<string | undefined>
+  /** Check the key proved in the ticket response, or the absence of one on older computers. */
+  acceptKey?: (key: PublicJwk | undefined) => boolean
+  /** Remember a verified key when the socket opens. */
+  learnKey?: (key: PublicJwk) => void
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
@@ -213,13 +219,14 @@ export class NodeLink {
    *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
    *   did not answer.
    */
-  private async admission(): Promise<{ ticket: string } | { token: string } | { refused: string } | 'unpaired' | undefined> {
+  private async admission(): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', this.url)
+    const nonce = randomBytes(24).toString('base64url')
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
     const answer = await fetch(page, {
       method: 'POST',
-      headers: { authorization: `Bearer ${this.token}`, ...(proof === undefined ? {} : { dpop: proof }) },
+      headers: { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) },
       signal: AbortSignal.timeout(15_000),
     // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
     }).catch(() => undefined)
@@ -227,10 +234,17 @@ export class NodeLink {
     if (answer.status === 401) return 'unpaired'
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
-    const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
+    const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
+    if (body === null || typeof body !== 'object') return undefined
     if (answer.status === 403 && body.proof === true && typeof body.error === 'string') return { refused: body.error }
-    return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
+    if (!answer.ok || typeof body.ticket !== 'string') return undefined
+    const key = publicJwk(body.key)
+    if (body.key !== undefined || body.keyProof !== undefined) {
+      const claims = key === undefined ? undefined : signedBy(body.keyProof, key, TICKET_PROOF)
+      if (claims?.['nonce'] !== nonce || claims['ticket'] !== body.ticket) return { refused: KEY_CHANGED }
+    }
+    return { ticket: body.ticket, ...(key === undefined ? {} : { key }) }
   }
 
   private connect(): void {
@@ -247,7 +261,10 @@ export class NodeLink {
         // Said only for the try that is still the link's: one that was stopped meanwhile has nothing to say.
         this.on.refused?.(key.refused)
         this.schedule()
-      } else this.dial(this.target(key), 'token' in key)
+      } else if (this.options.acceptKey?.('ticket' in key ? key.key : undefined) === false) {
+        this.on.refused?.(KEY_CHANGED)
+        this.schedule()
+      } else this.dial(this.target(key), 'token' in key, 'ticket' in key ? key.key : undefined)
     })
   }
 
@@ -255,8 +272,9 @@ export class NodeLink {
    * @param target - the socket's address.
    * @param byToken - whether the token itself opens it. A refusal then means this computer is unpaired there; a
    *   refused ticket only means it was too late, and the next try asks for another.
+   * @param key - the verified public key the other computer attached to its ticket.
    */
-  private dial(target: string, byToken: boolean): void {
+  private dial(target: string, byToken: boolean, key?: PublicJwk): void {
     const startedAt = Date.now()
     const started = performance.now()
     const socket = new WebSocket(target, { handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
@@ -294,6 +312,7 @@ export class NodeLink {
       end()
     }
     socket.on('open', () => {
+      if (key !== undefined) this.options.learnKey?.(key)
       opened = true
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = Date.now()
@@ -371,7 +390,15 @@ export class NodeLink {
         this.lastSeq = data.seq
       }
       const event = data.event
-      if (event.type === 'tasks/delta' || event.type === 'tasks') {
+      if (event.type === 'link/share') {
+        const { share } = event
+        const selection = (value: unknown) => value === 'all' || (Array.isArray(value) && value.every(id => typeof id === 'string'))
+        if (share == null || !selection(share.agents) || !selection(share.projects) || typeof share.syncWrites !== 'boolean') return
+        if (this.on.share?.(share)) {
+          this.boards.clear()
+          this.on.reset(true)
+        }
+      } else if (event.type === 'tasks/delta' || event.type === 'tasks') {
         const board = applyBoardEvent(this.boards.get(event.projectId), event)
         if (board === undefined) return
         this.boards.set(event.projectId, board)

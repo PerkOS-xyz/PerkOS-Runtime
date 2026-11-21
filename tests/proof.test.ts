@@ -135,8 +135,15 @@ describe('the checks a task goes through', () => {
       ctx.on('work/changed', states => {
         for (const state of states) if (state.activity !== undefined) activity.push(state.activity)
       })
+      // Proof is published before the build run finishes cleaning up.
+      const waitForReview = () => expect.poll(() => {
+        const current = ctx.projects.task(task.id)
+        return current?.status === 'Review' && current.reviewAttempt === undefined &&
+          current.dispatchState === undefined && !ctx.work.states().some(state => state.taskId === task.id)
+      }, { timeout: 20_000 }).toBe(true)
+
       ctx.work.start(task.id)
-      await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 20_000 }).toBe('Review')
+      await waitForReview()
       expect(ctx.projects.task(task.id)?.proof?.map(each => [each.label, each.status])).toEqual([['Tests', 'failed']])
       expect(runShell).toHaveBeenCalledWith(expect.objectContaining({ cwd: ctx.projects.task(task.id)?.worktree, timeoutMs: 25 * 60_000 }))
       expect(activity).toContain('Checking: node -e "require(\'fs\').existsSync(\'menu.txt\') || process.exit(1)"')
@@ -144,8 +151,21 @@ describe('the checks a task goes through', () => {
       // Sent back, the agent fixes it, and the new run's checks replace the old ones.
       ctx.work.sendBack(task.id, 'The menu file is missing.')
       await expect.poll(() => ctx.projects.task(task.id)?.proof?.[0]?.status, { timeout: 20_000 }).toBe('passed')
+      await waitForReview()
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', result: 'Wrote the menu.' })
       expect(ctx.projects.task(task.id)?.proof).toHaveLength(1)
+
+      const calls = runShell.mock.calls.length
+      ctx.work.sendBack(task.id, 'Keep the same menu.')
+      await expect.poll(() => ctx.projects.task(task.id)?.proof?.[0]?.note, { timeout: 20_000 })
+        .toMatch(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/)
+      expect(runShell).toHaveBeenCalledTimes(calls)
+
+      await waitForReview()
+      await ctx.work.runFreshChecks(task.id, { kind: 'person' })
+      expect(runShell).toHaveBeenCalledTimes(calls + 1)
+      expect(ctx.projects.task(task.id)?.proof?.[0]).toMatchObject({ status: 'passed' })
+      expect(ctx.projects.task(task.id)?.proof?.[0]?.note).not.toContain('Reused')
     } finally {
       runShell.mockRestore()
       await ctx.fiber.dispose()

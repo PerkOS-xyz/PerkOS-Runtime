@@ -20,14 +20,15 @@ import type { AgentPairing } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { type PublicJwk, signedBy } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { nodeFingerprint } from '../shared/key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
-import { endMessage, linkCall, permissionDraft, permissionEnd, taskInPermission } from './link-permission'
+import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, taskInPermission, versionForLink } from './link-permission'
 import type {} from './plugins/node-load'
 
 declare module '@deepseek-ai/cordis' {
@@ -112,7 +113,7 @@ interface Device {
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   /**
-   * Set for a computer let in by the account: the key it showed then. The link's token alone no longer opens a
+   * The public key of a linked computer. The link's token alone no longer opens a
    * connection for it: each time it asks for one it signs the asking with this key, which stays in its keychain.
    * A token copied from it is of no use on another machine.
    */
@@ -126,7 +127,7 @@ const PROOF_SKEW_MS = 120_000
 const MAX_PROOFS = 500
 
 /**
- * What a computer let in by the account is told when it asks for a connection without proving it holds its key.
+ * What a linked computer is told when it asks for a connection without proving it holds its key.
  * It is shown at that computer.
  */
 export const NEEDS_KEY = 'This link opens only for the computer that made it, which proves it with its key.'
@@ -214,6 +215,7 @@ export class RemoteAccess {
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
+  private readonly keyMismatches = new Set<string>()
   private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
   private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
@@ -221,7 +223,7 @@ export class RemoteAccess {
   /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
   private linkAsks: number[] = []
   /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
-  private readonly tickets = new Map<string, { deviceId: string; expiresAt: number }>()
+  private readonly tickets = new Map<string, { deviceId: string; expiresAt: number; key?: PublicJwk }>()
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
@@ -245,7 +247,8 @@ export class RemoteAccess {
   private dropped = 0
   /** The last evicted event that would otherwise survive a restart. */
   private replayDropped = 0
-  private readonly listeners = new Set<(encoded: (deltas: boolean) => string) => void>()
+  private readonly listeners = new Set<(encoded: (deltas: boolean) => string, event: CoreEvent, seq: number) => void>()
+  private readonly shares = new WeakMap<WebSocket, (permission: LinkPermission) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
   private readonly sessions = new Map<string, Session>()
   private ticker: NodeJS.Timeout | undefined
@@ -254,6 +257,7 @@ export class RemoteAccess {
   private readonly stopAccount: Array<() => void>
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
+    linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
     this.replayFile = join(options.dataDir, 'remote-events.json')
@@ -351,6 +355,14 @@ export class RemoteAccess {
     if (event === undefined) return
     const seq = ++this.seq
     const full = snapshot ?? event
+    if (event.type === 'node/reset' && event.sharingChanged) {
+      for (const [position, recent] of this.recent) {
+        if (recent.type !== 'node/event' || recent.nodeId !== event.nodeId) continue
+        this.recent.delete(position)
+        const key = snapshotKey(recent)
+        if (key !== undefined) this.snapshots.delete(key)
+      }
+    }
     // Activity is ephemeral: reconnect snapshots recompute its age at send time.
     if (event.type !== 'activity') {
       const key = snapshotKey(full)
@@ -371,7 +383,7 @@ export class RemoteAccess {
     const encode = (deltas: boolean): string => deltas && snapshot !== undefined
       ? (encodedDelta ??= JSON.stringify({ seq, event }))
       : (encodedFull ??= JSON.stringify({ seq, event: full }))
-    for (const listener of this.listeners) listener(encode)
+    for (const listener of this.listeners) listener(encode, full, seq)
   }
 
   private trimReplay(): void {
@@ -481,6 +493,10 @@ export class RemoteAccess {
     return devices
   }
 
+  private grantTo(nodeId: string): LinkPermission | undefined {
+    return this.devices().find(device => device.nodeId === nodeId)?.permission
+  }
+
   private fullPermission(): LinkPermission {
     return { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: Date.now(), givenBy: this.permissionGiver() }
   }
@@ -549,7 +565,10 @@ export class RemoteAccess {
     const status = this.status()
     for (const client of this.sockets.clients) {
       const permission = status.devices.find(device => device.id === (client as WebSocket & { deviceId?: string }).deviceId)?.permission
-      if (permission !== undefined) this.sendPermissionEnd(client, permission)
+      if (permission !== undefined) {
+        this.sendPermissionEnd(client, permission)
+        this.shares.get(client)?.(permission)
+      }
     }
     this.ctx.emit('remote/changed', status)
     return status
@@ -606,8 +625,10 @@ export class RemoteAccess {
   status(): RemoteStatus {
     const enabled = this.server !== undefined
     const urls = enabled ? this.urls() : []
+    const fingerprint = this.ctx.get('nodes')?.self().fingerprint
     return {
       enabled,
+      ...(fingerprint === undefined ? {} : { fingerprint }),
       reach: this.reach(),
       port: this.port,
       urls,
@@ -615,6 +636,8 @@ export class RemoteAccess {
       devices: this.devices().map((device): DeviceView => ({
         id: device.id,
         name: device.name,
+        ...(device.key === undefined ? {} : { fingerprint: nodeFingerprint(device.key) }),
+        ...(this.keyMismatches.has(device.id) ? { problem: KEY_CHANGED } : {}),
         pairedAt: device.pairedAt,
         ...(device.mcp === true ? { mcp: true } : {}),
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
@@ -701,11 +724,16 @@ export class RemoteAccess {
 
   /** Unpair a device and close its connection. */
   revoke(deviceId: string): RemoteStatus {
-    writeJson(this.devicesFile, this.devices().filter(device => device.id !== deviceId))
+    this.keyMismatches.delete(deviceId)
+    const devices = this.devices()
+    const grant = devices.find(device => device.id === deviceId)?.permission
+    writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
     for (const client of this.sockets.clients) {
-      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.close(4401, 'Unpaired')
+      if ((client as WebSocket & { deviceId?: string }).deviceId !== deviceId) continue
+      if (grant !== undefined) this.shares.get(client)?.({ ...grant, endedAt: Date.now() })
+      client.close(4401, 'Unpaired')
     }
     const session = this.sessions.get(deviceId)
     if (session !== undefined) {
@@ -783,6 +811,8 @@ export class RemoteAccess {
           const params = new URL(request.url ?? '/', 'http://local').searchParams
           const admitted = this.admit(request, params)
           if (admitted === undefined) {
+            // The caller may drop the socket while the refusal is being sent.
+            socket.once('error', () => socket.destroy())
             socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
             return
           }
@@ -796,13 +826,13 @@ export class RemoteAccess {
             })
             return
           }
-          const deviceId = admitted.deviceId
+          const { deviceId, key } = admitted
           const since = params.has('since') ? Number(params.get('since')) : NaN
           const boot = params.get('boot') ?? undefined
           const deltas = params.get('boardVersion') === String(BOARD_VERSION)
           const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
-            this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -927,6 +957,37 @@ export class RemoteAccess {
     return true
   }
 
+  private refusesKey(device: Device, shown: PublicJwk | undefined): boolean {
+    if (device.key === undefined || (shown !== undefined && thumbprintOf(device.key) === thumbprintOf(shown))) return false
+    if (!this.keyMismatches.has(device.id)) {
+      this.keyMismatches.add(device.id)
+      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
+        expectedFingerprint: nodeFingerprint(device.key),
+        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
+      } })
+      this.changed()
+    }
+    return true
+  }
+
+  private needsProof(device: Device): boolean {
+    return device.account !== undefined && device.key !== undefined
+  }
+
+  private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
+    const shown = device.nodeId === undefined ? undefined : proofKey(request.headers['dpop'])
+    const expected = device.key
+    const candidate = shown ?? expected
+    const proved = candidate !== undefined && this.proves(request, { ...device, key: candidate }, '/ticket') ? candidate : undefined
+    if (proved !== undefined && this.refusesKey(device, proved)) return { error: KEY_CHANGED, proof: true }
+    if (this.needsProof(device) && proved === undefined) return { error: NEEDS_KEY, proof: true }
+    const ticket = this.ticket(device.id, proved)
+    const key = this.ctx.get('nodes')?.key
+    const nonce = request.headers[TICKET_NONCE]
+    if (device.nodeId === undefined || key === undefined || typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(nonce)) return ticket
+    return { ...ticket, key: key.jwk, keyProof: key.sign(TICKET_PROOF, { nonce, ticket: ticket.ticket }) }
+  }
+
   /** The device a request names with its token, whether or not it is served right now. */
   private named(request: IncomingMessage): Device | undefined {
     if (!this.allows(request.socket.remoteAddress)) return undefined
@@ -935,24 +996,24 @@ export class RemoteAccess {
   }
 
   /** @returns a ticket that opens one connection for this device, soon. */
-  private ticket(deviceId: string): { ticket: string; expiresAt: number } {
+  private ticket(deviceId: string, key?: PublicJwk): { ticket: string; expiresAt: number } {
     const now = Date.now()
     for (const [key, each] of this.tickets) if (each.expiresAt <= now) this.tickets.delete(key)
     // The oldest go first: a device that asks again has no use for the one it asked for before.
     while (this.tickets.size >= MAX_TICKETS) this.tickets.delete(this.tickets.keys().next().value as string)
     const ticket = randomBytes(24).toString('base64url')
     const expiresAt = now + TICKET_TTL_MS
-    this.tickets.set(hash(ticket), { deviceId, expiresAt })
+    this.tickets.set(hash(ticket), { deviceId, expiresAt, ...(key === undefined ? {} : { key }) })
     return { ticket, expiresAt }
   }
 
   /**
    * Who may open a connection: the holder of a ticket, which a browser asks for first because it cannot send a
    * header with a WebSocket, or a program that sends its token in the header.
-   * @returns the device the connection belongs to, and whether all it may be told is to load the page again;
-   *   undefined when it may not connect.
+   * @returns the device, its verified key if any, and whether it may only be told to load the page again.
+   * Returns undefined when it may not connect.
    */
-  private admit(request: IncomingMessage, params: URLSearchParams): { deviceId: string; reload: boolean } | undefined {
+  private admit(request: IncomingMessage, params: URLSearchParams): { deviceId: string; reload: boolean; key?: PublicJwk } | undefined {
     if (!this.allows(request.socket.remoteAddress)) return undefined
     const ticket = params.get('ticket')
     if (ticket !== null && ticket !== '') {
@@ -960,20 +1021,23 @@ export class RemoteAccess {
       const found = this.tickets.get(key)
       this.tickets.delete(key)
       if (found === undefined || found.expiresAt <= Date.now()) return undefined
-      // Unpaired since it asked: the ticket goes with the device.
-      return this.devices().some(device => device.id === found.deviceId) ? { deviceId: found.deviceId, reload: false } : undefined
+      // The device may have been unpaired or pinned to a key since this ticket was issued.
+      const device = this.devices().find(each => each.id === found.deviceId)
+      if (device === undefined) return undefined
+      if (found.key === undefined ? this.needsProof(device) : this.refusesKey(device, found.key)) return undefined
+      return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: found.key }) }
     }
-    // A computer that proves its key comes in with a ticket only: asking for the ticket is where it proves it.
+    // Account links that require a proof come in with a ticket only.
     const sent = this.named(request)
-    if (sent !== undefined) return this.unconfirmed(sent) || sent.key !== undefined ? undefined : { deviceId: sent.id, reload: false }
+    if (sent !== undefined) return this.unconfirmed(sent) || this.needsProof(sent) ? undefined : { deviceId: sent.id, reload: false }
     // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) || this.needsProof(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -983,7 +1047,15 @@ export class RemoteAccess {
       watched.alive = true
     })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
-    writeJson(this.devicesFile, this.devices().map(device => (device.id === deviceId ? { ...device, lastSeenAt: Date.now() } : device)))
+    const devices = this.devices()
+    const learned = key !== undefined && devices.some(device => device.id === deviceId && device.key === undefined)
+    writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
+      ...device, lastSeenAt: Date.now(), ...(learned ? { key } : {}),
+    } : device))
+    if (key !== undefined) {
+      this.keyMismatches.delete(deviceId)
+      if (learned) this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(key) } })
+    }
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
@@ -993,6 +1065,55 @@ export class RemoteAccess {
     const { api } = session
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
+    }
+    let grant = linked?.permission
+    const sharedEvent = (event: CoreEvent): CoreEvent | undefined =>
+      peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
+    const sendEvent = (event: CoreEvent): void => {
+      const visible = sharedEvent(event)
+      if (visible !== undefined) send({ event: visible })
+    }
+    let lastShare = ''
+    const sendShare = (permission: LinkPermission): boolean => {
+      const visible = permissionEnd(permission) === undefined && permission.may.includes('see state')
+      const agents = visible ? permission.agents : []
+      const projects = visible ? permission.projects : []
+      const roster = fullShare(permission) ? undefined : this.ctx.get('roster')?.forLink(agents, projects)
+      const self = this.ctx.get('nodes')?.self()
+      const syncWrites = fullShare(permission) && LINK_ACTIONS.every(action => permission.may.includes(action))
+      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites,
+        roster: roster ?? (!fullShare(permission) && self !== undefined
+          ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
+      if (payload === lastShare || client.readyState !== client.OPEN) return false
+      lastShare = payload
+      client.send(payload)
+      return true
+    }
+    const sendSnapshots = (): void => {
+      sendEvent({ type: 'bots', bots: this.ctx.get('bots')?.list() ?? [] })
+      sendEvent({ type: 'projects', projects: this.ctx.get('projects')?.list() ?? [] })
+      sendEvent({ type: 'work', work: this.ctx.get('work')?.states() ?? [] })
+    }
+    const initialGrant = grant
+    if (initialGrant !== undefined) {
+      sendShare(initialGrant)
+      const agents = this.ctx.get('bots')?.list() ?? []
+      const projects = this.ctx.get('projects')?.list() ?? []
+      const visible = permissionEnd(initialGrant) === undefined && initialGrant.may.includes('see state')
+      const agentsSent = visible ? agents.filter(agent => includesId(initialGrant.agents, agent.id)).length : 0
+      const projectsSent = visible ? projects.filter(project => includesId(initialGrant.projects, project.id)).length : 0
+      this.ctx.get('log')?.write('info', 'link.filtered', { data: {
+        agentsSent, agentsWithheld: agents.length - agentsSent, projectsSent, projectsWithheld: projects.length - projectsSent,
+      } })
+      this.shares.set(client, permission => {
+        grant = permission
+        if (!sendShare(permission)) return
+        if (permissionEnd(permission) !== undefined || !permission.may.includes('see state')) return
+        sendSnapshots()
+        for (const project of this.ctx.get('projects')?.list() ?? []) {
+          if (includesId(permission.projects, project.id)) sendEvent(this.ctx.projects.publishedBoard(project.id))
+        }
+      })
     }
     const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
     const startedAt = Date.now()
@@ -1021,31 +1142,41 @@ export class RemoteAccess {
     else if (since >= this.dropped) {
       for (const [seq, event] of this.recent) {
         if (seq <= since) continue
+        const visible = sharedEvent(event)
+        if (visible === undefined) continue
         if (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks')) {
           const key = snapshotKey(event)
           if (key !== undefined) replayedBoards.add(key)
         }
-        send({ seq, event })
+        send({ seq, event: visible })
       }
       send({ hello })
     } else send({ reset: true, ...hello })
     const projects = this.ctx.get('projects')
-    if (projects !== undefined) {
+    if (projects !== undefined && (grant === undefined || (permissionEnd(grant) === undefined && grant.may.includes('see state')))) {
       for (const project of projects.list()) {
-        if (!replayedBoards.has(`tasks:${project.id}`)) send({ event: projects.publishedBoard(project.id) })
+        if ((grant === undefined || includesId(grant.projects, project.id)) && !replayedBoards.has(`tasks:${project.id}`)) sendEvent(projects.publishedBoard(project.id))
       }
     }
     for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
       const event = { type: 'node/event', ...board } as const
       const key = snapshotKey(event)
-      if (key !== undefined && !replayedBoards.has(key)) send({ event })
+      if (key !== undefined && !replayedBoards.has(key)) sendEvent(event)
     }
-    const listener = (encode: (deltas: boolean) => string): void => {
-      if (client.readyState === client.OPEN) client.send(encode(deltas))
+    if (grant !== undefined && !fullShare(grant)) sendSnapshots()
+    const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
+      if (client.readyState !== client.OPEN) return
+      if (peer === undefined || (grant !== undefined && fullShare(grant))) {
+        client.send(encode(deltas))
+        return
+      }
+      if (grant !== undefined && event.type === 'oplog' && event.scope === 'global') sendShare(grant)
+      const visible = sharedEvent(event)
+      if (visible !== undefined) send({ seq, event: visible })
     }
     this.listeners.add(listener)
     for (const run of this.ctx.get('work')?.states() ?? []) {
-      if (run.activityAt !== undefined) send({ event: { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt } })
+      if (run.activityAt !== undefined) sendEvent({ type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
     }
 
     client.on('message', raw => {
@@ -1072,6 +1203,7 @@ export class RemoteAccess {
       }
       if (typeof id !== 'number' || typeof method !== 'string') return
       const values = fromJson(args)
+      const startedWith = grant
       let permission: ReturnType<RemoteAccess['authorizeLink']> | undefined
       try {
         permission = peer === undefined ? undefined : this.authorizeLink(deviceId, peer, method, values)
@@ -1103,7 +1235,14 @@ export class RemoteAccess {
       }
       Promise.resolve()
         .then(() => timed(`remote.call.${method}`, () => handler(...values)))
-        .then(result => permission?.filter === undefined ? result : permission.filter(result))
+        .then(result => {
+          if (peer === undefined) return result
+          if (client.readyState !== client.OPEN) return undefined
+          const current = grant === startedWith && grant !== undefined && permissionEnd(grant) === undefined
+            ? permission! : this.authorizeLink(deviceId, peer, method, values)
+          if (current.error !== undefined) throw new Error(current.error)
+          return current.filter === undefined ? result : current.filter(result)
+        })
         .then(result => send({ id, result: result ?? null }), (error: unknown) => {
           this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
           send({ id, error: error instanceof Error ? error.message : String(error) })
@@ -1150,10 +1289,10 @@ export class RemoteAccess {
       const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
       if (device === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
       else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
-      // Not 401, which that computer takes for being unpaired for good: one on a version from before this, or
-      // with its clock off, keeps the link and is let in when it can prove its key.
-      else if (device.key !== undefined && !this.proves(request, { ...device, key: device.key }, '/ticket')) response.writeHead(403, headers).end(JSON.stringify({ error: NEEDS_KEY, proof: true }))
-      else response.writeHead(200, headers).end(JSON.stringify(this.ticket(device.id)))
+      else {
+        const admitted = this.admitTicket(request, device)
+        response.writeHead('error' in admitted ? 403 : 200, headers).end(JSON.stringify(admitted))
+      }
       return
     }
     if (request.method === 'POST' && url.pathname === '/pair') {
@@ -1187,6 +1326,7 @@ export class RemoteAccess {
     let code = ''
     let name = ''
     let node: { id: string; name: string } | undefined
+    let key: PublicJwk | undefined
     try {
       const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown; scope?: unknown }
       coordinate = parsed.scope === 'coordinate'
@@ -1194,7 +1334,10 @@ export class RemoteAccess {
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
       // Another computer with PerkOS Runtime says which node it is.
       const nodeId = typeof parsed.node === 'object' && parsed.node !== null ? (parsed.node as Record<string, unknown>)['id'] : undefined
-      if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) node = { id: nodeId, name: name === '' ? 'A computer' : name }
+      if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) {
+        node = { id: nodeId, name: name === '' ? 'A computer' : name }
+        key = publicJwk((parsed.node as Record<string, unknown>)['key'])
+      }
     } catch {
       json(400, { error: 'Send the code as JSON.' })
       return
@@ -1216,7 +1359,11 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
-    const admitted = this.letIn(node, name, undefined, undefined, coordinate, pairing.agentId !== undefined)
+    const admitted = this.letIn(node, name, undefined, key, coordinate, pairing.agentId !== undefined)
+    if ('error' in admitted) {
+      json(403, admitted)
+      return
+    }
     if (pairing.agentId !== undefined) this.agentReceipt = { id: pairing.agentId, deviceId: admitted.deviceId }
     json(200, admitted)
   }
@@ -1228,24 +1375,30 @@ export class RemoteAccess {
    * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false, mcp = false): Record<string, unknown> & { deviceId: string } {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false, mcp = false): { deviceId: string; token: string; node?: unknown; key?: PublicJwk } | { error: string } {
+    const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
+    if (replaced.some(each => this.refusesKey(each, key))) return { error: KEY_CHANGED }
     const token = randomBytes(32).toString('base64url')
     const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(coordinate && node === undefined ? { scope: 'coordinate' as const } : {}), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
     if (mcp) device.mcp = true
-    // A computer that links again replaces its old link.
-    // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
-    const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
     if (node !== undefined) device.permission = replaced[0]?.permission ?? this.fullPermission()
     const gone = new Set(replaced.map(each => each.id))
     writeJson(this.devicesFile, [...this.devices().filter(each => !gone.has(each.id)), device])
     for (const old of replaced) {
+      this.keyMismatches.delete(old.id)
       for (const client of this.sockets.clients) {
         if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')
       }
     }
     this.changed()
-    // A computer that links learns which node this is.
-    return { token, deviceId: device.id, ...(this.ctx.get('nodes') === undefined ? {} : { node: this.ctx.nodes.self() }) }
+    const own = this.ctx.get('nodes')
+    // A computer linking again keeps the scope of its existing grant.
+    const self = own?.self()
+    const grant = node === undefined ? undefined : this.grantTo(node.id)
+    const identity = self === undefined || grant === undefined || fullShare(grant)
+      ? self : { id: self.id, name: self.name, ...versionForLink(self) }
+    return { token, deviceId: device.id, ...(identity === undefined ? {} : { node: identity }),
+      ...(node === undefined || own?.key === undefined ? {} : { key: own.key.jwk }) }
   }
 
   /**
@@ -1319,7 +1472,8 @@ export class RemoteAccess {
       // Its key is kept, and asked for with every connection, when it says in what it signed that it will prove
       // it each time. A computer on a version from before that says nothing of it, and is let in by its token as
       // it expects: with the key kept, it would be left with a link that never opens.
-      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, said['proves'] === true ? waiting.peer.jwk : undefined))
+      const admitted = this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, said['proves'] === true ? waiting.peer.jwk : undefined)
+      json('error' in admitted ? 403 : 200, admitted)
       return
     }
 

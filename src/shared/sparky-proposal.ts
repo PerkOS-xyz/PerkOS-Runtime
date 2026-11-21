@@ -2,7 +2,7 @@ import type { TaskPriority } from './contract'
 import { sayable } from './initiator'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
 
-export { splitProposal, spokenProposalDecision } from './sparky-proposal-text'
+export { splitProposal, proposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
 const doneBrief = '{"kind":"done","task":"TASK-2","reason":"..."}. Use only when the person asks to mark a Review task Done because its pull request was closed or its work is already in main. The person must press Do it on the card.'
@@ -29,6 +29,13 @@ export type ProposedAction =
   | { kind: 'goal'; goal: string }
   | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
   | SettingAction
+
+export type ProposalOutcome = 'done' | 'failed' | 'skipped' | 'cancelled'
+export type RememberedAction = {
+  label: string
+  action: ProposedAction | { kind: 'retry-pull-request'; task: string }
+  assignment?: { agent: string | null; computer: string | null }
+}
 
 const exactAcceptance = 'When the person supplies acceptance criteria for a task, copy them verbatim into "acceptance", including the final sentence.'
 

@@ -4,12 +4,15 @@ import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
 
 const shot = new URLSearchParams(location.search).get('shot')
-export const shotSettingsTab = shot === 'settings' ? 'general'
+const voiceShot = shot === 'settings-voice-listening' ? 'listening' : shot === 'settings-voice-silent' ? 'silent'
+  : shot === 'voice' || shot === 'settings-voice' ? 'idle' : undefined
+const updateWaiting = shot === 'settings-updates-waiting'
+export const shotSettingsTab = shot === 'settings' || updateWaiting || shot === 'settings-updates-current' ? 'general'
   : shot === 'themes' ? 'themes'
   : shot === 'account' ? 'account'
   : shot === 'settings-computer' || shot === 'settings-computer-held' ? 'computer'
   : shot === 'settings-models' ? 'models'
-  : shot === 'voice' || shot === 'settings-voice' ? 'voice'
+  : voiceShot ? 'voice'
   : shot === 'settings-profile' ? 'profile'
   : undefined
 
@@ -18,12 +21,33 @@ const done = async () => {}
 const profile: Profile = { name: 'Alex Rivera', introduced: true }
 const runtimes: RuntimeStatus[] = [
   {
+    id: 'builtin', label: 'Built-in model', where: 'On this computer', local: true, state: 'ready',
+    detail: 'Qwen3.5 4B is ready.', models: ['qwen3.5-4b'], defaultModel: 'qwen3.5-4b', actions: [],
+    builtin: {
+      computer: { chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 32, budgetGb: 19.2, freeDiskGb: 120 },
+      busy: true,
+      models: [
+        {
+          id: 'gpt-oss-20b', label: 'GPT-OSS 20B', sizeGb: 11.6, haveGb: 4.9, needMemoryGb: 14,
+          needDiskGb: 8.7, usesGb: 12.4, thinks: true, fitsDisk: true, fitsMemory: true,
+          onDisk: false, inUse: false, recommended: true, download: { state: 'running', percent: 42 },
+        },
+        {
+          id: 'qwen3.5-4b', label: 'Qwen3.5 4B', sizeGb: 2.7, haveGb: 2.7, needMemoryGb: 5.3,
+          needDiskGb: 0, usesGb: 5.3, thinks: false, fitsDisk: true, fitsMemory: true,
+          onDisk: true, inUse: true, recommended: false, loaded: { context: 16384 },
+        },
+      ],
+    },
+  },
+  {
     id: 'ollama', label: 'Ollama', where: 'On this computer', local: true, state: 'ready',
-    detail: 'One local model is available.', models: ['qwen2.5:7b'], defaultModel: 'qwen2.5:7b', actions: [],
+    detail: 'One local model is available.', models: ['qwen2.5:7b'], defaultModel: 'qwen2.5:7b', actions: [{ id: 'pull', label: 'Download recommended model' }],
   },
   {
     id: 'codex', label: 'Codex', where: 'Your subscription', local: false, subscription: true,
-    state: 'ready', detail: 'Signed in and ready.', models: [], defaultModel: '', actions: [],
+    state: 'needs-setup', detail: 'Sign in to use your plan on this computer.', models: [], defaultModel: '',
+    actions: [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }],
   },
 ]
 const connections: ConnectionView[] = [{
@@ -46,7 +70,14 @@ if (shotSettingsTab !== undefined && !window.perkos) {
     reports: { dailyHour: async () => 17 },
     notices: { prefs: async () => ({ ...DEFAULT_NOTICE_PREFS, conflicts: false }) },
     nodes: {
-      self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
+      self: async () => ({
+        id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true,
+        version: updateWaiting ? '1.4.182' : '1.4.241', latestBuild: 241,
+        ...(updateWaiting ? {
+          updatingTo: 'abcdef0', updatePending: true,
+          updatePendingSince: Date.now() - 48 * 60_000, updateWaitReason: 'merge check' as const,
+        } : {}),
+      }),
       builderLimit: async () => 2,
       watchLoad: async (open: boolean) => {
         if (open) for (const tell of loadListeners) {
@@ -80,8 +111,8 @@ if (shotSettingsTab !== undefined && !window.perkos) {
   window.runtimeSpeech = speech
 }
 
-export function ShotSettings({ tab }: { tab: NonNullable<typeof shotSettingsTab> }) {
-  return <SettingsView shot tab={tab === 'profile' ? 'account' : tab} onTab={noop}
-    runtimes={runtimes} connections={connections} bots={[]}
+export function ShotSettings({ tab = shotSettingsTab }: { tab?: NonNullable<typeof shotSettingsTab> }) {
+  return <SettingsView shot voiceShot={voiceShot} tab={tab === 'profile' ? 'account' : tab ?? 'general'} onTab={noop}
+    runtimes={runtimes} connections={connections}
     profile={profile} onProfile={noop} onRunSetup={noop} />
 }

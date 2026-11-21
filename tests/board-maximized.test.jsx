@@ -242,11 +242,9 @@ it('returns to the same scroll position, card and cycle filter', async () => {
   ] }
   const tasks = [{ id: 'card', projectId: project.id, cycleId: 'old', code: 'TASK-1', name: 'Past task', status: 'Done', updatedAt: 0, createdAt: 0 }]
   await act(async () => root.render(<Workspace project={shown} tasks={tasks} />))
-  const cycle = host.querySelector('[aria-label="Cycle"]')
-  await act(async () => {
-    cycle.value = 'old'
-    cycle.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  const cycle = host.querySelector('button[aria-label="Cycle"]')
+  await act(async () => cycle.click())
+  await act(async () => host.querySelector('[role="listbox"][aria-label="Cycle"] [role="option"]').click())
   await click(host.querySelector('.board-card'))
   const card = host.querySelector('[aria-label="Past cycle task"]')
   expect(card.textContent).toContain('Past task')
@@ -262,7 +260,7 @@ it('returns to the same scroll position, card and cycle filter', async () => {
   expect(host.querySelector('.board-columns')).toBe(columns)
   expect(columns.scrollLeft).toBe(150)
   expect(list.scrollTop).toBe(240)
-  expect(cycle.value).toBe('old')
+  expect(cycle.textContent).toContain('Cycle 1 · closed')
 })
 
 it('shows read-only Project settings on a paired device', async () => {

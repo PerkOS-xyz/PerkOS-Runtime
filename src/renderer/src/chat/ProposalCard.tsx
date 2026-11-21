@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import type { ProjectTheme } from '../../../shared/themes'
 import { useThemeRevision } from '../theme'
@@ -43,30 +45,41 @@ function ThemeSwatches({ label, theme, personalTheme }: { label: string; theme: 
   </div>
 }
 
-export function ProposalCard({ proposal: { intro, rows }, active, blockedReason, onDecision }: {
+export function ProposalCard({ proposal: { intro, rows }, at, active, blockedReason, onDecision, pinned = false, notification = false }: {
   proposal: Extract<SparkyCard, { kind: 'proposal' }>
+  at: number
   active: boolean
+  pinned?: boolean
+  notification?: boolean
   blockedReason: string | undefined
   onDecision: (accept: boolean) => void
 }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  const introduction = intro !== '' && <div className="sparky-proposal-text">{intro}</div>
+  const actions = <ul className="sparky-block">
+    {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
+      {row.details.length === 0 ? row.label : <details open={row.setting}>
+        <summary>{row.label}</summary>
+        {row.theme === undefined
+          ? row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)
+          : <ThemeComparison {...row.theme} />}
+      </details>}
+    </li>)}
+  </ul>
+  const label = pinned ? 'Pinned proposal' : 'Proposed actions'
   return <>
-    {intro !== '' && <div className="sparky-proposal-text">{intro}</div>}
-    <section className="sparky-card" aria-label="Proposed actions">
-      <div className="sparky-card-head">Proposed actions</div>
-      <ul className="sparky-block">
-        {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
-          {row.details.length === 0 ? row.label : <details open={row.setting}>
-            <summary>{row.label}</summary>
-            {row.theme === undefined
-              ? row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)
-              : <ThemeComparison {...row.theme} />}
-          </details>}
-        </li>)}
-      </ul>
+    {!pinned && introduction}
+    <section className={pinned ? 'sparky-card sparky-pinned-proposal' : 'sparky-card'} aria-label={label}>
+      <div className="sparky-card-head">{label}<time dateTime={new Date(at).toISOString()}>{agoText(at, now)}</time></div>
+      {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
       {active && blockedReason !== undefined && <p className="sparky-proposal-blocked" role="status">{blockedReason}</p>}
       {active && <div className="sparky-proposal-buttons">
         <button type="button" className="primary" disabled={blockedReason !== undefined} onClick={() => onDecision(true)}>Do it</button>
-        <button type="button" className="ghost" disabled={blockedReason !== undefined} onClick={() => onDecision(false)}>Cancel</button>
+        <button type="button" className="ghost" disabled={blockedReason !== undefined} onClick={() => onDecision(false)}>{notification ? 'Dismiss' : 'Cancel'}</button>
       </div>}
     </section>
   </>

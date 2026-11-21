@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 import { OnDevice } from '../src/renderer/src/remote/device'
@@ -11,7 +12,7 @@ const agentOrb = vi.hoisted(() => vi.fn(() => null))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: agentOrb, avatarImage: () => undefined }))
 
 const nodes = [
-  { id: 'studio', name: 'Studio Mac', state: 'online', url: 'http://studio:3170', queued: [] },
+  { id: 'studio', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', state: 'online', url: 'http://studio:3170', queued: [] },
   { id: 'laptop', name: 'Laptop', state: 'offline', url: 'http://laptop:3170', queued: [] },
 ]
 const runtime = { id: 'remote-model', label: 'Studio model', where: 'Studio Mac', state: 'ready', models: ['studio-large'], defaultModel: 'studio-large' }
@@ -45,6 +46,21 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimer
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each(['list', 'map'])('shows the pinned fingerprints and copies the local fingerprint in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const fingerprint = '07C5-A6F2-D320-1B4F'
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  window.perkos.nodes.self.mockResolvedValue({ name: 'Here', fingerprint })
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  const localCard = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-card:has(input[value="here"])')
+  expect(localCard.textContent).toContain(`This computer's fingerprint ${fingerprint}`)
+  expect(container.textContent).toContain('Linked fingerprint 56E9-D81A-390B-05D2')
+  await act(async () => localCard.querySelector('button[aria-label="Copy fingerprint"]').click())
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(fingerprint)
+})
+
 it.each(['list', 'map'])('shows waiting time, reason and Update now on the local %s card', async mode => {
   vi.useFakeTimers()
   localStorage.setItem('perkos.nodes.mode', mode)
@@ -58,11 +74,58 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   await render()
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
   expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
+  expect(card.textContent).not.toContain('Starts after this computer updates')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
   const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
   await act(async () => button.click())
   expect(window.perkos.nodes.updateNow).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('shows the local build in General with an update waiting: %s', async waiting => {
+  vi.useFakeTimers()
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', version: waiting ? '1.4.182' : '1.4.241', latestBuild: 241,
+    updatesSupported: true, keepLatest: true,
+    ...(waiting ? {
+      updatingTo: 'abcdef0', updatePendingSince: Date.now() - 48 * 60_000, updateWaitReason: 'merge check',
+    } : {}),
+  })
+  const updateNow = window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
+  const noop = () => {}
+  await act(async () => root.render(<SettingsView tab="general" onTab={noop} runtimes={[]}
+    connections={[]} profile={{ name: 'Alex', introduced: true }} onProfile={noop} onRunSetup={noop} />))
+  const updates = container.querySelector('[aria-labelledby="updates-title"]')
+  const updateButton = parent => [...parent.querySelectorAll('button')].find(button => button.textContent === 'Update now')
+  expect(updates.textContent).toContain(waiting ? 'Installed version v1.4.182' : 'Installed version v1.4.241')
+  expect(updates.querySelector('select, input[type="checkbox"]')).toBeNull()
+  if (!waiting) {
+    expect(updates.textContent).toContain('Up to date')
+    expect(updateButton(updates)).toBeUndefined()
+    return
+  }
+  expect(updates.textContent).toContain('59 builds behind main')
+  expect(updates.textContent).toContain('Update waiting 48 min · Waiting for a running merge check')
+  await act(async () => updateButton(updates).click())
+  expect(updateNow.mock.calls).toEqual([[]])
+
+  await render()
+  const localCard = container.querySelector('[aria-label="This computer"]')
+  await act(async () => updateButton(localCard).click())
+  expect(updateNow.mock.calls).toEqual([[], []])
+})
+
+it('shows the forced builder hold and its remaining time', async () => {
+  vi.useFakeTimers()
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'current work',
+    updatePendingSince: Date.now() - 40 * 60_000, updateForcedUntil: Date.now() + 7 * 60_000,
+  })
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 7 min)')
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 6 min)')
 })
 
 function routerOverview() {
@@ -95,6 +158,7 @@ it.each([
   await render()
   for (const [limit, hold, line] of [
     [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
+    [0, { kind: 'pressure', reason: 'temperature' }, 'Temperature pressure · Computer is too hot'],
     [0, { kind: 'limit', limit: 0 }, 'Builder limit set to 0'],
     [3, { kind: 'installing' }, 'Installing an update'],
     [3, undefined, undefined],
@@ -122,6 +186,17 @@ it('shows builders and routing on every computer and summarizes the last look', 
   expect(summary.textContent).toContain('only writes what it would move')
   expect(summary.textContent).toContain('12 s ago, took 40 ms · 6 tasks ready · 8 decisions in the last hour')
   expect(summary.querySelector('.router-hold')).toBeNull()
+})
+
+it('shows the idle reason under the builder count only on online computers', async () => {
+  const idleReason = '5 builders free: no task is ready to build'
+  window.perkos.home = { workload: async () => ({ computers: ['studio', 'laptop'].map(id => ({
+    id, builderSlots: { used: 3, allowed: 8 }, idleReason,
+  })) }) }
+  await render()
+  const rows = [...container.querySelectorAll('#node-studio .computer-routing > div')]
+  expect(rows.map(row => row.textContent)).toEqual(['3 of 8 builders working', idleReason])
+  expect(container.querySelector('#node-laptop').textContent).not.toContain(idleReason)
 })
 
 it.each([

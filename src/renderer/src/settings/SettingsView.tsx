@@ -2,18 +2,15 @@ import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
-import { HealthSection } from './HealthSection'
-import { LogsSection } from './LogsSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
-import { ThemesSection } from './ThemesSection'
-import { UsageSection } from './UsageSection'
-import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { GlobalThemeSetting, ThemesSection } from './ThemesSection'
+import { MicrophoneTest, VoiceSample, type VoiceTestShot } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
@@ -21,10 +18,11 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup, shot }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot, voiceShot, nodes = [] }: {
   shot?: boolean
+  voiceShot?: VoiceTestShot
+  nodes?: readonly ComputerVersion[]
   tab: SettingsTab
-  bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
   cliComparison?: CliComparison
@@ -93,6 +91,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
     entries={{
       general: [
+        { names: ['Global theme'], content: <GlobalThemeSetting /> },
         { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
           <section className="settings-card" aria-labelledby="notifications-title">
             <header><h3 id="notifications-title">Notifications</h3>
@@ -121,30 +120,39 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
             {dailyStatus && <p className="hint" role="alert">{dailyStatus}</p>}
           </section>,
         },
-        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
+        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting nodes={nodes} /> },
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
-      models: [
-        { names: ['On this computer', ...runtimes.filter(runtime => runtime.local).map(runtime => runtime.label)], content: <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} /> },
-        { names: ['Your subscriptions', ...runtimes.filter(runtime => runtime.subscription).map(runtime => runtime.label)], content: <RuntimeSection id="subscriptions" cliComparison={cliComparison}
-          title="Your subscriptions" lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
-          runtimes={runtimes.filter(runtime => runtime.subscription === true)} /> },
-        { names: ['Free online', ...connections.map(connection => connection.label)], content: <FreeProviders connections={connections} /> },
-      ],
+      models: [{
+        names: [
+          'On this computer', 'Your subscriptions', 'Free online',
+          ...runtimes.flatMap(runtime => [runtime.label, ...(runtime.builtin?.models.map(model => model.label) ?? [])]),
+          ...connections.map(connection => connection.label),
+        ],
+        content: <div className="models-layout">
+          <div>
+            <RuntimeSection id="local" title="On this computer" lead="Runs locally without an account."
+              runtimes={runtimes.filter(runtime => runtime.local)} />
+          </div>
+          <div>
+            <RuntimeSection id="subscriptions" cliComparison={cliComparison}
+              title="Your subscriptions" lead="Use your plan through the vendor’s app."
+              runtimes={runtimes.filter(runtime => runtime.subscription === true)} />
+            <FreeProviders connections={connections} />
+          </div>
+        </div>,
+      }],
       voice: [
         { names: ['Voice model'], content: <SpeechSetting /> },
-        { names: ['Test the microphone'], content: <MicrophoneTest /> },
-        { names: ['Hear the voice'], content: <VoiceSample /> },
+        { names: ['Microphone', 'Test the microphone'], content: <MicrophoneTest shot={voiceShot} /> },
+        { names: ['Hear the voice', 'English voice', 'Spanish voice'], content: <VoiceSample shot={voiceShot} /> },
       ],
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
-      usage: [{ names: ['Usage'], content: <UsageSection bots={bots} /> }],
-      health: [{ names: ['Restart the app when it stops answering or ends by itself'], content: <HealthSection /> }],
-      logs: [{ names: ['Computer', 'Time', 'Minimum level', 'Event prefix', 'Task code', 'Project'], content: <LogsSection /> }],
     }} />
 }
 

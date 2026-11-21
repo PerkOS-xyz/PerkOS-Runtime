@@ -10,7 +10,8 @@ import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutE
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
-import { hasModel, lacking, sparkyOf } from '../../shared/setup'
+import { sparkyAvailability, type SparkyProblem } from '../../shared/sparky-recovery'
+import { hasModel, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
@@ -22,6 +23,7 @@ import { LiveStore, LiveStoreContext, useCompletedTurn, useLiveTurn } from './ch
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
+import { ActivityView, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
 import { AppShell, TABS } from './AppShell'
@@ -64,7 +66,7 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
-type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
+type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'activity' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -89,7 +91,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
-  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; version: number } | undefined>()
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; notifications?: true; version: number } | undefined>()
   const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
   const navigate = useCallback((action: () => void): void => {
     if (leaveProjectSettings.current) leaveProjectSettings.current(action)
@@ -149,6 +151,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
   const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
+  const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
   const [profile, setProfile] = useState<Profile>({ name: 'You', introduced: true })
   // The app opens on the welcome and then on Home. The first time on a computer, Sparky first asks the names and
@@ -333,13 +336,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         case 'turn/status':
         case 'turn/tool':
         case 'turn/approval':
+        case 'turn/message':
         case 'turn/done':
         case 'turn/error': {
           chatsWithEvents?.add(event.chatId)
           const hadTurn = event.type === 'turn/error' && liveStore.get(event.chatId) !== undefined
           const changed = liveStore.handle(event)
+          if ((event.type === 'turn/message' || event.type === 'turn/done') && event.chatId === selectedRef.current) {
+            setHistory(messages => event.message.id !== undefined && messages.some(message => message.id === event.message.id) ? messages : [...messages, event.message])
+          }
           if (event.type === 'turn/done') {
-            if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
             if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
             if (event.chatId.startsWith('project-')) {
               const id = projectsRef.current.find(project => {
@@ -394,7 +400,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     setHistoryOf(selectedId)
     if (selectedId === undefined) return
     let current = true
-    window.perkos.chats.history(selectedId).then(messages => { if (current) setHistory(messages) }, () => undefined)
+    window.perkos.chats.history(selectedId).then(messages => {
+      if (current) setHistory(arrived => [...messages, ...arrived.filter(message => message.id === undefined || !messages.some(saved => saved.id === message.id))])
+    }, () => undefined)
     return () => { current = false }
   }, [selectedId])
 
@@ -423,7 +431,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     }
   }, [projectId, projectSpeaker, mergeHistoryVersion])
 
-  // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the sections from anywhere.
+  // Number shortcuts move between sidebar sections from anywhere.
   useEffect(() => {
     if (screen !== 'app') return
     const onKey = (event: KeyboardEvent): void => {
@@ -450,7 +458,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updateForcedUntil: computer.updateForcedUntil, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -458,6 +466,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       name: chip.name,
       local: false,
       offline: chip.offline,
+      updateForcedUntil: nodes.find(node => node.id === chip.nodeId)?.updateForcedUntil,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       runtimes: teams[chip.nodeId]?.runtimes,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
@@ -466,14 +475,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
-  // Sparky cannot answer yet: Home says so, with what he waits for or how far a download is, and the way to choose
-  // how he thinks, which is offered at the computer only.
   // The first day lasts while there is no project, on this computer or on a linked one. The list read at launch says
   // so before Home shows, so that no start changes under the pointer; Home's summary, which arrives later, only
   // corrects a list that could not be read.
   const firstDay = projects.length === 0 && projectsElsewhere(allProjects).length === 0 && (summary === undefined || summary.projects.length === 0)
-  const lacks = sparky === undefined ? undefined : lacking(sparky, runtimes)
-  const lacksModel = lacks === undefined ? undefined : { ...lacks, ...(onDevice ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
+  const modelProblem = sparky === undefined ? undefined : sparkyAvailability(sparky, runtimes)
   useEffect(() => {
     if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
   }, [view, sparky?.id])
@@ -639,7 +645,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
   const remoteChatNode = nodes.find(item => item.id === remoteChat?.nodeId)
   const remoteChatBot = remoteChat?.botId === undefined || remoteChat === undefined ? undefined : teams[remoteChat.nodeId]?.bots.find(item => item.id === remoteChat.botId)
-  const remoteChatProjectName = remoteChat === undefined ? '' : allProjects.find(project => project.projectId === remoteChat.projectId)?.name ?? 'Project'
+  const remoteChatProject = remoteChat === undefined ? undefined : allProjects.find(project =>
+    project.projectId === remoteChat.projectId && project.nodes.some(node => node.nodeId === remoteChat.nodeId))
+  const remoteChatProjectName = remoteChatProject?.name ?? 'Project'
   const answering = (botId: string): boolean => answeringAgents.has(botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
@@ -683,9 +691,24 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     })
   }
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
-  const openSettings = (tab: SettingsTab): void => navigate(() => {
-    setSettingsTab(tab)
-    setView('settings')
+  const openSettings = (tab: SettingsTab | ActivityTab): void => navigate(() => {
+    if (isActivityTab(tab)) {
+      setActivityTab(tab)
+      setView('activity')
+    } else {
+      setSettingsTab(tab)
+      setView('settings')
+    }
+  })
+  const sparkyRecovery = (chatId: string) => ({
+    ...(onDevice ? {} : { openModels: (kind: SparkyProblem['kind']) => {
+      if (kind === 'no-model') navigate(() => { setEveryWay(false); setScreen('setup') })
+      else openSettings('models')
+    } }),
+    retry: (requestId: string) => {
+      setNotice(current => current?.chatId === chatId ? undefined : current)
+      void window.perkos.home.retrySparky(chatId, requestId).catch((error: unknown) => setNotice({ chatId, text: reason(error) }))
+    },
   })
   // The app's menus lead here: Settings on the tab last seen, and Help to Sparky on Home, the help this app has.
   // Not during the first run, which has no Settings to show yet.
@@ -860,7 +883,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason} />)}
+        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason}
+          {...(view === 'project' && project?.id === id ? { onOpen: () => navigate(() => {
+            setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
+          }) } : {})} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
@@ -901,7 +927,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             bots={bots}
             orgs={orgs}
             runtimes={runtimes}
-            {...(lacksModel === undefined ? {} : { lacksModel })}
+            modelProblem={modelProblem}
+            sparkyRecovery={sparky === undefined ? undefined : sparkyRecovery(sparky.id)}
             onModel={(runtime, model) => {
               if (sparky === undefined) return
               window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
@@ -923,11 +950,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onOpenNodes={nodeId => { setNodeFocus({ nodeId }); setView('nodes') }}
             onPickNode={pickNode}
-            onSend={text => {
+            onSend={(text, proposalId) => {
               if (sparky === undefined) return
               setNotice(current => (current?.chatId === sparky.id ? undefined : current))
-              setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-              const send = onDevice ? window.perkos.chats.send(sparky.id, text) : window.perkos.home.send(text)
+              const send = proposalId === undefined ? window.perkos.home.send(text) : window.perkos.home.send(text, proposalId)
               return send.then(() => true, (error: unknown) => {
                 setNotice({ chatId: sparky.id, text: reason(error) })
                 return false
@@ -1008,6 +1034,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
                   project={project}
                   sparky={sparky}
                   runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
+                  modelProblem={modelProblem}
+                  sparkyRecovery={sparkyRecovery(sparkyChatId(project.id))}
                   tasks={tasks}
                   computers={crews.filter(crew => !crew.offline).length}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
@@ -1060,14 +1088,17 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not here</h2><p>The computer was unlinked, or the agent was removed there.</p></div></div></main>)
         : view === 'remote-project-chat'
-        ? (remoteChat !== undefined && remoteChatNode !== undefined
+        ? (remoteChat !== undefined && remoteChatNode !== undefined && remoteChatProject !== undefined
+          && (remoteChat.botId === undefined || remoteChatBot !== undefined)
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
+        : view === 'activity'
+        ? <ActivityView tab={activityTab} onTab={setActivityTab} bots={bots} />
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+        ? <SettingsView nodes={nodes} tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
           computer: computer.name ?? "this computer",
           peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
-        }} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        }} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>
@@ -1099,12 +1130,14 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   return <HomeView {...props} live={live} completed={completed} />
 }
 
-function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live'> & {
+function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live' | 'completed'> & {
   onVisible: (projectId: string) => () => void
 }) {
   useLayoutEffect(() => onVisible(props.project.id), [onVisible, props.project.id])
-  const live = useLiveTurn(projectChatId(props.project.id, props.speaker))
-  return <ProjectChat {...props} live={live} />
+  const chatId = projectChatId(props.project.id, props.speaker)
+  const live = useLiveTurn(chatId)
+  const completed = useCompletedTurn(chatId)
+  return <ProjectChat {...props} live={live} completed={completed} />
 }
 
 function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' | 'completed'>) {

@@ -71,6 +71,19 @@ it('offers a merge retry in the open task when checks also fail on main', async 
   expect(mergeDecision).toHaveBeenCalledExactlyOnceWith(board[0].id, 'request', true)
 })
 
+it('offers the owner merge retry after five base moves', async () => {
+  const { node } = await mount({
+    ...board[0], status: 'Review', approvalBy: 'reviewer', dispatchState: 'awaiting_merge',
+    pr: 'https://github.com/a/b/pull/1', reviewNotice: 'Waiting for you: Main moved during five merge attempts.',
+  })
+  const mergeDecision = vi.fn().mockResolvedValue(undefined)
+  window.perkos.tasks.mergeDecision = mergeDecision
+  const retry = [...node.querySelectorAll('button')].find(button => button.textContent === 'Try the merge again')
+  expect(retry).toBeDefined()
+  await act(async () => retry.click())
+  expect(mergeDecision).toHaveBeenCalledExactlyOnceWith(board[0].id, board[0].id, true)
+})
+
 it.each([
   [undefined, 'Nobody yet', 'Sparky picks'],
   [{ nodeId: 'here', name: 'Here', moves: false }, 'Nobody yet', 'Sparky picks'],
@@ -273,4 +286,19 @@ it('lists resolved conflict files first in the task changes', async () => {
   const files = changes.querySelector('[aria-label="Changed files"]')
   expect([...files.querySelectorAll('button span')].map(file => file.textContent)).toEqual(['src/resolved.ts', 'src/other.ts'])
   expect(files.firstElementChild.getAttribute('aria-pressed')).toBe('true')
+})
+
+
+it('shows the original check time on the card and requests a fresh run', async () => {
+  const note = 'Reused the passing run from 15:02 (same code)'
+  const { node } = await mount({ ...reviewTask, worktree: '/project/task', mergeCheckReuse: `Typecheck · ${note}`,
+    proof: [{ label: 'Tests', command: 'npm test', status: 'passed', note, at: 100 }] })
+  const runFreshChecks = vi.fn().mockResolvedValue(undefined)
+  window.perkos.tasks.runFreshChecks = runFreshChecks
+  expect(node.querySelector('[aria-label="Checks of the work"]').textContent).toContain(note)
+  expect(node.querySelector('[aria-label="Reused merge checks"]').textContent).toContain(note)
+  const fresh = [...node.querySelectorAll('button')].find(button => button.textContent === 'Run fresh checks')
+  expect(fresh).toBeDefined()
+  await act(async () => fresh.click())
+  expect(runFreshChecks).toHaveBeenCalledExactlyOnceWith(reviewTask.id)
 })

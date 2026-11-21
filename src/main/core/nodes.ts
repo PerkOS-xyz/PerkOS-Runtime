@@ -18,14 +18,16 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
+import type { ComputerVersion, Bot, ChatMessage, CoreEvent, LinkShare, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
+import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { signedBy } from './node-key'
+import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { nodeFingerprint } from '../../shared/key'
 import { NodeLink, type LinkOptions } from './node-link'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
@@ -42,7 +44,7 @@ declare module '@deepseek-ai/cordis' {
     /** An event from a linked computer. */
     'nodes/event'(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void
     /** A linked computer came back after more happened than it keeps. */
-    'nodes/reset'(nodeId: string): void
+    'nodes/reset'(nodeId: string, sharingChanged?: true): void
     /** A link made by the PerkOS Cloud account was closed: that computer was taken out of the account, or this one signed out. */
     'nodes/closed'(name: string, why: LinkClosed): void
     /** The person gave this computer another name. */
@@ -105,6 +107,7 @@ export function closedNotice(name: string, why: LinkClosed): string {
 }
 
 interface Linked {
+  key?: PublicJwk
   computer?: ComputerVersion
   id: string
   name: string
@@ -112,6 +115,7 @@ interface Linked {
   linkedAt: number
   lastSeenAt?: number
   permissionEnded?: number | null
+  share?: LinkShare
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
 }
@@ -146,7 +150,7 @@ export function nodeAddress(address: string): string {
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /** What a computer answers when it lets this one in. */
-interface Admitted { token?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
+interface Admitted { token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
 
 /** Why the other computer's account statement was not taken, said to the person at this one. */
 const NOT_LINKED: Record<NotPeer, string> = {
@@ -175,9 +179,12 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
-    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
+    const load = this.ctx.get('nodeLoad')
+    this.version.pressure = load?.pressure === true
+    if (load?.thermalPressure) this.version.thermalPressure = true
+    else delete this.version.thermalPressure
     this.ctx.emit('nodes/changed', this.list())
-    this.ctx.emit('nodes/version', this.version)
+    this.ctx.emit('nodes/version', { ...this.version, ...this.keyView() })
   }
 
   async checkUpdateFor(folder: string): Promise<void> {
@@ -217,11 +224,16 @@ export class Nodes extends Service {
   private readonly dir: string
   private readonly identity: { id: string; name: string }
   private readonly nodeFile: string
+  private readonly storedId: string | undefined
+  key?: NodeKey
   private readonly links = new Map<string, NodeLink>()
+  private readonly adopting = new Set<string>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
   private readonly flushing = new Set<string>()
   private readonly again = new Set<string>()
+  private readonly shares = new Map<string, LinkShare>()
+  private readonly sharingRevisions = new Map<string, number>()
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
   /** Links made by the account that are paused: the account's list could not be read for too long. */
   private readonly paused = new Set<string>()
@@ -237,7 +249,7 @@ export class Nodes extends Service {
       }
     })
     ctx.on('work/activity', (taskId, text, ageMs) => {
-      for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
+      for (const [nodeId, link] of this.links) this.sendActivity(nodeId, link, { type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
     })
     // A link made by the account lasts while the other computer is in the account and this one is signed in.
     ctx.on('account/list-wanted', want => { if (this.linked().some(each => each.account !== undefined)) want() })
@@ -246,16 +258,29 @@ export class Nodes extends Service {
     })
     ctx.on('account/changed', account => { if (account === undefined) this.accountGone() })
     this.file = join(config.dataDir, 'nodes.json')
+    for (const node of this.linked()) if (node.share !== undefined) this.shares.set(node.id, node.share)
     this.dir = join(config.dataDir, 'nodes')
     const nodeFile = join(config.dataDir, 'node.json')
     const stored = readJson(nodeFile, {}) as Record<string, unknown>
-    const id = typeof stored['id'] === 'string' ? stored['id'] : randomUUID()
-    if (stored['id'] !== id) writeJson(nodeFile, { id })
+    this.storedId = typeof stored['id'] === 'string' ? stored['id'] : undefined
     this.nodeFile = nodeFile
     // The name the person gave it here, if they did; else the system's own.
     const given = typeof stored['name'] === 'string' ? cleanComputerName(stored['name']) : ''
-    this.identity = { id, name: given === '' ? systemName() : given }
-    ctx.effect(() => {
+    this.identity = { id: this.storedId ?? '', name: given === '' ? systemName() : given }
+  }
+
+  async [Service.init](): Promise<void> {
+    const key = await nodeKey(this.ctx.secrets, true, created => {
+      this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
+    })
+    if (key !== undefined) this.key = key
+    // Existing IDs index local and shared records. New computers use the full key hash.
+    if (this.storedId === undefined) {
+      this.identity.id = key?.thumbprint ?? randomUUID()
+      const stored = readJson(this.nodeFile, {}) as Record<string, unknown>
+      writeJson(this.nodeFile, { ...stored, id: this.identity.id })
+    }
+    this.ctx.effect(() => {
       void this.connectAll()
       return () => {
         for (const link of this.links.values()) link.stop()
@@ -266,9 +291,13 @@ export class Nodes extends Service {
     })
   }
 
+  private keyView(): { fingerprint?: string } {
+    return this.key === undefined ? {} : { fingerprint: nodeFingerprint(this.key.jwk) }
+  }
+
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, largeReviewDiffs: true }
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true }
   }
 
   /**
@@ -369,8 +398,10 @@ export class Nodes extends Service {
   list(): NodeView[] {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
+      const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       return {
-        ...node.computer,
+        ...computer,
+        ...(node.key === undefined ? {} : { fingerprint: nodeFingerprint(node.key) }),
         id: node.id,
         name: node.name,
         url: node.url,
@@ -402,7 +433,7 @@ export class Nodes extends Service {
       const { admitted, deviceId } = await this.byAccount(url)
       return this.adopt(url, admitted, deviceId)
     }
-    const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id } })
+    const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id, key: this.key?.jwk } })
     // Silent: a body that is not JSON has no token, which is said to the person just below.
     const body = await response.json().catch(() => ({})) as Admitted
     if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
@@ -456,7 +487,7 @@ export class Nodes extends Service {
     // Silent: a body that is not JSON has no token, which is said to the person just below.
     const admitted = await second.json().catch(() => ({})) as Admitted
     if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
-    return { admitted, deviceId: peer.deviceId }
+    return { admitted: { ...admitted, key: peer.jwk }, deviceId: peer.deviceId }
   }
 
   /**
@@ -469,12 +500,23 @@ export class Nodes extends Service {
     if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
     if (id === this.identity.id) throw new Error('That is this computer.')
     const name = typeof body.node?.name === 'string' && body.node.name.trim() !== '' ? body.node.name.trim().slice(0, 60) : 'A computer'
-    await this.ctx.secrets.set(`node/${id}`, body.token)
-    const others = this.linked().filter(each => each.id !== id)
+    const offered = publicJwk(body.key)
     const before = this.linked().find(each => each.id === id)
-    // How this link was made, not how an older one to the same computer was: linked again with a code, it no longer depends on the account.
-    const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
-    this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), ...account }])
+    if (before?.key !== undefined && !this.sameKey(id, before.key, offered)) {
+      this.refuseKey(id)
+      throw new Error(KEY_CHANGED)
+    }
+    if (this.adopting.has(id)) throw new Error('This computer is already being linked.')
+    this.adopting.add(id)
+    try {
+      await this.ctx.secrets.set(`node/${id}`, body.token)
+      const others = this.linked().filter(each => each.id !== id)
+      // A link made again with a code no longer depends on the account.
+      const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
+      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, ...account, ...(offered === undefined ? {} : { key: offered }) }])
+    } finally {
+      this.adopting.delete(id)
+    }
     this.problems.delete(id)
     this.paused.delete(id)
     this.links.get(id)?.stop()
@@ -495,6 +537,8 @@ export class Nodes extends Service {
     this.problems.delete(nodeId)
     this.paused.delete(nodeId)
     this.ctx.secrets.delete(`node/${nodeId}`)
+    this.shares.delete(nodeId)
+    this.sharingRevisions.delete(nodeId)
     this.save(this.linked().filter(each => each.id !== nodeId))
     rmSync(this.folder(nodeId), { recursive: true, force: true })
     this.changed()
@@ -525,7 +569,11 @@ export class Nodes extends Service {
     // No chains: a linked computer's own links and devices stay its own.
     if (method.startsWith('nodes.') || method.startsWith('remote.')) throw new Error('That cannot be done through another computer.')
     if (link === undefined || !link.open) return this.saved(node, method, args)
+    const revision = this.sharingRevisions.get(nodeId)
     const result = await link.call(method, args, asking)
+    if (this.sharingRevisions.get(nodeId) !== revision || this.links.get(nodeId) !== link) {
+      throw new Error('The sharing computer changed what this link can see.')
+    }
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
     if (method === 'bots.copy' && Array.isArray(result)) this.remember(nodeId, cache => {
       const bots = new Map(cache.bots.map(bot => [bot.id, bot]))
@@ -721,6 +769,37 @@ export class Nodes extends Service {
     this.changed()
   }
 
+  private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
+    if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
+    if (this.problems.get(nodeId) !== KEY_CHANGED) {
+      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
+        expectedFingerprint: nodeFingerprint(expected),
+        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
+      } })
+    }
+    return false
+  }
+
+  private refuseKey(nodeId: string): void {
+    if (this.problems.get(nodeId) === KEY_CHANGED) return
+    this.problems.set(nodeId, KEY_CHANGED)
+    this.changed()
+  }
+
+  private acceptKey(nodeId: string, key: PublicJwk | undefined): boolean {
+    const node = this.linked().find(each => each.id === nodeId)
+    return node !== undefined && (node.key === undefined || this.sameKey(nodeId, node.key, key))
+  }
+
+  private learnKey(nodeId: string, key: PublicJwk): void {
+    // A pairing in progress will save its own pin with the replacement link.
+    if (this.adopting.has(nodeId)) return
+    const linked = this.linked()
+    if (!linked.some(each => each.id === nodeId && each.key === undefined)) return
+    this.save(linked.map(each => each.id === nodeId ? { ...each, key } : each))
+    this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(key) } })
+  }
+
   private connect(nodeId: string, url: string, token: string): void {
     let journal: PeerLinkJournal | undefined
     const link = new NodeLink(url, token, {
@@ -732,7 +811,7 @@ export class Nodes extends Service {
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
           for (const run of this.ctx.get('work')?.states() ?? []) {
-            if (run.activityAt !== undefined) link.activity({ type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
+            if (run.activityAt !== undefined) this.sendActivity(nodeId, link, { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
           }
           this.problems.delete(nodeId)
           void this.refresh(nodeId)
@@ -743,6 +822,7 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      share: share => this.receiveShare(nodeId, share),
       permissionEnded: at => {
         const linked = this.linked()
         if (!linked.some(node => node.id === nodeId && (node.permissionEnded ?? null) !== at)) return
@@ -750,14 +830,21 @@ export class Nodes extends Service {
         this.changed()
       },
       failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
-      reset: () => this.ctx.emit('nodes/reset', nodeId),
+      reset: sharingChanged => this.ctx.emit('nodes/reset', nodeId, sharingChanged),
       unpaired: () => {
         this.links.delete(nodeId)
-        const name = this.linked().find(each => each.id === nodeId)?.name ?? 'That computer'
+        const node = this.linked().find(each => each.id === nodeId)
+        const name = node?.name ?? 'That computer'
+        if (this.receiveShare(nodeId, { agents: [], projects: [], syncWrites: false,
+          roster: { nodeId, name, version: node?.computer?.version, agents: [], busy: 0 } })) this.ctx.emit('nodes/reset', nodeId, true)
         this.problems.set(nodeId, `${name} no longer knows this computer. Link it again with a new code.`)
         this.changed()
       },
-      refused: () => {
+      refused: reason => {
+        if (reason === KEY_CHANGED) {
+          this.refuseKey(nodeId)
+          return
+        }
         const name = this.linked().find(each => each.id === nodeId)?.name ?? 'That computer'
         const problem = `${name} did not take this computer's proof that it is the one that linked. Check the date and time on both computers. If they are right, link ${name} again.`
         if (this.problems.get(nodeId) === problem) return
@@ -768,9 +855,9 @@ export class Nodes extends Service {
       ...this.config.link,
       version: () => this.version.version,
       positionFile: join(this.folder(nodeId), 'position.json'),
-      // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
-      // in by the account asks for it.
-      prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),
+      acceptKey: key => this.acceptKey(nodeId, key),
+      learnKey: key => this.learnKey(nodeId, key),
+      prove: async request => this.key?.proof({ ...request, for: nodeId }),
     })
     this.links.set(nodeId, link)
     link.start()
@@ -787,18 +874,63 @@ export class Nodes extends Service {
     return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
   }
 
+  sharingFrom(nodeId: string): LinkShare | undefined {
+    return this.shares.get(nodeId)
+  }
+
+  rosterShares(): Map<string, RosterNode> {
+    return new Map([...this.shares].flatMap(([nodeId, share]) => share.roster === undefined ? [] : [[nodeId, share.roster]]))
+  }
+
+  private receiveShare(nodeId: string, share: LinkShare): boolean {
+    if (share.roster !== undefined && (share.roster?.nodeId !== nodeId || !Array.isArray(share.roster.agents))) return false
+    const linked = this.linked()
+    const before = this.shares.get(nodeId)
+    if (JSON.stringify(before) === JSON.stringify(share)) return false
+    const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
+      !== JSON.stringify([share.agents, share.projects])
+    this.shares.set(nodeId, share)
+    this.save(linked.map(node => node.id === nodeId ? {
+      ...node, share, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+    } : node))
+    if (changed) {
+      this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
+      this.builderWaits.delete(nodeId)
+      this.remember(nodeId, cache => {
+        cache.bots = []
+        cache.projects = []
+        cache.runtimes = []
+        cache.histories = {}
+        cache.folders = {}
+      })
+      void this.refresh(nodeId)
+    }
+    this.ctx.emit('roster/reviewCapability')
+    if (changed) this.changed()
+    return changed
+  }
+
+  private sendActivity(nodeId: string, link: NodeLink, event: Extract<CoreEvent, { type: 'activity' }>): void {
+    const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+    if (grant === undefined || linkEvent(this.ctx, grant, event) !== undefined) link.activity(event)
+  }
+
   /** Save what a computer that just came back has now, for when it drops again. */
   private async refresh(nodeId: string): Promise<void> {
     const link = this.links.get(nodeId)
     if (link === undefined) return
+    const revision = this.sharingRevisions.get(nodeId)
+    const current = () => this.links.get(nodeId) === link && this.sharingRevisions.get(nodeId) === revision
     try {
       const computer = await link.call<ComputerVersion & { name?: unknown }>('nodes.self', [], BY_ITSELF)
+      if (!current()) return
       // It may have been given another name since it was linked.
       const called = typeof computer.name === 'string' ? cleanComputerName(computer.name) : ''
       this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer, ...(called === '' ? {} : { name: called }) } : node))
       this.changed()
       this.introduce(nodeId)
       const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list', [], BY_ITSELF), link.call<RuntimeStatus[]>('runtimes.list', [], BY_ITSELF)])
+      if (!current()) return
       this.remember(nodeId, cache => {
         cache.bots = bots
         cache.runtimes = runtimes

@@ -22,7 +22,8 @@ import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/ru
 import { startGitHubServer, GITHUB_TOKEN_ENV } from './github'
 import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
 import { modelEffort } from '../../../shared/model'
-import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, LIMIT_REST_MS, usageLimit, type Vendor, VENDORS } from './vendors'
+import { signedOut, LIMIT_REST_MS, usageLimit } from '../../../shared/runtime-exits'
+import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -199,12 +200,9 @@ class SubscriptionRuntime implements BotRuntime {
   private modelCatalog: RuntimeModel[] = []
   private effortLevels: string[] = []
   private cliVersion: string | undefined
-  private active = 0
   private readonly pendingTempCleanup = new Map<string, string>()
   private aliases: Record<string, string> = {}
   private aliasVersion: string | undefined
-  private probeAbort: AbortController | undefined
-  private probeReading: Promise<void> | undefined
   private catalogReading: Promise<void> | undefined
   private accountTimer: NodeJS.Timeout | undefined
   private catalogTimer: NodeJS.Timeout | undefined
@@ -348,13 +346,6 @@ class SubscriptionRuntime implements BotRuntime {
               this.aliasVersion = this.cliVersion
               this.aliases = { ...this.savedAliases()[this.cliVersion] }
             }
-            if (this.connected.has(this.vendor.id) && this.probeReading === undefined) {
-              const probing = this.probeAliases(binary, round)
-              this.probeReading = probing
-              void probing.finally(() => {
-                if (this.probeReading === probing) this.probeReading = undefined
-              })
-            }
           }
         }
       } catch { /* The catalog is optional, even when the sign-in works. */ }
@@ -363,28 +354,6 @@ class SubscriptionRuntime implements BotRuntime {
     this.catalogReading = reading
     try { await reading } finally {
       if (this.catalogReading === reading) this.catalogReading = undefined
-    }
-  }
-
-  private async probeAliases(binary: string, round: number): Promise<void> {
-    for (const alias of ["sonnet", "opus", "haiku"]) {
-      if (this.stopped || this.active > 0 || this.switched !== round || !this.connected.has(this.vendor.id)) break
-      if (this.aliases[alias] !== undefined) continue
-      const abort = new AbortController()
-      this.probeAbort = abort
-      const timer = setTimeout(() => abort.abort(), 60_000)
-      try {
-        let detected: string | undefined
-        for await (const line of this.lines(binary, ["-p", "--model", alias, "--output-format", "json", "Reply with the single word ok"], { cwd: this.workspace, signal: abort.signal })) {
-          const result = typeof line === "object" && line !== null ? line as Record<string, unknown> : {}
-          if (result.is_error === true) throw new Error("Claude model probe failed.")
-          const usage = result.modelUsage
-          const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
-          if (models.length === 1 && models[0] !== "") detected = models[0]
-        }
-        if (detected !== undefined && !abort.signal.aborted && this.switched === round) this.remember(alias, detected)
-      } catch { /* Retry on the next catalog read. */ }
-      finally { clearTimeout(timer); this.probeAbort = undefined }
     }
   }
 
@@ -558,18 +527,17 @@ class SubscriptionRuntime implements BotRuntime {
         actions: [{ id: 'login', label: 'Sign in again', primary: true }, { id: 'test', label: 'Test connection' }, ...check],
       }
     }
-    const update = this.outdated !== undefined && vendor.updateArgs !== undefined
+    if (this.outdated !== undefined) {
+      return { ...base, state: 'needs-setup', detail: this.outdated, actions: updateFirst }
+    }
     const tested = this.tested === undefined ? '' : this.tested.ok ? ` ${this.tested.text}` : ` Test failed: ${this.tested.text}`
     return {
       ...base,
       state: 'ready',
-      detail: this.outdated === undefined
-        ? `${account.detail} Answers come from your own ${vendor.label}, not this app.${this.connected.own(vendor.id) ? ' Your agents use a sign-in of their own here, apart from yours.' : ''}${tested}`
-        : `${account.detail} ${this.outdated}`,
+      detail: `${account.detail} Answers come from your own ${vendor.label}, not this app.${this.connected.own(vendor.id) ? ' Your agents use a sign-in of their own here, apart from yours.' : ''}${tested}`,
       models: vendor.modelCatalog === undefined ? account.models : base.models,
       defaultModel: vendor.modelCatalog === undefined ? account.defaultModel : base.defaultModel,
       actions: [
-        ...(update ? [{ id: 'update', label: `Update ${vendor.label}`, primary: true }] : []),
         { id: 'test', label: 'Test connection' },
         ...check,
         ...this.homeActions(),
@@ -582,7 +550,6 @@ class SubscriptionRuntime implements BotRuntime {
     if (actionId === 'check') {
       if (this.cached !== undefined) this.cached.at = -Infinity
       await this.refreshCatalog()
-      await this.probeReading
       return
     }
     if (actionId === 'connect' || actionId === 'reconnect' || actionId === 'disconnect') {
@@ -598,9 +565,7 @@ class SubscriptionRuntime implements BotRuntime {
       // on its way: a status read, a turn, a sign-in that had begun for the other one.
       this.switched += 1
       this.modelCatalog = []
-      this.probeAbort?.abort()
       const previousCatalog = this.catalogReading
-      const previousProbes = this.probeReading
       this.cliVersion = undefined
       this.aliasVersion = undefined
       this.aliases = {}
@@ -617,9 +582,7 @@ class SubscriptionRuntime implements BotRuntime {
       this.loginError = undefined
       // Drain the cancelled round before probing the new sign-in environment.
       await previousCatalog
-      await previousProbes
       await this.refreshCatalog()
-      await this.probeReading
       return
     }
     if (actionId === 'test') {
@@ -736,7 +699,6 @@ class SubscriptionRuntime implements BotRuntime {
     clearInterval(this.loginTimer)
     clearInterval(this.accountTimer)
     this.accountTimer = undefined
-    this.probeAbort?.abort()
     clearInterval(this.catalogTimer)
     clearTimeout(this.rested)
     const child = this.login
@@ -761,19 +723,6 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    if (this.vendor.id !== CLAUDE_CODE.id) {
-      yield* this.runChat(request)
-      return
-    }
-    this.active += 1
-    this.probeAbort?.abort()
-    try {
-      await this.probeReading
-      yield* this.runChat(request)
-    } finally { this.active -= 1 }
-  }
-
-  private async *runChat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     if (!this.connected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is not connected. Connect it in Settings, under Models, on the computer it runs on.`)
     // The vendor said its limit was reached: asking again before it is over only fails again.
     const resting = this.resting()
@@ -841,6 +790,7 @@ class SubscriptionRuntime implements BotRuntime {
       } else {
         yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, { ...env, PERKOS_APPROVAL_MCP_BEARER: approvals.server.token, ...(github ? { [GITHUB_TOKEN_ENV]: github.token } : {}) })
       }
+      if (state.reconnecting !== undefined && !request.signal.aborted) throw new Error(state.reconnecting)
       if (this.lapsed && round === this.switched) {
         this.lapsed = false
         this.onChange()

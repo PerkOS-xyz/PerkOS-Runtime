@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { setSavedVoice } from '../src/renderer/src/chat/voice-settings'
 import { canSpeak, speak, voiceFor } from '../src/renderer/src/chat/speak'
 
 // The computer's voice, as the window drives it: what it was given to say, and the test ends each piece itself.
@@ -11,7 +12,7 @@ beforeEach(() => {
   globalThis.SpeechSynthesisUtterance = class { constructor(text) { this.text = text } }
   window.speechSynthesis = { speak: piece => { said.push(piece) }, cancel: () => { cancelled += 1 } }
 })
-afterEach(() => { vi.useRealTimers(); delete window.speechSynthesis; delete globalThis.SpeechSynthesisUtterance })
+afterEach(() => { window.localStorage.clear(); vi.useRealTimers(); delete window.speechSynthesis; delete globalThis.SpeechSynthesisUtterance })
 
 it('says an answer piece by piece and tells the end once', () => {
   expect(canSpeak()).toBe(true)
@@ -68,6 +69,24 @@ it('has nothing to say with where there is no voice', () => {
   const ended = vi.fn()
   speak('Hello.', ended)
   expect(ended).toHaveBeenCalledOnce()
+})
+
+it('uses the saved local voice for each language and falls back to the system default if removed', () => {
+  const defaultVoice = { voiceURI: 'default-en', name: 'Samantha', lang: 'en-US', default: true, localService: true }
+  const english = { voiceURI: 'en', name: 'Daniel', lang: 'en-GB', localService: true }
+  const spanish = { voiceURI: 'es', name: 'Paulina', lang: 'es-MX', localService: true }
+  window.speechSynthesis.getVoices = () => [defaultVoice, english, spanish]
+  setSavedVoice('en', 'en')
+  setSavedVoice('es', 'es')
+  speak('Here is your update.', vi.fn())()
+  speak('Hola. Aquí está tu actualización.', vi.fn(), undefined, 'es')()
+  expect(said.map(piece => piece.voice)).toEqual([english, spanish])
+  window.speechSynthesis.getVoices = () => [defaultVoice]
+  speak('Another update.', vi.fn(), undefined, 'en')()
+  expect(said.at(-1).voice).toBe(defaultVoice)
+  speak('Hola.', vi.fn(), undefined, 'es')()
+  expect(said.at(-1).voice).toBeUndefined()
+  expect(said.at(-1).lang).toBe('es-MX')
 })
 
 // The voices of a Mac, in the order it lists them: the default first, then by name, the novelty and robotic ones among them.

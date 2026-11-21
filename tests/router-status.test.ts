@@ -156,10 +156,10 @@ it('reports update and emergency stop state', async () => {
   expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: true, stopped: false })
   ctx.nodes.version = updater.status
   await updater.beforeWork()
-  expect(ctx.router.status()).toMatchObject({ updating: true, updatePending: false, stopped: false })
+  expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: false, stopped: false })
   expect(ctx.router.status()).not.toHaveProperty('hold')
   vi.spyOn(updater, 'applying', 'get').mockReturnValue(true)
-  expect(ctx.router.status().hold).toEqual({ kind: 'installing' })
+  expect(ctx.router.status()).toMatchObject({ updating: true, hold: { kind: 'installing' } })
   ctx.brakes.stop()
   expect(ctx.router.status().stopped).toBe(true)
 })
@@ -215,7 +215,7 @@ it('blocks local models under memory pressure and prefers builders over reviewer
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
   const sample = { ...ctx.nodeLoad.read().latest!, memoryFreePercent: 6, swapUsedPercent: 89 }
   vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest: sample, series: [] })
-  ctx.nodeLoad.pressure = true
+  const pressure = vi.spyOn(ctx.nodeLoad, 'pressure', 'get').mockReturnValue(true)
   expect(ctx.router.status()).toMatchObject({
     limit: 0, hold: { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 },
   })
@@ -223,7 +223,12 @@ it('blocks local models under memory pressure and prefers builders over reviewer
   expect(ctx.router.pick(task, bot => bot.id === local.id || bot.id === reviewer.id)).toBeUndefined()
   expect(ctx.router.pick(task)?.builder.id).toBe(cloud.id)
 
-  ctx.nodeLoad.pressure = false
+  pressure.mockRestore()
+  const thermalPressure = vi.spyOn(ctx.nodeLoad, 'thermalPressure', 'get').mockReturnValue(true)
+  expect(ctx.router.status()).toMatchObject({ limit: 0, hold: { kind: 'pressure', reason: 'temperature' } })
+  expect(ctx.router.status().projects[project.id]?.builders).toEqual([])
+  expect(ctx.router.pick(task)).toBeUndefined()
+  thermalPressure.mockRestore()
   expect(ctx.router.status()).not.toHaveProperty('hold')
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
   ctx.work.setBuilderLimit(0)

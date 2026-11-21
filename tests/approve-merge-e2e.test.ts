@@ -8,7 +8,7 @@ import { createApi } from '../src/main/api'
 import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { gitClosePullRequest, hostGithub } from '../src/main/core/git'
+import { gitClosePullRequest, gitMergeTurnStore, hostGithub } from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -19,6 +19,8 @@ import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
 import { taskSummary } from '../src/shared/review'
+import { MERGE_TURN_WAIT_MS } from '../src/main/core/merge-turn'
+import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 
 let dir: string
@@ -51,9 +53,12 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const waitsForTurn = scenario.endsWith('waiting for turn')
+  let releaseTurn: (() => Promise<void>) | undefined
+  const savedBaseMove = scenario === 'saved manual base move'
   const outsideTest = scenario === 'automatic unhandled error'
   const unhandled = 'cannot get required service "runtimes" in inactive context'
   const originFile = 'tests/router-status.test.ts'
@@ -157,7 +162,9 @@ console.log(JSON.stringify(value));
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
+  })
   // The optional summary must not depend on a runtime installed on the host.
   vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
   watchMilestones(ctx, dir)
@@ -167,6 +174,12 @@ console.log(JSON.stringify(value));
   ctx.projects.setAccess(project.id, 'full')
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
   ctx.projects.setMergeAfterApproval(project.id, automatic)
+  if (waitsForTurn) {
+    const holder = gitMergeTurnStore('a/b', project.id, 'TASK-343')
+    const taken = await holder.take(Date.now() + 15 * 60_000, AbortSignal.timeout(10_000))
+    expect(taken).toBeDefined()
+    releaseTurn = () => holder.release(taken!.lease)
+  }
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature', agentId: merger.id })
   const attempt = { attemptId: `${task.id}:1`, runId: 'builder-run', runNumber: 1, agentId: merger.id }
   ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b', attempt })
@@ -232,6 +245,40 @@ console.log(JSON.stringify(value));
       try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
     }
   } else await ctx.work.checkMerges()
+  if (waitsForTurn) {
+    const current = () => ctx!.projects.task(task.id)
+    const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)
+    await expect.poll(current).toMatchObject({ status: 'Review', mergeRequest: {
+      state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343\)\.$/),
+    } })
+    expect(ctx.work.computerBusy()).toBe(false)
+    expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
+
+    const now = performance.now.bind(performance)
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + MERGE_TURN_WAIT_MS)
+    try {
+      await expect.poll(() => current()?.mergeRequest, { timeout: 12_000 }).toMatchObject({ state: 'retry', reason: MERGE_TURN_TIMED_OUT })
+    } finally { clock.mockRestore() }
+    await manual
+    expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+    expect((await ctx.log.query({ eventPrefix: 'merge.blocked', taskId: task.id })).entries).toEqual([])
+    const attempts = await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })
+    expect(attempts.entries).toMatchObject([{ data: { outcome: 'stopped', permanent: false, retryAt: expect.any(Number) } }])
+
+    await releaseTurn!()
+    await ctx.work.checkMerges()
+    expect(current()?.mergeRequest?.state).toBe('retry')
+    const date = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + MERGE_TURN_RETRY_MS)
+    try { await ctx.work.checkMerges() } finally { date.mockRestore() }
+    await expect.poll(() => ctx!.projects.task(task.id)?.status, { timeout: 30_000 }).toBe('Done')
+  }
+  if (savedBaseMove) {
+    const pending = ctx.projects.task(task.id)!
+    expect(pending.mergeRequest?.state).toBe('ready')
+    ctx.projects.recordMerge(pending, { ...pending.mergeRequest!, state: 'blocked',
+      reason: 'GitHub could not merge pull request: Gh: Base branch was modified. Review and try the merge again. (HTTP 405)' })
+    await ctx.work.checkMerges()
+  }
   if (baseFailure && !automatic) {
     await window['tasks.mergeDecision']!(task.id, ctx.projects.task(task.id)!.mergeRequest!.id, true)
   }
@@ -322,15 +369,15 @@ console.log(JSON.stringify(value));
     // Once Done, the person reads what to look at in the project chat, once.
     await ctx.work.checkMerges()
     const code = ctx.projects.task(task.id)!.code
-    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(code!))).toEqual([
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${code} merged:`))).toEqual([
       expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
     ])
-  } else if (automatic) {
+  } else if (automatic || savedBaseMove || waitsForTurn) {
     if (isolatedRetry) expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
       expect.objectContaining({ data: { attempt: 1 } }),
       expect.objectContaining({ data: { files: [ownFile], passed: true } }),
     ])
-    expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
+    expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: `Merged by Test merger ${!automatic && waitsForTurn ? 'after you clicked Merge' : 'after your approval'}` })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') {
       expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
@@ -353,14 +400,14 @@ console.log(JSON.stringify(value));
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
-    const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
+    const via = mergedElsewhere ? 'github' : automatic || savedBaseMove ? 'automatic' : 'manual'
     const reran = isolatedRetry || scenario === 'automatic disabled during merge'
     const tries = scenario === 'automatic retries twice' ? 3 : reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
       expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),
     ])
-    expect(entries.filter(line => line.event === 'merge.attempt_finished').reverse()).toEqual(
+    expect(entries.filter(line => line.event === 'merge.attempt_finished' && (line.data as { reason?: string } | undefined)?.reason !== MERGE_TURN_TIMED_OUT).reverse()).toEqual(
       Array.from({ length: tries }, (_, index) => {
         const blocked = index + 1 < tries
         return expect.objectContaining({ ...identity, data: {

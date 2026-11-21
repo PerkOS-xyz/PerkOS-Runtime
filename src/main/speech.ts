@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { totalmem } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { ipcMain, type BrowserWindow } from 'electron'
+import { ipcMain, systemPreferences, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadFromAny } from './core/download'
@@ -45,6 +45,8 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
   let decoding = false
   const controller = new AbortController()
   const api: SpeechApi = {
+    microphonePermission: async () => process.platform === 'darwin' || process.platform === 'win32'
+      ? systemPreferences.getMediaAccessStatus('microphone') : 'unknown',
     status: async () => {
       const model = using()
       return {

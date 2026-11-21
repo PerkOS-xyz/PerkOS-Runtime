@@ -1,3 +1,4 @@
+import { proposalDecision } from '../../../shared/sparky-proposal-text'
 import { isSparkyAnswer } from '../../../shared/sparky-status'
 import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage } from '../../../shared/contract'
@@ -88,7 +89,7 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
         note('sent', { chars: effect.text.length })
         const id = proposalId.current
         proposalId.current = undefined
-        if (id === undefined) latest.current.onSend(effect.text)
+        if (id === undefined || proposalDecision(effect.text) === undefined) latest.current.onSend(effect.text)
         else {
           directAnswerId.current = latest.current.onSpokenSend?.(effect.text, id)
           if (directAnswerId.current === undefined) dispatch({ type: 'off' })
