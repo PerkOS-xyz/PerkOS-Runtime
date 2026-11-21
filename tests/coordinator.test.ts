@@ -292,8 +292,11 @@ describe('project rules', () => {
     ctx.projects.setReview(project.id, 'person')
     answers = {}
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
-    vi.spyOn(ctx.work, 'consult').mockResolvedValue('Run the type check before handing in.')
-    for (const name of ['First', 'Second']) {
+    const consult = vi.spyOn(ctx.work, 'consult')
+      .mockResolvedValueOnce('Run the type check before handing in.')
+      .mockResolvedValueOnce('  1. RUN THE TYPE CHECK BEFORE HANDING IN.  ')
+      .mockResolvedValueOnce('Run the type check before handing in')
+    for (const name of ['First', 'Second', 'Punctuation variant']) {
       const task = ctx.projects.createTask({ projectId: project.id, name, agentId: builder.id })
       ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
       await ctx.work.approve(task.id)
@@ -308,10 +311,19 @@ describe('project rules', () => {
     ctx.coordinator.act(project.id, proposal.id)
     expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(1)
     const approved = ctx.projects.createTask({ projectId: project.id, name: 'Third', agentId: builder.id })
+    consult.mockResolvedValueOnce('2. run the type check before handing in.')
     ctx.projects.record(approved.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
     await ctx.work.approve(approved.id)
     await vi.waitFor(() => expect(ctx.projects.task(approved.id)?.sendBackNotes).toEqual([]))
     expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    const different = ctx.projects.createTask({ projectId: project.id, name: 'Fourth', agentId: builder.id })
+    const differentRule = 'Run the affected tests before handing in.'
+    consult.mockResolvedValueOnce(differentRule)
+    ctx.projects.record(different.id, { sendBackNotes: ['Tests failed.'], status: 'Review' })
+    await ctx.work.approve(different.id)
+    await vi.waitFor(() => expect(ctx.projects.task(different.id)?.sendBackNotes).toEqual([]))
+    const openProposals = ctx.coordinator.messages(project.id).filter(message => !message.ok && message.action?.kind === 'accept-rule')
+    expect(openProposals.map(message => message.action)).toEqual([{ kind: 'accept-rule', label: 'Accept', rule: differentRule }])
     const secretId = ctx.coordinator.ask(approved, 'Secret rule', { kind: 'accept-rule', label: 'Accept', rule: 'key: sk-' + 'x'.repeat(24) })
     expect(() => ctx.coordinator.act(project.id, secretId)).toThrow(/key, a token/)
     expect(ctx.coordinator.messages(project.id).find(message => message.id === secretId)?.ok).not.toBe(true)
