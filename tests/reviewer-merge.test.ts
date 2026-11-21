@@ -6,13 +6,13 @@ import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
-import { withMergeTurn } from '../src/main/core/merge-turn'
+import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
@@ -122,6 +122,67 @@ it('lets the next computer take an abandoned turn at expiry and fences off stale
   expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_expired', 'merge.turn_taken', 'merge.turn_released'])
   expect(journal.mock.calls[0]?.[1]).toEqual(abandoned)
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+})
+
+it('replaces an unknown lease after observing it for one lease period', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const name = 'perkos-merge-turn/' + createHash('sha256').update(project.id).digest('hex')
+  sh(origin, 'tag', name, base)
+  const store = gitMergeTurnStore('a/b', project.id)
+  const stop = AbortSignal.timeout(10_000)
+  const start = Date.now()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(start)
+  expect(await store.take(start + MERGE_TURN_LEASE_MS, stop)).toBeUndefined()
+  const expiry = start + MERGE_TURN_LEASE_MS
+  now.mockReturnValue(expiry - 1)
+  expect(await store.take(expiry + MERGE_TURN_LEASE_MS, stop)).toBeUndefined()
+  now.mockReturnValue(expiry)
+  const journal = vi.fn()
+  const check = vi.fn()
+  await withMergeTurn(store, stop, () => {}, vi.fn(), journal, check, { pollMs: 10 })
+  expect(check).toHaveBeenCalledOnce()
+  expect(journal.mock.calls[0]).toEqual(['merge.turn_expired', { version: base, expiresAt: expiry }])
+  expect(sh(origin, 'tag', '--list', name)).toBe('')
+})
+
+it('recovers its own lease when the server wrote the tag but the push reply was lost', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin, { loseTurnReply: true })
+  const store = gitMergeTurnStore('a/b', project.id)
+  const stop = AbortSignal.timeout(10_000)
+  const expiry = Date.now() + MERGE_TURN_LEASE_MS
+  await expect(store.take(expiry, stop)).rejects.toThrow()
+  const tag = sh(origin, 'tag', '--list', 'perkos-merge-turn/*')
+  const version = sh(origin, 'rev-parse', tag)
+  const journal = vi.fn()
+  const check = vi.fn()
+  await withMergeTurn(store, stop, () => {}, vi.fn(), journal, check, { pollMs: 10 })
+  expect(check.mock.calls[0]?.[0]).toBeDefined()
+  expect(journal.mock.calls).toEqual([
+    ['merge.turn_taken', { version, expiresAt: expiry }],
+    ['merge.turn_released', { version, expiresAt: expiry }],
+  ])
+  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+})
+
+it('merges through the local path when the server persistently rejects turn tag pushes', async () => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  writeFileSync(join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const store = gitMergeTurnStore('a/b', project.id)
+  const take = vi.spyOn(store, 'take')
+  const stop = AbortSignal.timeout(10_000)
+  const notice = vi.fn()
+  const journal = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, task.ownerNode, github, approved, undefined, {
+    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, notice, journal, check, { pollMs: 10 }),
+  })).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(merged).toBe(true)
+  expect(take).toHaveBeenCalledTimes(3)
+  expect(notice.mock.calls).toEqual([[MERGE_TURN_WAITING], [MERGE_TURN_LOCAL]])
+  expect(journal).not.toHaveBeenCalled()
 })
 
 it.each([false, true])('keeps the merge pending through three TLS retries (recovers: %s)', async recovers => {

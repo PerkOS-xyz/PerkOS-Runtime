@@ -2,7 +2,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { MAX_CHECK_MINUTES } from '../../shared/review'
 import { MERGE_TURN_WAITING } from '../../shared/review-exits'
 
-const LEASE_MS = (MAX_CHECK_MINUTES + 10) * 60_000
+export const MERGE_TURN_LEASE_MS = (MAX_CHECK_MINUTES + 10) * 60_000
+export const MERGE_TURN_LOCAL = 'The shared merge turn is unavailable. Continuing in this computer’s project merge queue.'
+const STORE_FAILURE_LIMIT = 3
 // Give requests already sent to GitHub time to settle before another computer takes over.
 const STOP_MARGIN_MS = 2 * 60_000
 
@@ -26,21 +28,35 @@ type TurnEvent = 'merge.turn_taken' | 'merge.turn_released' | 'merge.turn_expire
 export async function withMergeTurn<T>(
   store: MergeTurnStore, stop: AbortSignal, validate: () => void,
   waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
-  run: (turn: MergeTurn) => Promise<T>,
+  run: (turn?: MergeTurn) => Promise<T>,
   { pollMs = 5_000, canTake = () => true }: { pollMs?: number; canTake?: () => boolean } = {},
 ): Promise<T> {
   let announced = false
+  let failures = 0
   for (;;) {
     stop.throwIfAborted()
     validate()
-    const expiresAt = Date.now() + LEASE_MS
-    const deadline = performance.now() + LEASE_MS - STOP_MARGIN_MS
-    // Silent: An unreadable turn waits for the next poll. An ambiguous write may have acquired
-    // a turn, which will expire even if we did not receive the reply.
-    const taken = canTake() ? await store.take(expiresAt, stop).catch(() => undefined) : undefined
+    const expiresAt = Date.now() + MERGE_TURN_LEASE_MS
+    const deadline = performance.now() + MERGE_TURN_LEASE_MS - STOP_MARGIN_MS
+    let taken: Awaited<ReturnType<MergeTurnStore['take']>>
+    if (canTake()) {
+      try {
+        taken = await store.take(expiresAt, stop)
+        failures = 0
+      } catch {
+        // A failed store operation waits before falling back. A held turn resets the error count.
+        failures += 1
+      }
+      if (failures >= STORE_FAILURE_LIMIT && canTake()) {
+        stop.throwIfAborted()
+        validate()
+        waiting(MERGE_TURN_LOCAL)
+        return run()
+      }
+    }
     if (taken) {
       const { lease, expired } = taken
-      const remaining = () => Math.min(deadline - performance.now(), expiresAt - STOP_MARGIN_MS - Date.now())
+      const remaining = () => Math.min(deadline - performance.now(), lease.expiresAt - STOP_MARGIN_MS - Date.now())
       const cutoff = new AbortController()
       const timer = setTimeout(() => cutoff.abort(), Math.max(0, Math.ceil(remaining())))
       timer.unref()
