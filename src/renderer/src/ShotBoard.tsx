@@ -3,6 +3,7 @@ import { explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
+import { connectionRetryNotice } from '../../shared/runtime-exits'
 import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
@@ -12,7 +13,7 @@ import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
 import type { WorkloadCharts } from '../../shared/sparky-workload'
 import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
-import type { Bot, ChatMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
+import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
 
@@ -25,9 +26,16 @@ const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
+const notificationsShot = shotOptions.has('notifications')
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
+if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
+  Object.assign(tasks[1]!, {
+    dispatchState: 'queued', connectionRetry: { drops: 2, at: now + 120_000 },
+    waitNotice: connectionRetryNotice(now + 120_000, 2),
+  })
+}
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
 if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') === 'minimized' && !shotOptions.has('maximized')) {
@@ -68,10 +76,25 @@ if (density && !waitShot) {
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
-const messages = [2, 4, 5].map(i => ({
+const messages: CoordinationMessage[] = [2, 4, 5].map(i => ({
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
+if (notificationsShot) {
+  Object.assign(messages[0]!, {
+    text: 'Stopped after 3 reviewer rounds',
+    detail: 'The reviewer asked for a capture of the full project board.',
+  })
+  for (let i = 0; i < 34; i++) {
+    const id = `notice-task-${i}`
+    tasks.push({ ...tasks[0]!, id, code: `TASK-${101 + i}`, name: `Release follow-up ${i + 1}` })
+    messages.push({ ...messages[1]!, id: `suggestion-${i}`, taskId: id,
+      text: 'Sparky suggests a project rule for this task.',
+      action: { kind: 'accept-rule', label: 'Accept', rule: 'Record the test result with the task.' },
+    })
+  }
+  messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
+}
 const attention = needsYou(project, tasks, messages)
 const work: WorkState[] = []
 if (idleShot) {
@@ -142,7 +165,7 @@ const sparkyShot = workloadShot || stopShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
+const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'

@@ -14,8 +14,9 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', 'full', 'board', false, 'closed'],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}`)
+  ['closed', undefined, 'board', false, 'open', undefined, true],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}`)
   const previousApi = window.perkos
   const previousSpeech = window.runtimeSpeech
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -45,6 +46,18 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (notifications) {
+      const tabs = host.querySelector('.desk-center-tabs')
+      const button = host.querySelector('.project-notifications-button')
+      expect(tabs.nextElementSibling).toBe(host.querySelector('.board-columns'))
+      expect(button.getAttribute('aria-label')).toBe('37 items need you')
+      expect(host.querySelector('.project-notifications-panel').hidden).toBe(true)
+      await act(async () => button.click())
+      const panel = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
+      expect(panel.querySelectorAll('.sparky-note')).toHaveLength(37)
+      expect(panel.querySelector('.sparky-notes-group').textContent).toBe('Needs your decision')
+      return
+    }
     if (view.startsWith('desk-')) {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       const projectChat = view === 'desk-project-chat'

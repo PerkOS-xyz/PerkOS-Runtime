@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Check, CircleAlert, ExternalLink, KeyRound, LockOpen } from 'lucide-react'
+import { ModelActionDetails } from './ModelActionDetails'
 import type { ConnectionView } from '../../../shared/contract'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -46,11 +47,13 @@ function ProviderCard({ item, index }: { item: ConnectionView; index: number }) 
     else setOpen(true)
   }
 
+  const disconnect = <button type="button" className="ghost" onClick={() => void window.perkos.connections.disconnect(item.providerId)}>Disconnect</button>
+
   return (
     <article className="conn-card" data-state={item.state} aria-labelledby={titleId} style={{ animationDelay: `${index * 45}ms` }}>
       <div className="conn-top">
         <span className="conn-tile">{item.method === 'none' ? <LockOpen aria-hidden="true" /> : <KeyRound aria-hidden="true" />}</span>
-        <span className="conn-state" data-state={item.state}><i />{STATE_LABEL[item.state]}</span>
+        <span className="conn-state" data-state={item.state}><i />{checking ? 'Connecting' : STATE_LABEL[item.state]}</span>
       </div>
       <h4 id={titleId}>{item.label}</h4>
       <div className="conn-eyebrow">{item.method === 'none' ? 'No key needed' : 'Free key'}</div>
@@ -94,8 +97,9 @@ function ProviderCard({ item, index }: { item: ConnectionView; index: number }) 
           <div className="conn-actions">
             {item.state === 'off' && <button type="button" className="primary" disabled={checking} onClick={start}>{checking ? 'Connecting…' : 'Connect'}</button>}
             {item.state === 'error' && <button type="button" className="primary" disabled={checking} onClick={start}>{checking ? 'Connecting…' : 'Connect again'}</button>}
-            {item.state !== 'off' && <button type="button" className="ghost" onClick={() => void window.perkos.connections.disconnect(item.providerId)}>Disconnect</button>}
+            {item.state === 'on' && disconnect}
           </div>
+          {item.state === 'error' && <ModelActionDetails>{disconnect}</ModelActionDetails>}
         </>
       )}
     </article>

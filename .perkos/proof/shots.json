@@ -58,5 +58,10 @@
   {"size":"1440x960","view":"settings"},
   {"size":"1280x800","view":"desk-picker"},
   {"size":"420x900","view":"desk-picker"},
-  {"chat":"closed","size":"1280x800","view":"board"}
+  {"chat":"closed","size":"1280x800","view":"board"},
+  {"chat":"open","size":"1440x900","view":"board-notifications-closed"},
+  {"chat":"open","size":"1440x900","view":"board-notifications-open"},
+  {"size":"520x1600","view":"settings-models"},
+  {"density":"compact","size":"1280x800","view":"board"},
+  {"chat":"open","density":"full","size":"1280x800","view":"board"}
 ]
