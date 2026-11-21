@@ -1500,7 +1500,7 @@ export class Work extends Service {
     const agent = this.ctx.bots.get(task.agentId)
     if (agent === undefined) throw new Error('That agent no longer exists.')
     if (cannotRunCommands(agent)) {
-      this.queueCommandRetry(task, agent)
+      this.queueCommandRetry(task, agent, by)
       return
     }
     // An agent chosen on another computer is checked here, where it works.
@@ -1512,7 +1512,7 @@ export class Work extends Service {
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
     const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(taskId) ?? []
     if (waits.length > 0) {
-      this.ctx.projects.record(taskId, { status: 'Backlog' })
+      this.ctx.projects.record(taskId, { status: 'Backlog' }, by)
       const names = waits.map(parent => parent.code ?? parent.name).join(', ')
       throw new Error(`Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`)
     }
@@ -1549,7 +1549,7 @@ export class Work extends Service {
     const subject = this.ctx.projects.task(taskId)
     if (merges !== undefined && [...merges].some(merge => !merge.signal.aborted)) {
       for (const merge of merges) merge.abort(new Error('Merge stopped by the person.'))
-      this.ctx.projects.record(taskId, { reviewNotice: 'Merge stopped by the person.' })
+      this.ctx.projects.record(taskId, { reviewNotice: 'Merge stopped by the person.', journalDecision: 'stopped' }, by)
       this.ctx.get('log')?.write('info', 'merge.stopped', { ...(subject && mergeJournal(subject)), taskId, by })
     }
     if (subject?.reviewAttempt !== undefined) {
@@ -1560,7 +1560,7 @@ export class Work extends Service {
     if (this.deferred.delete(taskId)) {
       this.slotWaits.delete(taskId)
       if (subject !== undefined && this.ctx.projects.owns(subject) && subject.dispatchState === 'after_update') {
-        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED })
+        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
         this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject.code, projectId: subject.projectId, agentId: subject.agentId, by })
       }
       this.note()
@@ -1570,7 +1570,7 @@ export class Work extends Service {
     if (run === undefined) return
     this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject?.code, projectId: run.state.projectId, agentId: run.state.agentId, by })
     if (run.state.state === 'working') {
-      if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED })
+      if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
       run.controller.abort()
       return
     }
@@ -1581,7 +1581,7 @@ export class Work extends Service {
     // The person stopped it: a board that runs on its own leaves it until they start it again.
     const review = this.ctx.projects.reviewSummaries(run.state.projectId).find(record => record.id === taskId)
     if (review !== undefined) this.ctx.projects.recordReview(review, { state: 'cancelled', note: 'Review stopped.', finishedAt: Date.now() }, by)
-    else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED })
+    else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
     this.push(true)
     this.next()
   }
@@ -1711,7 +1711,6 @@ export class Work extends Service {
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
-    if (!reviewer) by ??= { kind: 'person' }
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
@@ -1770,7 +1769,7 @@ export class Work extends Service {
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const done = this.done(this.ctx.projects.record(taskId, {
-      status: 'Done', feedback: null, error: null,
+      status: 'Done', feedback: null, error: null, journalDecision: 'approved',
       ...(reviewer ? { reviewNotice: null } : {}),
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
     }, by, { via: shipped.kind === 'branch' ? 'local' : 'none' }))
@@ -1798,7 +1797,7 @@ export class Work extends Service {
     if (task.dispatchState !== 'awaiting_merge') this.ctx.projects.recordApproval(task, by)
     this.journalEmptyApproval(task, reason, by)
     const done = this.done(this.ctx.projects.record(task.id, {
-      status: 'Done', feedback: null, error: null, reviewNotice: null, dispatchState: null, pr: null,
+      status: 'Done', feedback: null, error: null, reviewNotice: null, dispatchState: null, pr: null, journalDecision: 'approved',
       proof: [...(task.proof ?? []), { status: 'passed', label: 'Nothing to merge', note: reason, at: Date.now() }],
     }, by, { via: 'none' }))
     this.ctx.get('projectChat')?.report(done)
@@ -4103,12 +4102,12 @@ export class Work extends Service {
       throw error
     }
     // A person sending work back or a conflict on a person-approved card gives the reviewer fresh rounds.
-    this.ctx.projects.record(taskId, { mergeAgain: null, ...(conflictFiles === undefined ? {} : { conflictFiles, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null }),
-      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && this.ctx.projects.task(taskId)?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { journalDecision: 'sent-back', mergeAgain: null, ...(conflictFiles === undefined ? {} : { conflictFiles, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null }),
+      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && this.ctx.projects.task(taskId)?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }, from)
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 300) } })
     const agent = this.ctx.bots.get(task.agentId ?? '')
-    if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent)
+    if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
     else this.start(taskId, from)
   }
 
@@ -4797,10 +4796,10 @@ export class Work extends Service {
     })
   }
 
-  private queueCommandRetry(task: Task, agent: Bot): void {
+  private queueCommandRetry(task: Task, agent: Bot, by?: Initiator): void {
     const project = this.ctx.projects.project(task.projectId)
     if (!project) return
-    const queued = this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'command_retry' })
+    const queued = this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'command_retry' }, by)
     void this.retryWithoutCommands(queued, agent, project, AbortSignal.timeout(125_000), task.commandBlockId)
       .catch(this.caught('work.step', 'work.ts command retry', undefined, { taskId: task.id }))
   }
