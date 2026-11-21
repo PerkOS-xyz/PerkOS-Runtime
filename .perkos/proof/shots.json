@@ -58,5 +58,8 @@
   {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-360-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
-  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"}
+  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"},
+  {"size":"520x1600","view":"settings-models"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"}
 ]
