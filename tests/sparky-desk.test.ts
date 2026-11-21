@@ -1956,7 +1956,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['busy', 'merger', 'access'] as const)('refuses to start a Home task on a %s assignment', async reason => {
+  it.each(['busy', 'merger', 'access', 'excluded'] as const)('refuses to start a Home task on a %s assignment', async reason => {
     const ctx = await core()
     try {
       const { project } = stuck(ctx)
@@ -1965,10 +1965,13 @@ describe('Sparky proposals', () => {
       if (reason === 'busy') ctx.projects.createTask({ projectId: project.id, name: 'Busy work', agentId: builder.id, status: 'In progress' })
       if (reason === 'merger') ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: builder.id, name: 'Builder' })
       if (reason === 'access') ctx.bots.update(builder.id, { runtime: 'grok' })
+      if (reason === 'excluded') ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + builder.id] })
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'start', task: task.code }])
       expect(proposal.reply?.card).toBeUndefined()
-      expect(proposal.reply?.content).toContain('Assign a free fitting builder')
-      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+      expect(proposal.reply?.content).toContain(reason === 'excluded'
+        ? 'Kept out of building in Project settings. Open the task card to start it with its current assignee.'
+        : 'Assign a free fitting builder')
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', agentId: builder.id })
     } finally { await ctx.fiber.dispose() }
   })
 

@@ -491,7 +491,7 @@ export function checkActions(
         case 'start': {
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
           const exclusion = buildAgentExclusion(project, task!.ownerNode ?? computers[0]?.id, task!.agentId)
-          if (exclusion !== undefined) throw new Error(label + ' · ' + exclusion)
+          if (exclusion !== undefined) throw new Error(label + ' · ' + exclusion + '. Open the task card to start it with its current assignee.')
           const pressured = computers.find(node => node.id === task!.ownerNode && node.pressure)
           if (pressured) throw new Error(`${label} is on a computer that is ${pressureReason(pressured)}.`)
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')
