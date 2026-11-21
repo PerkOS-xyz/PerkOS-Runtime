@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CLAUDE_CODE, CODEX, GROK, reportedModel } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { agentModel, identityLabel, modelFamily } from '../src/shared/model'
 
@@ -55,6 +55,22 @@ it('keeps the applied effort beside the reported model on task records', async (
   expect(readTask('p', 't', { name: 'Build', observedRuntime: identity })?.observedRuntime).toEqual(identity)
   expect(resolveRuntimeIdentity({ model: 'plain', status, effort: 'high' })).toMatchObject({ effortUnavailable: true })
   expect(identityLabel({ model: 'plain', effortUnavailable: true })).toContain('Effort unavailable')
+})
+
+it.each(['actual-model', undefined])('journals the provider model from a text stream (%s)', async reported => {
+  const { textChat } = await import('../src/main/core/text-chat')
+  const response = { model: reported, choices: [{ delta: { content: 'Answer' } }] }
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(`data: ${JSON.stringify(response)}\n\n`))
+  const bot = { id: 'agent', name: 'Agent', role: '', runtime: 'free', model: '', instructions: '', createdAt: 0 }
+  try {
+    const chunks = []
+    for await (const chunk of textChat({ bot, model: 'requested-model', messages: [], signal: new AbortController().signal },
+      { id: 'provider', label: 'Provider', baseUrl: 'https://example.test' })) chunks.push(chunk)
+    expect(chunks).toEqual([
+      { type: 'identity', identity: { model: reported ?? 'requested-model', modelSource: reported ? 'reported' : 'flag' } },
+      { type: 'text', delta: 'Answer' },
+    ])
+  } finally { fetch.mockRestore() }
 })
 
 it('reads native Codex and Claude run counts, including cached input', () => {

@@ -7,7 +7,10 @@ const option = name => { const i = args.indexOf(name); return i < 0 ? undefined 
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
+const boardTheme = /^board-(ethereum|base|solana|robinhood-chain|stellar|stacks)$/.exec(view)?.[1]
 const maximized = view === 'board-maximized'
+const mergeTurn = view === 'board-merge-turn'
+const boardCycle = view === 'board-cycle-closed' || view === 'board-cycle-open'
 const notifications = view === 'board-notifications-closed' || view === 'board-notifications-open'
 const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
 const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
@@ -15,7 +18,7 @@ const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -41,8 +44,8 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || notifications ? 'board' : homeKnowledge ? 'home' : view
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
+      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle || mergeTurn ? 'board' : homeKnowledge ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(mergeTurn ? { mergeTurn: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
       const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
@@ -57,8 +60,50 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
         : view === 'desk-picker' ? '.desk-picker [role="status"]'
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
+        : view.endsWith('-sparky-recovery') ? '[data-shot-ready] .sparky-waiting'
+        : view === 'sparky-search' ? '[data-shot-ready] .sparky-conversation .msg.user'
+        : view === 'sparky-pinned-proposal' ? '[data-shot-ready] .sparky-pinned-proposal .sparky-proposal-buttons'
+        : view.startsWith('sparky-chat-') ? '[data-shot-ready] .sparky-conversation .msg-reply'
         : view === 'sparky-task-stop' ? '[data-shot-ready] .sparky-proposal-buttons' : '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
+      if (view === 'sparky-search') {
+        await window.webContents.executeJavaScript(`(async () => {
+          const input = document.querySelector('.chat-search input')
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'TASK-384')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          if (document.querySelector('.chat-search-count')?.textContent !== '1 of 2'
+            || !document.querySelector('.transcript [data-search-match="active"]')) {
+            throw new Error('Sparky chat must show the two task code matches')
+          }
+        })()`)
+      }
+      if (boardTheme) {
+        const theme = JSON.stringify(boardTheme)
+        await window.webContents.executeJavaScript(`(() => {
+          window.perkosTheme.setUseProjectThemes(false)
+          window.perkosTheme.choose(${theme})
+          if (document.documentElement.dataset.theme !== ${theme}) throw new Error('Board theme did not apply')
+        })()`)
+      }
+      if (boardCycle) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const button = document.querySelector('.project-head button[aria-label="Cycle"]')
+          const open = ${view === 'board-cycle-open'}
+          if (!button || button.textContent !== 'Cycle 2') throw new Error('Cycle fixture must show the current cycle')
+          if (open) button.click()
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const list = document.querySelector('.project-head [role="listbox"][aria-label="Cycle"]')
+          if (Boolean(list) !== open) throw new Error('Cycle dropdown is in the wrong state')
+          if (list) {
+            const bounds = list.getBoundingClientRect()
+            const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)
+            if (list.querySelectorAll('[role="option"]').length !== 2 || !list.contains(hit)) {
+              throw new Error('Cycle dropdown must show both cycles above the board')
+            }
+          }
+        })()`)
+      }
       if (notifications) {
         await window.webContents.executeJavaScript(`(async () => {
           const button = document.querySelector('.project-notifications-button')
@@ -353,7 +398,7 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
         console.log('Chat layout assertions passed:', JSON.stringify(layout))
       }
       const contents = window.webContents
-      const changedLayout = projectSettings || view === 'nodes-map'
+      const changedLayout = boardTheme || projectSettings || view === 'nodes-map'
       if (changedLayout) await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       const image = changedLayout
         ? await new Promise(resolve => {

@@ -1,7 +1,8 @@
-import { cssTokens } from '../public/theme-palette.js'
+import { builtInThemes, cssTokens } from '../public/theme-palette.js'
 import type { ThemeFile } from '../../shared/themes'
 
 export function ThemePreview({ id, theme }: { id?: string; theme?: ThemeFile }) {
+  theme ??= id ? builtInThemes[id]?.palette : undefined
   return (
     <span className="theme-preview" data-theme={id} data-theme-scheme={theme?.scheme}
       style={theme && cssTokens(theme)} aria-hidden="true">

@@ -1,3 +1,42 @@
+function networkTheme(name, {
+  bg, surface, surface2, text, muted, muted2, border, primary, secondary, success, warning, danger, ink = bg, fillOnly = false,
+}) {
+  return {
+    label: name,
+    scheme: 'dark',
+    caption: `Official colors of ${name}. Not affiliated with or endorsed by it.`,
+    palette: {
+      name, scheme: 'dark', version: 1,
+      tokens: {
+        '--bg-rgb': bg, '--surface-rgb': surface, '--bg-raised-rgb': surface, '--surface-hover-rgb': surface2,
+        '--text': text, '--text-strong': text, '--text-muted': muted, '--text-faint': muted,
+        '--text-muted-surface-2': muted2,
+        '--line': border, '--line-strong': border, '--line-ink-rgb': border,
+        '--ember-rgb': fillOnly ? secondary : primary, '--ember-soft-rgb': secondary,
+        '--accent-fill': primary, '--accent-fill-ink': ink,
+        '--primary-ink': ink, '--team-picker-ink': bg, '--stop-ink': bg,
+        '--logo-start-rgb': primary, '--logo-end-rgb': primary,
+        '--ok-rgb': success, '--warn-rgb': warning, '--danger-rgb': danger,
+        '--priority-high': danger, '--danger-soft': danger, '--dictation-error': danger, '--ember-rose-rgb': danger,
+        '--info-rgb': secondary, '--waiting-rgb': secondary, '--blue-rgb': secondary, '--sparky-rgb': secondary,
+        '--ember-light-rgb': secondary, '--voice-glow-rgb': secondary, '--welcome-glow-rgb': fillOnly ? secondary : primary,
+        '--info-soft': secondary, '--waiting-text': secondary, '--lavender': secondary,
+        '--sparky-light': secondary, '--voice-ember': secondary, '--welcome-button-hover': text,
+        '--usage-warm': warning, '--learned-rgb': warning, '--off': muted,
+        '--diff-add-text': success, '--task-done-border-rgb': success,
+        '--terminal-bg': bg, '--popover-bg': surface, '--changes-selection': surface,
+        '--scrim-rgb': bg, '--graph-ink-rgb': bg,
+        '--code-text': text, '--code-keyword': secondary, '--code-string': success, '--code-number': warning,
+        '--code-name': text, '--code-type': secondary, '--code-search-match': warning,
+        '--graph-text': text, '--graph-business-text': text, '--graph-brain-text': text, '--graph-tooltip-text': text,
+        '--terminal-magenta': secondary, '--terminal-cyan': secondary, '--terminal-bright-red': danger,
+        '--terminal-bright-green': success, '--terminal-bright-yellow': warning, '--terminal-bright-blue': secondary,
+        '--terminal-bright-magenta': secondary, '--terminal-bright-cyan': secondary,
+      },
+    },
+  }
+}
+
 export const builtInThemes = {
   perkos: { label: 'PerkOS', scheme: 'dark' },
   'ember-night': { label: 'Ember', scheme: 'dark' },
@@ -7,6 +46,41 @@ export const builtInThemes = {
   copper: { label: 'Copper', scheme: 'dark' },
   rosewood: { label: 'Rosewood', scheme: 'dark' },
   'golden-hour': { label: 'Golden hour', scheme: 'light' },
+  ethereum: networkTheme('Ethereum', {
+    bg: '#000000', surface: '#121212', surface2: '#1B1B1B', text: '#EDEDED', muted: '#8C8C8C',
+    muted2: '#EDEDED', // Use main text for the lighter muted role on surface 2.
+    border: '#333333', primary: '#B38DF0', secondary: '#DAC5FC', success: '#16A34A', warning: '#FCD34D', danger: '#FCA5A5',
+  }),
+  base: networkTheme('Base', {
+    bg: '#0A0B0D', surface: '#32353D', surface2: '#5B616E', text: '#FFFFFF', muted: '#B1B7C3',
+    muted2: '#FFFFFF', border: '#717886', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
+    secondary: '#3C8AFF', success: '#66C800', warning: '#FFD12F', danger: '#FC401F',
+  }),
+  solana: networkTheme('Solana', {
+    // From black and the neutral white endpoint: derived surface #141414, surface 2 #202020,
+    // text and surface 2 muted #FFFFFF, muted #A6A6A6, border #404040, warning #D9D9D9, danger #F2F2F2.
+    bg: '#000000', surface: '#141414', surface2: '#202020', text: '#FFFFFF', muted: '#A6A6A6', muted2: '#FFFFFF',
+    border: '#404040', primary: '#9945FF', secondary: '#14F195', success: '#14F195', warning: '#D9D9D9', danger: '#F2F2F2',
+  }),
+  'robinhood-chain': networkTheme('Robinhood Chain', {
+    // Derived from #000000 and #FFFFFF: surface #141414, surface 2 #202020, muted #A6A6A6,
+    // border #404040, secondary #E6E6E6, success #BFBFBF, warning #D9D9D9, danger #F2F2F2.
+    bg: '#000000', surface: '#141414', surface2: '#202020', text: '#FFFFFF', muted: '#A6A6A6',
+    muted2: '#FFFFFF', // Use main text for the lighter muted role on surface 2.
+    border: '#404040', primary: '#CCFF00', secondary: '#E6E6E6', success: '#BFBFBF', warning: '#D9D9D9', danger: '#F2F2F2',
+  }),
+  stellar: networkTheme('Stellar', {
+    // Derived from #0F0F0F and #F6F7F8: surface 2 #262627, border #454546, danger #CCCDCE.
+    bg: '#0F0F0F', surface: '#002E5D', surface2: '#262627', text: '#F6F7F8', muted: '#D6D2C4',
+    muted2: '#F6F7F8', // Use main text for the lighter muted role on surface 2.
+    border: '#454546', primary: '#FDDA24', secondary: '#B7ACE8', success: '#00A7B5', warning: '#FDDA24', danger: '#CCCDCE',
+  }),
+  stacks: networkTheme('Stacks', {
+    // Derived from #141414 and #F3F2F0: success #C6C6C4 and danger #E8E7E5.
+    bg: '#141414', surface: '#303030', surface2: '#484747', text: '#F3F2F0', muted: '#B7B4B0',
+    muted2: '#F3F2F0', border: '#605D5D', primary: '#FC6432', secondary: '#9985FF',
+    success: '#C6C6C4', warning: '#FD9D41', danger: '#E8E7E5',
+  }),
 }
 export const maxBytes = 32 * 1024
 // Palette inputs. CSS derives the other aliases and opacity variants.
@@ -24,7 +98,8 @@ export const colorTokens = `
   --terminal-bright-yellow --terminal-bright-blue --terminal-bright-magenta --terminal-bright-cyan
   --code-keyword --code-string --code-number --code-name --code-type --code-search-match --line --line-strong
 `.trim().split(/\s+/)
-const allowedTokens = new Set([...colorTokens, '--radius', '--font-display', '--font-mono'])
+export const optionalColorTokens = ['--text-muted-surface-2', '--accent-fill', '--accent-fill-ink']
+const allowedTokens = new Set([...colorTokens, ...optionalColorTokens, '--radius', '--font-display', '--font-mono'])
 export function parseColor(value) {
   if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value)) {
     const digits = value.slice(1)
