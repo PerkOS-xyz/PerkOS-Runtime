@@ -360,6 +360,18 @@ export class OpLog {
     return Object.fromEntries(rows.map(row => [row.node, Number(row.seq)]))
   }
 
+  /** Find the original seed, which wrote the approval switch immediately before the paths. */
+  mergePolicySeedWriter(scope: string, projectId: string): string | undefined {
+    const row = this.database.prepare(`SELECT paths.node FROM ops paths
+      JOIN ops approval ON approval.scope = paths.scope AND approval.node = paths.node AND approval.seq = paths.seq - 1
+      WHERE paths.scope = ? AND paths.entity = 'project' AND paths.entity_id = ?
+        AND paths.field = 'mergeSensitivePaths' AND paths.base IS NULL
+        AND approval.entity = paths.entity AND approval.entity_id = paths.entity_id
+        AND approval.field = 'mergeAfterApproval' AND approval.base IS NULL AND approval.value = 'false'
+      ORDER BY paths.lamport, paths.node LIMIT 1`).get(scope, projectId) as { node: string } | undefined
+    return row?.node
+  }
+
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
@@ -614,6 +626,10 @@ export class Oplog extends Service {
 
   scopes(): string[] {
     return this.log.scopes()
+  }
+
+  mergePolicySeedWriter(scope: string, projectId: string): string | undefined {
+    return this.keep(scope, 'merge policy seed writer', () => this.log.mergePolicySeedWriter(scope, projectId))
   }
 
   /** See `OpLog.history`. */
