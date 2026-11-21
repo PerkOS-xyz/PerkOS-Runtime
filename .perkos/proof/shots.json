@@ -1,9 +1,9 @@
 [
-  {"size":"960x950","view":"home-composer-420-empty","chat":"open"},
-  {"size":"960x950","view":"home-composer-420-draft","chat":"open"},
-  {"size":"1440x950","view":"home-composer-900-empty","chat":"open"},
-  {"size":"1440x950","view":"home-composer-900-draft","chat":"open"},
-  {"size":"1120x950","view":"home-composer-560-knowledge","chat":"closed"},
+  {"chat":"open","size":"960x950","view":"home-composer-420-empty"},
+  {"chat":"open","size":"960x950","view":"home-composer-420-draft"},
+  {"chat":"open","size":"1440x950","view":"home-composer-900-empty"},
+  {"chat":"open","size":"1440x950","view":"home-composer-900-draft"},
+  {"chat":"closed","size":"1120x950","view":"home-composer-560-knowledge"},
   {"size":"1280x800","view":"desk-picker"},
   {"size":"420x900","view":"desk-picker"},
   {"chat":"closed","size":"1280x800","view":"board"},
@@ -61,5 +61,7 @@
   {"size":"1440x960","view":"settings"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
-  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"}
+  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"}
 ]

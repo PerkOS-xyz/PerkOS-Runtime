@@ -96,7 +96,7 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
           check(near(rect(field).width, rect(field.parentElement).width), 'The field must use the full row')
           check(near(rect(send).right, rect(field).right) && rect(send).top >= rect(field).bottom, 'Send must sit below the field at the right')
           const buttons = Array.from(voice.querySelectorAll('button'))
-          check(buttons.length === ${homeComposer ? 3 : composer[1] === 'sparky' ? 2 : 1} && buttons.every(button => {
+          check(buttons.length === ${homeComposer ? 3 : 2} && buttons.every(button => {
             const bounds = rect(button)
             return !box.contains(button) && bounds.top < rect(box).top && bounds.bottom > rect(box).top &&
               bounds.bottom < rect(field).top && Boolean(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING)
@@ -334,8 +334,7 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
       if (view === 'board' && option('--chat') !== 'closed') {
         const layout = await window.webContents.executeJavaScript(`(async () => {
           const transcript = document.querySelector('.room-conversation > .transcript')
-          const homeComposer = /^home-composer-(420|560|900)-(empty|draft|knowledge)$/.exec(view)
-const composer = document.querySelector('.room-conversation > .composer')
+          const composer = document.querySelector('.room-conversation > .composer')
           const room = document.querySelector('.room')
           const check = (ok, message) => { if (!ok) throw new Error(message) }
           check(transcript && composer && room, 'Real project conversation must render')
