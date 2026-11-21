@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { CircleAlert, RefreshCw } from 'lucide-react'
 import type { BuiltinModelView, BuiltinView } from '../../../shared/contract'
+import { ModelActionDetails } from './ModelActionDetails'
 import { RuntimeActionButton } from './RuntimeActionButton'
 
 /** A size as people read it: `18.6 GB`. */
@@ -29,6 +30,17 @@ function statusOf(model: BuiltinModelView, view: BuiltinView, current: BuiltinMo
   if (model.recommended) return `Recommended: the biggest this computer has room for.${current === undefined ? '' : ' Your current model keeps working while it downloads.'}`
   const recommended = view.models.find(each => each.recommended)
   return recommended !== undefined && model.sizeGb < recommended.sizeGb ? 'A smaller choice that uses less memory and disk.' : 'Not downloaded.'
+}
+
+function stateOf(model: BuiltinModelView, view: BuiltinView): string {
+  if (model.download?.state === 'running') return 'Downloading'
+  if (model.inUse) return 'In use'
+  if (model.onDisk) return model.fitsMemory ? 'Ready' : 'Not enough memory'
+  if (!model.fitsDisk) return 'Not enough disk space'
+  if (view.busy) return 'Waiting'
+  if (model.download?.state === 'paused') return 'Paused'
+  if (model.download?.state === 'failed') return 'Download failed'
+  return 'Not downloaded'
 }
 
 /**
@@ -104,29 +116,27 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
       return <button key="main" type="button" className="ghost" aria-label={`Cancel download of ${model.label}`} onClick={() => void run(model, 'cancel', `Download of ${model.label} paused.`)}>Cancel</button>
     }
     if (model.inUse) {
-      if (model.loaded === undefined) return null
+      if (model.loaded === undefined) return <button type="button" className="ghost" disabled>Free memory</button>
       return <button key="main" type="button" className="ghost" aria-label={`Free memory used by ${model.label}. It starts again when an agent talks.`} onClick={() => void run(model, 'stop', `${model.label} left memory. It starts again when an agent talks.`, true)}>Free memory</button>
     }
     if (model.onDisk) {
-      return (
-        <>
-          {model.fitsMemory && <button type="button" className="ghost" aria-label={`Use ${model.label}`} onClick={() => void run(model, `use:${model.id}`, `${model.label} is now in use. It loads when an agent talks.`, true)}>Use</button>}
-          <RuntimeActionButton
-            action={{ id: `remove:${model.id}`, label: 'Delete', confirm: `Yes, delete ${model.label}` }}
-            name={`Delete ${model.label}, frees ${gb(model.sizeGb)}`}
-            onRun={() => void run(model, `remove:${model.id}`, `${model.label} deleted. ${gb(model.sizeGb)} freed.`, true)}
-          />
-        </>
-      )
+      const remove = <RuntimeActionButton
+        action={{ id: `remove:${model.id}`, label: 'Delete', confirm: `Yes, delete ${model.label}` }}
+        name={`Delete ${model.label}, frees ${gb(model.sizeGb)}`}
+        onRun={() => void run(model, `remove:${model.id}`, `${model.label} deleted. ${gb(model.sizeGb)} freed.`, true)}
+      />
+      if (!model.fitsMemory) return remove
+      return <>
+        <button type="button" className="ghost" aria-label={`Use ${model.label}`} onClick={() => void run(model, `use:${model.id}`, `${model.label} is now in use. It loads when an agent talks.`, true)}>Use</button>
+        <ModelActionDetails>{remove}</ModelActionDetails>
+      </>
     }
-    // One download at a time, and none without room for it: the sentence in the row says which.
-    if (!model.fitsDisk || view.busy) return null
     const again = download !== undefined
     const label = !again ? 'Download' : model.haveGb > 0 ? 'Resume' : 'Try again'
     const name = !again ? `Download ${model.label}, ${gb(model.sizeGb)}` : model.haveGb > 0 ? `Resume download of ${model.label}` : `Try downloading ${model.label} again`
     // The app offers; it only points at one button, and only while nothing is in use.
     const primary = current === undefined && (again || model.recommended)
-    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
+    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
   }
 
   return (
@@ -147,7 +157,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
       {now.disk === undefined && <p className="hint bm-why">Free disk could not be read. Downloads are still allowed.</p>}
 
       {view.computer.blocked !== undefined
-        ? <p>{view.computer.blocked} The free online models and your subscriptions below still work.</p>
+        ? <p>{view.computer.blocked} Free online models and subscriptions are still available.</p>
         : (
           <>
             <p className="hint bm-why">
@@ -183,7 +193,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                     <div className="bm-main">
                       <div className="option-head">
                         <strong id={`${title}-${model.id}`}>{model.label}</strong>
-                        {model.inUse ? <span className="option-tag ok">In use</span> : model.recommended ? <span className="option-tag">Recommended</span> : null}
+                        {model.recommended && !model.inUse && <span className="option-tag">Recommended</span>}
                       </div>
                       <div className="option-where">
                         {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
@@ -192,7 +202,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                       {status !== '' && <p className="bm-status">{status}</p>}
                       {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
                     </div>
-                    <div className="bm-acts">{actionsOf(model)}</div>
+                    <div className="bm-acts"><span className="model-state">{stateOf(model, view)}</span>{actionsOf(model)}</div>
                     {progress !== undefined && (
                       <>
                         <div
