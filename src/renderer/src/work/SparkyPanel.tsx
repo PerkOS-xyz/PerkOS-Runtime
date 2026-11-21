@@ -266,7 +266,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
               key={project.id}
               compact
               messageBubbles
-              projectComposer
+              multilineComposer
               searchable
               draftKey={'project:' + project.id}
               speaker={sparky}
