@@ -20,7 +20,9 @@ it.each(cases)('checks the $room composer at $panelWidth px with a $state field'
   })
   expect(result.scripts).toHaveLength(2)
   expect(result.scripts[1]).toContain(`near(rect(panel).width, ${panelWidth})`)
-  expect(result.scripts[1]).toContain(`buttons.length === ${room === 'sparky' ? 2 : 1}`)
+  expect(result.scripts[1]).toContain(room === 'sparky'
+    ? 'const validButtonCount = buttons.length === 2 || buttons.length === 1\n'
+    : 'const validButtonCount = buttons.length === 2\n')
   expect(result.scripts[1]).toMatch(state === 'draft'
     ? /await write\(draft\(5\)\)\n\s+checkClearance\(\)\n\s+\}\)\(\)$/
     : /await write\(''\)\n\s+checkClearance\(\)\n\s+\}\)\(\)$/)

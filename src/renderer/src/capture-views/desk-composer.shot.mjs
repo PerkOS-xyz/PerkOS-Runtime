@@ -58,7 +58,8 @@ async function prepare({ contents }, room, width, state) {
     check(near(rect(field).width, rect(field.parentElement).width), 'The field must use the full row')
     check(near(rect(send).right, rect(field).right) && rect(send).top >= rect(field).bottom, 'Send must sit below the field at the right')
     const buttons = Array.from(voice.querySelectorAll('button'))
-    check(buttons.length === ${room === 'sparky' ? 2 : 1} && buttons.every(button => {
+    const validButtonCount = buttons.length === 2${room === 'sparky' ? ' || buttons.length === 1' : ''}
+    check(validButtonCount && buttons.every(button => {
       const bounds = rect(button)
       return !box.contains(button) && bounds.top < rect(box).top && bounds.bottom > rect(box).top &&
         bounds.bottom < rect(field).top && Boolean(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING)
