@@ -7,7 +7,7 @@ import { taskJournal } from './attempt-journal'
 import { journalSummary } from './log'
 import { readJson, writeJson } from './store'
 
-type Decision = 'approved' | 'sent-back' | 'answered' | 'dismissed'
+export type Decision = 'approved' | 'sent-back' | 'stopped' | 'done' | 'answered' | 'dismissed'
 export type MergePath = 'app-merger' | 'app-owner' | 'by-hand' | 'local' | 'none'
 type Accounting = { since?: number; question?: string; waitedMs?: number; approvedAt?: number; workMs?: number; done?: boolean }
 
@@ -40,23 +40,23 @@ export class TaskJournal {
       if ((task.ownerNode ?? task.createdOn ?? self) !== self) continue
       const item = items.get(task.id)
       const account = this.accounts[task.id] ?? {}
-      if (item && account.since === undefined) {
+      const changed = change?.taskId === task.id ? change : undefined
+      const stillWaiting = item && changed?.decision !== 'sent-back'
+      if (stillWaiting && account.since === undefined) {
         this.save(task.id, { ...account, since: now, question: item.questionId })
         const reasonKind = item.questionId ? 'open-question' : task.conflicts?.length ? 'conflicts'
           : task.dispatchState === 'failed' ? 'dispatch-failed' : task.mergeRequest?.state ? 'merge-' + task.mergeRequest.state
           : task.reviewNotice ? reviewExit(task.reviewNotice).reason : 'ready-for-review'
         log.write('info', 'task.needs_person', { ...taskJournal(task), data: { reasonKind, notice: journalSummary(item.reason) } })
-      } else if (!item && account.since !== undefined) {
-        const changed = change?.taskId === task.id ? change : undefined
+      } else if (!stillWaiting && account.since !== undefined) {
         const settled = account.question ? messages.find(message => message.id === account.question && message.ok) : undefined
-        const decision = changed?.decision ?? (task.status === 'Done' || task.dispatchState === 'awaiting_merge' ? 'approved'
-          : task.status === 'Backlog' && task.feedback ? 'sent-back'
+        const decision = changed?.decision ?? (task.status === 'Done' ? 'done'
           : settled?.answer && settled.settledBy !== 'sparky' ? 'answered' : 'dismissed')
         const waitedMs = Math.max(0, now - account.since)
         this.save(task.id, { ...account, since: undefined, question: undefined, waitedMs: (account.waitedMs ?? 0) + waitedMs })
         log.write('info', 'task.person_decided', {
           ...taskJournal(task), by: changed?.by,
-          data: { decision, waitedMs, by: changed?.by ? initiatorText(changed.by) : settled?.settledBy ?? (decision === 'dismissed' ? 'sparky' : 'person:window') },
+          data: { decision, waitedMs, by: changed?.by ? initiatorText(changed.by) : changed?.decision ? null : settled?.settledBy ?? null },
         })
       }
     }

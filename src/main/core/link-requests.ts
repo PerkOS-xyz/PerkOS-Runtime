@@ -9,7 +9,7 @@ const TTL = 600_000
 const TRIES = 5
 const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
 type LinkDecision = 'approved' | 'denied' | 'wrong-check' | 'unavailable'
-type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired'
+type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired' | 'cancelled'
 type Exchange = ReturnType<typeof answerExchange>
 type Request = Omit<LinkRequest, 'network'> & { key: PublicJwk }
 type Pending = { request: Request; channel: LinkChannel; accountId?: string; tls: boolean }
@@ -24,20 +24,19 @@ export class LinkRequests {
 
   constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string, request?: Request) => void) {}
 
-  /** Keep the legacy phone/MCP code distinct from a live computer invitation. */
-  deviceCode(): string {
+  /** Keep a new code distinct from the other open codes. */
+  deviceCode(...otherCodes: (string | undefined)[]): string {
     let next = code()
-    while (next === this.invitation?.code) next = code()
+    while (next === this.invitation?.code || otherCodes.includes(next)) next = code()
     return next
   }
 
-  invite(key: NodeKey, address: string, permission: LinkPermission, deviceCode?: string): LinkInvitation {
+  invite(key: NodeKey, address: string, permission: LinkPermission, ...deviceCodes: (string | undefined)[]): LinkInvitation {
     this.expire()
     if (this.wrong.length >= TRIES) throw new Error('Too many wrong codes. Wait before opening another invitation.')
     const id = randomUUID()
     const fingerprint = nodeFingerprint(key.jwk)
-    let next = code()
-    while (next === deviceCode) next = code()
+    const next = this.deviceCode(...deviceCodes)
     const text = 'perkos-link://invite?' + new URLSearchParams({ address, code: next, fingerprint })
     this.closeInvitation()
     this.invitation = { id, code: next, fingerprint, expiresAt: Date.now() + TTL, text, permission }
@@ -45,11 +44,24 @@ export class LinkRequests {
     return structuredClone(this.invitation)
   }
 
-  private closeInvitation(): void {
-    if (this.invitation === undefined) return
-    this.journal('expired', this.invitation.id, this.invitation.fingerprint)
+  current(): LinkInvitation | undefined {
+    this.expire()
+    return structuredClone(this.invitation)
+  }
+
+  cancel(id: string): boolean {
+    this.expire()
+    if (this.invitation?.id !== id) return false
+    this.closeInvitation('cancelled')
+    return true
+  }
+
+  private closeInvitation(step: 'expired' | 'cancelled' = 'expired'): void {
+    const invitation = this.invitation
+    if (invitation === undefined) return
     this.invitation = undefined
     this.exchanges.clear()
+    this.journal(step, invitation.id, invitation.fingerprint)
   }
 
   expire(): void {
@@ -98,7 +110,7 @@ export class LinkRequests {
       if (this.wrong.length >= TRIES) this.closeInvitation()
       return [401, { error: 'That code does not match.' }]
     }
-    const waiting = this.queue(id, channel, started.exchange.peer, payload, address, invitation.permission, self, key, tls)
+    const waiting = this.queue(id, channel, started.exchange.peer, payload, address, invitation.permission, self, key, tls, undefined, invitation.id)
     if (waiting === undefined) return [429, { error: 'That computer has too many link requests.' }]
     this.invitation = undefined
     this.exchanges.clear()
@@ -106,7 +118,7 @@ export class LinkRequests {
   }
 
   queue(id: string, channel: LinkChannel, key: PublicJwk, payload: Record<string, unknown>, address: string,
-    permission: LinkPermission, self: { id: string; name: string } | undefined, own: NodeKey, tls: boolean, accountId?: string) {
+    permission: LinkPermission, self: { id: string; name: string } | undefined, own: NodeKey, tls: boolean, accountId?: string, invitationId?: string) {
     this.expire()
     if (this.pending.size >= 3 || this.decisions.size >= 128) return undefined
     const nodeId = payload.nodeId
@@ -117,7 +129,7 @@ export class LinkRequests {
     const name = typeof payload.name === 'string' ? cleanComputerName(payload.name) : ''
     const field = (value: unknown): string => typeof value === 'string' ? value.slice(0, 80) : ''
     const request: Request = { id, nodeId, name: name || 'A computer', system: field(payload.system), version: field(payload.version),
-      requestedAt, expiresAt, address, fingerprint, key, permission, permissionSource: accountId === undefined ? 'invitation' : 'account link' }
+      requestedAt, expiresAt, address, fingerprint, key, permission, invitationId, permissionSource: accountId === undefined ? 'invitation' : 'account link' }
     this.pending.set(id, { request, channel, accountId, tls })
     this.journal('requested', id, fingerprint, request)
     return { id, expiresAt, waiting: channel.seal('waiting', { name: self?.name }) }

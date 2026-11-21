@@ -571,6 +571,8 @@ describe('waiting task rebalancing', () => {
   it.each([
     { mode: 'cpu', expected: 'studio' },
     { mode: 'excluded', expected: 'linux' },
+    { mode: 'excluded-agent', expected: 'linux' },
+    { mode: 'excluded-assignee', expected: undefined },
     { mode: 'access', expected: 'linux' },
     { mode: 'pinned', expected: undefined },
     { mode: 'fallback', expected: 'studio' },
@@ -606,13 +608,15 @@ describe('waiting task rebalancing', () => {
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
         if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
         if (method === 'nodes.load') {
-          if (mode === 'fallback' || mode === 'excluded') throw new Error('No load sampler')
+          if (mode === 'fallback' || mode === 'excluded' || mode === 'excluded-agent') throw new Error('No load sampler')
           return { latest: { at: Date.now(), cpuBusy: id === 'merger' ? 0 : id === 'studio' ? 10 : 40 }, series: [] }
         }
         throw new Error('Unexpected call ' + method)
       })
       if (mode === 'pinned') ctx.projects.updateTask(task.id, { pin: true })
       if (mode === 'excluded') ctx.projects.update(project.id, { excludedBuildNodes: ['studio'] })
+      if (mode === 'excluded-agent') ctx.projects.update(project.id, { excludedBuildAgents: ['studio:studio-agent'] })
+      if (mode === 'excluded-assignee') ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + busy.id] })
       if (mode === 'off') ctx.projects.setRebalanceWaiting(project.id, false)
       if (mode === 'started') {
         ctx.work.start(task.id)
@@ -634,6 +638,15 @@ describe('waiting task rebalancing', () => {
       if (mode === 'excluded') {
         expect(call.mock.calls.some(([id]) => id === 'studio')).toBe(false)
         expect(moves[0]?.[2]?.data).toMatchObject({ skipped: [{ nodeId: 'studio', reason: 'Left out in Project settings' }] })
+      }
+      if (mode === 'excluded-agent') {
+        expect(moves[0]?.[2]?.data).toMatchObject({ skipped: [{
+          nodeId: 'studio', agentId: 'studio-agent', reason: 'Kept out of building in Project settings',
+        }] })
+      }
+      if (mode === 'excluded-assignee') {
+        expect(moved).toMatchObject({ agentId: busy.id, status: 'Backlog' })
+        expect(call).not.toHaveBeenCalled()
       }
       if (expected) {
         const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': Busy was busy'

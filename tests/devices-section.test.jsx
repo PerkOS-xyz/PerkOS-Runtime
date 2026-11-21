@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import QRCode from 'qrcode'
 import { expect, it, vi } from 'vitest'
 import { buildApi } from '../src/shared/client'
 import { DevicesSection } from '../src/renderer/src/settings/DevicesSection'
 import { LINK_ACTIONS } from '../src/shared/contract'
+
+vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/png;base64,qr') } }))
 
 it('labels every request fact and asks for six digits before approving', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -58,7 +61,7 @@ it('labels every request fact and asks for six digits before approving', async (
 it('edits and ends a linked computer’s written permission', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const permission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: 1, givenBy: 'Ana', completed: 0 }
-  const device = { id: 'studio', name: 'Studio', computer: true, permission, pairedAt: 1, online: true }
+  const device = { id: 'studio', name: 'Studio', computer: true, permission, pairedAt: 1, online: true, fingerprint: '56E9-D81A-390B-05D2', invitationId: 'invite-123', lastSeenAt: Date.now() }
   const status = { enabled: false, urls: [], devices: [device] }
   const result = value => ({ ...status, devices: [{ ...device, permission: { ...permission, ...value } }] })
   const save = vi.fn(async (_id, draft) => result(draft))
@@ -76,7 +79,10 @@ it('edits and ends a linked computer’s written permission', async () => {
   try {
     await act(async () => { root.render(<DevicesSection />) })
     expect(container.textContent).toContain('All agents, all projects, may do everything')
-    await act(async () => { button('Change').click() })
+    expect(container.textContent).toContain('Fingerprint 56E9-D81A-390B-05D2')
+    expect(container.textContent).toContain('Linked ' + new Date(device.pairedAt).toLocaleString() + ' · Invitation invite-123')
+    expect(container.textContent).toContain('Last seen just now')
+    await act(async () => { button('Change permission').click() })
     await act(async () => { check('All agents').click() })
     await act(async () => { check('Cook').click() })
     await act(async () => { check('All projects').click() })
@@ -87,10 +93,10 @@ it('edits and ends a linked computer’s written permission', async () => {
       agents: ['cook'], projects: ['menu'], may: LINK_ACTIONS.filter(action => action !== 'approve and merge'),
     }))
     expect(container.textContent).toContain('1 agent, 1 project')
-    await act(async () => { button('End now').click() })
+    await act(async () => { button('End link').click() })
     expect(end).toHaveBeenCalledWith('studio')
     expect(container.querySelector('[role="status"]').textContent).toContain('permission ended on')
-    expect(button('End now').disabled).toBe(true)
+    expect(button('End link').disabled).toBe(true)
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -128,7 +134,7 @@ it('defaults reachability to the network and saves Only this computer', async ()
   const writeText = vi.fn(async () => {})
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
   const setReach = vi.fn(async reach => ({ ...status, reach }))
-  const call = vi.fn(async (method, reach) => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : setReach(reach))
+  const call = vi.fn(async (method, reach) => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : method === 'remote.currentInvitation' ? undefined : setReach(reach))
   window.perkos = buildApi(call, () => () => {})
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -190,6 +196,85 @@ it('opens a code, copies the selected client configuration and tests the same pa
     container.remove()
     delete window.perkos
     delete window.runtimeAgentConnection
+    delete navigator.clipboard
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(['own', 'date', 'tasks', 'both'])('creates an invitation for %s and shares the engine payload', async kind => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const address = 'http://studio.local:3170'
+  const code = '042917'
+  const fingerprint = '56E9-D81A-390B-05D2'
+  const text = 'perkos-link://invite?' + new URLSearchParams({ address, code, fingerprint })
+  const invite = vi.fn(async (_address, permission) => ({ id: 'invitation', code, fingerprint, text, permission, expiresAt: Date.now() + 60_000 }))
+  const status = { enabled: false, urls: [], devices: [] }
+  const enable = vi.fn(async () => ({ ...status, enabled: true, urls: [address + '/'] }))
+  const cancelInvitation = vi.fn(async () => true)
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  window.perkos = {
+    remote: { status: async () => status, enable, invite, cancelInvitation },
+    bots: { list: async () => [{ id: 'cook', name: 'Cook' }, { id: 'reviewer', name: 'Reviewer' }] },
+    projects: { list: async () => [{ id: 'menu', name: 'Menu' }] },
+    onEvent: () => () => {},
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const click = element => act(async () => element.click())
+  const button = name => [...container.querySelectorAll('button')].find(each => each.textContent === name)
+  const input = name => [...container.querySelectorAll('label')].find(each => each.textContent.trim() === name).querySelector('input')
+  const type = (element, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value)
+    element.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const date = '2099-11-27T17:00'
+  const hasDate = kind === 'date' || kind === 'both'
+  const hasLimit = kind === 'tasks' || kind === 'both'
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    await click(button('Invite a computer'))
+    if (kind !== 'own') {
+      await click(input('Someone else’s computer'))
+      expect(input('Cook').checked).toBe(false)
+      expect(input('Reviewer').checked).toBe(false)
+      expect(button('Continue').disabled).toBe(true)
+      await click(input('Cook'))
+      await act(async () => {
+        const project = container.querySelector('.invite-guest select')
+        project.value = 'menu'
+        project.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await click(input('see state'))
+      await click(input('assign tasks'))
+      expect(button('Continue').disabled).toBe(true)
+      if (hasDate) await type(input('End date and time'), date)
+      if (hasLimit) await type(input('Completed task limit'), '4')
+      expect(container.querySelector('[aria-live="polite"]').textContent).toContain('1 agent, 1 project, may see state, assign tasks')
+    } else {
+      await click(input('One of my computers'))
+      expect(container.querySelector('[aria-live="polite"]').textContent).toContain('All agents, all projects, may do everything')
+    }
+    await click(button('Continue'))
+    expect(enable).toHaveBeenCalledOnce()
+    expect(invite).toHaveBeenCalledExactlyOnceWith(address, kind === 'own'
+      ? { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] }
+      : { agents: ['cook'], projects: ['menu'], may: ['see state', 'assign tasks'],
+        until: hasDate ? new Date(date).getTime() : undefined, taskLimit: hasLimit ? 4 : undefined })
+    const details = container.querySelector('.computer-invitation')
+    expect(details.textContent).toContain('042 917')
+    expect(details.textContent).toContain('You will confirm it here before it gets access.')
+    expect(QRCode.toDataURL).toHaveBeenLastCalledWith(text, expect.any(Object))
+    await click(button('Copy invitation'))
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(text)
+    expect(Object.fromEntries(new URL(writeText.mock.calls[0][0]).searchParams)).toEqual({ address, code, fingerprint })
+    await click(button('Cancel invitation'))
+    expect(cancelInvitation).toHaveBeenCalledExactlyOnceWith('invitation')
+    expect(container.querySelector('.computer-invitation')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
     delete navigator.clipboard
     vi.unstubAllGlobals()
   }

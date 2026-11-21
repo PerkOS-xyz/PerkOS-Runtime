@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isMergeBaseMoved, isWorkRetryNotice, personApprovalLine, repairsToday, reviewExit } from './review-exits'
+import { canRepairTask, isMergeBaseMoved, MERGE_TURN_STOP, isWorkRetryNotice, personApprovalLine, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -22,6 +22,9 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfter
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
   if (task.status === 'Done') return undefined
+  if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'reviewer' && task.reviewNotice?.startsWith(MERGE_TURN_STOP)) {
+    return publicReasons ? 'Merge checks take longer than the project allows' : task.reviewNotice
+  }
   // The owner's computer merges it: a stale merge card there waits for no one.
   if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest

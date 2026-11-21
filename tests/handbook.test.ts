@@ -108,7 +108,7 @@ describe('what Sparky is given', () => {
     const brief = handbookBrief('How do I link my other Mac?')
     expect(brief.startsWith(handbook.always)).toBe(true)
     expect(brief).toContain('About More computers, and phones:\n')
-    expect(brief).toContain('press Link a node')
+    expect(brief).toContain('choose Join a computer')
     expect(brief).not.toContain('About Knowledge:')
     expect(brief).not.toContain('Topics:')
     expect(handbookBrief('hello')).toBe(handbook.always)
@@ -263,7 +263,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Look and act', 'src/renderer/src/settings/DevicesSection.tsx'],
   ['Only look', 'src/renderer/src/settings/DevicesSection.tsx'],
   ['Open on the other device', 'src/renderer/src/settings/DevicesSection.tsx'],
-  ['Link a node', 'src/renderer/src/nodes/NodesView.tsx'],
+  ['Join a computer', 'src/renderer/src/nodes/NodesView.tsx'],
   ['New note', 'src/renderer/src/knowledge/KnowledgeView.tsx'],
   ['About PerkOS', 'src/renderer/src/knowledge/KnowledgeView.tsx'],
   ['Move to trash', 'src/renderer/src/knowledge/KnowledgeView.tsx'],

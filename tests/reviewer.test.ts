@@ -159,10 +159,11 @@ it('journals reconciliation exceptions once as scheduler failures', async () => 
   expect(ctx.projects.reviews(project.id)).toEqual([])
 })
 
-it('applies a completed local review after the reconciliation cooldown', async () => {
+it.each([false, true])('applies a completed local review after the reconciliation cooldown (builder excluded: %s)', async excluded => {
   const ctx = await machine(false, true)
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
+  if (excluded) ctx.projects.update(t.projectId, { excludedBuildAgents: [ctx.nodes.self().id + ':' + local.id] })
   await ctx.work.reviewTasks()
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(local.name)

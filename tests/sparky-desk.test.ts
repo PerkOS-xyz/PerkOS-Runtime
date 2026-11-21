@@ -39,6 +39,9 @@ import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 
+// These integration fixtures start real local stores, workers and linked peers.
+vi.setConfig({ testTimeout: 30_000 })
+
 let dataDir: string
 let requests: RuntimeChatRequest[]
 let answer: string | ((request: RuntimeChatRequest) => string)
@@ -319,6 +322,7 @@ describe("a project's own chat with Sparky", () => {
       finishReview(ctx, task, { state: 'sent back', note: 'Check the other tasks’ diffs first.' })
       watchMilestones(ctx, dataDir)
       await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(0)
       expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(1)
       const [report] = ctx.sparkyDesk.history(project.id)
       expect(report?.content).toContain(task.code)
@@ -526,11 +530,8 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      // A 9,000-token window clips the named record with fresh computer IDs:
-      // the 43-character key hash adds 490 characters across the 70 active
-      // rows alone compared with UUIDs. Leave room for those rows and the
-      // full named record while the oversized goal still forces trimming.
-      contextWindow = 10_000
+      // Leave headroom for the complete board while the oversized goal forces trimming.
+      contextWindow = 12_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
@@ -1444,7 +1445,7 @@ describe('Sparky proposals', () => {
       const studio = { ...peer, id: 'studio', name: 'Mac Studio', pressure: true }
       const mini = { ...peer, id: 'mini', name: 'Mac mini' }
       const leftOut = { ...peer, id: 'left-out', name: 'Left-out computer' }
-      ctx.projects.update(project.id, { excludedBuildNodes: [leftOut.id] })
+      ctx.projects.update(project.id, { excludedBuildNodes: [leftOut.id], excludedBuildAgents: [studio.id + ':codex-8'] })
       const full = { ...peer, id: 'full', name: 'Full computer' }
       const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
       const noStatus = { ...peer, id: 'no-status', name: 'Computer without live status' }
@@ -1480,7 +1481,7 @@ describe('Sparky proposals', () => {
         throw new Error('Unavailable in test')
       })
 
-      const action = { kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-4' }
+      const action = { kind: 'create', name: 'Menu', computer: studio.id, agent: 'codex-8' }
       const proposal = chat === 'Home'
         ? await offerAtHome(ctx, [{ ...action, project: project.id }], 'Add Menu to Coffee shop for a free Codex on Mac Studio.')
         : await offer(ctx, project.id, [action])
@@ -1488,12 +1489,14 @@ describe('Sparky proposals', () => {
         expect(project.router).toBeUndefined()
         expect(requests.at(-1)?.bot.instructions).toContain('Router: Nobody')
         expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
-          { details: expect.arrayContaining(['Assignment: Codex 4 on Mac Studio']) },
+          { details: expect.arrayContaining(['Assignment: Codex ' + (working + 1) + ' on Mac Studio']) },
         ] })
         expect(ctx.projects.board(project.id)).toHaveLength(0)
       }
       const brief = requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]
-      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
+      expect(brief).toContain('Mac Studio [studio]: ' + builders.slice(working, -1).map(bot => bot.name + ' [' + bot.id + ']').join(', '))
+      expect(brief).toContain('Kept out of building in Project settings: Codex 8.')
+      expect(brief).not.toContain('Codex 8 [codex-8]')
       expect(brief).toContain('Mac mini [mini]: updating')
       expect(brief?.split('\n').find(line => line.startsWith('Left-out computer'))).toBe('Left-out computer [left-out]: Left out in Project settings')
       expect(brief).toContain('Full computer [full]: no free slot')
@@ -1502,7 +1505,7 @@ describe('Sparky proposals', () => {
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
       expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
-        name: 'Menu', ownerNode: studio.id, agentId: 'codex-4',
+        name: 'Menu', ownerNode: studio.id, agentId: 'codex-' + (working + 1),
       }))
       if (chat === 'project') {
         const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
@@ -1524,7 +1527,7 @@ describe('Sparky proposals', () => {
           if (question.startsWith('Show')) {
             expect(reply.content).toBe('Here is the workload.')
           } else {
-            expect(reply.content).toContain('Mac Studio: 1 of 8 slots in use; free: ' + builders.slice(1).map(bot => bot.name).join(', ') + '.')
+            expect(reply.content).toContain('Mac Studio: 1 of 8 slots in use; free: ' + builders.slice(1, -1).map(bot => bot.name).join(', ') + '. Kept out of building in Project settings: Codex 8.')
             expect(reply.content).toContain('Mac mini: 0 of 8 slots in use (updating).')
             expect(reply.content).toContain('Left-out computer: slots unknown (Left out in Project settings).')
             expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
@@ -1954,7 +1957,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['busy', 'merger', 'access'] as const)('refuses to start a Home task on a %s assignment', async reason => {
+  it.each(['busy', 'merger', 'access', 'excluded'] as const)('refuses to start a Home task on a %s assignment', async reason => {
     const ctx = await core()
     try {
       const { project } = stuck(ctx)
@@ -1963,10 +1966,13 @@ describe('Sparky proposals', () => {
       if (reason === 'busy') ctx.projects.createTask({ projectId: project.id, name: 'Busy work', agentId: builder.id, status: 'In progress' })
       if (reason === 'merger') ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: builder.id, name: 'Builder' })
       if (reason === 'access') ctx.bots.update(builder.id, { runtime: 'grok' })
+      if (reason === 'excluded') ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + builder.id] })
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'start', task: task.code }])
       expect(proposal.reply?.card).toBeUndefined()
-      expect(proposal.reply?.content).toContain('Assign a free fitting builder')
-      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+      expect(proposal.reply?.content).toContain(reason === 'excluded'
+        ? 'Kept out of building in Project settings. Open the task card to start it with its current assignee.'
+        : 'Assign a free fitting builder')
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', agentId: builder.id })
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -2107,6 +2113,7 @@ describe('Sparky proposals', () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
+      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
       let now = Date.now() - 25 * 60 * 60_000
       await ctx.plugin(Log, { dataDir, now: () => new Date(now) })
       const fields = { projectId: project.id, taskId: task.id }
@@ -2119,6 +2126,7 @@ describe('Sparky proposals', () => {
       ctx.log.write('warn', 'review.failed', { ...fields, msg: 'The review process stopped unexpectedly' })
       ctx.log.write('info', 'repair.retried', { ...fields, data: { reason: 'The review stopped' } })
       ctx.log.write('info', 'repair.asked', { ...fields, data: { reason: 'The merge needs attention' } })
+      ctx.log.write('info', 'task.stopped', { ...fields, by: AT_THE_WINDOW.for })
       ctx.log.write('warn', 'check.finished', {
         ...fields, data: { status: 'failed', untouchedFailedFiles: ['tests/connection.test.ts', 'tests/owned.test.ts'], ownFailedFiles: ['tests/owned.test.ts'] },
       })
@@ -2132,7 +2140,6 @@ describe('Sparky proposals', () => {
         positions: ['end'], start: 'start', cursor: null, truncated: false,
       })
       const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Sync inventory', ownerNode: 'away' })
-      ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewNotice: '' })
 
       answer = ({ bot }) => {
         const blocks = /Default branch advanced \((\d+) occurrences/.exec(bot.instructions)?.[1]

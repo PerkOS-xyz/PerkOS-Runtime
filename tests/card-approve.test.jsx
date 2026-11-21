@@ -134,3 +134,10 @@ it.each([
   expect(host.querySelector('.board-card-review')).toBeNull()
   expect(host.querySelector('.needs-you')).toBeNull()
 })
+
+it('shows a stopped reviewer-approved merge and asks for the person', async () => {
+  const reviewNotice = 'Merge checks take longer than the project allows on Mac Studio. The last try ran for 10m 0s.'
+  await render({ result: 'Done', approvalBy: 'reviewer', dispatchState: 'awaiting_merge', reviewNotice })
+  expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
+  expect(host.querySelector('.needs-you')?.textContent).toContain('1 need you')
+})

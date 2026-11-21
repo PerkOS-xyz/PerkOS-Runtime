@@ -221,12 +221,12 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
-  return { theme, excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return { theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -1286,9 +1286,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       })
     },
-    'nodes.link': (address, code) => {
+    'nodes.link': (address, code, accountComputerId) => {
       linksHere()
-      return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
+      return ctx.nodes.link(text(address, 'address'), text(code, 'code'),
+        accountComputerId === undefined ? undefined : text(accountComputerId, 'account computer'))
     },
     'nodes.cancelLink': id => {
       linksHere()
@@ -1360,6 +1361,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),
     'remote.invite': (address, permission) => remoteOf(host).invite(text(address, 'address'), permission),
+    'remote.currentInvitation': () => remoteOf(host).currentInvitation(),
+    'remote.cancelInvitation': id => remoteOf(host).cancelInvitation(text(id, 'invitation')),
     'remote.linkRequests': () => remoteOf(host).linkRequests(),
     'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number'), true),
     'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),

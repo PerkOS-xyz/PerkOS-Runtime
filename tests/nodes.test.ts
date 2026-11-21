@@ -152,7 +152,7 @@ it('exchanges an invitation without sending its code, waits without access, then
   for (const [, options] of send.mock.calls) expect(JSON.parse(String(options?.body))).not.toHaveProperty('code')
   expect(remote.linkRequests()).toMatchObject([{ id: pending.id, expiresAt: expect.any(Number), network: 'Same network',
     address: expect.stringContaining('127.0.0.1'), requestedAt: expect.any(Number), version: 'test-version', system: process.platform,
-    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, permissionSource: 'invitation' }])
+    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, permissionSource: 'invitation', invitationId: invite.id }])
   expect(journal.mock.calls.find(([, event]) => event === 'link.requested')?.[2]).toEqual({
     data: { id: pending.id, fingerprint: laptop.ctx.nodes.self().fingerprint },
   })
@@ -176,7 +176,40 @@ it('exchanges an invitation without sending its code, waits without access, then
   expect(remote.status().devices[0]?.encrypted).toBe(true)
   expect(records(laptop, 'nodes.json')[0]).toMatchObject({ key: home.ctx.nodes.key!.jwk, permission: invite.permission })
   expect(records(home, 'devices.json')[0]).toMatchObject({ key: laptop.ctx.nodes.key!.jwk, permission: invite.permission })
+  expect(remote.status().devices).toMatchObject([{ invitationId: invite.id, fingerprint: laptop.ctx.nodes.self().fingerprint }])
   await expect(laptop.ctx.nodes.call(linked.id, 'bots.create', [], AT_THE_WINDOW)).rejects.toThrow(/not allowed/)
+})
+
+it('keeps computer, phone and MCP codes separate through opening and redemption', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const phone = remote.pair().pairing!
+  const invitation = remote.invite(url)
+  const agent = remote.pairAgent()
+  expect(new Set([phone.code, agent.code, invitation.code]).size).toBe(3)
+  expect(remote.status().pairing).toEqual(phone)
+  expect(remote.currentInvitation()).toEqual(invitation)
+  expect(remote.cancelInvitation('another-invitation')).toBe(false)
+  const pair = (code: string, mcp = false) => fetch(url + '/pair', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code, name: mcp ? 'MCP client' : 'Phone', ...(mcp ? { mcp: true, scope: 'coordinate' } : {}) }),
+  })
+  expect((await pair(agent.code)).status).toBe(403)
+  expect((await pair(phone.code)).status).toBe(200)
+  expect((await pair(agent.code, true)).status).toBe(200)
+  expect(remote.testAgent(agent.id)).toBe(true)
+  expect(remote.currentInvitation()).toEqual(invitation)
+  const pending = await laptop.ctx.nodes.link(url, invitation.code)
+  expect(remote.currentInvitation()).toBeUndefined()
+  expect(remote.linkRequests()).toMatchObject([{ id: pending.id, invitationId: invitation.id }])
+
+  const next = remote.invite(url)
+  expect(remote.cancelInvitation(next.id)).toBe(true)
+  expect(remote.currentInvitation()).toBeUndefined()
+  await expect(laptop.ctx.nodes.link(url, next.code)).rejects.toThrow('There is no open computer invitation.')
+  expect(remote.linkRequests()).toHaveLength(1)
 })
 
 it('accepts decisions only at the inviting window and tells computers linked in either direction', async () => {

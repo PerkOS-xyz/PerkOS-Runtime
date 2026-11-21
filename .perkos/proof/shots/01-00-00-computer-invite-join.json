@@ -1,0 +1,6 @@
+[
+  {"size":"1280x800","view":"device-invite-permission"},
+  {"size":"1280x900","view":"device-invite-guest"},
+  {"size":"1280x800","view":"device-invite-share"},
+  {"size":"1280x800","view":"node-link-join"}
+]

@@ -116,6 +116,8 @@ export interface Project {
   rebalanceWaiting?: boolean
   /** Computer IDs left out of new builds for this project. */
   excludedBuildNodes?: string[]
+  /** Computer and agent IDs joined by a colon. Applies only to build work. */
+  excludedBuildAgents?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -367,6 +369,14 @@ export interface TaskNote {
   state: 'queued' | 'delivered' | 'recorded'
 }
 
+export interface MergeTurnOverruns {
+  nodeId: string
+  head: string
+  base?: string
+  count: number
+  checkMinutes: number
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -457,7 +467,8 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeTurnOverruns?: MergeTurnOverruns
+  mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -1256,6 +1267,7 @@ export interface LinkRequest {
   fingerprint: string
   permission: LinkPermission
   permissionSource: 'invitation' | 'account link'
+  invitationId?: string
 }
 
 export interface LinkPermissionDraft {
@@ -1292,6 +1304,8 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  invitationId?: string
+  linkedByAccount?: boolean
   permission?: LinkPermission
 }
 
@@ -1681,7 +1695,7 @@ export interface PerkosApi {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1937,6 +1951,8 @@ export interface PerkosApi {
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
     invite(address: string, permission?: LinkPermissionDraft): Promise<LinkInvitation>
+    currentInvitation(): Promise<LinkInvitation | undefined>
+    cancelInvitation(id: string): Promise<boolean>
     linkRequests(): Promise<LinkRequest[]>
     approveLink(id: string, check: string): Promise<boolean>
     denyLink(id: string): Promise<boolean>
@@ -1968,8 +1984,8 @@ export interface PerkosApi {
     load(): Promise<NodeLoad>
     /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
     watchLoad(open: boolean): Promise<void | false>
-    /** Link a computer with the one-time code it shows in Settings, under Devices. */
-    link(address: string, code: string): Promise<LinkWaiting>
+    /** Join by invitation or ask a computer on the same account to approve. */
+    link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
     unlink(nodeId: string): Promise<void>
