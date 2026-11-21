@@ -10,6 +10,12 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
   const customThemes = Object.create(null)
   let draft
   let revision = 0
+  let settingsRevision = 0
+
+  function notifySettingsChanged() {
+    settingsRevision += 1
+    window.dispatchEvent(new Event('perkos:theme-settings-change'))
+  }
 
   function pickerColor(value) {
     return '#' + parseColor(value).channels.map(channel => channel.toString(16).padStart(2, '0')).join('')
@@ -154,6 +160,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
     serializeColor: (token, value) => token.endsWith('-rgb') ? pickerColor(`rgb(${value})`) : value,
     editColor,
     getRevision: () => revision,
+    getSettingsRevision: () => settingsRevision,
     getCustomTheme: id => customThemes[id],
     preview(theme) {
       draft = theme && validateTheme(theme)
@@ -166,7 +173,9 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       api.choose(id)
     },
     renameTheme(id, name) {
-      if (customThemes[id]) storeTheme({ ...customThemes[id], name: themeName(name) }, id)
+      if (!customThemes[id]) return
+      storeTheme({ ...customThemes[id], name: themeName(name) }, id)
+      notifySettingsChanged()
     },
     deleteTheme(id) {
       if (!customThemes[id]) return
@@ -199,6 +208,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       if (!matchesScheme(scheme, id)) return
       saveSystemTheme(scheme, id)
       apply()
+      notifySettingsChanged()
     },
     choose(value) {
       draft = undefined
@@ -211,6 +221,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       save(storageKey, preference)
       apply()
       syncNative()
+      notifySettingsChanged()
     },
   }
   appearance.addEventListener('change', apply)
