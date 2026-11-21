@@ -1,0 +1,131 @@
+import { type ComponentProps, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Bell } from 'lucide-react'
+import { isTaskStopProposal, sparkyChatId } from '../../../shared/chats'
+import type { ChatMessage, MergeStall } from '../../../shared/contract'
+import { ProposalCard } from '../chat/ProposalCard'
+import { atTheWindow } from './SparkyCards'
+import { SparkyNotes } from './SparkyNotes'
+
+export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+  mergeStall?: MergeStall | undefined
+  count: number
+  open: boolean
+  onToggle: (open: boolean) => void
+}) {
+  const id = useId()
+  const anchor = `--project-notifications-${id.replace(/[^a-zA-Z0-9-]/g, '')}`
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLElement>(null)
+  const { projectId, tasks } = notes
+  const [proposals, setProposals] = useState<ChatMessage[]>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const request = useRef(0)
+  const refresh = useCallback(async () => {
+    const version = ++request.current
+    if (!atTheWindow()) return
+    const history = await window.perkos.projects?.sparky?.history(projectId)
+    if (version === request.current && history !== undefined) {
+      setProposals(history.filter(message => isTaskStopProposal(message.id) && message.card?.kind === 'proposal' && message.card.available).reverse())
+    }
+  }, [projectId])
+  useEffect(() => {
+    void refresh().catch(() => undefined)
+    return () => { ++request.current }
+  }, [open, refresh, tasks])
+  useEffect(() => {
+    if (!atTheWindow() || window.perkos.projects?.sparky?.history === undefined) return
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'turn/done' && event.chatId === sparkyChatId(projectId)
+        && (event.message.card?.kind === 'proposal' || event.message.sparkyProposalResult !== undefined)) {
+        void refresh().catch(() => undefined)
+      }
+    })
+    return off
+  }, [projectId, refresh])
+  async function decide(ids: string[], accept: boolean): Promise<void> {
+    setBusy(true)
+    setError(undefined)
+    try {
+      for (const id of ids) {
+        try {
+          await window.perkos.projects.sparky.decideProposal(projectId, id, accept, 'button')
+          setProposals(current => current.filter(message => message.id !== id))
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+      await refresh()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const total = count + proposals.length
+  const previousCount = useRef(total)
+  const [highlight, setHighlight] = useState(false)
+  const native = typeof HTMLElement.prototype.showPopover === 'function'
+
+  useEffect(() => {
+    const increased = total > previousCount.current
+    previousCount.current = total
+    setHighlight(increased && !open)
+    if (increased && !open) {
+      const timer = setTimeout(() => setHighlight(false), 1500)
+      return () => clearTimeout(timer)
+    }
+  }, [total, open])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const element = panel.current
+    element?.showPopover?.()
+    element?.focus()
+    const outside = (event: MouseEvent): void => {
+      const target = event.target
+      if (target instanceof Node && !element?.contains(target) && !trigger.current?.contains(target)) onToggle(false)
+    }
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      onToggle(false)
+    }
+    document.addEventListener('click', outside, true)
+    document.addEventListener('keydown', escape, true)
+    return () => {
+      document.removeEventListener('click', outside, true)
+      document.removeEventListener('keydown', escape, true)
+      if (native && element?.matches(':popover-open')) element.hidePopover()
+      trigger.current?.focus()
+    }
+  }, [open, onToggle, native])
+
+  return <>
+    <button ref={trigger} type="button" className="ghost icon-label project-notifications-button" style={{ anchorName: anchor }}
+      aria-label={total === 0 ? 'Notifications' : `${total} ${total === 1 ? 'item needs' : 'items need'} you`}
+      aria-haspopup="dialog" aria-controls={id} aria-expanded={open} data-highlight={highlight || undefined} onClick={() => onToggle(!open)}>
+      <Bell aria-hidden="true" />{total > 0 && <span className="sparky-notes-count">{total}</span>}
+    </button>
+    <section ref={panel} id={id} className="project-notifications-panel" role={open ? 'dialog' : undefined} aria-label="Project notifications"
+      tabIndex={-1} popover={native ? 'manual' : undefined} hidden={!open} style={{ positionAnchor: anchor }}>
+      {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
+        {proposals.length > 0 && <header>
+          <strong>Sparky proposals</strong>
+          <button type="button" className="ghost" disabled={busy}
+            onClick={() => void decide(proposals.flatMap(message => message.id === undefined ? [] : [message.id]), false)}>Dismiss all proposals</button>
+        </header>}
+        {proposals.map(({ id, at, card }) => id !== undefined && card?.kind === 'proposal' &&
+          <ProposalCard key={id} proposal={card} at={at} active notification blockedReason={busy ? 'Updating proposals…' : undefined}
+            onDecision={accept => void decide([id], accept)} />)}
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+      </section>}
+      {open && mergeStall !== undefined && <section className="sparky-notes" aria-label="Merge turn stalled">
+        <header><strong>Merge turn stalled</strong></header>
+        <p>{mergeStall.text}</p>
+      </section>}
+      <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
+    </section>
+  </>
+}

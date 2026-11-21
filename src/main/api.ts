@@ -4,11 +4,14 @@ import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES,
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
 import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
+import { MAIN_TEST_CALL } from './core/main-test-call'
+import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 import { serializeDeskForPublish } from '../shared/desks'
+import { canRetryOwnerMerge } from '../shared/merges'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -37,7 +40,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import type {} from './core/sparky-desk'
-import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type SettingCall } from './core/sparky-proposals'
+import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
@@ -94,12 +97,12 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing',
+  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -174,7 +177,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
-  'desks.list', 'desks.get',
+  'desks.list', 'desks.picker', 'desks.get',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
@@ -218,12 +221,12 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
-  return { theme, ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return { theme, excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -530,6 +533,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return handler(...args)
   }
 
+  const invokeProposal = (...call: CheckedAction['call']): unknown => {
+    const [method, ...args] = call
+    if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
+    if (method !== PR_RETRY) return handlers[method]!(...args)
+    const [, taskId, owner, token] = call
+    const task = ctx.projects.task(taskId)
+    if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
+    return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
+  }
+  const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? { by, invoke: invokeProposal } : undefined
   const handlers: Record<string, Handler> = {
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
@@ -566,16 +579,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
-    'desks.list': () => ctx.desks.list(),
+    'desks.list': async () => (await ctx.desks.picker()).desks,
+    'desks.picker': () => ctx.desks.picker(),
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': id => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk')))),
+    'desks.get': (id, version) => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
-    'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
+    'desks.create': value => {
+      const version = field(value, 'version')
+      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local })
+    },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const audit = await projectAudit(ctx, text(id, 'project'))
@@ -672,25 +689,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
-    'projects.sparky.send': (id, message) => {
+    'projects.sparky.send': (id, message, spokenProposalId) => {
       const projectId = text(id, 'project')
       return ctx.sparkyDesk.send(projectId, text(message, 'message'), host.local, host.peer === undefined ? through() : null,
-        async () => (await readWorkload(projectId)).charts)
+        async () => (await readWorkload(projectId)).charts, proposalWindow, optionalText(spokenProposalId, 'proposal'))
     },
     'projects.sparky.workload': async id => (await readWorkload(text(id, 'project'))).charts,
     'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideProposal(text(id, 'project'), text(proposalId, 'proposal'), accept, via, by,
-        (...call) => {
-          const [method, ...args] = call
-          if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
-          if (method !== PR_RETRY) return handlers[method]!(...args)
-          const [, taskId, owner, token] = call
-          const task = ctx.projects.task(taskId)
-          if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
-          return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
-        })
+        invokeProposal)
     },
     'projects.sparky.overview': id => {
       if (!host.local && (!coordinate || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
@@ -746,6 +755,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
+    'tasks.mergeCheckComputer': projectId => {
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
+      }
+    },
+    'tasks.peerMergeCheck': (id, token, expiresAt, request) => {
+      if (host.peer === undefined || behind?.for.kind !== 'sparky' || typeof token !== 'string'
+        || !/^[a-f0-9-]{36}$/.test(token) || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)) return
+      const taskId = text(id, 'task')
+      if (request == null) return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt)
+      const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
+      const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+      if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full })
+      }
+    },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.buildWaits': id => {
       const project = ctx.projects.project(text(id, 'project'))
@@ -811,11 +836,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const taskId = text(id, 'task')
       const request = text(requestId, 'request')
       const task = ctx.projects.task(taskId)
-      const merger = task && ctx.projects.project(task.projectId)?.merger
-      if (task && merger && merger.nodeId !== ctx.nodes.self().id) {
+      const mergeNode = task && (request === taskId && canRetryOwnerMerge(task)
+        ? task.ownerNode : ctx.projects.project(task.projectId)?.merger?.nodeId)
+      if (task && mergeNode && mergeNode !== ctx.nodes.self().id) {
         return (async () => {
-          await ctx.get('oplogSync')?.sync(merger.nodeId, [projectScope(task.projectId)])
-          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
+          await ctx.get('oplogSync')?.sync(mergeNode, [projectScope(task.projectId)])
+          return ctx.nodes.call(mergeNode, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
         })()
       }
       return ctx.work.mergeDecision(taskId, request, accept === true, by)
@@ -865,8 +891,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return taskFile(task.worktree, path)
     }),
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
+    'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
+    [MAIN_TEST_CALL]: (projectId, file) => {
+      if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)
+      return checkTestOnMain(ctx, text(projectId, 'project'), text(file, 'test file'))
+    },
     [PR_DIAGNOSIS]: (projectId, taskId) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.work.pullRequestDiagnosis(text(projectId, 'project'), text(taskId, 'task'))
@@ -929,15 +960,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
-    'home.send': message => {
-      if (!host.local) throw new Error('Use Sparky’s Home chat in the PerkOS Runtime window to propose task changes.')
-      return ctx.sparkyDesk.sendHome(text(message, 'message'))
+    'home.send': (message, spokenProposalId) => {
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      return ctx.sparkyDesk.sendHome(text(message, 'message'), host.local, proposalWindow, optionalText(spokenProposalId, 'proposal'))
+    },
+    'home.retrySparky': (chatId, requestId) => {
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'))
     },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
       return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
-        (...call) => call[0] === FINISH_REVIEW ? finishReview(call[1], call[2]) : handlers[call[0]]!(...call.slice(1)))
+        invokeProposal)
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
@@ -945,6 +980,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return {
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,
+        ...(result.idleReason === undefined ? {} : { idleReason: result.idleReason, waitingGroups: result.waitingGroups }),
+        ...(result.idleNotice === undefined ? {} : { idleNotice: result.idleNotice }),
       }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
@@ -1070,13 +1107,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return host.saveLogs(lines())
     },
-    'stats.get': range => {
+    'stats.get': async range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
       try {
-        return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+        return await ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
       } catch (error) {
         // The computer that requested a linked read journals its failure.
         if (host.peer === undefined) ctx.get('log')?.error('stats.read', 'api.ts stats.get', error)
@@ -1156,6 +1193,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
+    'nodes.updateAll': () => {
+      linksHere()
+      return ctx.nodes.updateAll()
+    },
+    'nodes.requestUpdate': () => {
+      if (host.peer === undefined || behind?.for.kind !== 'person' || device) {
+        throw new Error('Ask for an update from the PerkOS Runtime window on a linked computer.')
+      }
+      return ctx.nodes.requestUpdate()
+    },
     'nodes.updateEvenWhenBusy': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.updateEvenWhenBusy(enabled)
@@ -1170,7 +1217,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.work.getBuilderLimit()
     },
     'nodes.setBuilderLimit': limit => {
-      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) throw new Error(NOT_AT_THE_WINDOW)
       if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
         throw new Error('Choose Auto or 1 to 8 builder runs.')
       }
@@ -1243,11 +1290,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
     },
+    'nodes.cancelLink': id => {
+      linksHere()
+      return ctx.nodes.cancelLink(text(id, 'request'))
+    },
+    'nodes.finishLink': id => {
+      linksHere()
+      return ctx.nodes.finishLink(text(id, 'request'))
+    },
     'nodes.unlink': nodeId => {
       linksHere()
-      ctx.nodes.unlink(text(nodeId, 'computer'))
+      return ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
@@ -1303,6 +1359,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),
+    'remote.invite': (address, permission) => remoteOf(host).invite(text(address, 'address'), permission),
+    'remote.linkRequests': () => remoteOf(host).linkRequests(),
+    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number'), true),
+    'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')
@@ -1313,6 +1373,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
     },
+    'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
+    'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))

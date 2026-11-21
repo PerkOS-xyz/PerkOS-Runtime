@@ -45,7 +45,7 @@ import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
-import { Stats } from './stats'
+import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
@@ -56,6 +56,7 @@ import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
 export interface CoreOptions {
+  statsWorker?: StatsWorker
   /** Folder for bots, chats and settings. */
   dataDir: string
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
@@ -72,6 +73,7 @@ export interface CoreOptions {
   openUrl?: (url: string) => void
   /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */
   knowledgeDir?: string
+  linksReady?: Promise<void>
   remote: Omit<RemoteOptions, 'dataDir'>
   /** The build that runs, said in the start line. */
   build?: { version: string; commit: string; date?: string }
@@ -129,7 +131,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // PERKOS_ACCOUNT_ISSUER points the sign-in at another service, such as one running on this computer for a trial.
   const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
   await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
-  await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  await ctx.plugin(Nodes, { dataDir: options.dataDir, linksReady: options.linksReady })
   if (options.build !== undefined) {
     const { version, commit, date } = options.build
     ctx.nodes.version = { version, versionCommit: commit, ...(date === undefined ? {} : { versionDate: date }) }
@@ -168,7 +170,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.health.ready
-  await ctx.plugin(Stats, { dataDir: options.dataDir })
+  await ctx.plugin(Stats, { dataDir: options.dataDir, worker: options.statsWorker })
   await ctx.plugin(Plans)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
@@ -179,8 +181,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
-  await ctx.plugin(Desks)
-  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad, electronMetrics: options.electronMetrics })
+  await ctx.plugin(Desks, { dataDir: options.dataDir })
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)

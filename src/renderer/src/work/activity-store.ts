@@ -16,6 +16,9 @@ export class ActivityStore {
   }
   private notify(id: string): void { for (const listener of this.listeners.get(id) ?? []) listener() }
   handle(event: CoreEvent): void {
+    if (event.type === 'node/reset' && event.sharingChanged) {
+      for (const [id, node] of this.owners) if (node === event.nodeId) this.clear(id)
+    }
     if (event.type === 'node/event') {
       const e = event.event
       if (e.type === 'activity/link') {

@@ -12,13 +12,16 @@ export { ago, type NodeTeam } from './nodeLine'
 export function useNodes() {
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [teams, setTeams] = useState<Record<string, NodeTeam>>({})
+  const requests = useRef(new Map<string, number>())
   const online = useRef(new Map<string, boolean>())
 
   const loadTeam = useCallback((nodeId: string): void => {
+    const request = (requests.current.get(nodeId) ?? 0) + 1
+    requests.current.set(nodeId, request)
     void Promise.all([
       window.perkos.nodes.call<Bot[]>(nodeId, 'bots.list').catch(() => undefined),
       window.perkos.nodes.call<RuntimeStatus[]>(nodeId, 'runtimes.list').catch(() => undefined),
-    ]).then(([bots, runtimes]) => setTeams(current => ({
+    ]).then(([bots, runtimes]) => setTeams(current => requests.current.get(nodeId) !== request ? current : ({
       ...current,
       [nodeId]: { bots: bots ?? current[nodeId]?.bots ?? [], runtimes: runtimes ?? current[nodeId]?.runtimes ?? [] },
     })))
@@ -39,6 +42,7 @@ export function useNodes() {
     return window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'nodes') take(event.nodes)
       else if (event.type === 'node/reset') {
+        if (event.sharingChanged) setTeams(current => ({ ...current, [event.nodeId]: { bots: [], runtimes: [] } }))
         loadTeam(event.nodeId)
         void window.perkos.nodes.list().then(take).catch(() => undefined)
       }
@@ -50,7 +54,7 @@ export function useNodes() {
             // Version reports are snapshots: discard update status left by the old process.
             const {
               version, versionCommit, versionDate, latestBuild, updatesSupported, keepLatest, updateEvenWhenBusy,
-              updateDraining, updatePending, updatePendingSince, updateWaitReason, updatingTo, updateError, ...identity
+              updateDraining, updateForcedUntil, updatePending, updatePendingSince, updateWaitReason, updatingTo, updateError, ...identity
             } = node
             return { ...identity, ...inner.computer }
           }))

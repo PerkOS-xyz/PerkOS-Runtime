@@ -1,3 +1,4 @@
+import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
@@ -20,7 +21,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
 }
 export const tools = [
   tool('overview', 'Start here. Read current decisions, running and stuck work, computer health and recent merges across visible projects. Use workload for charts.'),
-  tool('workload', 'Read every computer’s load, builder slots and their Auto or manual setting, agent activity, and task counts with chart data. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
+  tool('workload', 'Read every computer’s load, builder slots and their Auto or manual setting, agent activity, and task counts with chart data. When builders are idle for lack of ready work, idleReason and waitingGroups explain why. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
   tool('performance', 'Summarize CPU, load, memory, agent activity, event loop lag, operation timings, and work counts from every computer’s own journal. Use ISO times. The end defaults to now and the start defaults to 15 minutes before the end.', { from: string, to: string }),
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
@@ -177,7 +178,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     id: t.id, code: t.code, name: t.name, status: t.status,
     agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode,
     waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [],
-    notice: t.reviewNotice ?? t.error,
+    notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
+      : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
+      : t.reviewNotice ?? t.error,
     ...(t.pin ? { pinned: true } : {}),
     ...(t.rebalanceNotice === undefined ? {} : { moved: t.rebalanceNotice }),
     ...(t.warning === undefined ? {} : { warning: t.warning }),

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
-import type { Task } from '../src/shared/contract'
+import type { CoreEvent, Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
 const onNotice = vi.hoisted(() => vi.fn())
@@ -10,10 +10,32 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
   on = onNotice
   show = show
 } }))
-import { notifyWork, showNotice } from '../src/main/notify'
+import { notifyLinkRequests, notifyWork, showNotice } from '../src/main/notify'
+import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('opens Devices when a system notice for a new link request is clicked', () => {
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  let requests: (count: number, fresh: boolean) => void = () => {}
+  const ctx = { on: vi.fn((_, listener) => { requests = listener; return () => {} }) }
+  let focused = true
+  const send = vi.fn()
+  const window = { isDestroyed: () => false, isFocused: () => focused, isMinimized: () => false,
+    show: vi.fn(), focus: vi.fn(), webContents: { send } }
+  notifyLinkRequests(ctx as unknown as Context, window as unknown as BrowserWindow)
+  expect(ctx.on).toHaveBeenCalledWith('link/requests', expect.any(Function))
+  requests(1, true)
+  focused = false
+  requests(0, false)
+  expect(show).not.toHaveBeenCalled()
+  requests(1, true)
+  expect(show).toHaveBeenCalledOnce()
+  onNotice.mock.calls.find(([event]) => event === 'click')![1]()
+  expect(window.focus).toHaveBeenCalledOnce()
+  expect(send).toHaveBeenCalledWith('perkos:event', { type: 'link/open' })
+})
 
 it('keeps system notices working when their console writes fail', () => {
   const info = vi.spyOn(console, 'info').mockImplementation(() => {
@@ -165,4 +187,151 @@ it('shows a local daily summary while the window is focused', async () => {
     stop()
     await ctx.fiber.dispose()
   }
+})
+
+const minute = 60_000
+const start = Date.UTC(2026, 10, 21, 2, 7)
+const approved: Task = {
+  id: 'task', projectId: 'p', name: 'Build', prompt: '', status: 'Review', priority: 'Medium',
+  dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', mergeApproval: { at: start },
+  pr: 'https://github.com/example/repo/pull/1', reviewNotice: 'Approved by the person.', createdAt: start, updatedAt: start,
+}
+const waitingCard: NonNullable<Task['mergeRequest']> = {
+  id: 'merge', head: 'head', pr: approved.pr!, summary: '', state: 'merging',
+  reason: 'Waiting for the project merge turn for 0s (held by TASK-343 for 5m 1s).',
+}
+const merged = (id: string, at: number): Task => ({
+  ...approved, id, status: 'Done', dispatchState: undefined,
+  proof: [{ status: 'passed', label: 'Merged', at }],
+})
+
+function watchMerges(initial: Task[]) {
+  vi.useFakeTimers()
+  vi.setSystemTime(start)
+  let tasks = initial
+  const callbacks = new Map<string, () => void>()
+  const ctx = {
+    projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
+    coordinator: { messages: () => [] },
+    nodes: { self: () => ({ id: 'viewer' }), list: () => [] },
+    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+  }
+  const events: Array<Extract<CoreEvent, { type: 'merge/stall' }>> = []
+  const send = (_channel: string, event: CoreEvent) => { if (event.type === 'merge/stall') events.push(event) }
+  const on = vi.fn<(event: string, callback: () => void) => void>()
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send, on, removeListener: vi.fn() } }
+  const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
+  return {
+    events, stop,
+    reload() {
+      on.mock.calls.find(([event]) => event === 'did-finish-load')![1]()
+    },
+    change(next: Task[]) {
+      tasks = next
+      callbacks.get('tasks/changed')!()
+      vi.advanceTimersByTime(500)
+    },
+  }
+}
+
+it('raises one alert for the project after 30 minutes, carries it across retries, and clears it on a merge', () => {
+  const previous = merged('previous', start - 7 * minute)
+  const first = { ...approved, mergeRequest: waitingCard }
+  // The second computer uses the owner-side notice, without a merger card.
+  const second = { ...approved, id: 'second', approvalBy: 'reviewer', reviewNotice: 'Waiting for the project merge turn for 0s (holder unknown).' }
+  const watch = watchMerges([first, second, previous])
+  try {
+    vi.advanceTimersByTime(5 * minute)
+    watch.change([{ ...first, mergeRequest: { ...waitingCard, state: 'retry', blockedAt: Date.now(), reason: MERGE_TURN_TIMED_OUT } }, second, previous])
+    vi.advanceTimersByTime(2 * minute)
+    watch.change([{ ...first, mergeRequest: { ...waitingCard, reason: '' } }, second, previous])
+    watch.change([first, second, previous])
+    vi.advanceTimersByTime(start + 30 * minute - Date.now())
+    expect(watch.events).toEqual([])
+
+    vi.advanceTimersByTime(minute)
+    expect(watch.events).toEqual([{
+      type: 'merge/stall', projectId: 'p', alert: {
+        since: start, at: start + 31 * minute,
+        text: '2 approved tasks have been waiting for the merge turn since 2026-11-21 02:07 UTC. Last merge at 2026-11-21 02:00 UTC. TASK-343 holds the merge turn.',
+      },
+    }])
+
+    vi.advanceTimersByTime(59 * minute)
+    expect(watch.events).toHaveLength(1)
+    vi.advanceTimersByTime(minute)
+    expect(watch.events).toHaveLength(2)
+    expect(watch.events[1]?.alert?.at).toBe(start + 91 * minute)
+
+    watch.change([first, second, previous, merged('new', Date.now())])
+    expect(watch.events.at(-1)).toEqual({ type: 'merge/stall', projectId: 'p' })
+    vi.advanceTimersByTime(29 * minute)
+    expect(watch.events).toHaveLength(3)
+  } finally { watch.stop() }
+})
+
+it('replays the active merge stall on window reload without resetting the hourly reminder', () => {
+  const watch = watchMerges([{ ...approved, mergeRequest: waitingCard }])
+  try {
+    vi.advanceTimersByTime(31 * minute)
+    expect(watch.events).toHaveLength(1)
+    const first = watch.events[0]
+    vi.advanceTimersByTime(15 * minute)
+    watch.reload()
+    expect(watch.events).toEqual([first, first])
+
+    vi.advanceTimersByTime(44 * minute)
+    expect(watch.events).toHaveLength(2)
+    vi.advanceTimersByTime(minute)
+    expect(watch.events).toHaveLength(3)
+    expect(watch.events[2]?.alert?.at).toBe(start + 91 * minute)
+  } finally { watch.stop() }
+})
+
+it('does not raise a merge stall while merges are flowing or for tasks waiting for the person', () => {
+  const waiting = { ...approved, mergeRequest: waitingCard }
+  const person = { ...approved, id: 'person', mergeRequest: { ...waitingCard, state: 'ready', reason: '' } }
+  const watch = watchMerges([waiting, person])
+  try {
+    const history: Task[] = []
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(20 * minute)
+      history.push(merged('merged-' + i, Date.now()))
+      watch.change([waiting, person, ...history])
+      expect(watch.events).toEqual([])
+    }
+    watch.change([person, ...history])
+    vi.advanceTimersByTime(61 * minute)
+    expect(watch.events).toEqual([])
+  } finally { watch.stop() }
+})
+
+it('uses the timeout recorded by an older computer and says when the turn cannot be read', () => {
+  const watch = watchMerges([{
+    ...approved, mergeApproval: undefined,
+    mergeRequest: { ...waitingCard, state: 'retry', blockedAt: start, reason: MERGE_TURN_TIMED_OUT },
+  }])
+  try {
+    vi.advanceTimersByTime(26 * minute)
+    expect(watch.events).toHaveLength(1)
+    expect(watch.events[0]?.alert?.text).toBe('1 approved task has been waiting for the merge turn since 2026-11-21 02:02 UTC. No merge recorded. The merge turn cannot be read.')
+  } finally { watch.stop() }
+})
+
+it('keeps the hourly limit if the board briefly has no merge-turn waits', () => {
+  const task = { ...approved, mergeRequest: waitingCard }
+  const watch = watchMerges([task])
+  try {
+    vi.advanceTimersByTime(31 * minute)
+    watch.change([])
+    watch.change([task])
+    vi.advanceTimersByTime(59 * minute - 1000)
+    expect(watch.events).toHaveLength(2)
+    expect(watch.events[1]?.alert).toBeUndefined()
+
+    vi.advanceTimersByTime(minute)
+    expect(watch.events).toHaveLength(3)
+    expect(watch.events[2]?.alert?.at).toBe(start + 91 * minute)
+  } finally { watch.stop() }
 })

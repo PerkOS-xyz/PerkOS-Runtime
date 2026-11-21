@@ -1,26 +1,34 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, cpSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setTimeout as delay } from 'node:timers/promises'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
 import { runShots } from '../src/main/core/proof'
+import * as shell from '../src/main/core/shell'
 
 import { scratchPush } from './scratch-push'
 
+vi.mock('node:timers/promises', async importOriginal => {
+  const timers = await importOriginal<typeof import('node:timers/promises')>()
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) }
+})
+
+let seed: string
 let dir: string
 let origin: string
 let repo: string
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' })
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-git-'))
-  origin = join(dir, 'origin.git')
-  repo = join(dir, 'cafe-site')
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'perkos-git-seed-'))
+  const origin = join(seed, 'origin.git')
+  const repo = join(seed, 'cafe-site')
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin])
   execFileSync('git', ['clone', '-q', origin, repo], { stdio: 'ignore' })
   sh(repo, 'config', 'user.name', 'Test Person')
@@ -33,12 +41,103 @@ beforeEach(() => {
   sh(repo, 'remote', 'set-head', 'origin', 'main')
 })
 
+afterAll(() => {
+  if (seed) rmSync(seed, { recursive: true, force: true })
+})
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-git-'))
+  origin = join(dir, 'origin.git')
+  repo = join(dir, 'cafe-site')
+  // Give each test its own worktrees, config, and remote refs.
+  cpSync(seed, dir, { recursive: true })
+  sh(repo, 'remote', 'set-url', 'origin', origin)
+})
+
 afterEach(() => {
+  vi.mocked(delay).mockReset()
   vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
 describe('reading git', () => {
+  it('shares concurrent resolutions, counts memory hits, and expires externally movable refs', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const write = vi.fn()
+    const stop = journalPerformance({ write })
+    const read = () => git(repo, ['rev-parse', 'HEAD'])
+    try {
+      const head = sh(repo, 'rev-parse', 'HEAD')
+      expect((await Promise.all([read(), read(), read()])).map(result => result.stdout)).toEqual([head, head, head])
+      expect((await read()).stdout).toBe(head)
+      sh(repo, 'commit', '--allow-empty', '-qm', 'External commit')
+      vi.advanceTimersByTime(MINUTE_MS)
+      const counters = write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data
+      expect(counters?.['git.rev-parse']?.count).toBe(1)
+      expect(counters?.['git.rev-parse.cache-hit']?.count).toBe(1)
+      expect((await read()).stdout).toBe(sh(repo, 'rev-parse', 'HEAD'))
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates shared refs after app commits, fetches, merges, checkouts and worktree changes, and keeps full IDs', async () => {
+    const worktree = join(dir, 'linked')
+    sh(repo, 'worktree', 'add', '-qb', 'task', worktree)
+    const start = sh(repo, 'rev-parse', 'HEAD').trim()
+    const read = async (folder: string, ref: string) => (await git(folder, ['rev-parse', '--verify', ref])).stdout.trim()
+    const move = async (folder: string, ...args: string[]) => {
+      expect(await git(folder, args)).toMatchObject({ code: 0 })
+    }
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const write = vi.fn()
+    const stop = journalPerformance({ write })
+    try {
+      expect(await read(worktree, start)).toBe(start)
+      expect(await read(repo, 'refs/heads/task')).toBe(start)
+      await move(worktree, 'commit', '--allow-empty', '-m', 'Task commit')
+      const task = sh(worktree, 'rev-parse', 'HEAD').trim()
+      expect(await read(repo, 'refs/heads/task')).toBe(task)
+
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(start)
+      const other = join(dir, 'other')
+      sh(dir, 'clone', '-q', origin, other)
+      sh(other, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Remote commit')
+      sh(other, 'push', '-q', 'origin', 'main')
+      await move(repo, 'fetch', 'origin')
+      const remote = sh(other, 'rev-parse', 'HEAD').trim()
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(remote)
+
+      expect(await read(repo, 'HEAD')).toBe(start)
+      await move(repo, 'merge', '--ff-only', 'refs/remotes/origin/main')
+      expect(await read(repo, 'HEAD')).toBe(remote)
+      await move(repo, 'checkout', '--detach', start)
+      expect(await read(repo, 'HEAD')).toBe(start)
+
+      const extra = join(dir, 'extra')
+      expect(await read(worktree, 'refs/heads/main')).toBe(remote)
+      sh(repo, 'update-ref', 'refs/heads/main', start, remote)
+      await move(repo, 'worktree', 'add', '--detach', extra, 'main')
+      expect(await read(worktree, 'refs/heads/main')).toBe(start)
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(remote)
+      sh(repo, 'update-ref', 'refs/remotes/origin/main', start, remote)
+      await move(repo, 'worktree', 'remove', extra)
+      expect(await read(worktree, 'refs/remotes/origin/main')).toBe(start)
+
+      vi.advanceTimersByTime(MINUTE_MS)
+      write.mockClear()
+      expect(await read(worktree, start)).toBe(start)
+      vi.advanceTimersByTime(MINUTE_MS)
+      const counters = write.mock.calls.find(([, event]) => event === 'perf.counters')?.[2]?.data
+      expect(counters?.['git.rev-parse']).toBeUndefined()
+      expect(counters?.['git.rev-parse.cache-hit']?.count).toBe(1)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
   it('reuses config lookups until the shared config changes or 60 seconds pass', async () => {
     const other = join(dir, 'linked')
     sh(repo, 'worktree', 'add', '-qb', 'other', other)
@@ -147,12 +246,14 @@ describe('reading git', () => {
 })
 
 describe('a branch, a commit and a push, each the person\'s click', () => {
+  // The retry cases start real Git transport processes, so give them 15 seconds under load.
   it.each([
-    ['fetch', 'error: unable to update local ref', 2, 3],
-    ['push', 'remote: error: cannot lock ref', 3, 4],
-    ['push', 'remote: error: cannot lock ref', 4, 4],
-    ['push', 'fatal: unable to access https://github.com/test/cafe.git/: Could not resolve host: github.com', 3, 4],
-  ])('retries %s after %s (%i failures)', async (command, output, failures, attempts) => {
+    ['fetch', 'error: unable to update local ref', 2, 3, [100, 200]],
+    ['push', 'remote: error: cannot lock ref', 3, 4, [100, 200, 400]],
+    ['push', 'remote: error: cannot lock ref', 4, 4, [100, 200, 400]],
+    ['push', 'fatal: unable to access https://github.com/test/cafe.git/: Could not resolve host: github.com', 3, 4, [500, 1_000, 2_000]],
+  ])('retries %s after %s (%i failures)', async (command, output, failures, attempts, pauses) => {
+    const backoff = vi.mocked(delay).mockResolvedValue(undefined)
     sh(repo, 'switch', '-qc', 'topic')
     sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/test/cafe.git')
     scratchPush(dir, origin)
@@ -178,6 +279,7 @@ if (args.includes(${JSON.stringify(command)})) {
       else await expect(pushed).resolves.toMatchObject({ branch: 'topic' })
     }
     expect(readFileSync(count, 'utf8')).toBe(String(attempts))
+    expect(backoff.mock.calls.map(([ms]) => ms)).toEqual(pauses)
   }, 15_000)
 
   it.each([
@@ -388,10 +490,16 @@ describe('bringing a task branch up to date with main', () => {
     ].join('\n'))
     mkdirSync(join(repo, 'out/renderer'), { recursive: true })
     writeFileSync(join(repo, 'out/renderer/index.html'), '')
-    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { shot: 'node shot.cjs' } }))
-    // Exercise the app's manifest reader with a synthetic PNG and no desktop capture.
-    writeFileSync(join(repo, 'shot.cjs'), "require('fs').writeFileSync(process.argv.at(-1), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))")
-    const proof = await runShots(repo, join(dir, 'data'), { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:1', runNumber: 1, computer: 'studio' })
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { shot: 'capture' } }))
+    // Exercise the manifest reader and PNG attachment path without launching npm for each shot.
+    const capture = vi.spyOn(shell, 'runShell').mockImplementation(async ({ command, cwd }) => {
+      const output = /^npm run shot -- .* --out (\S+)$/.exec(command)?.[1]
+      if (output === undefined) throw new Error('Unexpected screenshot command: ' + command)
+      writeFileSync(join(cwd, output), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))
+      return { code: 0, signal: null, timedOut: false, output: '' }
+    })
+    const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:1', runNumber: 1, computer: 'studio' }
+    const proof = await runShots(repo, join(dir, 'data'), captureRun).finally(() => capture.mockRestore())
     expect(proof.map(line => line.status)).toEqual(Array(8).fill('passed'))
     const captured = [{ size: '1280x800', view: 'home' }, ...mainShots.slice(0, 7)]
     for (const [i, shot] of captured.entries()) {

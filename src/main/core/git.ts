@@ -6,18 +6,22 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
+import { removeRunTemp, removeRunTempSync } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
 import { journalNetworkRetry, timed } from './perf'
+import { readRevision, withRefMutation } from './git-revisions'
+import { MERGE_TURN_LEASE_MS, type MergeTurnHolder, type MergeTurnLease, type MergeTurnStore } from './merge-turn'
 import { SHOT_MANIFEST, unionShotManifests } from './proof-manifest'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
@@ -156,11 +160,27 @@ interface GitRun {
   config?: Record<string, string>
   /** The most output read, for a run that may print more than a usual one. */
   maxBuffer?: number
+  fresh?: boolean
 }
 
-async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer }: GitRun): Promise<Run> {
+/** Read the current answer immediately before acting on it. */
+export function gitFresh(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+  return gitWith(folder, args, { timeoutMs, signal, fresh: true })
+}
+
+/** The updater runs Git in its own environment but can move the same refs. */
+export function trackGitMutation<T>(folder: string, args: readonly string[], run: () => Promise<T>): Promise<T> {
+  return withRefMutation(() => {
+    try { return gitLayout(topOf(folder))?.common }
+    catch { /* Silent: if the path can't be inspected, invalidate across repositories. */ }
+  }, args, run)
+}
+
+async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
-  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs, signal)
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) {
+    return trackGitMutation(folder, args, () => fromOrigin(folder, args, timeoutMs, signal))
+  }
   // The repository this folder is tied to has to name the folder as its own: see `tieOf`.
   const top = topOf(folder)
   const tie = top === undefined ? 'own' : tieOf(top)
@@ -177,8 +197,9 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     // is not seen: that stays so for as long as git reads the repository's config at all.
     const binary = gitBinary()
     const lookup = () => run(binary, ['-c', 'safe.bareRepository=explicit', 'config', '-z', '--get-regexp', PROGRAMS_IN_CONFIG], folder, timeoutMs, isolated.env, signal)
-    const stamp = top && tie === 'own' && !Object.keys(own).length && !signal?.aborted
+    const configIdentity = top && tie === 'own' && !Object.keys(own).length && !signal?.aborted
       ? await configStamp(binary, top, isolated.env) : undefined
+    const stamp = configIdentity?.stamp
     let cached = configCache.get(folder)
     if (stamp === undefined || cached?.stamp !== stamp || cached.expires <= performance.now()) cached = undefined
     const pendingKey = stamp !== undefined && !signal && timeoutMs === undefined ? JSON.stringify([folder, stamp]) : undefined
@@ -187,7 +208,7 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
       await pending
       // The shared read may have started before the files changed or this caller arrived.
       const refreshed = configCache.get(folder)
-      if (refreshed && refreshed.stamp === stamp && refreshed.expires > performance.now() && top && await configStamp(binary, top, isolated.env) === stamp) {
+      if (refreshed && refreshed.stamp === stamp && refreshed.expires > performance.now() && top && (await configStamp(binary, top, isolated.env))?.stamp === stamp) {
         cached = refreshed
       }
     }
@@ -235,12 +256,15 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     const key = args.length === 3 && args[0] === 'config' && args[1] === '--get' ? args[2] : undefined
     const answer = key === undefined ? undefined : cached?.reads.get(key)
     if (answer && !signal?.aborted && cached && cached.expires > performance.now()) return { ...answer }
-    const result = await run(binary, [
+    const execute = () => run(binary, [
       '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
       ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
     ], folder, timeoutMs, isolated.env, signal, maxBuffer)
+    const result = !fresh && !moved && args[0] === 'rev-parse' && configIdentity && names.cacheable
+      ? await readRevision(configIdentity.common, JSON.stringify([resolve(folder), configIdentity.stamp]), args, { timeoutMs, signal, maxBuffer }, execute)
+      : await trackGitMutation(folder, args, execute)
     if (key !== undefined && cached && cached.reads.size < 128 && !signal?.aborted && cacheableConfigResult(result)) {
       cached.reads.set(key, { ...result })
     }
@@ -335,7 +359,27 @@ function fileStamp(path: string): string {
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
 }
 
-async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+function gitLayout(top: string | undefined) {
+  if (!top) return undefined
+  try {
+    const entry = join(top, '.git')
+    const kind = lstatSync(entry)
+    let gitDir = entry
+    if (!kind.isDirectory()) {
+      if (!kind.isFile()) return undefined
+      const target = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(entry, 'utf8'))?.[1]
+      if (!target || target.trim() !== target) return undefined
+      gitDir = realpathSync(resolve(top, target))
+    }
+    const commonFile = join(gitDir, 'commondir')
+    const commonStamp = fileStamp(commonFile)
+    const commonPath = commonStamp ? readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '') : '.'
+    if (!commonPath || commonPath.trim() !== commonPath || /[\r\n]/.test(commonPath)) return undefined
+    return { gitDir, commonStamp, common: realpathSync(resolve(gitDir, commonPath)) }
+  } catch { /* Silent: an unrecognized layout uses live reads and conservative invalidation. */ }
+}
+
+async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv): Promise<{ stamp: string; common: string } | undefined> {
   try {
     // Ask Git for the paths even when the files don't exist yet. Older versions that can't
     // report them keep using live lookups, as do configs with includes that may depend on HEAD.
@@ -354,22 +398,12 @@ async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv):
     }
     const paths = await configFiles.paths
     if (!paths) return undefined
-    const entry = join(top, '.git')
-    const kind = lstatSync(entry)
-    let gitDir = entry
-    if (!kind.isDirectory()) {
-      if (!kind.isFile()) return undefined
-      const target = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(entry, 'utf8'))?.[1]
-      if (!target || target.trim() !== target) return undefined
-      gitDir = realpathSync(resolve(top, target))
-    }
-    const commonFile = join(gitDir, 'commondir')
-    const commonStamp = fileStamp(commonFile)
-    const commonPath = commonStamp ? readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '') : '.'
-    if (!commonPath || commonPath.trim() !== commonPath || /[\r\n]/.test(commonPath)) return undefined
-    const common = resolve(gitDir, commonPath)
+    const layout = gitLayout(top)
+    if (!layout) return undefined
+    const { gitDir, common, commonStamp } = layout
     const local = [join(common, 'config'), join(gitDir, 'config.worktree')]
-    return JSON.stringify([key, top, gitDir, commonStamp, ...[...paths, ...local].map(path => [path, fileStamp(path)])])
+    const stamp = JSON.stringify([key, top, gitDir, commonStamp, ...[...paths, ...local].map(path => [path, fileStamp(path)])])
+    return { stamp, common }
   } catch { /* Silent: use the live lookup if the config files can't be identified or checked. */ }
 }
 
@@ -440,7 +474,7 @@ export function setHostFolder(folder: string | undefined): void {
   if (folder === undefined) return
   mkdirSync(folder, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') chmodSync(folder, 0o700)
-  for (const name of readdirSync(folder)) if (name.startsWith('perkos-')) rmSync(join(folder, name), { recursive: true, force: true })
+  for (const name of readdirSync(folder)) if (name.startsWith('perkos-')) removeRunTempSync(join(folder, name))
 }
 
 /** A new folder for one piece of the host's git work. */
@@ -519,8 +553,8 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
   const refs = words.slice(1)
 
   const [common, own, origin, objectFormat, refStorage] = await Promise.all([
-    git(folder, ['rev-parse', '--git-common-dir']),
-    git(folder, ['rev-parse', '--absolute-git-dir']),
+    gitFresh(folder, ['rev-parse', '--git-common-dir']),
+    gitFresh(folder, ['rev-parse', '--absolute-git-dir']),
     git(folder, ['config', '--get', 'remote.origin.url']),
     git(folder, ['config', '--get', 'extensions.objectformat']),
     git(folder, ['config', '--get', 'extensions.refstorage']),
@@ -584,7 +618,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
     const second = await bring(`git@github.com:${address.repo}.git`, [])
     return second.code === 0 || refLockFailure(second) || transientNetworkError(second) ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
-  } finally { await rm(clean, { recursive: true, force: true }) }
+  } finally { await removeRunTemp(clean) }
 }
 
 function pushRejection(output: string): RegExpMatchArray | null {
@@ -880,7 +914,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
   if (status.branch === undefined) throw new Error('Git is not on a branch here. Start a branch first.')
   if (status.base !== undefined && status.branch === status.base) throw new Error(`This is ${status.base}. Start a branch for the work, then push it and open a pull request.`)
   if (status.github === undefined) throw new Error('Push needs a github.com repository.')
-  const head = await git(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  const head = await gitFresh(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
   const sha = head.stdout.trim()
   if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(sha)) throw new Error('Git could not resolve the commit to push.')
   const objects = await git(folder, ['rev-parse', '--git-path', 'objects'])
@@ -927,7 +961,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
       const retry = await push(commit)
       if (retry.code !== 0) throw failure(retry, fallback)
     }
-  } finally { await rm(isolated, { recursive: true, force: true }) }
+  } finally { await removeRunTemp(isolated) }
   return gitStatus(folder)
 }
 
@@ -1038,7 +1072,7 @@ export async function gitChangesNothing(folder: string, base: string, head = 'HE
     const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:${ref}`], NETWORK_MS)
     if (fetched.code !== 0) return false
   } else if (origin.code !== 1) return false
-  const commit = await git(folder, ['rev-parse', '--verify', ref])
+  const commit = await gitFresh(folder, ['rev-parse', '--verify', ref])
   if (commit.code !== 0) return false
   const sha = commit.stdout.trim()
   const tree = await git(folder, ['rev-parse', '--verify', `${sha}^{tree}`])
@@ -1719,7 +1753,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
   const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
   return serialized(repoPath, () => withGitTiming(options, async () => {
-    const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
+    const existing = (await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
     if (baseRef === undefined) {
@@ -1776,6 +1810,117 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
   })
+}
+
+/** When a turn no computer can read gives way. Each merge attempt makes its own store, so the deadline is kept here. */
+const unreadableTurns = new Map<string, MergeTurnLease>()
+
+/** Atomic compare-and-swap on GitHub, using an isolated repository with no task code or config. */
+export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: string): MergeTurnStore {
+  const url = 'https://github.com/' + repo + '.git'
+  const ref = 'refs/tags/perkos-merge-turn/' + createHash('sha256').update(projectId).digest('hex')
+  const stale = new Error('Another computer updated the project merge turn.')
+  // Keep the v1 message readable by older computers and put the holder in the author field.
+  const holderPrefix = 'PerkOS merge turn '
+  let pending: { lease: MergeTurnLease; expired?: MergeTurnLease } | undefined
+  type Command = (args: string[], remote?: boolean, author?: string) => Promise<string>
+  async function isolated<T>(job: (command: Command, dir: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (githubRepo(url) !== repo) throw new Error('Invalid merge turn repository.')
+    const dir = await hostTemp('perkos-merge-turn-')
+    const env = { ...process.env }
+    for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+    Object.assign(env, {
+      LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'PerkOS', GIT_AUTHOR_EMAIL: 'merge-turn@perkos.invalid',
+      GIT_COMMITTER_NAME: 'PerkOS', GIT_COMMITTER_EMAIL: 'merge-turn@perkos.invalid',
+    })
+    try {
+      const helper = '!"' + ghBinary().replaceAll('"', '\\"') + '" auth git-credential'
+      const binary = gitBinary()
+      const command: Command = async (args, remote = false, author) => {
+        const result = await runOnce(operation(binary, args), binary, [
+          '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper, ...args,
+        ], dir, LOCAL_MS, author ? { ...env, GIT_AUTHOR_NAME: author } : env, signal, 1024 * 1024, remote)
+        if (result.code !== 0) {
+          if (args[0] === 'push' && /^!\t[^\n]*\[rejected\] \(stale info\)$/m.test(result.stdout)) throw stale
+          throw new Error('The project merge turn could not be read or updated.')
+        }
+        return result.stdout.trim()
+      }
+      await command(['-c', 'init.templateDir=', 'init', '--bare'])
+      return await job(command, dir)
+    } finally { await removeRunTemp(dir) }
+  }
+  const push = (expected: string, next: string) => ['push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + expected, url, next + ':' + ref]
+  const tryTurn = (expiresAt: number | undefined, signal: AbortSignal, heldBy?: Parameters<MergeTurnStore['take']>[2]) =>
+    isolated(async (command, dir) => {
+      const listing = await command(['ls-remote', '--refs', url, ref], true)
+      let expired: MergeTurnLease | undefined
+      if (listing) {
+        const [version, name, ...rest] = listing.split(/\s+/)
+        if (!version || !/^[a-f0-9]{40}$/.test(version) || name !== ref || rest.length) throw new Error('Unreadable merge turn ref.')
+        if (expiresAt !== undefined && pending?.lease.version === version && pending.lease.expiresAt > Date.now()) {
+          const acquired = pending
+          pending = undefined
+          return acquired
+        }
+        await command(['fetch', '--depth=1', '--no-tags', url, ref], true)
+        if (await command(['rev-parse', 'FETCH_HEAD']) !== version) return undefined
+        const kind = await command(['cat-file', '-t', version])
+        const commit = kind === 'commit' ? await command(['show', '-s', '--format=%an%n%ct%n%B', version]) : ''
+        const newline = commit.indexOf('\n')
+        const author = newline < 0 ? '' : commit.slice(0, newline)
+        const metadataEnd = commit.indexOf('\n', newline + 1)
+        const started = Number(commit.slice(newline + 1, metadataEnd)) * 1_000
+        const message = metadataEnd < 0 ? '' : commit.slice(metadataEnd + 1)
+        // Some builds wrote the expiry with a fraction of a millisecond: read its whole part.
+        const match = /^PerkOS merge turn v1 (\d{13})(?:\.\d+)? [a-f0-9-]{36}$/.exec(message)
+        let until: number
+        if (match) {
+          until = Number(match[1])
+        } else {
+          const key = url + ' ' + ref
+          let unreadable = unreadableTurns.get(key)
+          if (unreadable?.version !== version) unreadableTurns.set(key, unreadable = { version, expiresAt: Date.now() + MERGE_TURN_LEASE_MS })
+          until = unreadable.expiresAt
+        }
+        if (until > Date.now()) {
+          const code = match && author.startsWith(holderPrefix) ? author.slice(holderPrefix.length) : undefined
+          heldBy?.(code && started > 0 && started < until ? { code, startedAt: started } : code)
+          return undefined
+        }
+        expired = { version, expiresAt: until }
+      }
+      if (expiresAt === undefined) return undefined
+      const empty = join(dir, 'empty')
+      await writeFile(empty, '')
+      const tree = await command(['hash-object', '-w', '-t', 'tree', empty])
+      const version = await command(['commit-tree', tree, '-m', 'PerkOS merge turn v1 ' + Math.ceil(expiresAt) + ' ' + randomUUID()], false, taskCode ? holderPrefix + taskCode : undefined)
+      const acquired = { lease: { version, expiresAt }, expired }
+      // Keep the candidate until the reply or a later ref listing confirms the write.
+      pending = acquired
+      try {
+        await command(push(expired?.version ?? '', version), true)
+      } catch (error) {
+        if (error !== stale) throw error
+        pending = undefined
+        return undefined
+      }
+      pending = undefined
+      return acquired
+    }, signal)
+  return {
+    take: tryTurn,
+    observe: async signal => {
+      let holder: string | MergeTurnHolder | undefined
+      await tryTurn(undefined, signal, current => { holder = current })
+      return holder
+    },
+    release: (lease, signal) => isolated(async command => {
+      if (!/^[a-f0-9]{40}$/.test(lease.version)) throw new Error('Invalid merge turn lease.')
+      await command(push(lease.version, ''), true)
+    }, signal),
+  }
 }
 
 /** Host-only API call using this computer's GitHub login. Never exposed to agents. */

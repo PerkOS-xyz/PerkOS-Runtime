@@ -18,6 +18,25 @@ import { MAX_VALUE } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 
 export const TASK = 'task'
+export const BUILD_MOVE = 'buildMove'
+
+interface BuildAssignment { ownerNode: string | null; agentId: string | null }
+export interface BuildMove {
+  id: string
+  from: BuildAssignment
+  to: BuildAssignment
+  state: 'waiting' | 'running'
+}
+
+export function readBuildMove(value: unknown): BuildMove | undefined {
+  const move = value as Partial<BuildMove> | null | undefined
+  const assignment = (each: BuildAssignment | undefined): boolean => !!each
+    && (each.ownerNode === null || typeof each.ownerNode === 'string')
+    && (each.agentId === null || typeof each.agentId === 'string')
+  if (typeof move?.id === 'string' && (move.state === 'waiting' || move.state === 'running')
+      && assignment(move.from) && assignment(move.to)) return move as BuildMove
+  return undefined
+}
 /** A project's board settings, shared like its tasks: one entity per project, named by its id. */
 export const PROJECT = 'project'
 
@@ -72,13 +91,15 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
+    const reusedFrom = raw['status'] === 'passed' && typeof raw['reusedFrom'] === 'number' && Number.isFinite(raw['reusedFrom']) ? raw['reusedFrom'] : undefined
     const failedFiles: Pick<TaskProof, 'ownFailedFiles' | 'untouchedFailedFiles'> = {}
     for (const key of ['ownFailedFiles', 'untouchedFailedFiles'] as const) {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
     const capture = readCapture(taskId, raw.capture)
-    return [{ ...failedFiles, ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
+    return [{ ...failedFiles, ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -103,6 +124,10 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  const mergeChecks = fields.mergeChecks as Task['mergeChecks'] | null
+  if (mergeChecks && typeof mergeChecks.pr === 'string' && Number.isSafeInteger(mergeChecks.passed) && mergeChecks.passed > 0) {
+    optional.mergeChecks = { pr: mergeChecks.pr, passed: mergeChecks.passed }
+  }
   if (status === 'Done' && typeof fields.reviewClosedAt === 'number' && fields.reviewClosedAt === fields.statusAt) optional.reviewClosed = true
   const attempt = readTaskAttempt(id, fields.attempt)
   if (attempt !== undefined) optional.attempt = attempt
@@ -114,7 +139,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (typeof pin === 'object' && pin !== null && 'nodeId' in pin && typeof pin.nodeId === 'string' && pin.nodeId !== '') {
     optional.pin = { nodeId: pin.nodeId, ...('agentId' in pin && typeof pin.agentId === 'string' && pin.agentId !== '' ? { agentId: pin.agentId } : {}) }
   }
-  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'rebalanceNotice', 'waitNotice', 'reviewRoundsResetAfter', 'reviewRoundLimitNote', 'reviewNotice', 'conflictCardRepair', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
+  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'createdBy', 'startedBy', 'rebalanceNotice', 'waitNotice', 'reviewRoundsResetAfter', 'reviewRoundLimitNote', 'reviewNotice', 'conflictCardRepair', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
@@ -154,6 +179,13 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   if (typeof fields.commandBlockId === 'string') optional.commandBlockId = fields.commandBlockId
+  const connection = fields.connectionRetry
+  if (typeof fields.editRetries === 'number' && Number.isInteger(fields.editRetries) && fields.editRetries > 0) optional.editRetries = fields.editRetries
+  if (connection && typeof connection === 'object' && 'drops' in connection && 'at' in connection
+    && typeof connection.drops === 'number' && Number.isInteger(connection.drops) && connection.drops >= 0
+    && (connection.at === null || (typeof connection.at === 'number' && Number.isFinite(connection.at)))) {
+    optional.connectionRetry = { drops: connection.drops, at: connection.at }
+  }
   const commandAttempt = fields['commandAttempt']
   if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
     && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {

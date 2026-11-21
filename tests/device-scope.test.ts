@@ -1,3 +1,4 @@
+import { legacyComputer } from './link-fixture'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -118,7 +119,7 @@ describe('what a paired device may do', () => {
   })
 
   it('does not limit a linked computer, and says so when the device is gone', async () => {
-    await pair({ name: 'Studio', node: { id: 'node-studio' } })
+    legacyComputer(dataDir, 'Studio', 'node-studio')
     const studio = remote.status().devices[0]
     expect(studio).toMatchObject({ computer: true })
     expect(studio?.scope).toBeUndefined()

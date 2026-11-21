@@ -1,29 +1,53 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { gitClosePullRequest, hostGithub } from '../src/main/core/git'
+import { gitClosePullRequest, gitMergeTurnStore, hostGithub } from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import { checkPeerMerge } from '../src/main/core/reviewer-merge'
+import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { checkLine } from '../src/main/core/check-line'
 import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
 import { taskSummary } from '../src/shared/review'
+import { MERGE_TURN_WAIT_MS } from '../src/main/core/merge-turn'
+import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 
 let dir: string
+let seed: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'perkos-approval-seed-'))
+  const config = ['-c', 'init.templateDir=', '-c', 'init.defaultBranch=main']
+  git(seed, ...config, 'init', '-q', '--bare', 'origin.git')
+  git(seed, ...config, 'init', '-q', 'repo')
+  git(join(seed, 'repo'), 'config', 'user.name', 'Test')
+  git(join(seed, 'repo'), 'config', 'user.email', 'test@example.com')
+})
+
+afterAll(() => {
+  if (seed) rmSync(seed, { recursive: true, force: true })
+})
+
+function copyApprovalRepos(origin: string, repo: string) {
+  cpSync(join(seed, 'origin.git'), origin, { recursive: true })
+  cpSync(join(seed, 'repo'), repo, { recursive: true })
+  git(repo, 'remote', 'add', 'origin', origin)
+}
+
 afterEach(async () => {
   await ctx?.fiber.dispose()
   ctx = undefined
@@ -31,9 +55,14 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+  const linkedChecks = scenario === 'automatic linked check computer'
+  const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const waitsForTurn = scenario.endsWith('waiting for turn')
+  let releaseTurn: (() => Promise<void>) | undefined
+  const savedBaseMove = scenario === 'saved manual base move'
   const outsideTest = scenario === 'automatic unhandled error'
   const unhandled = 'cannot get required service "runtimes" in inactive context'
   const originFile = 'tests/router-status.test.ts'
@@ -54,10 +83,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null')
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
-  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
-  git(dir, 'clone', '-q', origin, repo)
-  git(repo, 'config', 'user.name', 'Test')
-  git(repo, 'config', 'user.email', 'test@example.com')
+  copyApprovalRepos(origin, repo)
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
@@ -140,7 +166,9 @@ console.log(JSON.stringify(value));
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
+  })
   // The optional summary must not depend on a runtime installed on the host.
   vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
   watchMilestones(ctx, dir)
@@ -150,6 +178,12 @@ console.log(JSON.stringify(value));
   ctx.projects.setAccess(project.id, 'full')
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
   ctx.projects.setMergeAfterApproval(project.id, automatic)
+  if (waitsForTurn) {
+    const holder = gitMergeTurnStore('a/b', project.id, 'TASK-343')
+    const taken = await holder.take(Date.now() + 15 * 60_000, AbortSignal.timeout(10_000))
+    expect(taken).toBeDefined()
+    releaseTurn = () => holder.release(taken!.lease)
+  }
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature', agentId: merger.id })
   const attempt = { attemptId: `${task.id}:1`, runId: 'builder-run', runNumber: 1, agentId: merger.id }
   ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b', attempt })
@@ -183,6 +217,50 @@ console.log(JSON.stringify(value));
       return hostGithub(args)
     } })
   }
+  if (linkedChecks || legacyChecks) {
+    // The check worker has its own clone and the old computer does not recognize the probe.
+    const peer = join(dir, 'peer')
+    git(dir, 'clone', '-q', origin, peer)
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+      { id: 'old-computer', name: 'Old computer', state: 'online' },
+      ...(linkedChecks ? [{ id: 'check-computer', name: 'Fast computer', state: 'online' }] : []),
+    ] as ReturnType<Context['nodes']['list']>)
+    if (linkedChecks) vi.spyOn(ctx.work, 'mergeCheckComputer').mockResolvedValue(undefined)
+    const calls = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method, args) => {
+      if (id === 'old-computer') throw new Error('Unknown call')
+      if (method === 'tasks.mergeCheckComputer') return { name: 'Fast computer', typicalMs: 10_000, cpuBusy: 12 }
+      const input = args[3] as MergeCheckInput | undefined
+      if (method !== 'tasks.peerMergeCheck' || !input) return undefined
+      expect(input).toMatchObject({ base, head: approvedHead, full: true })
+      return await checkPeerMerge({ ...project, folder: peer }, ctx!.projects.task(task.id)!, input,
+        { code: 'peer-check', signal: AbortSignal.timeout(20_000) }) ? 'passed' : 'failed'
+    })
+    try {
+      await ctx.work.checkMerges()
+      await expect.poll(() => ctx!.projects.task(task.id)?.mergeRequest?.state, { timeout: 30_000 }).toBe('merged')
+      expect(calls).toHaveBeenCalledWith('old-computer', 'tasks.mergeCheckComputer', [project.id], expect.anything())
+      const checks = (await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries
+      if (linkedChecks) {
+        expect(calls).toHaveBeenCalledWith('check-computer', 'tasks.peerMergeCheck',
+          [task.id, expect.any(String), expect.any(Number), expect.objectContaining({ head: approvedHead })], expect.anything())
+        expect(checks).toEqual([])
+      } else {
+        expect(checks).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
+      }
+    } finally {
+      calls.mockRestore()
+      vi.mocked(ctx.nodes.list).mockRestore()
+      if (linkedChecks) vi.mocked(ctx.work.mergeCheckComputer).mockRestore()
+    }
+  }
+  if (scenario === 'automatic busy local computer') {
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([])
+    const load = ctx.work.load.bind(ctx.work)
+    vi.spyOn(ctx.work, 'load').mockImplementation(() => ({ ...load(), agents: 1 }))
+    ctx.projects.setMergePolicy(project.id, [], project.mergeMaxLines!, project.mergeMaxDiff, 5)
+    ctx.log.write('info', 'check.finished', { projectId: project.id, taskId: 'previous-merge',
+      data: { kind: 'merge', status: 'passed', tree: 'previous-tree', durationMs: 10_000 } })
+  }
   // checkMerges invokes the real private prepareMerge and summary policy.
   if (baseFailure && automatic) {
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
@@ -215,8 +293,53 @@ console.log(JSON.stringify(value));
       try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
     }
   } else await ctx.work.checkMerges()
+  if (waitsForTurn) {
+    const current = () => ctx!.projects.task(task.id)
+    const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)
+    await expect.poll(current).toMatchObject({ status: 'Review', mergeRequest: {
+      state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343 for (?:\d+m )?\d+s\)\.$/),
+    } })
+    expect(ctx.work.computerBusy()).toBe(false)
+    expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
+
+    const now = performance.now.bind(performance)
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + MERGE_TURN_WAIT_MS)
+    try {
+      await expect.poll(() => current()?.mergeRequest, { timeout: 12_000 }).toMatchObject({ state: 'retry', reason: MERGE_TURN_TIMED_OUT })
+    } finally { clock.mockRestore() }
+    await manual
+    expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+    expect((await ctx.log.query({ eventPrefix: 'merge.blocked', taskId: task.id })).entries).toEqual([])
+    const attempts = await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })
+    expect(attempts.entries).toMatchObject([{ data: { outcome: 'stopped', permanent: false, retryAt: expect.any(Number) } }])
+
+    await releaseTurn!()
+    await ctx.work.checkMerges()
+    expect(current()?.mergeRequest?.state).toBe('retry')
+    const date = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + MERGE_TURN_RETRY_MS)
+    try { await ctx.work.checkMerges() } finally { date.mockRestore() }
+    await expect.poll(() => ctx!.projects.task(task.id)?.status, { timeout: 30_000 }).toBe('Done')
+  }
+  if (savedBaseMove) {
+    const pending = ctx.projects.task(task.id)!
+    expect(pending.mergeRequest?.state).toBe('ready')
+    ctx.projects.recordMerge(pending, { ...pending.mergeRequest!, state: 'blocked',
+      reason: 'GitHub could not merge pull request: Gh: Base branch was modified. Review and try the merge again. (HTTP 405)' })
+    await ctx.work.checkMerges()
+  }
   if (baseFailure && !automatic) {
     await window['tasks.mergeDecision']!(task.id, ctx.projects.task(task.id)!.mergeRequest!.id, true)
+  }
+  if (scenario === 'automatic busy local computer') {
+    const { entries } = await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })
+    const taken = entries.find(entry => entry.event === 'merge.turn_taken')!
+    const released = entries.find(entry => entry.event === 'merge.turn_released')!
+    const { expiresAt } = taken.data as { expiresAt: number }
+    expect(expiresAt - Date.parse(taken.ts)).toBeGreaterThan(35_000)
+    expect(expiresAt - Date.parse(taken.ts)).toBeLessThanOrEqual(40_000)
+    expect(Date.parse(released.ts)).toBeLessThan(expiresAt)
+    expect((await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries)
+      .toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
   }
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
@@ -300,20 +423,21 @@ console.log(JSON.stringify(value));
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked', reason: card.reason } })
   } else if (mergedElsewhere) {
     expect(card).toMatchObject({ state: 'merged', reason: '' })
+    expect(card.checksPassed).toBeUndefined()
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
     expect(existsSync(worktree)).toBe(false)
     // Once Done, the person reads what to look at in the project chat, once.
     await ctx.work.checkMerges()
     const code = ctx.projects.task(task.id)!.code
-    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(code!))).toEqual([
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${code} merged:`))).toEqual([
       expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
     ])
-  } else if (automatic) {
+  } else if (automatic || savedBaseMove || waitsForTurn) {
     if (isolatedRetry) expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
       expect.objectContaining({ data: { attempt: 1 } }),
       expect.objectContaining({ data: { files: [ownFile], passed: true } }),
     ])
-    expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
+    expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: `Merged by Test merger ${!automatic && waitsForTurn ? 'after you clicked Merge' : 'after your approval'}` })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') {
       expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
@@ -331,19 +455,19 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
-    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
+    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1 } })
     expect(existsSync(worktree)).toBe(false)
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
-    const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
+    const via = mergedElsewhere ? 'github' : automatic || savedBaseMove ? 'automatic' : 'manual'
     const reran = isolatedRetry || scenario === 'automatic disabled during merge'
     const tries = scenario === 'automatic retries twice' ? 3 : reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
       expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),
     ])
-    expect(entries.filter(line => line.event === 'merge.attempt_finished').reverse()).toEqual(
+    expect(entries.filter(line => line.event === 'merge.attempt_finished' && (line.data as { reason?: string } | undefined)?.reason !== MERGE_TURN_TIMED_OUT).reverse()).toEqual(
       Array.from({ length: tries }, (_, index) => {
         const blocked = index + 1 < tries
         return expect.objectContaining({ ...identity, data: {
@@ -366,10 +490,7 @@ it.each(['empty', 'in main', 'real change', 'local branch', 'missing destination
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
   const local = scenario === 'local branch'
   const missingDestination = scenario === 'missing destination'
-  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
-  git(dir, 'clone', '-q', origin, repo)
-  git(repo, 'config', 'user.name', 'Test')
-  git(repo, 'config', 'user.email', 'test@example.com')
+  copyApprovalRepos(origin, repo)
   git(repo, 'commit', '-qm', 'Initial', '--allow-empty')
   git(repo, 'push', '-qu', 'origin', 'main')
   if (local) git(repo, 'remote', 'remove', 'origin')

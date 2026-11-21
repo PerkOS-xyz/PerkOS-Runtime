@@ -1,3 +1,4 @@
+import { legacyComputer } from './link-fixture'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
@@ -14,12 +15,21 @@ import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
 import { writeJson } from '../src/main/core/store'
-import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
+import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
+
+it.each([
+  ['8.8.8.8', 'Outside your network'],
+  ['::ffff:192.168.1.20', 'Same network'],
+  ['100.111.238.93', 'Private overlay network'],
+  ['fd7a:115c:a1e0::1', 'Private overlay network'],
+])('describes %s as %s using the address alone', (ip, expected) => {
+  expect(linkNetwork(ip)).toBe(expected)
+})
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -286,7 +296,11 @@ describe('remote access', () => {
       const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
       return (await response.json() as { token: string }).token
     }
-    const computer = await pairAs({ name: 'Studio', node: { id: 'node-studio' } })
+    const computer = legacyComputer(dataDir, 'Studio', 'node-studio').token
+    const bypass = await fetch(base + '/pair', { method: 'POST', body: JSON.stringify({
+      code: remote.pair().pairing?.code, name: 'Other computer', node: { id: 'another-node' },
+    }) })
+    expect(bypass.status).toBe(403)
     const phone = await pairAs({ name: 'Phone' })
     expect(await refused(`ws://127.0.0.1:${port}/ws?token=${computer}`)).toBe(101)
 

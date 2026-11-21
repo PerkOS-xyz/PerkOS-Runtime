@@ -41,6 +41,7 @@ import type {} from './work'
 import type {} from './runtimes'
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { UPDATE_RESTORED } from './update-restore'
+import { isMainTestResult, MAIN_TEST_CALL, type MainTestResult } from './main-test-call'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -116,6 +117,7 @@ interface Failure {
 }
 
 const MANY_TESTS = 'many test files failed at once'
+const MAIN_CHECK_UNAVAILABLE = 'The check on main could not run on another available computer.'
 const FIX_FLAKY = 'Find why the test depends on timing, on load or on other tests. Fix the test or the code and show 20 passing runs in a row while other checks run.'
 
 function strings(value: unknown): string[] {
@@ -191,6 +193,7 @@ export class Health extends Service {
   static readonly inject = ['projects', 'oplog', 'nodes']
 
   private readonly seen = new Map<string, Failure[]>()
+  private readonly checkingMain = new Set<string>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
   private restored?: LogEntry
@@ -408,7 +411,7 @@ export class Health extends Service {
   }
 
   /**
-   * Settings, Health: every computer of the person with its version, whether
+   * Activity, Health: every computer of the person with its version, whether
    * it is reachable and who reviews on it, and what kept failing on them in
    * the projects this computer has, the latest first.
    */
@@ -667,16 +670,28 @@ export class Health extends Service {
     return `\n${checks.length} failed checks in the window.\n${checks.join('\n')}`
   }
 
-  private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], options: { action?: CoordinationAction; projectId?: string; nodeId?: string } = {}): void {
-    const { action, projectId, nodeId } = options
+  private async checkMain(projectId: string, file: string, peers: ReturnType<Context['nodes']['list']>): Promise<{ run: MainTestResult; computer: string } | null> {
+    for (const peer of peers) {
+      try {
+        const run = await this.ctx.nodes.call(peer.id, MAIN_TEST_CALL, [projectId, file], BY_ITSELF)
+        if (isMainTestResult(run)) return { run, computer: peer.name }
+      } catch { /* An older, unavailable or unshared computer cannot take this check. */ }
+    }
+    return null
+  }
+
+  private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], options: {
+    action?: CoordinationAction; projectId?: string; nodeId?: string; main?: Awaited<ReturnType<Health['checkMain']>>
+  } = {}): void {
+    const { action, projectId, nodeId, main } = options
     const self = (nodeId === undefined ? undefined : this.ctx.nodes.list().find(node => node.id === nodeId)) ?? this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
     const stableSignature = createHash('sha256').update(JSON.stringify([rule.id, cause, self.id])).digest('hex').slice(0, 16)
     const flaky = rule.id === 'flaky-test'
-    const evidence = flaky ? this.checkEvidence(recent) : ''
-    const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + evidence
+    const originalEvidence = flaky ? this.checkEvidence(recent) : ''
+    const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + originalEvidence
     const projects = this.ctx.projects.list().filter(project => projectId === undefined ? this.worksOn(project, self.id) : project.id === projectId)
-    let told = false
+    let reported: string | undefined
     for (const project of projects) {
       const scope = projectScope(project.id)
       // Once per cause, and again when it came back after its notice was settled as over.
@@ -692,7 +707,7 @@ export class Health extends Service {
       const covered = board.find(task => task.status !== 'Done' && (task.healthCause === cause || (!flaky && (task.name.includes(cause) || task.prompt.includes(cause)))))
       if (covered !== undefined && (!flaky || covered.ownerNode !== self.id)) {
         const noteId = `health:${cause}:${self.id}:${new Date().toISOString().slice(0, 10)}`
-        if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.${evidence}`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
+        if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.${originalEvidence}`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
       }
       const last = Math.max(typeof before?.['at'] === 'number' ? before['at'] : 0, typeof before?.['seenAt'] === 'number' ? before['seenAt'] : 0)
       const freshFlakyFix = flaky && appTask && covered === undefined && Date.now() - last >= this.window(rule)
@@ -709,8 +724,34 @@ export class Health extends Service {
         }
         continue
       }
-      this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, versions, text, at: Date.now(), quiet: false })
-      told = true
+      const verify = flaky && cause !== MANY_TESTS && appTask && covered === undefined
+      if (verify && main === undefined) {
+        const key = `${project.id}\0${signature}`
+        if (this.checkingMain.has(key)) continue
+        const peers = this.ctx.nodes.list().filter(peer => peer.id !== self.id && peer.state === 'online' && !peer.updatingTo)
+        if (peers.length > 0) {
+          this.checkingMain.add(key)
+          void this.checkMain(project.id, cause, peers).then(result => {
+            this.raise(rule, cause, count, recent, { ...options, projectId: project.id, main: result })
+          }).catch((error: unknown) => this.ctx.get('log')?.error('io.step', 'health.ts checkMain', error))
+            .finally(() => this.checkingMain.delete(key))
+          continue
+        }
+      }
+      const peerEvidence = !verify ? '' : main ? `\n${cause} ${main.run.status} on main (${main.run.commit}) on ${main.computer} at ${new Date(main.run.at).toISOString()}, load average ${main.run.load.join(', ')}.`
+        : `\n${MAIN_CHECK_UNAVAILABLE}`
+      const evidence = originalEvidence + peerEvidence + (verify && main?.run.output ? `\n${main.run.output}` : '')
+      const passed = verify && main?.run.status === 'passed'
+      const load = (recent.at(-1)?.check?.data as Record<string, unknown> | undefined)?.['loadavg']
+      const overload = `${self.name} looks overloaded (load average ${Array.isArray(load) ? load.join(', ') : 'unknown'}).`
+      const report = passed ? `${overload}${peerEvidence}${originalEvidence}` : text + peerEvidence
+      this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, versions, text: report, at: Date.now(), quiet: false })
+      reported = passed ? overload + peerEvidence : verify ? rule.text(self.name, cause, count) + peerEvidence : report
+      if (passed) {
+        const messageId = this.ctx.get('coordinator')?.notify(project.id, report, undefined, signature)
+        if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
+        continue
+      }
       if (appTask) {
         // One open task per cause: a new version must not file the same fix again.
         const name = `Fix a repeated failure: ${cause.slice(0, 70)}`.trim()
@@ -749,9 +790,9 @@ export class Health extends Service {
         if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
       }
     }
-    if (!told) return
+    if (reported === undefined) return
     const event = `health.${rule.id}`
-    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: text, data: { cause, count, version } })
+    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: reported, data: { cause, count, version } })
     try {
       const dir = join(this.config.dataDir, 'health')
       mkdirSync(dir, { recursive: true, mode: 0o700 })

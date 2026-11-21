@@ -1,9 +1,18 @@
 import type { TaskPriority } from './contract'
 import { sayable } from './initiator'
+import { hasUnseen } from './unseen'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
 
-export { splitProposal, spokenProposalDecision } from './sparky-proposal-text'
+export { splitProposal, proposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
+const TASK_NAME_LIMIT = 120
+export const taskNameRule = `Use a non-empty task name of at most ${TASK_NAME_LIMIT} characters on one line, without hidden or control characters.`
+
+export class InvalidTaskName extends Error {
+  constructor(readonly index: number, readonly reason: string) {
+    super(`Action ${index + 1}. ${reason} ${taskNameRule}`)
+  }
+}
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
 const doneBrief = '{"kind":"done","task":"TASK-2","reason":"..."}. Use only when the person asks to mark a Review task Done because its pull request was closed or its work is already in main. The person must press Do it on the card.'
 const referenceBrief = 'Backtick existing paths and functions. Write existing flows as "name" flow.'
@@ -29,6 +38,13 @@ export type ProposedAction =
   | { kind: 'goal'; goal: string }
   | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
   | SettingAction
+
+export type ProposalOutcome = 'done' | 'failed' | 'skipped' | 'cancelled'
+export type RememberedAction = {
+  label: string
+  action: ProposedAction | { kind: 'retry-pull-request'; task: string }
+  assignment?: { agent: string | null; computer: string | null }
+}
 
 const exactAcceptance = 'When the person supplies acceptance criteria for a task, copy them verbatim into "acceptance", including the final sentence.'
 
@@ -90,9 +106,22 @@ export function copyNames(value: unknown, existing: readonly string[] = []): str
 }
 
 const TEXT_FIELDS = [
-  ['name', 120, false], ['prompt', 8000, true], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
+  ['prompt', 8000, true], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
 ] as const
-const EDIT_FIELDS = [...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
+const EDIT_FIELDS = ['name', ...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
+
+function taskName(value: unknown, index: number): string {
+  if (typeof value !== 'string') throw new InvalidTaskName(index, 'The task name must be text.')
+  const name = value.trim()
+  if (name === '') throw new InvalidTaskName(index, 'The task name is missing or blank.')
+  if (name.length > TASK_NAME_LIMIT) throw new InvalidTaskName(index, `The task name is too long (${name.length} characters).`)
+  const refused = [...value].find(character => /[\t\r\n]/.test(character) || hasUnseen(character))
+  if (refused !== undefined) {
+    const code = refused.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')
+    throw new InvalidTaskName(index, `The task name contains an unsupported character (U+${code}).`)
+  }
+  return name
+}
 
 const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
 
@@ -131,7 +160,7 @@ function fields(value: Record<string, unknown>): Fields {
   return result
 }
 
-function parseAction(raw: unknown): ProposedAction {
+function parseAction(raw: unknown, index: number): ProposedAction {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
   const value = raw as Record<string, unknown>
   const kind = value.kind
@@ -142,11 +171,12 @@ function parseAction(raw: unknown): ProposedAction {
       if (key !== undefined && !/^[a-zA-Z0-9_-]+$/.test(key)) throw new Error('Use letters, digits, dashes or underscores for a task key.')
       const draft = fields(value)
       if (Object.hasOwn(value, 'router') && (value.router !== true || draft.agent !== undefined || draft.computer !== undefined)) throw new Error('Choose the router or an assignment.')
-      return { kind, ...draft, name: string(value.name, 'name', 120), ...(value.router === true ? { router: true } : {}), ...(key === undefined ? {} : { key }) }
+      return { kind, ...draft, name: taskName(value.name, index), ...(value.router === true ? { router: true } : {}), ...(key === undefined ? {} : { key }) }
     }
     case 'update': {
       only(value, ['task', ...EDIT_FIELDS])
       const changes = fields(value)
+      if (Object.hasOwn(value, 'name')) changes.name = taskName(value.name, index)
       if (Object.keys(changes).length === 0) throw new Error('Name something to change.')
       return { kind, task: string(value.task, 'task', 200), ...changes }
     }
@@ -205,12 +235,12 @@ export function parseProposal(json: string): ProposedAction[] {
 }
 
 export function parseHomeProposal(json: string): { projectId: string; action: ProposedAction }[] {
-  return proposalList(json).map(raw => {
+  return proposalList(json).map((raw, index) => {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
     const { project, ...fields } = raw as Record<string, unknown>
     if (fields.kind !== 'create' && fields.kind !== 'update' && fields.kind !== 'start' && fields.kind !== 'done') {
       throw new Error('Home proposals can only create, update, move, start or finish tasks. ' + personOnlySettings)
     }
-    return { projectId: string(project, 'project', 200), action: parseAction(fields) }
+    return { projectId: string(project, 'project', 200), action: parseAction(fields, index) }
   })
 }

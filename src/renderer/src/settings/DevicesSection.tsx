@@ -1,9 +1,13 @@
+import { NodeFingerprint } from '../nodes/NodeFingerprint'
+import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
-import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
+import type { CoreEvent, DeviceScope, LinkRequest, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
+import { LinkRequestCard } from './LinkRequestCard'
+import { LinkPermissionRow } from './LinkPermissionRow'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -22,16 +26,30 @@ const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], [
  * agents on this one, pair it with a one-time code, and unpair it.
  */
 export function DevicesSection() {
+  const [requests, setRequests] = useState<LinkRequest[]>([])
+  const [decision, setDecision] = useState<string>()
   const [status, setStatus] = useState<RemoteStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [invitation, setInvitation] = useState<{ code: string; expiresAt: number }>()
   const [qr, setQr] = useState<string | undefined>()
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
     window.perkos.remote.status().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
-    return window.perkos.onEvent((event: CoreEvent) => {
+    let active = true
+    let revision = 0
+    const refresh = (): void => {
+      const read = ++revision
+      void window.perkos.remote.linkRequests?.().then(value => {
+        if (active && read === revision) setRequests(value)
+      }, failure => { if (active && read === revision) setError(String(failure)) })
+    }
+    const off = window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'remote') setStatus(event.remote)
+      if (event.type === 'link/requests') refresh()
     })
+    refresh()
+    return () => { active = false; off() }
   }, [])
 
   const themeRevision = useThemeRevision()
@@ -48,11 +66,11 @@ export function DevicesSection() {
     return () => { current = false }
   }, [link, themeRevision])
   useEffect(() => {
-    if (status?.pairing === undefined) return
+    if (status?.pairing === undefined && invitation === undefined) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [status?.pairing])
+  }, [status?.pairing, invitation])
 
   const run = (action: () => Promise<RemoteStatus>): void => {
     setError(undefined)
@@ -74,6 +92,9 @@ export function DevicesSection() {
         <p>Open your agents from your phone or another computer on this network, or on your Tailscale network. Your agents, chats and keys stay on this computer; the other device shows them.</p>
       </div>
 
+      {decision !== undefined && <p className="notice" role="status">{decision}</p>}
+      {requests.map(request => <LinkRequestCard key={request.id} request={request} onDecision={setDecision} />)}
+      <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>
           <b>{status.enabled ? (status.reach === 'local' ? 'Programs on this computer can reach the board' : 'Other devices can reach this computer') : 'Remote access is off'}</b>
@@ -109,6 +130,11 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
+          <button type="button" className="ghost" disabled={status.urls.length === 0} onClick={() => {
+            setError(undefined)
+            void window.perkos.remote.invite(status.urls[0]!).then(setInvitation, (failure: unknown) => setError(String(failure)))
+          }}>Invite a computer</button>
+          {invitation !== undefined && invitation.expiresAt > now && <p>Computer invitation code <strong>{invitation.code}</strong></p>}
           <p className="devices-warning">New devices can talk to your agents and approve their work. Choose Coordinate (no approvals) for a coordinator program, or Only look for a device that should just watch.</p>
         </>
       )}
@@ -123,6 +149,10 @@ export function DevicesSection() {
               <div>
                 <b>{device.name}</b>
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
+                {device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
+                {device.computer && <span>{encryptionLine(device)}</span>}
+                {device.problem !== undefined && <span role="alert">{device.problem}</span>}
+                {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
               {device.scope !== undefined && (
                 <div className="segmented devices-scope" role="radiogroup" aria-label={`What ${device.name} may do`}>

@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, parseDownloadedDesk, readDesk, serializeDeskForPublish } from '../src/shared/desks'
 
-const file = (): Record<string, unknown> => JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')) as Record<string, unknown>
+const file = (): Record<string, unknown> => JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.find((desk: { id: string }) => desk.id === 'development') as Record<string, unknown>
 /** The Development desk with one thing changed, as a desk from somewhere else might arrive. */
 const changed = (change: (desk: any) => void): unknown => { const desk = file(); change(desk); return desk }
 const question = (desk: any, id: string): any => desk.steps.flatMap((step: any) => step.questions).find((each: any) => each.id === id)

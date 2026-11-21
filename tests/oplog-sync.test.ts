@@ -1,3 +1,4 @@
+import { linkComputers } from './link-fixture'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -8,6 +9,16 @@ import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
+import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { projectChatId } from '../src/shared/chats'
+import { Chats } from '../src/main/core/chats'
+import { Home } from '../src/main/core/home'
+import { Knowledge } from '../src/main/core/knowledge'
+import { ProjectChat } from '../src/main/core/project-chat'
+import { Roster } from '../src/main/core/roster'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
@@ -67,8 +78,7 @@ async function until(check: () => boolean): Promise<void> {
 async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
   const laptop = await machine(false)
-  const code = home.remote?.pair().pairing?.code ?? ''
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.oplogSync.sync(node.id)
   return { laptop, home, homeId: node.id }
@@ -80,6 +90,184 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+// PERKOS_SYNC_BENCHMARK=1 npm test -- tests/oplog-sync.test.ts -t 'measures loopback' --disableConsoleIntercept
+it.runIf(process.env.PERKOS_SYNC_BENCHMARK === '1')('measures loopback oplog sync with unrestricted and scoped reads', async () => {
+  const home = await machine(true)
+  const remote = home.remote!
+  const hostId = home.ctx.nodes.self().id
+  const project = home.ctx.projects.create({ orgId: home.ctx.orgs.defaultOrg().id, name: 'Benchmark project' })
+  const scope = 'project:' + project.id
+  const peers: Machine[] = []
+  let tick = 0
+
+  for (const links of [1, 4]) {
+    while (peers.length < links) {
+      const peer = await machine(false)
+      peer.ctx.projects.adopt(project)
+      // Keep scheduled passes from competing with the explicit syncs for operations.
+      const syncService = peer.ctx.oplogSync as unknown as { schedule: () => void }
+      vi.spyOn(syncService, 'schedule').mockImplementation(() => {})
+      await linkComputers(peer.ctx.nodes, remote)
+      peers.push(peer)
+    }
+    const sync = () => Promise.all(peers.map(peer => peer.ctx.oplogSync.sync(hostId, [scope])))
+    const samples: Record<'baseline' | 'filtered', number[]> = { baseline: [], filtered: [] }
+    // Both grants are read-only and deliver the same project and one operation per peer.
+    // Reverse the order for the second pair of blocks to reduce drift.
+    for (const mode of ['baseline', 'filtered', 'filtered', 'baseline'] as const) {
+      const projects = mode === 'baseline' ? 'all' : [project.id]
+      for (const device of remote.status().devices) {
+        remote.setLinkPermission(device.id, { agents: 'all', projects, may: ['see state'] })
+      }
+      await until(() => peers.every(peer => {
+        const share = peer.ctx.nodes.sharingFrom(hostId)
+        return share?.syncWrites === false && (projects === 'all' ? share.projects === 'all'
+          : Array.isArray(share.projects) && share.projects.length === 1 && share.projects[0] === project.id)
+      }))
+      await sync()
+      for (let i = 0; i < 60; i++) {
+        home.ctx.oplog.write(scope, 'bench', 'row', { tick: ++tick })
+        const start = performance.now()
+        const reports = await sync()
+        const elapsed = performance.now() - start
+        expect(reports.map(report => report.map(({ pulled, pushed }) => [pulled.applied, pushed.applied])))
+          .toEqual(peers.map(() => [[1, 0]]))
+        if (i >= 10) samples[mode].push(elapsed)
+      }
+    }
+
+    const summarize = (times: number[]) => {
+      times.sort((a, b) => a - b)
+      const percentile = (p: number) => times[Math.ceil(times.length * p) - 1]!
+      return { samples: times.length, p10: percentile(0.1), median: (percentile(0.5) + times[times.length / 2]!) / 2, p90: percentile(0.9) }
+    }
+    const baseline = summarize(samples.baseline)
+    const filtered = summarize(samples.filtered)
+    console.log(JSON.stringify({ links, unit: 'ms', baseline, filtered, medianAdded: filtered.median - baseline.median }))
+  }
+}, 30_000)
+
+it('shares roster, listings and project data within the grant, then replaces the receiver’s previous view', async () => {
+  const { home, laptop, homeId } = await pair()
+  const { ctx: sharing } = home
+  const remote = home.remote!
+  for (const { ctx, dataDir } of [home, laptop]) {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Work, { dataDir })
+    await ctx.plugin(Roster)
+  }
+  await sharing.plugin(Home)
+  await sharing.plugin(ProjectChat)
+  await sharing.plugin(Knowledge, { dir: join(home.dataDir, 'knowledge') })
+  const addAgent = (name: string) => sharing.bots.create({ name, role: 'builder', runtime: 'builtin', model: '', instructions: '' })
+  const visible = addAgent('Shared agent')
+  const privateAgent = addAgent('Private agent')
+  const orgId = sharing.orgs.defaultOrg().id
+  const project = sharing.projects.create({ orgId, name: 'Shared project' })
+  const hidden = sharing.projects.create({ orgId, name: 'Private project' })
+  const task = sharing.projects.createTask({ projectId: project.id, name: 'Visible task', agentId: visible.id })
+  const hiddenTask = sharing.projects.createTask({ projectId: project.id, name: 'Private assignment', agentId: privateAgent.id })
+  const work = [task, hiddenTask].map(each => ({
+    taskId: each.id, projectId: each.projectId, agentId: each.agentId!, state: 'working' as const, text: each.name,
+  }))
+  vi.spyOn(sharing.work, 'states').mockReturnValue(work)
+  const scope = (id: string) => `project:${id}`
+  const call = (method: string, ...args: unknown[]) => laptop.ctx.nodes.call(homeId, method, args, AT_THE_WINDOW)
+  const roster = () => laptop.ctx.roster.list().find(node => node.nodeId === homeId)?.agents.map(agent => agent.id)
+  const heard: CoreEvent[] = []
+  laptop.ctx.on('nodes/event', (nodeId, event) => { if (nodeId === homeId) heard.push(event) })
+  await sharing.roster.announce()
+  await laptop.ctx.oplogSync.sync(homeId)
+  expect(roster()).toEqual(expect.arrayContaining([visible.id, privateAgent.id]))
+  await expect(call('bots.list')).resolves.toEqual(sharing.bots.list())
+  await expect(call('projects.list')).resolves.toHaveLength(2)
+  const deviceId = remote.status().devices[0]!.id
+  remote.setLinkPermission(deviceId, { agents: [visible.id], projects: [project.id], may: LINK_ACTIONS })
+  await until(() => roster()?.length === 1)
+  expect(roster()).toEqual([visible.id])
+  await expect(call('bots.list')).resolves.toEqual([visible])
+  await expect(call('projects.list')).resolves.toMatchObject([{ id: project.id }])
+  await expect(call('projects.overview')).resolves.toMatchObject([{ projectId: project.id }])
+  await expect(call('oplog.since', 'global', {})).resolves.toEqual([])
+  await expect(call('tasks.list', project.id)).resolves.toMatchObject([{ id: task.id }])
+  await expect(call('tasks.work')).resolves.toEqual([work[0]])
+  await expect(call('chats.history', privateAgent.id)).rejects.toThrow('not allowed')
+  await expect(call('tasks.list', hidden.id)).rejects.toThrow('not allowed')
+  await expect(call('projects.chat.history', hidden.id, visible.id)).rejects.toThrow('not allowed')
+  await expect(call('projects.chat.history', project.id, visible.id)).resolves.toEqual([])
+  await expect(call('oplog.since', scope(hidden.id), {})).rejects.toThrow('not allowed')
+  await expect(call('knowledge.sync.entries', scope(hidden.id))).rejects.toThrow('not allowed')
+  await expect(call('knowledge.sync.read', scope(hidden.id), [])).rejects.toThrow('not allowed')
+  const note = sharing.knowledge.write(scope(project.id), { title: 'Shared note', body: 'Visible here.' })
+  await expect(call('knowledge.sync.entries', scope(project.id))).resolves.toMatchObject([{ id: note.id }])
+  await expect(call('knowledge.scopes')).resolves.toMatchObject([{ id: scope(project.id) }])
+  await until(() => [...laptop.ctx.nodes.boardSnapshots()].some(({ event }) => event.projectId === project.id))
+  expect([...laptop.ctx.nodes.boardSnapshots()].map(({ event }) => event.projectId)).toEqual([project.id])
+
+  heard.length = 0
+  sharing.emit('work/changed', work, true)
+  for (const id of [hidden.id, project.id]) {
+    const board = sharing.projects.publishedBoard(id)
+    sharing.emit('tasks/published', { type: 'tasks/delta', projectId: id, version: 1, revision: 2, added: [], removed: [], changed: [] }, board)
+    sharing.emit('turn/event', { type: 'turn/start', botId: visible.id, chatId: projectChatId(id, visible.id), turnId: 'turn', source: 'test' })
+    sharing.emit('knowledge/changed', scope(id))
+  }
+  await call('bots.list') // Wait for the preceding events on the same socket.
+  expect(heard.filter(event => event.type === 'tasks')).toMatchObject([{ projectId: project.id }])
+  expect(heard.filter(event => event.type === 'turn/start')).toMatchObject([{ chatId: projectChatId(project.id, visible.id) }])
+  expect(heard.filter(event => event.type === 'work')).toEqual([{ type: 'work', work: [work[0]], assignmentsChanged: true }])
+  expect(heard.filter(event => event.type === 'knowledge')).toEqual([{ type: 'knowledge', scopeId: scope(project.id) }])
+
+  remote.endLinkPermission(deviceId)
+  await until(() => roster()?.length === 0)
+  expect(laptop.ctx.nodes.knownBots(homeId)).toEqual([])
+  expect([...laptop.ctx.nodes.boardSnapshots()]).toEqual([])
+  const initial = (await sharing.log.query({ eventPrefix: 'link.filtered' })).entries
+  expect(initial).toContainEqual(expect.objectContaining({
+    data: expect.objectContaining({ agentsWithheld: 0, projectsWithheld: 0 }),
+  }))
+
+  const newcomer = await machine(false)
+  const applyGrant = sharing.on('remote/changed', status => {
+    const device = status.devices.find(item => item.id !== deviceId)
+    if (device === undefined) return
+    applyGrant()
+    remote.setLinkPermission(device.id, { agents: [visible.id], projects: [project.id], may: LINK_ACTIONS })
+  })
+  await linkComputers(newcomer.ctx.nodes, remote)
+  await until(() => newcomer.ctx.nodes.sharingFrom(homeId)?.roster?.agents.length === 1)
+  expect(newcomer.ctx.nodes.sharingFrom(homeId)?.roster?.agents.map(agent => agent.id)).toEqual([visible.id])
+  await expect(newcomer.ctx.nodes.call(homeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([visible])
+  await newcomer.ctx.oplogSync.sync(homeId)
+  expect(newcomer.ctx.oplog.get('global', 'node', homeId)).toBeUndefined()
+  const counts = (await sharing.log.query({ eventPrefix: 'link.filtered' })).entries
+  expect(counts).toContainEqual(expect.objectContaining({
+    data: {
+      agentsSent: 1, agentsWithheld: sharing.bots.list().length - 1, projectsSent: 1, projectsWithheld: 1,
+    },
+  }))
+})
+
+it('withholds global history when the sharing computer initiates a sync on a reciprocal link', async () => {
+  const sender = await machine(true)
+  const receiver = await machine(true)
+  const link = async (from: Machine, to: Machine) => {
+    const node = await linkComputers(from.ctx.nodes, to.remote!)
+    await until(() => from.ctx.nodes.sharingFrom(node.id)?.syncWrites === true)
+    return node.id
+  }
+  const receiverId = await link(sender, receiver)
+  const senderId = await link(receiver, sender)
+  sender.remote!.setLinkPermission(sender.remote!.status().devices[0]!.id, {
+    agents: 'all', projects: [], may: LINK_ACTIONS,
+  })
+  await until(() => receiver.ctx.nodes.sharingFrom(senderId)?.syncWrites === false)
+  sender.ctx.oplog.write('global', 'note', 'private', { text: 'Private global note' })
+  await expect(sender.ctx.oplogSync.sync(receiverId)).resolves.toEqual([])
+  expect(receiver.ctx.oplog.get('global', 'note', 'private')).toBeUndefined()
 })
 
 describe('shared data between two nodes', () => {
@@ -143,7 +331,7 @@ describe('shared data between two nodes', () => {
     const laptop = await machine(false)
     home.ctx.nodes.version = { version: 'home-test' }
     laptop.ctx.nodes.version = { version: 'laptop-test' }
-    const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, home.remote!.pair().pairing!.code)
+    const node = await linkComputers(laptop.ctx.nodes, home.remote!)
     const log = async (machine: Machine, eventPrefix: string) => (await machine.ctx.log.query({ eventPrefix })).entries
     for (const [machine, direction, version] of [[laptop, 'outgoing', 'home-test'], [home, 'incoming', 'laptop-test']] as const) {
       await vi.waitFor(async () => expect(await log(machine, 'node.online')).toContainEqual(expect.objectContaining({

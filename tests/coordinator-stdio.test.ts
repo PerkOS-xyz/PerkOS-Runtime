@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { startMcp } from '../src/coordinator/mcp'
@@ -56,6 +56,7 @@ beforeEach(async () => {
     socket.on('message', raw => {
       const message = JSON.parse(String(raw))
       calls.push(message)
+      if (message.method === 'nodes.call' && message.args[1] === 'bots.update') return
       const results: Record<string, unknown> = {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
@@ -90,6 +91,24 @@ afterEach(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()))
   await rm(directory, { recursive: true, force: true })
 })
+it('names the linked computer when a forwarded request times out', async () => {
+  await client.pair('123456')
+  await client.connect()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const message = client.call('nodes.call', ['other-id', 'bots.update', ['builder', { name: 'Updated builder' }]])
+      .catch((error: Error) => error.message)
+    await vi.waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ method: 'nodes.list' })))
+    await client.call('nodes.self')
+    await vi.advanceTimersByTimeAsync(30_000)
+    const notice = await message
+    expect(notice).toBe("Other computer did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying.")
+    expect(notice).not.toMatch(/This computer|PerkOS/)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('pairs with coordinate scope, keeps the token private and saves mode 600, including on re-pair', async () => {
   const first = await callTool(client, 'pair', { code: '123456' })
   await chmod(join(directory, 'token.json'), 0o644)

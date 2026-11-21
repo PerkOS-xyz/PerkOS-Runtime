@@ -1,0 +1,186 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import { MAX_CHECK_MINUTES } from '../../shared/review'
+import { MERGE_TURN_OVERRUN, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
+import { untilStopped } from './merge-check-computer'
+
+export const MERGE_TURN_WAIT_MS = MERGE_TURN_WAIT_MINUTES * 60_000
+export const MERGE_TURN_POLL_MS = 5_000
+export const MERGE_TURN_LEASE_MS = (MAX_CHECK_MINUTES + 10) * 60_000
+export const MERGE_TURN_LOCAL = 'The shared merge turn is unavailable. Continuing in this computer’s project merge queue.'
+const STORE_FAILURE_LIMIT = 3
+// Give requests already sent to GitHub time to settle before another computer takes over.
+const STOP_MARGIN_MS = 2 * 60_000
+
+export class MergeTurnWaitExpired extends Error {
+  constructor(notice = MERGE_TURN_TIMED_OUT) { super(notice) }
+}
+
+export interface MergeTurnHolder {
+  code: string
+  startedAt: number
+}
+
+export interface MergeTurnBudget {
+  computer: string
+  limitMs: number
+}
+
+function elapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000))
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+export function mergeTurnWaiting(startedAt: number, holder?: string | MergeTurnHolder): string {
+  const held = typeof holder === 'string' ? holder : holder && `${holder.code} for ${elapsed(Date.now() - holder.startedAt)}`
+  return `${MERGE_TURN_WAITING} for ${elapsed(performance.now() - startedAt)} (${held ? 'held by ' + held : 'holder unknown'}).`
+}
+
+export interface MergeTurnLease {
+  version: string
+  expiresAt: number
+}
+
+export interface MergeTurnStore {
+  take(expiresAt: number, signal: AbortSignal, heldBy?: (holder: string | MergeTurnHolder | undefined) => void): Promise<{ lease: MergeTurnLease; expired?: MergeTurnLease } | undefined>
+  observe?(signal: AbortSignal): Promise<string | MergeTurnHolder | undefined>
+  release(lease: MergeTurnLease, signal?: AbortSignal): Promise<void>
+}
+
+export interface MergeTurn {
+  signal: AbortSignal
+  assertHeld(): void
+  expiresAt?: number
+}
+
+type TurnEvent = 'merge.turn_taken' | 'merge.turn_released' | 'merge.turn_expired'
+
+export async function withMergeTurn<T>(
+  store: MergeTurnStore | undefined, stop: AbortSignal, validate: () => void,
+  waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
+  run: (turn?: MergeTurn) => Promise<T>,
+  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, observed, probing, storeError }: {
+    pollMs?: number
+    startedAt?: number
+    canTake?: () => boolean
+    prepare?: (signal: AbortSignal) => Promise<MergeTurnBudget | undefined>
+    acquired?: (startedAt: number) => void
+    observed?: (holder: string | MergeTurnHolder | undefined) => void
+    probing?: () => void
+    storeError?: (operation: 'take' | 'release', error: unknown) => void
+  } = {},
+): Promise<T> {
+  let waitStarted = startedAt
+  let cutoffWait = AbortSignal.timeout(Math.max(0, Math.ceil(waitStarted + MERGE_TURN_WAIT_MS - performance.now())))
+  const remainingWait = () => waitStarted + MERGE_TURN_WAIT_MS - performance.now()
+  const validateWait = () => {
+    stop.throwIfAborted()
+    if (cutoffWait.aborted || remainingWait() <= 0) throw new MergeTurnWaitExpired()
+    validate()
+  }
+  let holder: string | MergeTurnHolder | undefined
+  let failures = 0
+  for (;;) {
+    validateWait()
+    const waitSignal = AbortSignal.any([stop, cutoffWait])
+    if (prepare) probing?.()
+    const budget = prepare && canTake() ? await prepare(waitSignal) : undefined
+    validateWait()
+    const started = Date.now()
+    // A fraction of a millisecond here once made the release throw and left a turn no computer could read.
+    const limitMs = budget && Math.max(1, Math.ceil(budget.limitMs))
+    const expiresAt = started + (limitMs ?? MERGE_TURN_LEASE_MS)
+    const margin = limitMs ? Math.min(5_000, Math.floor(limitMs / 10)) : STOP_MARGIN_MS
+    const deadline = performance.now() + expiresAt - started - margin
+    let taken: Awaited<ReturnType<MergeTurnStore['take']>>
+    const reportHolder = (current: string | MergeTurnHolder | undefined) => {
+      holder = current
+      observed?.(current)
+    }
+    if (canTake() && (!prepare || budget)) {
+      if (store) {
+        probing?.()
+        const ticker = setInterval(() => waiting(mergeTurnWaiting(waitStarted, holder)), pollMs)
+        ticker.unref()
+        try {
+          taken = await store.take(expiresAt, waitSignal, reportHolder)
+          failures = 0
+        } catch (error) {
+          validateWait()
+          reportHolder(undefined)
+          storeError?.('take', error)
+          failures += 1
+        } finally {
+          clearInterval(ticker)
+        }
+      }
+      if (!store || failures >= STORE_FAILURE_LIMIT) {
+        validateWait()
+        if (store) waiting(MERGE_TURN_LOCAL)
+        if (!budget) return run()
+        taken = { lease: { version: '', expiresAt } }
+      }
+    } else if (store?.observe) {
+      try {
+        reportHolder(await store.observe(waitSignal))
+      } catch {
+        validateWait()
+        reportHolder(undefined)
+      }
+    }
+    if (taken) {
+      const { lease, expired } = taken
+      const remaining = () => Math.min(deadline - performance.now(), lease.expiresAt - margin - Date.now())
+      const cutoff = new AbortController()
+      const timer = setTimeout(() => cutoff.abort(), Math.max(0, Math.ceil(remaining())))
+      timer.unref()
+      const signal = AbortSignal.any([stop, cutoff.signal])
+      const assertHeld = () => {
+        if (remaining() <= 0) cutoff.abort()
+        signal.throwIfAborted()
+      }
+      try {
+        if (expired) journal('merge.turn_expired', expired)
+        if (lease.version) journal('merge.turn_taken', lease)
+        validateWait()
+        if (canTake()) {
+          try {
+            acquired?.(started)
+            assertHeld()
+            const merge = run({ signal, assertHeld, expiresAt: lease.expiresAt - margin })
+            return await (budget ? untilStopped(merge, cutoff.signal) : merge)
+          } catch (error) {
+            if (!cutoff.signal.aborted || stop.aborted) throw error
+            if (budget) {
+              const notice = `${MERGE_TURN_OVERRUN}${budget.computer} exceeded the project merge turn limit after ${elapsed(Date.now() - started)}. The merge will try again.`
+              waiting(notice)
+              throw new MergeTurnWaitExpired(notice)
+            }
+            waitStarted = performance.now()
+            cutoffWait = AbortSignal.timeout(MERGE_TURN_WAIT_MS)
+            continue
+          }
+        }
+      } finally {
+        clearTimeout(timer)
+        if (store && lease.version && Date.now() < lease.expiresAt) {
+          // A late release cannot clear a successor's turn.
+          const releaseSignal = budget ? AbortSignal.timeout(Math.max(0, Math.ceil(lease.expiresAt - Date.now()))) : undefined
+          const release = store.release(lease, releaseSignal)
+          const released = await (releaseSignal ? untilStopped(release, releaseSignal) : release).then(() => true).catch(error => {
+            storeError?.('release', error)
+            return false
+          })
+          if (released) journal('merge.turn_released', lease)
+        }
+      }
+    }
+    validateWait()
+    waiting(mergeTurnWaiting(waitStarted, holder))
+    try {
+      await delay(Math.min(pollMs, remainingWait()), undefined, { signal: waitSignal })
+    } catch (error) {
+      validateWait()
+      throw error
+    }
+  }
+}

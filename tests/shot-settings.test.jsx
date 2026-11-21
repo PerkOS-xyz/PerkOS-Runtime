@@ -4,11 +4,18 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
 it.each([
+  ['updates-waiting', 'General', '.settings-update-status .hint', '59 builds behind main'],
+  ['updates-current', 'General', '.settings-update-status .hint', 'Up to date'],
+  ['general', 'General', '[aria-labelledby="notifications-title"] [aria-live]', '4 of 5 on'],
   ['models', 'Models', '.models li', 'qwen2.5:7b'],
+  ['voice-listening', 'Voice', '.voice-listening', 'Listening on Studio Display Microphone  2.4 s'],
+  ['voice-silent', 'Voice', '.voice-silence', 'Nothing was heard. Used Studio Display Microphone. Microphone access is allowed.'],
   ['voice', 'Voice', '.speech-models [aria-checked="true"]', 'Large, 620 MB'],
-  ['profile', 'Account', '#computer-name[value]:not([value=""])', 'Studio Mac'],
+  ['profile', 'Account', '#profile-name[value]:not([value=""])', 'Alex Rivera'],
+  ['computer', 'This computer', '.computer-load-card dd', '38% free'],
+  ['computer-held', 'This computer', '.computer-pressure-notice', 'New builder runs are held at zero. Memory pressure · 7% memory free, 89% swap used.'],
 ])('renders the %s settings fixture', async (view, label, selector, sample) => {
-  history.replaceState({}, '', `/?shot=settings-${view}`)
+  history.replaceState({}, '', `/?shot=${view === 'general' ? 'settings' : 'settings-' + view}`)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('perkos', undefined)
   vi.stubGlobal('runtimeSpeech', undefined)
@@ -17,12 +24,24 @@ it.each([
   try {
     vi.resetModules()
     const { ShotSettings, shotSettingsTab } = await import('../src/renderer/src/ShotSettings')
-    expect(shotSettingsTab).toBe(view)
+    expect(shotSettingsTab).toBe(view.startsWith('updates-') ? 'general' : view.startsWith('voice-') ? 'voice' : view === 'computer-held' ? 'computer' : view)
     await act(async () => { root.render(<ShotSettings tab={shotSettingsTab} />) })
     expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
     const field = host.querySelector(`[data-shot-ready] ${selector}`)
     expect(field instanceof HTMLInputElement ? field.value : field.textContent).toBe(sample)
+    if (view === 'voice-listening') expect(field.querySelector('meter').value).toBe(0.58)
+    if (view === 'models') {
+      const [local, online] = host.querySelector('.models-layout').children
+      expect([...local.querySelectorAll('h3')].map(heading => heading.textContent)).toEqual(['On this computer'])
+      expect(local.textContent).toContain('GPT-OSS 20B')
+      expect(local.textContent).toContain('Ollama')
+      expect([...online.querySelectorAll('h3')].map(heading => heading.textContent)).toEqual(['Your subscriptions', 'Free online'])
+      expect(online.textContent).toContain('Codex')
+      expect(online.textContent).toContain('Groq')
+      expect(host.querySelector('select, input[type="checkbox"]')).toBeNull()
+    }
     if (view === 'profile') expect(host.querySelector('#profile-name').value).toBe('Alex Rivera')
+    if (shotSettingsTab === 'computer') expect(host.querySelector('#computer-name').value).toBe('Studio Mac')
   } finally {
     act(() => root.unmount())
     host.remove()

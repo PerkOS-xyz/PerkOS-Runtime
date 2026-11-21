@@ -76,6 +76,15 @@ it('leaves out checks, reviewer and agent work, dependencies, automatic merges a
   ])).toEqual([])
 })
 
+it('counts a ready merge only when it still needs a person to accept it', () => {
+  const ready = task('ready', {
+    dispatchState: 'awaiting_merge', reviewNotice: 'Approved by the person.', approvalBy: 'person', approvedHead: 'head',
+    mergeRequest: { ...merge('ready'), head: 'head' },
+  })
+  expect(needsYou({ ...project, mergeAfterApproval: true }, [ready])).toEqual([])
+  expect(needsYou(project, [ready]).map(item => item.reason)).toEqual(['Ready to merge'])
+})
+
 it('leaves out a stale merge card while the owner merges, and lists it again on a fallback notice', () => {
   const merger = { ...project, merger: { nodeId: 'studio', agentId: 'a', name: 'Studio' } }
   const remote = task('remote', { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', ownerNode: 'laptop', ownerName: 'Laptop', mergeRequest: merge('ready') })

@@ -15,17 +15,23 @@
 import type { BoardSnapshot } from '../../shared/board-events'
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync } from 'node:fs'
+import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
-import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import type { ComputerUpdateAnswer, ComputerVersion, Bot, ChatMessage, CoreEvent, LinkPermission, LinkShare, LinkWaiting, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus, UpdateAnswer } from '../../shared/contract'
+import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
+import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { signedBy } from './node-key'
+import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { pinnedPost, PinnedLinkAgent, tlsAddress, WRONG_COMPUTER, WrongComputer } from './link-tls'
+import { objectOf, startExchange, type LinkChannel } from './link-exchange'
+import { nodeFingerprint } from '../../shared/key'
+import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
 import { NodeLink, type LinkOptions } from './node-link'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
@@ -42,7 +48,7 @@ declare module '@deepseek-ai/cordis' {
     /** An event from a linked computer. */
     'nodes/event'(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void
     /** A linked computer came back after more happened than it keeps. */
-    'nodes/reset'(nodeId: string): void
+    'nodes/reset'(nodeId: string, sharingChanged?: true): void
     /** A link made by the PerkOS Cloud account was closed: that computer was taken out of the account, or this one signed out. */
     'nodes/closed'(name: string, why: LinkClosed): void
     /** The person gave this computer another name. */
@@ -59,6 +65,8 @@ const systemName = (): string => cleanComputerName(computerName()) || 'This comp
 
 export interface NodesConfig {
   dataDir: string
+  /** A desktop waits until it can show an end notice and ask about unsent messages. */
+  linksReady?: Promise<void> | undefined
   /** Reconnect pauses, for tests. */
   link?: LinkOptions
 }
@@ -78,7 +86,7 @@ const AFTER_TURN_MS = 250
 const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit'])
 
 /** Why a link made by the account was closed. */
-export type LinkClosed = 'taken-out' | 'signed-out'
+export type LinkClosed = 'taken-out' | 'signed-out' | 'peer-ended'
 
 /**
  * How long a link made by the account stands without the account's list being read: as long as the statement a
@@ -99,18 +107,28 @@ export interface ByAccount {
  * @param why - why it was closed.
  */
 export function closedNotice(name: string, why: LinkClosed): string {
+  if (why === 'peer-ended') return `${name} ended the link`
   return why === 'taken-out'
     ? `${name} was taken out of your PerkOS Cloud account, so its link was closed.`
     : `This computer is no longer signed in to PerkOS Cloud, so its link with ${name} was closed.`
 }
 
 interface Linked {
+  grant?: string
+  key?: PublicJwk
+  tlsRequired?: true
+  tlsPort?: number
+  encrypted?: boolean
   computer?: ComputerVersion
   id: string
   name: string
   url: string
   linkedAt: number
   lastSeenAt?: number
+  permissionEnded?: number | null
+  permission?: LinkPermission
+  share?: LinkShare
+  joinNotices?: Array<{ id: string; name: string }>
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
 }
@@ -145,7 +163,7 @@ export function nodeAddress(address: string): string {
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /** What a computer answers when it lets this one in. */
-interface Admitted { token?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
+interface Admitted { permission?: LinkPermission; token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
 
 /** Why the other computer's account statement was not taken, said to the person at this one. */
 const NOT_LINKED: Record<NotPeer, string> = {
@@ -174,9 +192,12 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
-    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
+    const load = this.ctx.get('nodeLoad')
+    this.version.pressure = load?.pressure === true
+    if (load?.thermalPressure) this.version.thermalPressure = true
+    else delete this.version.thermalPressure
     this.ctx.emit('nodes/changed', this.list())
-    this.ctx.emit('nodes/version', this.version)
+    this.ctx.emit('nodes/version', { ...this.version, ...this.keyView() })
   }
 
   async checkUpdateFor(folder: string): Promise<void> {
@@ -190,6 +211,33 @@ export class Nodes extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     await this.updater?.updateNow()
   }
+
+  async requestUpdate(): Promise<UpdateAnswer> {
+    if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
+    return this.updater.requestUpdate()
+  }
+
+  async updateAll(): Promise<ComputerUpdateAnswer[]> {
+    const answers = await Promise.all(this.linked().map(async ({ id, name }) => ({
+      id, name, answer: await this.requestPeerUpdate(id),
+    })))
+    // Collect the linked computers' answers before this computer can restart.
+    return [{ ...this.identity, answer: await this.requestUpdate() }, ...answers]
+  }
+
+  private async requestPeerUpdate(id: string): Promise<UpdateAnswer> {
+    const link = this.links.get(id)
+    if (!link?.open) return 'no-answer'
+    try {
+      const computer = await link.call<ComputerVersion>('nodes.self', [], AT_THE_WINDOW)
+      if (computer?.updateRequestsSupported !== true) return 'unsupported'
+      return await link.call<UpdateAnswer>('nodes.requestUpdate', [], AT_THE_WINDOW)
+    } catch (error) {
+      if (reasonOf(error) === 'Unknown call nodes.requestUpdate.') return 'unsupported'
+      return 'no-answer'
+    }
+  }
+
   updateOrigin = ''
 
   saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
@@ -214,13 +262,23 @@ export class Nodes extends Service {
 
   private readonly file: string
   private readonly dir: string
+  private readonly linkEnds: LinkEndNotes
+  private readonly sendingEnds = new Set<string>()
+  confirmDiscardOutbox?: (name: string, count: number, ended: boolean) => Promise<boolean>
   private readonly identity: { id: string; name: string }
   private readonly nodeFile: string
+  private readonly storedId: string | undefined
+  key?: NodeKey
   private readonly links = new Map<string, NodeLink>()
+  private readonly seenJoins = new Set<string>()
+  private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string; tlsPort?: number }>()
+  private readonly adopting = new Set<string>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
   private readonly flushing = new Set<string>()
   private readonly again = new Set<string>()
+  private readonly shares = new Map<string, LinkShare>()
+  private readonly sharingRevisions = new Map<string, number>()
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
   /** Links made by the account that are paused: the account's list could not be read for too long. */
   private readonly paused = new Set<string>()
@@ -236,7 +294,7 @@ export class Nodes extends Service {
       }
     })
     ctx.on('work/activity', (taskId, text, ageMs) => {
-      for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
+      for (const [nodeId, link] of this.links) this.sendActivity(nodeId, link, { type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
     })
     // A link made by the account lasts while the other computer is in the account and this one is signed in.
     ctx.on('account/list-wanted', want => { if (this.linked().some(each => each.account !== undefined)) want() })
@@ -245,18 +303,41 @@ export class Nodes extends Service {
     })
     ctx.on('account/changed', account => { if (account === undefined) this.accountGone() })
     this.file = join(config.dataDir, 'nodes.json')
+    for (const node of this.linked()) if (node.share !== undefined) this.shares.set(node.id, node.share)
     this.dir = join(config.dataDir, 'nodes')
+    this.linkEnds = new LinkEndNotes(join(config.dataDir, 'outgoing-link-ends.json'))
     const nodeFile = join(config.dataDir, 'node.json')
     const stored = readJson(nodeFile, {}) as Record<string, unknown>
-    const id = typeof stored['id'] === 'string' ? stored['id'] : randomUUID()
-    if (stored['id'] !== id) writeJson(nodeFile, { id })
+    this.storedId = typeof stored['id'] === 'string' ? stored['id'] : undefined
     this.nodeFile = nodeFile
     // The name the person gave it here, if they did; else the system's own.
     const given = typeof stored['name'] === 'string' ? cleanComputerName(stored['name']) : ''
-    this.identity = { id, name: given === '' ? systemName() : given }
-    ctx.effect(() => {
-      void this.connectAll()
+    this.identity = { id: this.storedId ?? '', name: given === '' ? systemName() : given }
+  }
+
+  async [Service.init](): Promise<void> {
+    const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
+    if (key !== undefined) this.key = key
+    // Existing IDs index local and shared records. New computers use the full key hash.
+    if (this.storedId === undefined) {
+      this.identity.id = key?.thumbprint ?? randomUUID()
+      const stored = readJson(this.nodeFile, {}) as Record<string, unknown>
+      writeJson(this.nodeFile, { ...stored, id: this.identity.id })
+    }
+    this.ctx.effect(() => {
+      let disposed = false
+      let retry: NodeJS.Timeout | undefined
+      const start = (): void => {
+        if (disposed) return
+        void this.connectAll()
+        void this.deliverLinkEnds()
+        retry = setInterval(() => void this.deliverLinkEnds(), this.config.link?.retryMaxMs ?? 15_000).unref()
+      }
+      if (this.config.linksReady === undefined) start()
+      else void this.config.linksReady.then(start)
       return () => {
+        disposed = true
+        clearInterval(retry)
         for (const link of this.links.values()) link.stop()
         this.links.clear()
         for (const timer of this.busyRetry.values()) clearTimeout(timer)
@@ -265,9 +346,13 @@ export class Nodes extends Service {
     })
   }
 
+  private keyView(): { fingerprint?: string } {
+    return this.key === undefined ? {} : { fingerprint: nodeFingerprint(this.key.jwk) }
+  }
+
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, largeReviewDiffs: true }
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true }
   }
 
   /**
@@ -368,50 +453,153 @@ export class Nodes extends Service {
   list(): NodeView[] {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
+      const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
+      const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       return {
-        ...node.computer,
+        ...computer,
+        ...(node.key === undefined ? {} : { fingerprint: nodeFingerprint(node.key) }),
         id: node.id,
         name: node.name,
         url: node.url,
         state: this.links.get(node.id)?.open === true ? 'online' : 'offline',
+        encrypted: node.tlsRequired === true && node.encrypted !== true ? undefined : node.encrypted,
         linkedAt: node.linkedAt,
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
+        ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
+        ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
     })
   }
 
+  announceJoin(id: string, name: string): void {
+    const linked = this.linked()
+    if (linked.length === 0) return
+    this.save(linked.map(node => ({ ...node, joinNotices: [...(node.joinNotices ?? []).slice(-127), { id, name }] })))
+    for (const node of linked) this.sendJoin(node.id, id, name)
+  }
+
+  private sendJoin(nodeId: string, id: string, name: string): void {
+    const link = this.links.get(nodeId)
+    if (!link?.open) return
+    void link.call<boolean>('link.joined', [id, name], undefined).then(accepted => {
+      if (!accepted) return
+      const linked = this.linked()
+      if (!linked.some(node => node.id === nodeId && node.joinNotices?.some(notice => notice.id === id))) return
+      this.save(linked.map(node => node.id === nodeId
+        ? { ...node, joinNotices: node.joinNotices?.filter(notice => notice.id !== id) } : node))
+    }, () => { /* The next connection retries the notice. */ })
+  }
+
+  receiveJoin(id: unknown, name: unknown): boolean {
+    if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id) || typeof name !== 'string' || name.length > 80) return false
+    if (!this.seenJoins.has(id)) {
+      if (this.seenJoins.size >= 256) this.seenJoins.delete(this.seenJoins.values().next().value!)
+      this.seenJoins.add(id)
+      this.ctx.emit('link/joined', { type: 'link/joined', id, name: cleanComputerName(name) || 'A computer' })
+    }
+    return true
+  }
+
   private changed(): void {
     this.ctx.emit('nodes/changed', this.list())
   }
 
-  /**
-   * Link another computer: with the one-time code it shows in Settings, under Devices, or with no code when both
-   * computers are signed in to the same PerkOS account.
-   * @param address - its address or name.
-   * @param code - the six digits it shows. Empty to link by the account.
-   * @returns the linked computer.
-   */
-  async link(address: string, code: string): Promise<NodeView> {
-    const url = nodeAddress(address)
-    if (code.trim() === '') {
-      const { admitted, deviceId } = await this.byAccount(url)
-      return this.adopt(url, admitted, deviceId)
+  /** Start linking and return the number to read at the sharing computer. */
+  async link(address: string, code: string): Promise<LinkWaiting> {
+    let fingerprint: string | undefined
+    if (address.trim().startsWith('perkos-link:')) {
+      const invite = new URL(address.trim())
+      address = invite.searchParams.get('address') ?? ''
+      code = invite.searchParams.get('code') ?? ''
+      fingerprint = invite.searchParams.get('fingerprint') ?? ''
+      if (invite.hostname !== 'invite' || !/^[0-9A-F]{4}(?:-[0-9A-F]{4}){3}$/.test(fingerprint) || !/^\d{6}$/.test(code)) throw new Error('That computer invitation is incomplete.')
     }
-    const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id } })
-    // Silent: a body that is not JSON has no token, which is said to the person just below.
-    const body = await response.json().catch(() => ({})) as Admitted
-    if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
-    return this.adopt(url, body)
+    const url = nodeAddress(address)
+    code = code.trim()
+    if (code === '') return this.byAccount(url)
+    if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit invitation code.')
+    if (this.key === undefined) throw new Error('Unlock this computer’s key before linking.')
+    const exchange = startExchange(this.key)
+    const first = await this.ask(url, '/pair/computer', exchange.hello)
+    const answer = await this.linkAnswer(first, 'That computer did not open a computer invitation.')
+    const { channel, peer, reveal, tlsPort } = exchange.finish(answer, { ...this.linkIdentity(), code }, fingerprint)
+    const second = await this.ask(url, '/pair/computer/finish', reveal, peer, tlsPort)
+    return this.keepWaiting(url, second, channel, peer, reveal.id, tlsPort)
+  }
+
+  private linkIdentity() {
+    return { nodeId: this.identity.id, name: this.identity.name, system: platform(), version: this.version.version ?? '' }
+  }
+
+  private async linkAnswer(response: Response, fallback: string): Promise<Record<string, unknown>> {
+    // Silent: a non-JSON reply has no error message or link fields, so the response checks use their fallback messages.
+    const body = objectOf(await response.json().catch(() => ({})))
+    if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : fallback)
+    return body
+  }
+
+  private async keepWaiting(url: string, response: Response, channel: LinkChannel, key: PublicJwk, id: string, tlsPort?: number, accountId?: string): Promise<LinkWaiting> {
+    const fallback = 'That computer did not finish the link. Try again.'
+    const body = await this.linkAnswer(response, fallback)
+    if (response.status !== 202 || body.id !== id) throw new Error(fallback)
+    const now = Date.now()
+    // Use the local clock for polling; the sharing computer independently enforces its own deadline.
+    const expiresAt = now + 600_000
+    for (const [id, pending] of this.waiting) if (pending.expiresAt <= now) this.waiting.delete(id)
+    if (this.waiting.size >= 32) this.waiting.delete(this.waiting.keys().next().value!)
+    const name = body.waiting === undefined ? '' : objectOf(channel.open('waiting', body.waiting)).name
+    this.waiting.set(id, { url, channel, key, expiresAt, accountId, tlsPort })
+    return { id, check: channel.check, expiresAt, fingerprint: nodeFingerprint(key),
+      name: (typeof name === 'string' ? cleanComputerName(name) : '') || new URL(url).hostname }
+  }
+
+  async cancelLink(id: string): Promise<boolean> {
+    const pending = this.waiting.get(id)
+    if (pending === undefined) return false
+    const response = await this.ask(pending.url, '/pair/computer/status', { id, poll: pending.channel.poll, cancel: true }, pending.key, pending.tlsPort)
+    if (response.status === 403 || response.status === 410) {
+      this.waiting.delete(id)
+      return true
+    }
+    return false
+  }
+
+  async finishLink(id: string): Promise<NodeView | undefined> {
+    const pending = this.waiting.get(id)
+    if (pending === undefined || pending.expiresAt <= Date.now()) {
+      this.waiting.delete(id)
+      throw new Error('That link request expired.')
+    }
+    const { url, channel, key, accountId, tlsPort } = pending
+    // Silent: a dropped connection leaves the request pending so the next poll can retry until expiry.
+    const response = await this.ask(url, '/pair/computer/status', { id, poll: channel.poll }, key, tlsPort).catch(error => {
+      if (error instanceof WrongComputer) throw error
+      return undefined
+    })
+    if (response === undefined || response.status === 202) return undefined
+    if (response.status === 403 || response.status === 410) this.waiting.delete(id)
+    const body = await this.linkAnswer(response, 'That computer did not finish the link.')
+    if (this.waiting.get(id) !== pending) throw new Error('That link request is no longer waiting.')
+    const grant = objectOf(channel.open('grant', body.grant)) as Admitted
+    const offered = publicJwk(grant.key)
+    if (offered === undefined || thumbprintOf(offered) !== thumbprintOf(key)) throw new Error(KEY_CHANGED)
+    const node = await this.adopt(url, grant, accountId, tlsPort)
+    this.waiting.delete(id)
+    return node
   }
 
   /** Ask the other computer one thing while linking. */
-  private async ask(url: string, path: string, body: unknown): Promise<Response> {
+  private async ask(url: string, path: string, body: unknown, key?: PublicJwk, tlsPort?: number): Promise<Response> {
     try {
-      return await fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) })
-    } catch {
+      const headers = { 'content-type': 'application/json' }
+      const json = JSON.stringify(body)
+      if (tlsPort !== undefined && key !== undefined) return await pinnedPost(new URL(path, tlsAddress(url, tlsPort)), new PinnedLinkAgent(key), headers, json)
+      return await fetch(`${url}${path}`, { method: 'POST', headers, body: json, redirect: 'error', signal: AbortSignal.timeout(15_000) })
+    } catch (error) {
+      if (error instanceof WrongComputer) throw error
       throw new Error(`Could not reach ${url}. Check that PerkOS Runtime is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
     }
   }
@@ -424,16 +612,17 @@ export class Nodes extends Service {
    * @returns what a code would have brought (this computer's token there, and which node that is), and the
    *   other computer's id in the account, kept with the link.
    */
-  private async byAccount(url: string): Promise<{ admitted: Admitted; deviceId: string }> {
+  private async byAccount(url: string): Promise<LinkWaiting> {
     const account = this.ctx.get('account')
     if (account === undefined || account.get() === undefined) throw new Error('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
     const own = await account.linking()
     // Signed in, with nothing to show for it: no key of its own, or a statement that ran out and no connection to renew it.
     if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
     const nonce = randomBytes(32).toString('base64url')
-    const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+    const exchange = startExchange(own.key)
+    const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce, exchange: exchange.hello })
     // Silent: a body that is not JSON fails the checks below, which say why to the person.
-    const shown = await first.json().catch(() => ({})) as { challenge?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
+    const shown = await first.json().catch(() => ({})) as { challenge?: unknown; exchange?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
     if (!first.ok) {
       // A computer that does not know this way of linking answers as for any unknown page.
       if (first.status === 404 || first.status === 405) throw new Error('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
@@ -446,33 +635,47 @@ export class Nodes extends Service {
     if (typeof shown.challenge !== 'string' || typeof shown.nonce !== 'string' || said === undefined || said['use'] !== 'perkos-link' || said['nonce'] !== nonce || said['from'] !== peer.deviceId || said['to'] !== own.deviceId) {
       throw new Error('That computer could not prove it holds its key. Nothing was linked.')
     }
+    if (shown.exchange === undefined) throw new Error('That computer did not finish the link. Try again.')
+    const { channel, reveal, peer: key, tlsPort } = exchange.finish(objectOf(shown.exchange), this.linkIdentity(), nodeFingerprint(peer.jwk))
+    if (reveal.id !== shown.challenge || thumbprintOf(key) !== thumbprintOf(peer.jwk)) throw new Error(KEY_CHANGED)
     const second = await this.ask(url, '/pair/account/finish', {
       challenge: shown.challenge,
+      exchange: reveal,
       // `proves`: this computer will sign each connection with its key, so the other may keep the key and ask for it.
       proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000), proves: true }),
-    })
-    // Silent: a body that is not JSON has no token, which is said to the person just below.
-    const admitted = await second.json().catch(() => ({})) as Admitted
-    if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
-    return { admitted, deviceId: peer.deviceId }
+    }, key, tlsPort)
+    return this.keepWaiting(url, second, channel, key, reveal.id, tlsPort, peer.deviceId)
   }
 
   /**
    * Keep the link the other computer granted: its token in the keychain, the computer in the list, and connect.
    * @param accountDeviceId - the other computer's id in the account, when the link was made by the account.
    */
-  private async adopt(url: string, body: Admitted, accountDeviceId?: string): Promise<NodeView> {
+  private async adopt(url: string, body: Admitted, accountDeviceId?: string, tlsPort?: number): Promise<NodeView> {
     if (typeof body.token !== 'string') throw new Error('That computer did not finish the link. Try again.')
     const id = body.node?.id
     if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
     if (id === this.identity.id) throw new Error('That is this computer.')
     const name = typeof body.node?.name === 'string' && body.node.name.trim() !== '' ? body.node.name.trim().slice(0, 60) : 'A computer'
-    await this.ctx.secrets.set(`node/${id}`, body.token)
-    const others = this.linked().filter(each => each.id !== id)
+    const offered = publicJwk(body.key)
     const before = this.linked().find(each => each.id === id)
-    // How this link was made, not how an older one to the same computer was: linked again with a code, it no longer depends on the account.
-    const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
-    this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), ...account }])
+    if (before?.key !== undefined && !this.sameKey(id, before.key, offered)) {
+      this.refuseKey(id)
+      throw new Error(KEY_CHANGED)
+    }
+    if (this.adopting.has(id)) throw new Error('This computer is already being linked.')
+    this.adopting.add(id)
+    try {
+      await this.ctx.secrets.set(`node/${id}`, body.token)
+      const others = this.linked().filter(each => each.id !== id)
+      // A link made again with a code no longer depends on the account.
+      const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
+      this.save([...others, { id, name, url, grant: grantId(tokenHash(body.token)), linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, joinNotices: before?.joinNotices, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }),
+        ...(tlsPort !== undefined || before?.tlsRequired === true ? { tlsRequired: true } : {}),
+        tlsPort: tlsPort ?? before?.tlsPort, encrypted: before?.encrypted }])
+    } finally {
+      this.adopting.delete(id)
+    }
     this.problems.delete(id)
     this.paused.delete(id)
     this.links.get(id)?.stop()
@@ -482,19 +685,88 @@ export class Nodes extends Service {
     return this.list().find(each => each.id === id) as NodeView
   }
 
-  /**
-   * Unlink a computer: close the link, forget its token, its queue and what was saved from it.
-   * @param nodeId - the computer.
-   */
-  unlink(nodeId: string): void {
-    this.find(nodeId)
+  /** End this grant locally before trying to tell the other computer. */
+  async unlink(nodeId: string): Promise<void> {
+    const node = this.find(nodeId)
+    const ref = `node/${nodeId}`
+    const token = node.grant === undefined ? await this.ctx.secrets.get(ref) : undefined
+    const grant = node.grant ?? (token === undefined ? undefined : grantId(tokenHash(token)))
+    const messages = this.outbox(nodeId).length
+    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return
+    const current = this.linked().find(each => each.id === nodeId)
+    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return
+    const note = grant === undefined || this.key === undefined ? undefined
+      : this.linkEnds.keep(this.key, { from: this.identity.id, to: nodeId, grant }, { url: node.url, key: current.key })
+    this.removeLink(nodeId)
+    if (note !== undefined) await this.deliverLinkEnds(note.proof)
+  }
+
+  private async deliverLinkEnds(first?: string): Promise<void> {
+    await Promise.all(this.linkEnds.active().map(async note => {
+      if (note.target === undefined || this.sendingEnds.has(note.proof)) return
+      this.sendingEnds.add(note.proof)
+      try {
+        const reply = await fetch(`${note.target.url}${LINK_END_PATH}`, {
+          method: 'POST',
+          headers: {
+            [LINK_GRANT]: note.grant,
+            [LINK_ENDED]: note.proof,
+            [LINK_END_DELIVERY]: note.proof === first ? 'told-now' : 'told-at-next-contact',
+          },
+          redirect: 'error',
+          signal: AbortSignal.timeout(3000),
+        })
+        if (reply.status === 204 && verifiesEndAck(reply.headers.get(LINK_END_ACK), note)) this.linkEnds.forget(note.proof)
+        await reply.body?.cancel()
+      } catch {
+        // The signed notice stays on disk for the next attempt.
+      } finally {
+        this.sendingEnds.delete(note.proof)
+      }
+    }))
+  }
+
+  private receiveLinkEnd(nodeId: string, grant: string, proof: unknown, delivery: EndDelivery): boolean {
+    const node = this.linked().find(each => each.id === nodeId)
+    if (node === undefined || (node.grant !== undefined && node.grant !== grant) || !verifiesEnd(proof, node.key, { from: nodeId, to: this.identity.id, grant })) return false
+    const messages = this.outbox(nodeId)
+    // Detach unsent messages from the grant before removing its cache. They can never be sent by a new link.
+    let saved: string | undefined
+    if (messages.length > 0) {
+      const dir = join(this.config.dataDir, 'ended-link-messages')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      saved = join(dir, `${nodeId}-${grant}.json`)
+      renameSync(join(this.folder(nodeId), 'outbox.json'), saved)
+    }
+    this.removeLink(nodeId)
+    heardLinkEnd(this.ctx, node.name, nodeId, delivery)
+    if (saved !== undefined) void this.askToDiscard(node.name, messages.length, saved)
+    return true
+  }
+
+  private async askToDiscard(name: string, count: number, file: string): Promise<void> {
+    try {
+      if (await this.confirmDiscardOutbox?.(name, count, true)) rmSync(file, { force: true })
+    } catch (error) {
+      this.ctx.get('log')?.error('link.outbox', 'discard ended link outbox', error)
+    }
+  }
+
+  private removeLink(nodeId: string): void {
     this.links.get(nodeId)?.stop()
     this.links.delete(nodeId)
     this.problems.delete(nodeId)
     this.paused.delete(nodeId)
     this.ctx.secrets.delete(`node/${nodeId}`)
+    this.shares.delete(nodeId)
+    this.sharingRevisions.delete(nodeId)
+    this.builderWaits.delete(nodeId)
+    clearTimeout(this.busyRetry.get(nodeId))
+    this.busyRetry.delete(nodeId)
+    this.again.delete(nodeId)
     this.save(this.linked().filter(each => each.id !== nodeId))
     rmSync(this.folder(nodeId), { recursive: true, force: true })
+    this.ctx.emit('roster/reviewCapability')
     this.changed()
   }
 
@@ -514,8 +786,8 @@ export class Nodes extends Service {
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
-    // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
+    // These calls are live and never stored in the linked-computer cache.
+    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -523,7 +795,11 @@ export class Nodes extends Service {
     // No chains: a linked computer's own links and devices stay its own.
     if (method.startsWith('nodes.') || method.startsWith('remote.')) throw new Error('That cannot be done through another computer.')
     if (link === undefined || !link.open) return this.saved(node, method, args)
+    const revision = this.sharingRevisions.get(nodeId)
     const result = await link.call(method, args, asking)
+    if (this.sharingRevisions.get(nodeId) !== revision || this.links.get(nodeId) !== link) {
+      throw new Error('The sharing computer changed what this link can see.')
+    }
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
     if (method === 'bots.copy' && Array.isArray(result)) this.remember(nodeId, cache => {
       const bots = new Map(cache.bots.map(bot => [bot.id, bot]))
@@ -610,6 +886,7 @@ export class Nodes extends Service {
         try {
           // One that waited since before computers said who asks has nobody named, and goes as before.
           await link.call('chats.send', [item.botId, item.text, item.id], item.asking)
+          if (this.links.get(nodeId) !== link) return
           this.writeOutbox(nodeId, this.outbox(nodeId).filter(each => each.id !== item.id))
         } catch (error) {
           const reason = reasonOf(error)
@@ -618,7 +895,7 @@ export class Nodes extends Service {
           if (/still answering/i.test(reason)) {
             busy.add(item.botId)
             this.retryLater(nodeId)
-          } else if (/took too long/i.test(reason)) {
+          } else if (error instanceof Error && error.name === 'TimeoutError') {
             this.retryLater(nodeId)
             return
           } else {
@@ -693,18 +970,24 @@ export class Nodes extends Service {
 
   /** This computer is no longer signed in: the links it made by the account are closed. Those made with a code stay. */
   private accountGone(): void {
+    for (const [id, pending] of this.waiting) if (pending.accountId !== undefined) this.waiting.delete(id)
     for (const node of this.linked()) if (node.account !== undefined) this.close(node, 'signed-out')
   }
 
   /** Close a link made by the account, as Unlink does, and say why. */
   private close(node: Linked, why: LinkClosed): void {
-    this.unlink(node.id)
+    this.removeLink(node.id)
     this.ctx.get('log')?.write('info', 'node.closed', { data: { peerNodeId: node.id, why } })
     this.ctx.emit('nodes/closed', node.name, why)
   }
 
   private async connectAll(): Promise<void> {
+    const ended = new Set(this.linkEnds.active().map(note => note.grant))
     for (const node of this.linked()) {
+      if (node.grant !== undefined && ended.has(node.grant)) {
+        this.removeLink(node.id)
+        continue
+      }
       if (this.unchecked(node)) {
         this.pause(node)
         continue
@@ -714,23 +997,66 @@ export class Nodes extends Service {
         this.problems.set(node.id, `The key for ${node.name} could not be read on this computer. Link it again with a new code.`)
         continue
       }
-      this.connect(node.id, node.url, token)
+      const current = this.linked().find(each => each.id === node.id)
+      if (current === undefined || current.grant !== node.grant || this.links.has(node.id)) continue
+      if (ended.has(grantId(tokenHash(token)))) this.removeLink(node.id)
+      else this.connect(node.id, node.url, token)
     }
     this.changed()
   }
 
+  private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
+    if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
+    if (this.problems.get(nodeId) !== KEY_CHANGED) {
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? expected) } })
+    }
+    return false
+  }
+
+  private refuseKey(nodeId: string): void {
+    if (this.problems.get(nodeId) === KEY_CHANGED) return
+    this.problems.set(nodeId, KEY_CHANGED)
+    this.changed()
+  }
+
+  private acceptKey(nodeId: string, key: PublicJwk | undefined): boolean {
+    const node = this.linked().find(each => each.id === nodeId)
+    return node !== undefined && (node.key === undefined || this.sameKey(nodeId, node.key, key))
+  }
+
+  private learnKey(nodeId: string, key: PublicJwk): void {
+    // A pairing in progress will save its own pin with the replacement link.
+    if (this.adopting.has(nodeId)) return
+    const linked = this.linked()
+    if (!linked.some(each => each.id === nodeId && each.key === undefined)) return
+    this.save(linked.map(each => each.id === nodeId ? { ...each, key } : each))
+    this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(key) } })
+  }
+
   private connect(nodeId: string, url: string, token: string): void {
     let journal: PeerLinkJournal | undefined
-    const link = new NodeLink(url, token, {
+    const grant = grantId(tokenHash(token))
+    const link: NodeLink = new NodeLink(url, token, {
       connected: handshake => journal?.connect(handshake),
       disconnected: reason => journal?.disconnect(reason),
-      state: open => {
+      state: (open, encrypted) => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
-        this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
+        else {
+          const share = this.shares.get(nodeId)
+          if (share !== undefined) delete share.builderLimitEditable
+        }
+        const nodes = this.linked()
+        if (encrypted === true && nodes.find(each => each.id === nodeId)?.encrypted !== true) {
+          this.ctx.get('log')?.write('info', 'link.encrypted', { data: { nodeId, direction: 'outgoing' } })
+        }
+        this.save(nodes.map(each => each.id === nodeId ? {
+          ...each, lastSeenAt: Date.now(), ...(encrypted === undefined ? {} : { encrypted }),
+        } : each))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
+          for (const { id, name } of this.linked().find(node => node.id === nodeId)?.joinNotices ?? []) this.sendJoin(nodeId, id, name)
           for (const run of this.ctx.get('work')?.states() ?? []) {
-            if (run.activityAt !== undefined) link.activity({ type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
+            if (run.activityAt !== undefined) this.sendActivity(nodeId, link, { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
           }
           this.problems.delete(nodeId)
           void this.refresh(nodeId)
@@ -741,15 +1067,38 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      share: share => this.receiveShare(nodeId, share),
+      permissionEnded: at => {
+        const linked = this.linked()
+        if (!linked.some(node => node.id === nodeId && (node.permissionEnded ?? null) !== at)) return
+        this.save(linked.map(node => node.id === nodeId ? { ...node, permissionEnded: at } : node))
+        this.changed()
+      },
       failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
-      reset: () => this.ctx.emit('nodes/reset', nodeId),
+      wrongComputer: shown => {
+        if (this.problems.get(nodeId) === WRONG_COMPUTER) return
+        const expected = this.linked().find(each => each.id === nodeId)?.key
+        const key = shown ?? expected
+        if (key !== undefined) this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(key) } })
+        this.problems.set(nodeId, WRONG_COMPUTER)
+        this.changed()
+      },
+      reset: sharingChanged => this.ctx.emit('nodes/reset', nodeId, sharingChanged),
+      ended: (proof, delivery) => this.links.get(nodeId) === link && this.receiveLinkEnd(nodeId, grant, proof, delivery),
       unpaired: () => {
         this.links.delete(nodeId)
-        const name = this.linked().find(each => each.id === nodeId)?.name ?? 'That computer'
+        const node = this.linked().find(each => each.id === nodeId)
+        const name = node?.name ?? 'That computer'
+        if (this.receiveShare(nodeId, { agents: [], projects: [], syncWrites: false,
+          roster: { nodeId, name, version: node?.computer?.version, agents: [], busy: 0 } })) this.ctx.emit('nodes/reset', nodeId, true)
         this.problems.set(nodeId, `${name} no longer knows this computer. Link it again with a new code.`)
         this.changed()
       },
-      refused: () => {
+      refused: reason => {
+        if (reason === KEY_CHANGED) {
+          this.refuseKey(nodeId)
+          return
+        }
         const name = this.linked().find(each => each.id === nodeId)?.name ?? 'That computer'
         const problem = `${name} did not take this computer's proof that it is the one that linked. Check the date and time on both computers. If they are right, link ${name} again.`
         if (this.problems.get(nodeId) === problem) return
@@ -759,10 +1108,19 @@ export class Nodes extends Service {
     }, {
       ...this.config.link,
       version: () => this.version.version,
+      computerName: () => this.linked().find(node => node.id === nodeId)?.name ?? nodeId,
       positionFile: join(this.folder(nodeId), 'position.json'),
-      // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
-      // in by the account asks for it.
-      prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),
+      acceptKey: key => this.acceptKey(nodeId, key),
+      learnKey: key => this.learnKey(nodeId, key),
+      pin: () => this.linked().find(each => each.id === nodeId) ?? {},
+      requireTls: port => {
+        const nodes = this.linked()
+        if (nodes.some(each => each.id === nodeId && (each.tlsRequired !== true || each.tlsPort !== port))) {
+          this.save(nodes.map(each => each.id === nodeId ? { ...each, tlsRequired: true, tlsPort: port } : each))
+          this.changed()
+        }
+      },
+      prove: async request => this.key?.proof({ ...request, for: nodeId }),
     })
     this.links.set(nodeId, link)
     link.start()
@@ -779,18 +1137,65 @@ export class Nodes extends Service {
     return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
   }
 
+  sharingFrom(nodeId: string): LinkShare | undefined {
+    return this.shares.get(nodeId)
+  }
+
+  rosterShares(): Map<string, RosterNode> {
+    return new Map([...this.shares].flatMap(([nodeId, share]) => share.roster === undefined ? [] : [[nodeId, share.roster]]))
+  }
+
+  private receiveShare(nodeId: string, share: LinkShare): boolean {
+    if (share.roster !== undefined && (share.roster?.nodeId !== nodeId || !Array.isArray(share.roster.agents))) return false
+    const linked = this.linked()
+    const before = this.shares.get(nodeId)
+    if (JSON.stringify(before) === JSON.stringify(share)) return false
+    const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
+      !== JSON.stringify([share.agents, share.projects])
+    this.shares.set(nodeId, share)
+    // Editing support belongs to this connection. A reconnect may be to an older version.
+    const { builderLimitEditable: _live, ...savedShare } = share
+    this.save(linked.map(node => node.id === nodeId ? {
+      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+    } : node))
+    if (changed) {
+      this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
+      this.builderWaits.delete(nodeId)
+      this.remember(nodeId, cache => {
+        cache.bots = []
+        cache.projects = []
+        cache.runtimes = []
+        cache.histories = {}
+        cache.folders = {}
+      })
+      void this.refresh(nodeId)
+    }
+    this.ctx.emit('roster/reviewCapability')
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
+    return changed
+  }
+
+  private sendActivity(nodeId: string, link: NodeLink, event: Extract<CoreEvent, { type: 'activity' }>): void {
+    const grant = linkGrants.get(this.ctx.root)?.(nodeId)
+    if (grant === undefined || linkEvent(this.ctx, grant, event) !== undefined) link.activity(event)
+  }
+
   /** Save what a computer that just came back has now, for when it drops again. */
   private async refresh(nodeId: string): Promise<void> {
     const link = this.links.get(nodeId)
     if (link === undefined) return
+    const revision = this.sharingRevisions.get(nodeId)
+    const current = () => this.links.get(nodeId) === link && this.sharingRevisions.get(nodeId) === revision
     try {
       const computer = await link.call<ComputerVersion & { name?: unknown }>('nodes.self', [], BY_ITSELF)
+      if (!current()) return
       // It may have been given another name since it was linked.
       const called = typeof computer.name === 'string' ? cleanComputerName(computer.name) : ''
       this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer, ...(called === '' ? {} : { name: called }) } : node))
       this.changed()
       this.introduce(nodeId)
       const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list', [], BY_ITSELF), link.call<RuntimeStatus[]>('runtimes.list', [], BY_ITSELF)])
+      if (!current()) return
       this.remember(nodeId, cache => {
         cache.bots = bots
         cache.runtimes = runtimes
@@ -820,6 +1225,8 @@ export class Nodes extends Service {
   }
 
   private receive(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void {
+    if (event.type === 'link/joined') { this.receiveJoin(event.id, event.name); return }
+    if (event.type === 'link/requests' || event.type === 'link/open') return
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
     if (event.type === 'computer-name') {
@@ -882,5 +1289,6 @@ export class Nodes extends Service {
   /** Try every link again now, such as after the computer wakes from sleep. */
   wake(): void {
     for (const link of this.links.values()) link.wake()
+    void this.deliverLinkEnds()
   }
 }

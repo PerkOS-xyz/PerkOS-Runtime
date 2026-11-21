@@ -12,7 +12,7 @@ import type { RouterOverview } from './routing'
 export type BuilderLimit = 'auto' | number
 
 export type BuilderHold =
-  | { kind: 'pressure'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -31,7 +31,7 @@ export interface BuilderStatus {
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default' | 'expected'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A runtime report about a command. */
 export type CommandOutcome = 'ran' | 'denied'
@@ -114,6 +114,8 @@ export interface Project {
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
   rebalanceWaiting?: boolean
+  /** Computer IDs left out of new builds for this project. */
+  excludedBuildNodes?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -272,6 +274,10 @@ export interface ProofCaptureRun {
 
 export interface TaskProof {
   timedOut?: true
+  reusedFrom?: number
+  savedMs?: number
+  /** Reason the capture tool could not produce proof. */
+  captureToolFailure?: string
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
@@ -364,9 +370,13 @@ export interface TaskNote {
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
+  /** Automatic retries after a refused shell edit in the current build. */
+  editRetries?: number
   /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
+  /** Consecutive model connection drops in this build. A null time means retries are exhausted. */
+  connectionRetry?: { drops: number; at: number | null }
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -441,10 +451,13 @@ export interface Task {
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
+  /** Passing checks verified for the pull request this task’s owner merged. */
+  mergeChecks?: { pr: string; passed: number }
+  mergeCheckReuse?: string
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -471,6 +484,8 @@ export interface Task {
   firstStartedAt?: number
   rebalanceNotice?: string
   reviewNotice?: string
+  /** When the current retryable merge notice was recorded. */
+  reviewNoticeAt?: number
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Captured diff size displayed while waiting for review. */
@@ -835,6 +850,9 @@ export interface HomeWorkload {
   openTaskGroups: NonNullable<WorkloadResult['openTaskGroups']>
   computers: WorkloadResult['computers']
   tasks: WorkloadResult['tasks']
+  idleReason?: string
+  waitingGroups?: import('./builder-idle').WaitingGroup[]
+  idleNotice?: string
 }
 
 export interface ProjectHome {
@@ -1064,7 +1082,7 @@ export interface UsageRow {
   turns: number
 }
 
-/** How one of the person's computers is doing, as Settings shows it under Health. */
+/** How one of the person's computers is doing, as Activity shows it under Health. */
 export interface HealthComputer {
   nodeId: string
   name: string
@@ -1171,7 +1189,7 @@ export interface WindowErrorReport {
   components: string[]
 }
 
-/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1205,8 +1223,61 @@ export interface UsageReport {
  */
 export type DeviceScope = 'view' | 'act' | 'coordinate'
 
+export const LINK_ACTIONS = ['see state', 'assign tasks', 'talk to agents', 'approve and merge', 'create and edit agents', 'change folders and settings'] as const
+export type LinkAction = typeof LINK_ACTIONS[number]
+
+export interface LinkInvitation {
+  id: string
+  code: string
+  fingerprint: string
+  expiresAt: number
+  permission: LinkPermission
+  text: string
+}
+
+export interface LinkWaiting {
+  id: string
+  check: string
+  expiresAt: number
+  name: string
+  fingerprint: string
+}
+
+export interface LinkRequest {
+  id: string
+  expiresAt: number
+  network: 'Same network' | 'Private overlay network' | 'Outside your network'
+  nodeId: string
+  name: string
+  system: string
+  version: string
+  address: string
+  requestedAt: number
+  fingerprint: string
+  permission: LinkPermission
+  permissionSource: 'invitation' | 'account link'
+}
+
+export interface LinkPermissionDraft {
+  agents: 'all' | string[]
+  projects: 'all' | string[]
+  may: LinkAction[]
+  until?: number
+  taskLimit?: number
+}
+
+export interface LinkPermission extends LinkPermissionDraft {
+  givenAt: number
+  givenBy: string
+  completed: number
+  endedAt?: number
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  encrypted?: boolean
+  fingerprint?: string
+  problem?: string
   id: string
   name: string
   /** Paired from Connect your agent, with coordination as its highest scope. */
@@ -1221,6 +1292,7 @@ export interface DeviceView {
   online: boolean
   /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
+  permission?: LinkPermission
 }
 
 /** A message written for an agent on a linked computer, kept on this computer until that one has it. */
@@ -1249,9 +1321,19 @@ export interface CheckSlots {
   workers: number
 }
 
+export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
+
+export interface ComputerUpdateAnswer {
+  id: string
+  name: string
+  answer: UpdateAnswer
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  fingerprint?: string
   pressure?: boolean
+  thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1260,17 +1342,20 @@ export interface ComputerVersion {
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
   updatesSupported?: boolean
+  updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
   updateDraining?: boolean
   updatePending?: boolean
+  updateForcedUntil?: number
   updatePendingSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
 }
 
 export interface NodeView extends ComputerVersion {
+  encrypted?: boolean
   id: string
   name: string
   /** Its address, such as http://100.64.0.2:3170. */
@@ -1282,6 +1367,9 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  permissionEnded?: number
+  /** Omitted when the connected computer does not advertise remote builder-limit changes. */
+  builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
 }
@@ -1290,6 +1378,7 @@ export interface NodeView extends ComputerVersion {
 export type RemoteReach = 'local' | 'network'
 
 export interface RemoteStatus {
+  fingerprint?: string
   reach?: RemoteReach
   enabled: boolean
   port: number
@@ -1343,6 +1432,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** Whether this Sparky request came from the local window and can produce proposals. */
+  sparkyRequest?: { canPropose: boolean }
+  replyTo?: string
+  sparkyFailure?: import('./sparky-recovery').SparkyFailure
   /** For assistant messages from the agent engine: the tools used on the way. */
   tools?: ToolView[]
   /** For assistant messages: runtime and model that answered. */
@@ -1353,6 +1446,9 @@ export interface ChatMessage {
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
   card?: import('./sparky-status').SparkyCard
+  /** Full actions on a project proposal card, and per-action outcomes on its result. */
+  sparkyProposal?: import('./sparky-proposal').RememberedAction[]
+  sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
 }
 
 /** Events the core pushes to clients. */
@@ -1445,7 +1541,11 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  /** Available space on the volume holding the app data. */
+  diskFreeBytes?: number
   swapUsedPercent?: number
+  tempC?: number
+  tempCriticalC?: number
   memoryFreePercent: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
@@ -1459,9 +1559,25 @@ export interface NodeLoad {
   series: NodeLoadSample[]
 }
 
+/** A sharing computer replaces its previous view of this link with this one. */
+export interface LinkShare {
+  agents: LinkPermission['agents']
+  projects: LinkPermission['projects']
+  roster?: RosterNode
+  syncWrites: boolean
+  builderLimitEditable?: boolean
+}
+
+export interface MergeStall {
+  since: number
+  at: number
+  text: string
+}
+
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; stopKey?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'merge/stall'; projectId: string; alert?: MergeStall }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1485,6 +1601,7 @@ export type CoreEvent =
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; chatId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
+  | { type: 'turn/message'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
   // A tool started or finished; the same id comes again with its result.
@@ -1492,6 +1609,9 @@ export type CoreEvent =
   // An approval was asked or settled; the same id comes again when it settles.
   | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
   | { type: 'remote'; remote: RemoteStatus }
+  | { type: 'link/requests'; count: number }
+  | { type: 'link/open' }
+  | { type: 'link/joined'; id: string; name: string; recipients?: string[] }
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
@@ -1509,7 +1629,8 @@ export type CoreEvent =
   | { type: 'activity/link'; online: boolean }
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
-  | { type: 'node/reset'; nodeId: string }
+  | { type: 'node/reset'; nodeId: string; sharingChanged?: true }
+  | { type: 'link/share'; share: LinkShare }
 
 /** How a device chooses a folder on the computer that owns it. */
 export interface FolderInfo {
@@ -1547,19 +1668,20 @@ export interface PerkosApi {
   /** Desks: the templates a project starts from. Each is a file of data; the core reads it and applies the answers. */
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
-    get(id: string): Promise<import('./desks').Desk>
+    picker(): Promise<import('./desks').DeskPickerCatalogue>
+    get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1631,7 +1753,7 @@ export interface PerkosApi {
     sparky: {
       history(id: string): Promise<ChatMessage[]>
       /** Ask Sparky; the app shows where the project stands first when it changed. */
-      send(id: string, text: string): Promise<{ turnId: string }>
+      send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
@@ -1707,6 +1829,7 @@ export interface PerkosApi {
     file(id: string, path: string): Promise<TaskFileRead>
     writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     finishEditing(id: string): Promise<void>
+    runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
@@ -1716,7 +1839,8 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
-    send(text: string): Promise<{ turnId: string }>
+    retrySparky(chatId: string, requestId: string): Promise<void>
+    send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>
@@ -1812,11 +1936,17 @@ export interface PerkosApi {
     disable(): Promise<RemoteStatus>
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
+    invite(address: string, permission?: LinkPermissionDraft): Promise<LinkInvitation>
+    linkRequests(): Promise<LinkRequest[]>
+    approveLink(id: string, check: string): Promise<boolean>
+    denyLink(id: string): Promise<boolean>
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
+    endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }
@@ -1827,6 +1957,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateAll(): Promise<ComputerUpdateAnswer[]>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>
@@ -1838,7 +1969,9 @@ export interface PerkosApi {
     /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
     watchLoad(open: boolean): Promise<void | false>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
-    link(address: string, code: string): Promise<NodeView>
+    link(address: string, code: string): Promise<LinkWaiting>
+    finishLink(id: string): Promise<NodeView | undefined>
+    cancelLink(id: string): Promise<boolean>
     unlink(nodeId: string): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>

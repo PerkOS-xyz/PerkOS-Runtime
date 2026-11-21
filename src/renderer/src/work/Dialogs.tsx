@@ -2,7 +2,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
-import { mergeBlockedOnBase, mergeFailureOutput } from '../../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -193,6 +193,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
             <div className="proof-row">
               <Icon className="proof-icon" aria-label={line.status} />
               <span className="proof-label">{line.label}</span>
+              {line.captureToolFailure && <span title={line.captureToolFailure}>Could not capture (tool)</span>}
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
@@ -367,8 +368,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
-  const baseBlock = mergeBlockedOnBase(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const baseBlock = canRetryMergeCard(task?.mergeRequest) ? task?.mergeRequest : undefined
+  const retryMerge = task && (canRetryOwnerMerge(task) ? task.id : baseBlock?.id)
   const [shipping, setShipping] = useState(false)
+  const [checkingFresh, setCheckingFresh] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
@@ -429,6 +432,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
+  const freshChecks = async () => {
+    if (!task) return
+    setCheckingFresh(true)
+    setError(undefined)
+    try { await window.perkos.tasks.runFreshChecks(task.id) }
+    catch (failure) { setError(reason(failure)) }
+    finally { setCheckingFresh(false) }
+  }
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
@@ -468,6 +480,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
               {inReview && note === undefined && (
@@ -479,8 +492,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {merging !== undefined && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
               )}
-              {merging !== undefined && note === undefined && baseBlock && !onDevice && (
-                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, baseBlock.id, true))}>Try the merge again</button>
+              {merging !== undefined && note === undefined && retryMerge && !onDevice && (
+                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, retryMerge, true))}>Try the merge again</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (
@@ -549,12 +562,13 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </div>
               )}
               {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review') && (
-                <section className="work-box">
-                  <label>Note to the agent
-                    <textarea value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
-                  </label>
-                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
-                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                <section className="field task-agent-note">
+                  <label htmlFor="task-agent-note">Note to the agent</label>
+                  <textarea id="task-agent-note" rows={3} value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
+                  <div className="task-agent-note-actions">
+                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
+                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                  </div>
                 </section>
               )}
               {task?.notes?.map(item => <div className="work-box" key={item.id}>
@@ -641,8 +655,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
+              {mergeReuse && <ul className="proof-list" aria-label="Reused merge checks">
+                {mergeReuse.split('\n').map((line, index) => <li key={index}>{line}</li>)}
+              </ul>}
+              {inReview && !onDevice && task?.worktree && task.dispatchState !== 'awaiting_merge' && !task.reviewAttempt && task.proof?.some(line => line.command) &&
+                <button type="button" className="ghost" disabled={checkingFresh || shipping} onClick={() => void freshChecks()}>
+                  {checkingFresh ? 'Running fresh checks…' : 'Run fresh checks'}
+                </button>}
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
-                editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
+                editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'
                       : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}

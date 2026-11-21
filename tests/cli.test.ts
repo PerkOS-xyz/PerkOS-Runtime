@@ -37,6 +37,18 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+it('reports a terminal reconnect message from CLI stdout', async () => {
+  const message = 'Reconnecting... 2/5 (unexpected status 503 Service Unavailable)'
+  for (const line of [message, JSON.stringify({ type: 'error', message })]) {
+    const read = async () => {
+      for await (const _ of cliLines(process.execPath, ['-e', `console.log(${JSON.stringify(line)}); process.exitCode = 1`], {
+        cwd: dir, signal: new AbortController().signal,
+      })) { /* Drain the subprocess. */ }
+    }
+    await expect(read()).rejects.toThrow(message)
+  }
+})
+
 describe.skipIf(process.platform === 'win32')('CLI Node precedence', () => {
   function nvmNode(version: string): string {
     const bin = join(dir, '.nvm', 'versions', 'node', version, 'bin')
@@ -160,6 +172,20 @@ console.log(JSON.stringify({ runtime: process.env.CLI_NODE, child: execFileSync(
     expect(result.code).toBe(0)
     expect(JSON.parse(result.stdout)).toEqual({ runtime: 'own', child: 'own-node', args: ['hello world'], color: '1' })
     expect(process.env['PATH']).toBe(userBin)
+  })
+
+  it('waits for the CLI to close when the consumer stops reading', async () => {
+    executable(cli, '#!/usr/bin/env node\nconsole.log(process.pid)\nsetInterval(() => {}, 1000)\n')
+    const lines = cliLines(cli, [], { cwd: dir, signal: new AbortController().signal })
+    try {
+      const first = await lines.next()
+      expect(first.done).toBe(false)
+      const pid = first.value as number
+      await lines.return(undefined)
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    } finally {
+      await lines.return(undefined)
+    }
   })
 
   it('uses the same precedence for streaming commands', async () => {

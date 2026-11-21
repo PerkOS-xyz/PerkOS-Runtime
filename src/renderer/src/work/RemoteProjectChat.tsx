@@ -48,7 +48,13 @@ export function RemoteProjectChat({ node, projectId, projectName, bot }: {
   useEffect(load, [load])
 
   useEffect(() => window.perkos.onEvent((event: CoreEvent) => {
-    if (event.type === 'node/reset' && event.nodeId === node.id) load()
+    if (event.type === 'node/reset' && event.nodeId === node.id) {
+      if (event.sharingChanged) {
+        setHistory([])
+        setLive(undefined)
+      }
+      load()
+    }
     if (event.type !== 'node/event' || event.nodeId !== node.id) return
     const inner = event.event
     if (!inner.type.startsWith('turn/') || !('chatId' in inner) || inner.chatId !== chatId) return

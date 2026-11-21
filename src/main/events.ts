@@ -17,7 +17,7 @@ import type {} from './remote'
  * it and the computer, and only the window may open one: what it prints stays there too, and goes to no paired
  * phone or browser and to no linked computer.
  */
-export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit'])
+export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open'])
 
 /**
  * An event as a paired device or a linked computer may have it. The code that pairs a new device is shown to the
@@ -27,9 +27,10 @@ export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEv
  */
 export function forOthers(event: CoreEvent): CoreEvent | undefined {
   if (WINDOW_ONLY_EVENTS.has(event.type)) return undefined
-  if (event.type !== 'remote' || event.remote.pairing === undefined) return event
+  if (event.type === 'link/joined' && event.recipients === undefined) return undefined
+  if (event.type !== 'remote') return event
   const { pairing: _code, ...remote } = event.remote
-  return { ...event, remote }
+  return { ...event, remote: { ...remote, devices: remote.devices.map(({ permission: _permission, ...device }) => device) } }
 }
 
 /**
@@ -53,6 +54,8 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('work/changed', (work, assignmentsChanged) => send({ type: 'work', work, assignmentsChanged })),
     ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
     ctx.on('turn/event', event => send(event)),
+    ctx.on('link/requests', count => send({ type: 'link/requests', count })),
+    ctx.on('link/joined', send),
     ctx.on('remote/changed', remote => send({ type: 'remote', remote })),
     ctx.on('terminal/data', (terminalId, data) => send({ type: 'terminal/data', terminalId, data })),
     ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
@@ -61,7 +64,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
     // NodeLink reconstructs linked boards for consumers of the node/event envelope.
     ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event: snapshot ?? event })),
-    ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),
+    ctx.on('nodes/reset', (nodeId, sharingChanged) => send({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => send({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),

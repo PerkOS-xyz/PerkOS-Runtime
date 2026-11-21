@@ -5,12 +5,20 @@
  * and treats a silent socket as a dead one.
  */
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
+import { randomBytes } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { request } from 'node:https'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
+import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
+import { linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
+import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
+import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -22,39 +30,51 @@ const CALL_MS = 60_000
 
 export interface LinkEvents {
   /** The link opened or closed. */
-  state(open: boolean): void
+  state(open: boolean, encrypted?: boolean): void
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
+  permissionEnded?(at: number | null): void
+  share?(share: Extract<CoreEvent, { type: 'link/share' }>['share']): boolean
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
-  reset(): void
+  reset(sharingChanged?: true): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
+  ended?(proof: unknown, delivery: EndDelivery): boolean
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
   refused?(reason: string): void
   /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
   failed?(error: Error): void
+  wrongComputer?(shown?: PublicJwk): void
 }
 
 export interface LinkOptions {
   /**
-   * Sign a proof that this computer holds its key, for one request. A computer let in by the account is asked for
-   * one each time it opens a connection; one let in with a code is not, and what is sent is not read.
+   * Sign a proof that this computer holds its key for one request.
    * @returns the value of the `DPoP` header, or undefined when this computer has no key.
    */
   prove?: (request: { method: string; url: string }) => Promise<string | undefined>
+  /** Check the key proved in the ticket response, or the absence of one on older computers. */
+  acceptKey?: (key: PublicJwk | undefined) => boolean
+  /** Remember a verified key when the socket opens. */
+  learnKey?: (key: PublicJwk) => void
+  pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
+  requireTls?: (port: number) => void
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
   positionFile?: string
   version?: () => string | undefined
+  computerName?: () => string | undefined
 }
 
 interface Message {
   seq?: number
   event?: CoreEvent
   peerLink?: { version?: string; at?: number }
+  permissionEnded?: number | null
+  linkEnded?: unknown
   hello?: { seq: number; boot?: string }
   reset?: boolean
   boot?: string
@@ -169,8 +189,8 @@ export class NodeLink {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(Object.assign(new Error('That computer took too long to answer.'), { name: 'TimeoutError' }))
-      }, CALL_MS)
+        reject(Object.assign(new Error(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
+      }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
       try {
@@ -191,8 +211,8 @@ export class NodeLink {
    * @param key - what lets this computer in: a ticket, or on an older version there, the token itself.
    * @returns the address of the other computer's socket.
    */
-  private target(key: { ticket: string } | { token: string }): string {
-    const target = new URL('/ws', this.url)
+  private target(key: { ticket: string } | { token: string }, base: string): string {
+    const target = new URL('/ws', base)
     target.searchParams.set('boardVersion', String(BOARD_VERSION))
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
     if ('ticket' in key) target.searchParams.set('ticket', key.ticket)
@@ -211,41 +231,124 @@ export class NodeLink {
    *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
    *   did not answer.
    */
-  private async admission(): Promise<{ ticket: string } | { token: string } | { refused: string } | 'unpaired' | undefined> {
-    const page = new URL('/ticket', this.url)
+  private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
+    const page = new URL('/ticket', base)
+    const nonce = randomBytes(24).toString('base64url')
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
-    const answer = await fetch(page, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${this.token}`, ...(proof === undefined ? {} : { dpop: proof }) },
-      signal: AbortSignal.timeout(15_000),
-    // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
-    }).catch(() => undefined)
-    if (answer === undefined) return undefined
-    if (answer.status === 401) return 'unpaired'
-    if (answer.status === 404 || answer.status === 405) return { token: this.token }
+    const headers = { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) }
+    const answer = agent === undefined
+      ? await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(15_000) })
+      : await this.pinnedTicket(page, agent, headers)
+    if (answer.status === 401) {
+      const ended = answer.headers.get(LINK_ENDED)
+      return ended === null ? 'unpaired' : { ended }
+    }
+    if (answer.status === 404 || answer.status === 405) return agent === undefined ? { token: this.token } : undefined
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
-    const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
+    const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
+    if (body === null || typeof body !== 'object') return undefined
     if (answer.status === 403 && body.proof === true && typeof body.error === 'string') return { refused: body.error }
-    return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
+    if (!answer.ok || typeof body.ticket !== 'string') return undefined
+    const key = publicJwk(body.key)
+    if (body.key !== undefined || body.keyProof !== undefined) {
+      const claims = key === undefined ? undefined : signedBy(body.keyProof, key, TICKET_PROOF)
+      if (claims?.['nonce'] !== nonce || claims['ticket'] !== body.ticket) return { refused: KEY_CHANGED }
+    }
+    return { ticket: body.ticket, ...(key === undefined ? {} : { key }) }
+  }
+
+  /** Keep the signed end notice header on ticket replies, including over TLS. */
+  private async pinnedTicket(page: URL, agent: PinnedLinkAgent, headers: Record<string, string>): Promise<Response> {
+    const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+      const outgoing = request(page, { method: 'POST', agent, headers, signal: AbortSignal.timeout(15_000) }, resolve)
+      outgoing.on('error', reject)
+      outgoing.end()
+    })
+    const status = incoming.statusCode ?? 502
+    const chunks: Buffer[] = []
+    let length = 0
+    for await (const chunk of incoming as AsyncIterable<Buffer>) {
+      length += chunk.length
+      if (length > 256 * 1024) throw new Error('The encrypted link response was too large.')
+      chunks.push(chunk)
+    }
+    const ended = incoming.headers[LINK_ENDED]
+    const body = status === 204 || status === 205 || status === 304 ? null : new Uint8Array(Buffer.concat(chunks))
+    return new Response(body, { status, headers: typeof ended === 'string' ? { [LINK_ENDED]: ended } : undefined })
   }
 
   private connect(): void {
     if (this.stopped) return
     // Only the latest try dials: a link stopped and started again while one was asking must not open twice.
     const round = ++this.round
-    void this.admission().then(key => {
-      if (this.stopped || round !== this.round) return
+    const current = (): boolean => !this.stopped && round === this.round
+    const attempt = async (): Promise<void> => {
+      const pin = this.options.pin?.()
+      let expected = pin?.key
+      if (expected === undefined && pin?.tlsRequired === true) return this.schedule()
+      let base = this.url
+      let agent: PinnedLinkAgent | undefined
+      let learnedPort: number | undefined
+      const encryptedAdmission = (key: PublicJwk, port: number) => {
+        if (pin?.key === undefined) learnedPort = port
+        else this.options.requireTls?.(port)
+        base = tlsAddress(this.url, port)
+        agent = new PinnedLinkAgent(key)
+        return this.admission(base, agent)
+      }
+      const discover = async (key: PublicJwk, previousPort?: number) => {
+        const port = await discoverTls(this.url, key)
+        if (!current()) return undefined
+        if (port !== undefined && port !== previousPort) return encryptedAdmission(key, port)
+        if (pin?.tlsRequired === true || previousPort !== undefined) throw new Error('The encrypted link port is unavailable.')
+        return this.admission(this.url)
+      }
+      let key
+      if (expected !== undefined && pin?.tlsPort !== undefined) {
+        try {
+          key = await encryptedAdmission(expected, pin.tlsPort)
+        } catch (error) {
+          if (error instanceof WrongComputer || !current()) throw error
+          key = await discover(expected, pin.tlsPort)
+        }
+      } else {
+        key = expected === undefined ? await this.admission(this.url) : await discover(expected)
+      }
+      if (!current()) return
+      if (this.options.pin !== undefined && expected === undefined && key !== undefined && typeof key === 'object' && 'ticket' in key && key.key !== undefined) {
+        // Bootstrap older records using the existing signed ticket reply. If TLS is available, discard the plain ticket.
+        expected = key.key
+        const port = await discoverTls(this.url, expected)
+        if (!current()) return
+        if (port !== undefined) {
+          key = await encryptedAdmission(expected, port)
+        }
+      }
+      if (!current()) return
+      if (agent !== undefined && expected !== undefined && typeof key === 'object' && 'ticket' in key
+        && key.key !== undefined && thumbprintOf(expected) !== thumbprintOf(key.key)) throw new WrongComputer(key.key)
       if (key === 'unpaired') {
         this.stop()
         this.on.unpaired()
+      } else if (key !== undefined && 'ended' in key) {
+        if (!this.on.ended?.(key.ended, 'told-at-next-contact')) this.schedule()
       } else if (key === undefined) this.schedule()
       else if ('refused' in key) {
         // Said only for the try that is still the link's: one that was stopped meanwhile has nothing to say.
         this.on.refused?.(key.refused)
         this.schedule()
-      } else this.dial(this.target(key), 'token' in key)
+      } else if (this.options.acceptKey?.('ticket' in key ? key.key : undefined) === false) {
+        this.on.refused?.(KEY_CHANGED)
+        this.schedule()
+      } else this.dial(this.target(key, base), 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+    }
+    void attempt().catch((error: Error) => {
+      if (!current()) return
+      if (error instanceof WrongComputer) this.on.wrongComputer?.(error.shown)
+      else this.on.failed?.(error)
+      this.schedule()
     })
   }
 
@@ -253,11 +356,12 @@ export class NodeLink {
    * @param target - the socket's address.
    * @param byToken - whether the token itself opens it. A refusal then means this computer is unpaired there; a
    *   refused ticket only means it was too late, and the next try asks for another.
+   * @param key - the verified public key the other computer attached to its ticket.
    */
-  private dial(target: string, byToken: boolean): void {
+  private dial(target: string, byToken: boolean, key?: PublicJwk, agent?: PinnedLinkAgent, learnedPort?: number): void {
     const startedAt = Date.now()
     const started = performance.now()
-    const socket = new WebSocket(target, { handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
+    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -292,11 +396,13 @@ export class NodeLink {
       end()
     }
     socket.on('open', () => {
+      if (key !== undefined) this.options.learnKey?.(key)
+      if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
       opened = true
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = Date.now()
       this.attempt = 0
-      this.on.state(true)
+      this.on.state(true, agent !== undefined)
     })
     socket.on('message', raw => {
       if (this.socket !== socket) return
@@ -328,7 +434,10 @@ export class NodeLink {
     socket.on('error', error => {
       if (ended) return
       reason ??= 'socket-error'
-      try { this.on.failed?.(error) } catch { /* Reporting must not stop the retry. */ }
+      try {
+        if (error instanceof WrongComputer) this.on.wrongComputer?.(error.shown)
+        else this.on.failed?.(error)
+      } catch { /* Reporting must not stop the retry. */ }
     })
     socket.on('close', code => {
       if (code === 4401) reason ??= 'revoked'
@@ -344,7 +453,12 @@ export class NodeLink {
       return
     }
     if (typeof data !== 'object' || data === null) return
+    if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
     handshake(data)
+    if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
+      this.on.permissionEnded?.(data.permissionEnded)
+      return
+    }
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot
@@ -365,7 +479,15 @@ export class NodeLink {
         this.lastSeq = data.seq
       }
       const event = data.event
-      if (event.type === 'tasks/delta' || event.type === 'tasks') {
+      if (event.type === 'link/share') {
+        const { share } = event
+        const selection = (value: unknown) => value === 'all' || (Array.isArray(value) && value.every(id => typeof id === 'string'))
+        if (share == null || !selection(share.agents) || !selection(share.projects) || typeof share.syncWrites !== 'boolean') return
+        if (this.on.share?.(share)) {
+          this.boards.clear()
+          this.on.reset(true)
+        }
+      } else if (event.type === 'tasks/delta' || event.type === 'tasks') {
         const board = applyBoardEvent(this.boards.get(event.projectId), event)
         if (board === undefined) return
         this.boards.set(event.projectId, board)

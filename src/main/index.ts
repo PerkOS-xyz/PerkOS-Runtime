@@ -20,14 +20,16 @@ import { sparkyChatProject } from '../shared/chats'
 import { sparkyOf } from '../shared/setup'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
+import { stellarNotices } from '../shared/trademarks'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork } from './notify'
 import { noteStopping, startCore } from './core/app'
+import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
@@ -76,9 +78,13 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
+  let startLinks = (): void => undefined
+  const linksReady = new Promise<void>(resolve => { startLinks = resolve })
   const { ctx, remote } = await startCore({
+    statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
+    linksReady,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
@@ -86,7 +92,6 @@ async function main(): Promise<void> {
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))
   journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
-  void remote.start()
   const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
   const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
@@ -186,12 +191,29 @@ async function main(): Promise<void> {
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
+  const stopLinkRequests = notifyLinkRequests(ctx, window)
+  ctx.nodes.confirmDiscardOutbox = async (name, count, ended) => {
+    if (window.isDestroyed()) return false
+    const messages = `${count} unsent ${count === 1 ? 'message' : 'messages'}`
+    const choice = await dialog.showMessageBox(window, {
+      type: 'question',
+      message: ended ? `Discard ${messages} for ${name}?` : `Unlink from ${name} and discard ${messages}?`,
+      ...(ended ? { detail: 'Kept messages stay on this computer and will not be sent.' } : {}),
+      buttons: [ended ? 'Keep messages' : 'Keep link', ended ? 'Discard messages' : 'Unlink'],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    return choice.response === 1
+  }
+  startLinks()
+  void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.
   const stopWatching = ctx.chats.watching(() => !window.isDestroyed())
   const stopNotices = (): void => {
     stopApprovals()
     stopWork()
     stopClosed()
+    stopLinkRequests()
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
@@ -215,7 +237,7 @@ async function main(): Promise<void> {
           backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,
           version: __PERKOS_VERSION__,
-          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched' || event === 'update.waiting') ctx.log.flush() },
+          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.starts_allowed' || event === 'update.waiting') ctx.log.flush() },
           enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,
@@ -223,13 +245,18 @@ async function main(): Promise<void> {
           saveWaitingSince: waitingSince => ctx.nodes.saveUpdateSettings({ waitingSince }),
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
+          freeBuilders: () => {
+            const { limit, running, queued } = ctx.work.builderStatus()
+            return Math.max(0, limit - running - queued)
+          },
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
           blockingRuns: () => [
             ...ctx.work.updateBlockers(),
             ...ctx.live.list().filter(turn => !isSparkyChat(turn.chatId)).map(turn => 'chat ' + turn.chatId),
           ],
           checkingMerges: () => ctx.work.checkingMerges(),
-          busy: () => ctx.work.computerBusy() || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
+          canTakeGap: () => ctx.work.canTakeUpdateGap() && !ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
+          busy: () => ctx.work.computerBusy(true) || ctx.live.list().some(turn => !isSparkyChat(turn.chatId)),
           sparkyInUse: () => drafts.hasText || ctx.chats.answeringIn(isSparkyChat),
           confirmSparkyRestart: async () => (await dialog.showMessageBox(window, {
             type: 'question',
@@ -240,9 +267,15 @@ async function main(): Promise<void> {
             cancelId: 0,
           })).response === 1,
           changed: () => ctx.nodes.publishVersion(),
-          relaunch: () => {
-            writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
+          relaunch: async report => {
+            try {
+              ctx.work.saveUpdateRelaunch(report)
+              writeJson(restartFile, { hidden: !window.isVisible() })
+              await restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
+            } catch (error) {
+              ctx.work.saveUpdateRelaunch()
+              throw error
+            }
           },
         })
         ctx.nodes.updater = updater
@@ -288,7 +321,10 @@ async function main(): Promise<void> {
   }
   Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu(process.platform, go)))
   // About says this app's own name and version, not those of the bundle it runs from.
-  app.setAboutPanelOptions({ applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__ })
+  app.setAboutPanelOptions({
+    applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__,
+    credits: ['Trademarks', ...stellarNotices].join('\n\n'),
+  })
 
   keepRunning(window, {
     icon,

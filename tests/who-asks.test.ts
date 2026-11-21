@@ -3,6 +3,7 @@
  * what that someone could do at it: a phone that may only look only looks, a phone never does what a computer
  * does, an agent's run does not decide what a person decides, and a call is never carried on to a third computer.
  */
+import { legacyComputer } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,11 +14,14 @@ import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NO_CHAINS, NOT_FO
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
+import { Log } from '../src/main/core/log'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { readJson, writeJson } from '../src/main/core/store'
 import { Terminals } from '../src/main/core/terminals'
 import { NOT_SAID, RemoteAccess } from '../src/main/remote'
 import { ASKING_NAME, AT_THE_WINDOW, type Asking, askingOf, BY_ITSELF, initiatorText, sayable } from '../src/shared/initiator'
+import { LINK_ACTIONS, type LinkAction } from '../src/shared/contract'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
@@ -278,14 +282,19 @@ describe('over the link itself', () => {
     base = `http://127.0.0.1:${port}`
     dataDir = mkdtempSync(join(tmpdir(), 'perkos-who-asks-link-'))
     ctx = new Context()
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Runtimes)
     await ctx.plugin(Orgs, { dataDir })
     await ctx.plugin(Bots, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
     remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
     await remote.enable()
   })
 
   afterEach(async () => {
-    await remote.stop()
+    await remote.dispose()
     await ctx.fiber.dispose()
     rmSync(dataDir, { recursive: true, force: true })
   })
@@ -293,10 +302,18 @@ describe('over the link itself', () => {
   type Answer = { result?: unknown; error?: string }
 
   /** Pair, connect and ask, saying with each call whatever the test wants said. */
-  const connect = async (body: Record<string, unknown>): Promise<{ socket: WebSocket; ask(as: unknown, method: string, ...args: unknown[]): Promise<Answer> }> => {
+  const connect = async (body: Record<string, unknown>) => {
+    if (body.node !== undefined) {
+      const { deviceId, token } = legacyComputer(dataDir, String(body.name), (body.node as { id: string }).id)
+      return { deviceId, token, ...await reconnect(token) }
+    }
     const paired = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
     expect(paired.status).toBe(200)
-    const { token } = await paired.json() as { token: string }
+    const { token, deviceId } = await paired.json() as { token: string; deviceId: string }
+    return { deviceId, token, ...await reconnect(token) }
+  }
+
+  const reconnect = async (token: string) => {
     const ticket = await fetch(`${base}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
     const socket = new WebSocket(`${base.replace('http', 'ws')}/ws?ticket=${(await ticket.json() as { ticket: string }).ticket}`)
     await new Promise(resolve => socket.once('open', resolve))
@@ -317,6 +334,100 @@ describe('over the link itself', () => {
     }
     return { socket, ask }
   }
+
+  it('checks every action group against the current grant on the same connection', async () => {
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Shared board' })
+    const draft = { name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' }
+    const bot = ctx.bots.create(draft)
+    const calls: [LinkAction, string, unknown[]][] = [
+      ['see state', 'bots.list', []],
+      ['assign tasks', 'tasks.create', [{ projectId: project.id, name: 'Set the table' }]],
+      ['talk to agents', 'chats.clear', [bot.id]],
+      ['approve and merge', 'chats.answer', ['approval', true]],
+      ['create and edit agents', 'bots.create', [draft]],
+      ['change folders and settings', 'orgs.create', ['Kitchen']],
+    ]
+    for (const [action, method, args] of calls) {
+      const set = (may: LinkAction[]) => remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may })
+      set([action])
+      expect((await laptop.ask(AT_THE_WINDOW, method, ...args)).error, method).toBeUndefined()
+      set([])
+      for (const as of [undefined, AT_THE_WINDOW]) {
+        expect((await laptop.ask(as, method, ...args)).error).toBe(`This computer is not allowed to ${action} here.`)
+      }
+    }
+    remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: ['create and edit agents'] })
+    expect((await laptop.ask(LOOKING, 'bots.create', draft)).error).toBe(VIEW_ONLY)
+    const { entries } = await ctx.log.query({ eventPrefix: 'link.refused' })
+    expect(entries).toHaveLength(12)
+    expect(entries.every(entry => Object.keys(entry.data as object).sort().join(',') === 'action,peerNodeId')).toBe(true)
+    remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    expect((await laptop.ask(AT_THE_WINDOW, 'remote.endLinkPermission', laptop.deviceId)).error).toContain('on the computer itself')
+  })
+
+  it('scopes lists and task updates to both the project and the agent', async () => {
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    const makeProject = (name: string) => ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name })
+    const shared = makeProject('Shared')
+    const privateProject = makeProject('Private')
+    const draft = { role: '', runtime: 'ollama', model: '', instructions: '' }
+    const allowed = ctx.bots.create({ ...draft, name: 'Cook' })
+    const other = ctx.bots.create({ ...draft, name: 'Baker' })
+    const task = ctx.projects.createTask({ projectId: shared.id, name: 'Shared task', agentId: allowed.id })
+    ctx.projects.createTask({ projectId: shared.id, name: 'Private task', agentId: other.id })
+    remote.setLinkPermission(laptop.deviceId, { agents: [allowed.id], projects: [shared.id], may: ['see state', 'assign tasks'] })
+    const ask = (method: string, ...args: unknown[]) => laptop.ask(undefined, method, ...args)
+    expect((await ask('bots.list')).result).toMatchObject([{ id: allowed.id }])
+    expect((await ask('projects.list')).result).toMatchObject([{ id: shared.id }])
+    expect((await ask('tasks.list', shared.id)).result).toMatchObject([{ id: task.id }])
+    expect((await ask('tasks.list', privateProject.id)).error).toContain('not allowed')
+    expect((await ask('tasks.update', task.code, { agentId: other.id }, shared.id)).error).toContain('not allowed')
+    expect((await ask('tasks.update', task.code, { status: 'Done' }, shared.id)).error).toContain('approve and merge')
+    expect((await ask('tasks.update', 'missing', { name: 'Changed' }, shared.id)).error).toContain('not allowed')
+    expect((await ask('tasks.update', task.code, { name: 'Changed' }, shared.id)).error).toBeUndefined()
+  })
+
+  it('migrates an old link once and ends open links by date, completed tasks, or End now', async () => {
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    const file = join(dataDir, 'devices.json')
+    const { permission: _permission, ...legacy } = (readJson(file, []) as { permission?: unknown }[])[0]!
+    writeJson(file, [legacy])
+    expect(remote.status().devices[0]?.permission).toMatchObject({ agents: 'all', projects: 'all', may: LINK_ACTIONS })
+    expect(remote.status().devices[0]?.permission?.until).toBeUndefined()
+    expect((await ctx.log.query({ eventPrefix: 'link.permission_migrated' })).entries).toHaveLength(1)
+
+    const full = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] } as const
+    const ask = () => laptop.ask(undefined, 'bots.list')
+    const deadline = Date.now() + 50
+    const endedFrame = new Promise<number>(resolve => laptop.socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { permissionEnded?: number }
+      if (message.permissionEnded === deadline) resolve(deadline)
+    }))
+    remote.setLinkPermission(laptop.deviceId, { ...full, until: deadline })
+    await endedFrame
+    expect((await ask()).error).toContain("This link's permission ended on")
+
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Board' })
+    ctx.projects.createTask({ projectId: project.id, name: 'Already complete', status: 'Done' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'New task' })
+    const excluded = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Other board' })
+    remote.setLinkPermission(laptop.deviceId, { ...full, projects: [project.id], taskLimit: 1 })
+    ctx.projects.createTask({ projectId: excluded.id, name: 'Outside the grant', status: 'Done' })
+    ctx.projects.updateTask(task.id, { status: 'Review' })
+    expect(remote.status().devices[0]?.permission?.completed).toBe(0)
+    expect((await ask()).error).toBeUndefined()
+    ctx.projects.updateTask(task.id, { status: 'Done' })
+    expect(remote.status().devices[0]?.permission).toMatchObject({ completed: 1, endedAt: expect.any(Number) })
+    expect((await ask()).error).toContain("This link's permission ended on")
+
+    remote.setLinkPermission(laptop.deviceId, full)
+    const closed = new Promise(resolve => laptop.socket.once('close', resolve))
+    remote.endLinkPermission(laptop.deviceId)
+    await closed
+    const connection = await reconnect(laptop.token)
+    expect((await connection.ask(AT_THE_WINDOW, 'bots.list')).error).toContain("This link's permission ended on")
+  })
 
   it('holds each call of a linked computer to who it says is behind that call', async () => {
     const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })

@@ -10,7 +10,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { gitExclude } from '../src/main/core/git'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
-import { CLAUDE_CODE, CODEX, GROK, readLogin, usageLimit, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { usageLimit } from '../src/shared/runtime-exits'
+import { CLAUDE_CODE, CODEX, GROK, readLogin, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 // These tests start real processes (stand-in CLIs) and whole cores: a busy machine needs more than five seconds.
 vi.setConfig({ testTimeout: 20_000 })
@@ -93,7 +94,9 @@ it('reads a terminal sign-out when models request fresh statuses', async () => {
 })
 
 it('checks every fifteen minutes and polls quickly only during a requested login', async () => {
-  fakeCli('waiting-account', 'sleep 30')
+  fakeCli('waiting-account', `
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+sleep 30`)
   const account = vi.fn().mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   const ctx = await core([{ ...CLAUDE_CODE, binary: 'waiting-account', account }])
@@ -213,6 +216,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hi there"}
     fakeCli('fake-codex', `
 if [ "$1" = "login" ]; then echo "Logged in using ChatGPT"; exit 0; fi
 echo '{"type":"thread.started"}'
+echo '{"type":"error","message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable)"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"From Codex"}}'
 echo '{"type":"turn.completed","usage":{}}'`)
     fakeCli('fake-grok', `echo "You are not authenticated."; echo "Default model: grok-4.6"; echo "  * grok-4.6 (default)"`)
@@ -730,6 +734,7 @@ if [ "$1" = "auth" ] && [ "$2" = "login" ]; then echo "Could not open a browser"
 
   it('shows the code a device login prints and opens its page, only on the vendor\'s own host', async () => {
     fakeCli('fake-grok', `
+if [ "$1" = "--version" ]; then echo 'grok 1.0.0'; exit 0; fi
 if [ "$1" = "models" ]; then echo "You are not authenticated."; exit 0; fi
 printf 'To sign in, open this URL in your browser:\\n\\n  \\033[1mhttps://accounts.x.ai/oauth2/device?user_code=8CVS-H686\\033[0m\\n\\nWaiting for authorization...\\n'
 sleep 30`)
@@ -818,6 +823,7 @@ JSON`)
     const ctx = await core([as(GROK, 'fake-grok')])
     await expect(answer(ctx, 'grok')).rejects.toThrow(/^Your Grok CLI version \(1\.0\.4\) is outdated\. Please update\.$/)
     const stale = await ctx.runtimes.get('grok')?.status()
+    expect(stale?.state).toBe('needs-setup')
     expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
     expect(stale?.detail).toContain('is outdated')
     await ctx.runtimes.act('grok', 'update')

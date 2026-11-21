@@ -1,19 +1,42 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
+  ['minimized', undefined, 'desk-sparky', true, 'open', 300],
+  ['minimized', undefined, 'desk-project-chat', true, 'open', 300],
+  ['minimized', undefined, 'desk-project-chat', true, 'open', 360],
+  ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
+  ['closed', undefined, 'home-sparky-recovery'], ['closed', undefined, 'project-sparky-recovery'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
+  ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
+  ['closed', undefined, 'sparky-chat-dark'], ['closed', undefined, 'sparky-chat-light'],
+  ['closed', undefined, 'sparky-update-wait'],
   ['closed', 'full', 'board', false, 'closed'],
-  ['closed', 'full', 'board', false, 'closed', true],
-  ['closed', undefined, 'board', false, 'open', true],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s, chat: %s, active: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', active = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${active ? '&active=true' : ''}`)
+  ['closed', undefined, 'task-agent-note', true, 'closed'],
+  ['closed', undefined, 'board', false, 'closed', undefined, false, true],
+  ['closed', undefined, 'home', false, 'closed', undefined, false, true],
+  ['closed', undefined, 'home', false, 'closed'],
+  ['closed', undefined, 'board', false, 'open', undefined, true],
+  ['closed', 'full', 'board', false, 'closed', undefined, false, false, true],
+  ['closed', undefined, 'board', false, 'open', undefined, false, false, true],
+  ['closed', 'full', 'board', false, 'open', undefined, false, false, true],
+  ['closed', undefined, 'board', false, 'closed', undefined, false, false, true],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false, active = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}${active ? '&active=true' : ''}`)
+  if (view === 'task-agent-note') {
+    const params = new URLSearchParams(location.search)
+    for (const [name, value] of Object.entries(taskAgentNoteViews[0].query)) params.set(name, value)
+    history.replaceState({}, '', `/?${params}`)
+  }
   const previousApi = window.perkos
+  const previousSpeech = window.runtimeSpeech
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   // Keep the screenshot fixture at its initial card batches.
@@ -33,9 +56,34 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   const root = createRoot(host)
   try {
     vi.resetModules()
+    if (view.startsWith('home')) {
+      window.perkos = undefined
+      const { ShotHome } = await import('../src/renderer/src/ShotHome')
+      await act(async () => { root.render(<ShotHome />) })
+      if (view === 'home') {
+        const notice = host.querySelector('.home-dashboard .builder-idle-notice')
+        expect(notice?.textContent).toBe(idleBuilders
+          ? 'Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.'
+          : undefined)
+        return
+      }
+      expect(host.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
+      expect(host.querySelector('.home-model button').textContent).toBe('Sign in under Settings, Models')
+      return
+    }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'task-agent-note') {
+      expect(host.querySelector(taskAgentNoteViews[0].ready)?.rows).toBe(3)
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
+    const idleNotice = host.querySelector('.project-head .builder-idle-notice')
+    if (idleBuilders) {
+      expect(idleNotice?.textContent).toBe('Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.')
+      return
+    } else expect(idleNotice).toBeNull()
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
@@ -49,12 +97,36 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(Boolean(host.querySelector('.desk-right[data-open="false"] .desk-rail-orb'))).toBe(chat === 'closed')
       return
     }
+    if (notifications) {
+      const tabs = host.querySelector('.desk-center-tabs')
+      const button = host.querySelector('.project-notifications-button')
+      expect(tabs.nextElementSibling).toBe(host.querySelector('.board-columns'))
+      expect(button.getAttribute('aria-label')).toBe('37 items need you')
+      expect(host.querySelector('.project-notifications-panel').hidden).toBe(true)
+      await act(async () => button.click())
+      const panel = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
+      expect(panel.querySelectorAll('.sparky-note')).toHaveLength(37)
+      expect(panel.querySelector('.sparky-notes-group').textContent).toBe('Needs your decision')
+      return
+    }
     if (view.startsWith('desk-')) {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       const projectChat = view === 'desk-project-chat'
       expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky')
       expect(panel.querySelector('.room') !== null).toBe(projectChat)
       expect(panel.querySelector('.sparky-panel') !== null).toBe(!projectChat)
+      if (composerWidth) {
+        expect(panel.closest('.desk-workspace').style.getPropertyValue('--sparky-width')).toBe(`${composerWidth}px`)
+        const composer = panel.querySelector('.project-composer')
+        expect(composer.querySelector('textarea').rows).toBe(3)
+        const controls = [...composer.querySelectorAll('textarea, .send-go, .project-composer-voice button')]
+        expect(controls.map(control => control.getAttribute('aria-label'))).toEqual([
+          expect.stringContaining(projectChat ? 'Message the team' : 'Ask Sparky about'), 'Send', 'Dictate', 'Live conversation',
+        ])
+        const box = composer.querySelector('.composer-box')
+        expect(controls.slice(0, 2).every(control => box.contains(control))).toBe(true)
+        expect(controls.slice(2).every(control => !box.contains(control) && control.title)).toBe(true)
+      }
       expect(host.querySelector('.desk-left')).toBeNull()
       expect(host.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('Board')
       return
@@ -73,10 +145,52 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       }
       return
     }
+    if (view === 'sparky-update-wait') {
+      const notice = host.querySelector('.sparky-panel .sparky-update')
+      expect(notice.querySelector('[role="status"]').textContent).toBe('Update waiting · 2 builds behind')
+      expect(notice.querySelector('button').textContent).toBe('Update now')
+      return
+    }
+    if (view === 'project-sparky-recovery') {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      expect(panel.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
+      expect(panel.querySelector('.msg.assistant button').textContent).toBe('Answer with Qwen 4B this time')
+      return
+    }
+    if (view === 'sparky-pinned-proposal') {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      const pinned = panel.querySelector('.project-composer .sparky-pinned-proposal')
+      expect(pinned.nextElementSibling).toBe(panel.querySelector('.composer-box'))
+      expect([...pinned.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Do it', 'Cancel'])
+      expect(panel.querySelector('.transcript [aria-label="Proposed actions"]')).toBeTruthy()
+      expect(panel.querySelector('.transcript').textContent).toContain('The update flow changes merged.')
+      return
+    }
+    if (view.startsWith('sparky-chat-')) {
+      const style = document.head.appendChild(document.createElement('style'))
+      try {
+        style.textContent = readFileSync('src/renderer/src/styles.css', 'utf8')
+        const panel = host.querySelector('.desk-right[data-open="true"] .sparky-conversation')
+        const background = element => [...style.sheet.cssRules].findLast(rule =>
+          rule.selectorText && element.matches(rule.selectorText) && rule.style.getPropertyValue('background')
+        )?.style.getPropertyValue('background')
+        expect(background(panel.querySelector('.msg.user'))).toBe('var(--accent-fill, var(--ember))')
+        expect(background(panel.querySelector('.msg-reply'))).toBe('var(--bg-raised)')
+        expect(document.documentElement.dataset.theme).toBe(view.endsWith('-light') ? 'ember-day' : 'perkos')
+      } finally {
+        style.remove()
+      }
+      return
+    }
     if (view === 'sparky-task-stop') {
       const panel = host.querySelector('.desk-right[data-open="true"]')
-      expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
-      expect(panel.querySelector('.sparky-proposal-buttons .primary').textContent).toBe('Do it')
+      expect(panel.querySelector('.msg-reply')).toBeNull()
+      expect(panel.querySelector('.project-composer .sparky-pinned-proposal')).toBeNull()
+      const notifications = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
+      expect(notifications).toBeTruthy()
+      expect(notifications.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
+      expect([...notifications.querySelectorAll('.sparky-proposal-buttons button')].map(button => button.textContent))
+        .toEqual(['Do it', 'Dismiss'])
       return
     }
     if (view.startsWith('sparky-workload')) {
@@ -86,7 +200,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(document.documentElement.dataset.theme).toBe(view.endsWith('-light') ? 'ember-day' : undefined)
       return
     }
-    expect(host.querySelector('.board-col-hold').textContent).toBe('New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
+    expect(host.querySelector('.board-col-hold')?.textContent).toBe(chat === 'closed' ? undefined
+      : 'New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
     expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
     expect(host.querySelector('.room .project-computers')).toBeNull()
     expect(host.querySelector('.app').dataset.railMinimized).toBe(team === 'minimized' ? 'true' : undefined)
@@ -110,7 +225,39 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       if (density === 'compact') expect(host.querySelector('.board-columns').textContent).toContain('Show all 21')
     }
     if (chat === 'closed') {
-      expect(host.querySelector('.board-columns .merge-approval button')?.textContent).toBe('Try the merge again')
+      expect(host.querySelector('[data-status="Review"] .merge-approval button')?.textContent).toBe('Try the merge again')
+      expect([...host.querySelectorAll('[data-status="Done"] .board-card-checks')].map(line => line.textContent)).toEqual([
+        'All 10 merge checks passed',
+        'Earlier attempt · 1 of 1 check failed',
+        '1 of 1 check failed',
+      ])
+      const conflict = host.querySelector('[data-status="In progress"] .board-card .board-card-review')
+      const review = host.querySelector('[data-status="Review"] .board-card .board-card-review')
+      expect(conflict.textContent).toBe('Its pull request conflicts with main. Sparky brings the latest main next.')
+      expect(review.textContent).toContain('The reviewer round limit was reached')
+      // Load the notice rules into jsdom to check their cascade on both rendered cards.
+      const stylesheet = document.createElement('style')
+      const styles = readFileSync('src/renderer/src/styles.css', 'utf8')
+      stylesheet.textContent = styles.match(/^[^{}\n]*\.board-card-review[^{}\n]*\{[^{}]*\}/gm).join('\n')
+      host.append(stylesheet)
+      expect(getComputedStyle(conflict).borderRadius).toBe('8px')
+      expect(getComputedStyle(review).borderRadius).toBe('8px')
+      const label = review.closest('.board-card').querySelector('.board-card-review[title="Keep the title"]')
+      expect(label.textContent).toBe('Note queued for the next run')
+      expect(getComputedStyle(label).textTransform).toBe('uppercase')
+      for (const notice of [conflict, review]) {
+        const style = getComputedStyle(notice)
+        expect(style.textTransform).toBe('none')
+        expect(style.fontSize).toBe('10.5px')
+      }
+      expect(getComputedStyle(conflict).fontWeight).toBe(getComputedStyle(review).fontWeight)
+      await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+      for (const fullNotice of [review, label]) {
+        const compactNotice = [...host.querySelectorAll('.board-compact-task .board-card-review')]
+          .find(notice => notice.textContent === fullNotice.textContent)
+        expect(compactNotice, fullNotice.textContent).toBeTruthy()
+        expect(getComputedStyle(compactNotice).textTransform).toBe(fullNotice === label ? 'uppercase' : 'none')
+      }
       return
     }
     // Use the real Conversation: its fragment must leave these as direct siblings.
@@ -132,6 +279,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     delete document.documentElement.dataset.theme
     vi.unstubAllGlobals()
     window.perkos = previousApi
+    window.runtimeSpeech = previousSpeech
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     history.replaceState({}, '', '/')
     expect(consoleErrors).toEqual([])

@@ -1,7 +1,8 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
-import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, isReviewAfterMain, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, personApprovalLine, PERSON_STOPPED, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
+import { missingCaptureSummary } from './proof'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
  * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
@@ -71,7 +72,14 @@ export function waitingForReviewer(notice: string | undefined): boolean {
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true, today?: number, roundLimit = REVIEW_ROUND_CAP): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
   if (task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)) return task.reviewNotice
-  if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
+  if (isReviewAfterMain(task.reviewNotice)) return task.reviewNotice
+  if (task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
+    const conflict = manualMergeLine(task, sparky, today)
+    if (conflict !== undefined) return conflict
+  }
+  const approval = personApprovalLine(task)
+  if (approval !== undefined) return approval
+  if (task.reviewNotice === PERSON_STOPPED || task.reviewNotice?.startsWith('Review stopped.')) return noticeLine(task.reviewNotice)
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
@@ -171,6 +179,11 @@ export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'
   const card = task.mergeRequest
   const closedConflictCard = card?.reason === MERGE_CARD_CONFLICT && task.dispatchState !== 'awaiting_merge'
     && (task.approvalBy === 'person' || task.conflictCardRepair !== undefined)
+  // These handoffs do not spend a stuck-work repair try.
+  if (card?.state === 'blocked' && card.reason === MERGE_CARD_CONFLICT
+    && task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && sparky) {
+    return 'Its pull request conflicts with main. Sparky brings in main, then sends any conflicts to its builder.'
+  }
   const line = card?.state === 'blocked' && !closedConflictCard ? card.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line, sparky, task.repair, undefined, today) : line) : undefined
 }
@@ -192,6 +205,7 @@ export interface TaskSummaryView {
   line: string
   /** How its checks went, such as "All 3 checks passed"; none when it has no checks. */
   checks?: string
+  missingCaptures?: string
   failed: boolean
 }
 
@@ -201,17 +215,19 @@ export interface TaskSummaryView {
  */
 export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 'reviewNotice' | 'reviewedBy' | 'reviewedOn' | 'repair' | 'proof' | 'dispatchState'>, sparky = true, today?: number): TaskSummaryView | undefined {
   if (task.status !== 'Review' && task.status !== 'Done') return undefined
-  const checks = (task.proof ?? []).filter(line => line.command !== undefined)
+  const checks = (task.proof ?? []).filter(line => line.command !== undefined && !line.captureToolFailure)
+  const missingCaptures = missingCaptureSummary(task.proof)
   const stopped = checks.find(line => line.timedOut)
   const failed = checks.filter(line => line.status !== 'passed' && !line.timedOut).length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.mergeRequest?.state === 'blocked' && task.mergeRequest.reason.startsWith(CHECKS_OUTSIDE_TEST) ? task.mergeRequest.reason
-    : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
+    : personApprovalLine(task) ?? (task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^Merged/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
     : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task), today)
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
-    : 'Waiting for its review.'
+    : 'Waiting for its review.')
   return {
     line, failed: failed > 0,
+    ...(missingCaptures ? { missingCaptures } : {}),
     ...(stopped && failed === 0 ? { checks: stopped.note } : checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
   }
 }
@@ -227,7 +243,7 @@ export function editedSinceReview(task: Pick<ReviewAgainTask, 'status' | 'status
 /** When a review can be requested again. Zero means it can be requested immediately. */
 export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
   if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merged') return undefined
-  if (/^(Merged|Already merged)/.test(task.reviewNotice ?? '') || manualMergeLine(task) !== undefined) return undefined
+  if (personApprovalLine(task) !== undefined || /^(Merged|Already merged)/.test(task.reviewNotice ?? '') || manualMergeLine(task) !== undefined) return undefined
   if (task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return undefined
 
   if (task.reviewAttempt !== undefined) {

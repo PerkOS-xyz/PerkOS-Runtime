@@ -57,6 +57,17 @@ it('header holds the title and stays outside the scrollable main area', async ()
   expect(header.querySelector('h2').textContent).toContain('Fix login')
 })
 
+it('labels unavailable captures separately from failed checks', async () => {
+  await mount({ id: 't1', name: 'Settings proof', status: 'Review', projectId: 'p1', proof: [
+    { label: 'Tests', command: 'npm test', status: 'failed', at: 1 },
+    { label: 'Screenshot 1', command: 'npm run shot', status: 'skipped', at: 2, captureToolFailure: 'Render frame disposed' },
+  ] })
+  expect([...node.querySelectorAll('.task-summary-checks')].map(line => line.textContent)).toEqual([
+    '1 of 1 check failed', '1 capture could not be taken',
+  ])
+  expect(node.querySelector('.proof-list').textContent).toContain('Could not capture (tool)')
+})
+
 it('shows the current Review pace in the summary and the completed round duration in its headline', async () => {
   const min = 60_000
   const now = Date.now()
@@ -257,15 +268,26 @@ it.each(['In progress', 'Review'])('shows the agent note controls and queued his
   expect(node.textContent).toContain('Note to the agent')
   expect(node.textContent).toContain('Queued for the next run')
   expect(node.textContent).toContain('Keep the title')
-  const label = [...node.querySelectorAll('label')].find(label => label.textContent.includes('Note to the agent'))
-  const textarea = label.querySelector('textarea')
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Use blue')
-    textarea.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  const send = [...node.querySelectorAll('button')].find(button => button.textContent === 'Send note')
-  await act(async () => send.click())
-  expect(window.perkos.tasks.note).toHaveBeenCalledWith('t1', 'Use blue', false)
+  const textarea = node.querySelector('.task-dialog-main .field textarea#task-agent-note')
+  const label = textarea.labels[0]
+  expect(label.textContent).toBe('Note to the agent')
+  expect(label.nextElementSibling).toBe(textarea)
+  expect(textarea.rows).toBe(3)
+  expect(css).toMatch(/\.task-agent-note textarea \{[^}]*width: 100%;[^}]*min-height: 0;/)
+  const actions = textarea.nextElementSibling
+  expect(actions.className).toBe('task-agent-note-actions')
+  expect(css).toMatch(/\.task-agent-note-actions \{[^}]*flex-wrap: wrap;[^}]*justify-content: flex-end;/)
+  const buttons = [...actions.querySelectorAll('button')]
+  expect(buttons.map(button => button.textContent)).toEqual(['Send note', 'Stop and restart with this note'])
+  for (const [index, button] of buttons.entries()) {
+    expect(button.disabled).toBe(true)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Use blue')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button.click())
+    expect(window.perkos.tasks.note).toHaveBeenNthCalledWith(index + 1, 't1', 'Use blue', index === 1)
+  }
 })
 
 it('scrolls the wide Actions column independently and reserves 120px for the side column', () => {

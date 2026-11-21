@@ -1,3 +1,49 @@
+import type { SpokenLanguage } from '../../../shared/live-talk'
+import type { MicrophonePermission } from '../../../shared/speech'
+
+function readChoice(key: string): string | null {
+  try { return window.localStorage.getItem(key) } catch { return null }
+}
+
+function saveChoice(key: string, value: string): void {
+  try { window.localStorage.setItem(key, value) } catch { /* Storage is unavailable. */ }
+}
+
+const MICROPHONE = 'perkos.voice.microphone'
+const voiceKey = (language: SpokenLanguage) => `perkos.voice.output.${language}`
+export const microphoneChoice = (): string => readChoice(MICROPHONE) ?? ''
+export const setMicrophoneChoice = (id: string): void => saveChoice(MICROPHONE, id)
+export const savedVoice = (language: SpokenLanguage): string | null => readChoice(voiceKey(language))
+export const setSavedVoice = (language: SpokenLanguage, id: string): void => saveChoice(voiceKey(language), id)
+
+export const SYSTEM_MIC = 'System default microphone'
+export const MIC_FALLBACK = 'The selected microphone is unavailable. Using the system default microphone.'
+export const MIC_ACCESS_HELP = 'Allow microphone access for PerkOS in your system privacy settings, then reopen the app.'
+
+export async function microphonePermission(): Promise<MicrophonePermission> {
+  try {
+    const native = await window.runtimeSpeech?.microphonePermission?.()
+    if (native && native !== 'unknown') return native
+    const permission = await navigator.permissions?.query({ name: 'microphone' as PermissionName })
+    return permission?.state ?? 'unknown'
+  } catch { return 'unknown' }
+}
+
+export async function openMicrophone(id: string): Promise<{ stream: MediaStream; fallback: boolean }> {
+  const audio = { channelCount: 1, sampleRate: 16000, echoCancellation: true }
+  const devices = navigator.mediaDevices
+  if (id) {
+    try {
+      return { stream: await devices.getUserMedia({ audio: { ...audio, deviceId: { exact: id } }, video: false }), fallback: false }
+    } catch (error) {
+      if (!(error instanceof DOMException) || !['NotFoundError', 'OverconstrainedError'].includes(error.name)) throw error
+    }
+  }
+  return { stream: await devices.getUserMedia({ audio, video: false }), fallback: Boolean(id) }
+}
+
+export const voiceMatches = (language: SpokenLanguage, lang: string): boolean => lang.toLowerCase().split(/[-_]/)[0] === language
+
 /**
  * What the person chose about Sparky's voice, kept in this window: whether he answers out loud. The conversation
  * reads and writes it here, and so will Settings.

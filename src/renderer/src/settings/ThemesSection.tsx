@@ -1,10 +1,13 @@
+import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
+import stellarLogo from '../assets/theme-marks/stellar-logo-white.png'
+import { stellarNotices } from '../../../shared/trademarks'
 
-import type { ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
+import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
 type Appearance = NonNullable<Window['perkosTheme']>
 type Form = { kind: 'import'; theme: ThemeFile }
   | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
@@ -13,7 +16,7 @@ type Form = { kind: 'import'; theme: ThemeFile }
 declare global {
   interface Window {
     perkosTheme?: {
-      themes: Readonly<Record<string, { label: string; scheme: ThemeScheme }>>
+      themes: Readonly<Record<string, BuiltInTheme>>
       colorTokens: readonly string[]
       maxBytes: number
       parseTheme: (text: string, bytes: number) => ThemeFile
@@ -22,6 +25,7 @@ declare global {
       serializeColor: (token: string, value: string) => string
       editColor: (value: string, hex: string) => string
       getRevision: () => number
+      getSettingsRevision: () => number
       getCustomTheme: (id: string) => ThemeFile | undefined
       preview: (theme?: ThemeFile) => void
       saveTheme: (theme: ThemeFile) => void
@@ -38,13 +42,35 @@ declare global {
   }
 }
 
+function subscribeToThemeSettings(listener: () => void): () => void {
+  window.addEventListener('perkos:theme-settings-change', listener)
+  return () => window.removeEventListener('perkos:theme-settings-change', listener)
+}
+
+function getThemeSettingsRevision(): number {
+  return window.perkosTheme?.getSettingsRevision() ?? 0
+}
+
+export function GlobalThemeSetting() {
+  useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
+  const appearance = window.perkosTheme
+  if (!appearance) return null
+
+  return <SettingRow label="Global theme" help="Choose the theme to use across the app.">
+    <SettingSelect label="Global theme" value={appearance.getPreference()} onChange={appearance.choose}
+      options={[{ value: 'system', label: 'Match the system' },
+        ...Object.entries(appearance.themes).map(([value, { label }]) => ({ value, label }))]} />
+  </SettingRow>
+}
+
 function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, preview: Element): ThemeFile {
   const style = getComputedStyle(preview)
   const read = (token: string): string => style.getPropertyValue(token).trim()
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
   const tokens: Record<string, string> = {}
-  for (const token of [...appearance.colorTokens, '--radius', '--font-display', '--font-mono']) {
-    tokens[token] = appearance.serializeColor(token, read(token))
+  for (const token of [...appearance.colorTokens, ...styleTokens]) {
+    const value = read(token)
+    if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
   }
   return { name, scheme, version: 1, tokens }
 }
@@ -60,6 +86,10 @@ function downloadTheme(theme: ThemeFile) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
+function StellarNotices() {
+  return <div className="theme-notices">{stellarNotices.map(notice => <p key={notice}>{notice}</p>)}</div>
+}
+
 export function ThemesSection() {
   const appearance = window.perkosTheme
   if (!appearance) return <section className="settings-section"><h3>Themes</h3><p>Theme controls are unavailable.</p></section>
@@ -67,10 +97,12 @@ export function ThemesSection() {
 }
 
 function ThemeControls({ appearance }: { appearance: Appearance }) {
+  useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
-  const [selected, setSelected] = useState(appearance.getPreference)
-  const readSystemThemes = () => ({ dark: appearance.getSystemTheme('dark'), light: appearance.getSystemTheme('light') })
-  const [systemThemes, setSystemThemes] = useState(readSystemThemes)
+  const [stellarFocused, setStellarFocused] = useState(false)
+  const hasNativeAbout = navigator.userAgent.includes('Macintosh') && navigator.userAgent.includes('Electron/')
+  const selected = appearance.getPreference()
+  const choose = appearance.choose
   const [form, setForm] = useState<Form>()
   const [error, setError] = useState('')
   const [reading, setReading] = useState(false)
@@ -80,16 +112,6 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   useEffect(() => {
     if (editing) return () => appearance.preview()
   }, [appearance, editing])
-
-  const refresh = (): void => {
-    setSelected(appearance.getPreference())
-    setSystemThemes(readSystemThemes())
-  }
-
-  const choose = (id: string): void => {
-    appearance.choose(id)
-    refresh()
-  }
 
   const reportError = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : 'The theme could not be opened.')
@@ -118,7 +140,6 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     try {
       if (form.kind === 'rename') appearance.renameTheme(form.id, form.name)
       else appearance.saveTheme(form.theme)
-      refresh()
       cancel()
     } catch (reason) {
       reportError(reason)
@@ -204,23 +225,28 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             {(['dark', 'light'] as const).map(scheme => {
               const label = scheme === 'dark' ? 'Dark theme' : 'Light theme'
               return <SettingRow key={scheme} label={label} help={`Use this theme in ${scheme} mode when matching the system.`}>
-                <SettingSelect label={label} value={systemThemes[scheme]} onChange={id => {
-                  appearance.chooseSystemTheme(scheme, id)
-                  refresh()
-                }} options={Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme)
+                <SettingSelect label={label} value={appearance.getSystemTheme(scheme)} onChange={id => appearance.chooseSystemTheme(scheme, id)}
+                  options={Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme)
                   .map(([value, theme]) => ({ value, label: theme.label }))} />
               </SettingRow>
             })}
           </div>
           <div className="theme-grid" role="group" aria-label="Themes">
-            {Object.entries(appearance.themes).map(([id, { label, scheme }]) => {
+            {Object.entries(appearance.themes).map(([id, { label, scheme, caption, mark }]) => {
               const theme = appearance.getCustomTheme(id)
+              const stellar = mark === 'stellar-logo-white.png'
               return (
                 <div className="theme-entry" key={id} role="group" aria-label={label}>
-                  <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}>
-                    <ThemePreview id={id} theme={theme} />
+                  <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
+                    aria-label={stellar ? 'Stellar theme' : undefined}
+                    onFocus={stellar ? () => setStellarFocused(true) : undefined}
+                    onBlur={stellar ? () => setStellarFocused(false) : undefined}>
+                    <ThemePreview id={id} theme={theme}
+                      mark={stellar ? <img className="theme-preview-mark" src={stellarLogo} alt="" /> : undefined} />
                     <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
                   </button>
+                  {stellar && (selected === id || stellarFocused) && <StellarNotices />}
+                  {caption && <small className="theme-caption">{caption}</small>}
                   <div className="theme-actions">
                     {(['Export', 'Duplicate'] as const).map(action => (
                       <button key={action} type="button" className="ghost" disabled={reading} onClick={event => {
@@ -247,7 +273,6 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                         setError('')
                         try {
                           appearance.deleteTheme(id)
-                          refresh()
                         } catch (reason) {
                           reportError(reason)
                         }
@@ -259,6 +284,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             })}
           </div>
         </>
+      )}
+      {!hasNativeAbout && (
+        <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
+          <h4 id="theme-trademarks-title">Trademarks</h4>
+          <StellarNotices />
+        </section>
       )}
     </section>
   )

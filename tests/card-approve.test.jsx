@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { REVIEW_UPDATE_DRAINING } from '../src/shared/review-exits'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: () => <span>Working</span> }))
@@ -16,7 +17,7 @@ afterEach(async () => {
   root = undefined
   vi.unstubAllGlobals()
 })
-async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined), work = [], agents = []) {
+async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined), work = [], agents = [], computer = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { tasks: { approve }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
   if (!root) {
@@ -24,7 +25,7 @@ async function render(patch = {}, approve = vi.fn().mockResolvedValue(undefined)
     document.body.append(host)
     root = createRoot(host)
   }
-  const crews = [{ nodeId: 'local', name: 'This computer', short: 'This computer', local: true, offline: false, agents }]
+  const crews = [{ nodeId: 'local', name: 'This computer', short: 'This computer', local: true, offline: false, agents, ...computer }]
   await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, ...patch }]} agents={agents} crews={crews} work={work} onEdit={() => {}} />))
   return host.querySelector('.board-card-approve')
 }
@@ -33,7 +34,7 @@ it.each([
   ['queued', 'configured-model', { model: 'previous-run' }, 'Builder · configured-model'],
   ['queued', '', undefined, 'Builder'],
   ['working', 'configured-model', undefined, 'Builder · configured-model'],
-  ['working', 'configured-model', { model: '' }, 'Builder · Unknown model'],
+  ['working', 'configured-model', { model: '' }, 'Builder · configured-model'],
   ['working', 'configured-model', { model: 'reported-model' }, 'Builder · reported-model'],
 ])('shows the model for a %s task with configuration %j and report %j', async (dispatchState, model, observedRuntime, label) => {
   const agent = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'codex', model }
@@ -45,6 +46,16 @@ it('shows the tooltip and accessible name, including tasks without a folder', as
   expect(button.title).toBe('Approve and open a pull request')
   expect(button.getAttribute('aria-label')).toBe(button.title)
   expect((await render({ worktree: undefined })).getAttribute('aria-label')).toBe('Approve')
+})
+it('hides the computer update line while the task waits for the person', async () => {
+  await render({ ownerNode: 'local', result: 'Ready' }, undefined, [], [], { updatingTo: 'abcdef0' })
+  const card = host.querySelector('.board-card')
+  expect(card.textContent).toContain('Ready for your review')
+  expect(card.textContent).not.toContain('abcdef0')
+})
+it('shows the computer update line when an update interrupted the review', async () => {
+  await render({ ownerNode: 'local', reviewNotice: REVIEW_UPDATE_DRAINING }, undefined, [], [], { updatingTo: 'abcdef0' })
+  expect(host.querySelector('.board-card-waits').textContent).toBe('Waits for This computer to update to abcdef0')
 })
 it.each([{ status: 'Backlog' }, { status: 'In progress' }, { status: 'Done' }, { dispatchState: 'awaiting_merge' }, { dispatchState: 'working' }, { dispatchState: 'queued' }, { reviewNotice: 'Merged by Sparky' }])('hides approval for %j', async patch => {
   expect(await render(patch)).toBeNull()
@@ -100,4 +111,26 @@ it('keeps controls separate and the card keyboard reachable', async () => {
   expect(document.activeElement).toBe(open)
   await act(async () => open.click())
   expect(host.querySelector('[role="dialog"]')).not.toBeNull()
+})
+
+it('updates the card and needs-you count as approval opens the pull request', async () => {
+  await render({ result: 'Done', reviewNotice: 'Stopped after 3 reviewer rounds.' })
+  expect(host.querySelector('.needs-you')?.textContent).toContain('1 need you')
+  await render({ result: 'Done', reviewNotice: 'Approved by the person.' })
+  expect(host.querySelector('.board-card-review')?.textContent).toBe('You approved it. Opening the pull request.')
+  expect(host.querySelector('.needs-you')).toBeNull()
+  await render({ result: 'Done', reviewNotice: 'Approved by the person.', dispatchState: 'awaiting_merge' })
+  expect(host.querySelector('.board-card-review')?.textContent).toBe('You approved it. Waiting for its merge turn.')
+  expect(host.textContent).not.toContain('The person stopped it')
+  expect(host.querySelector('.needs-you')).toBeNull()
+})
+
+it.each([
+  'Waiting for the project merge turn for 12s (held by TASK-343 for 30s).',
+  'Merge checks on Omarchy exceeded the project merge turn limit after 3m 10s. The merge will try again.',
+])('shows the merge turn notice after approval: %s', async reviewNotice => {
+  await render({ result: 'Done', approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice })
+  expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
+  expect(host.querySelector('.board-card-review')).toBeNull()
+  expect(host.querySelector('.needs-you')).toBeNull()
 })

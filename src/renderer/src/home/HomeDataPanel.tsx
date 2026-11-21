@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useId, useState } from 'react'
+import { type CSSProperties, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
 import { builderAllowance } from '../builder-allowance'
@@ -72,10 +72,13 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
       <small><b>{used}/{allowed}</b> builder slots{allowance && ` · ${allowance}`}</small>
     </div>}
     {hold !== undefined && <small>{hold}</small>}
+    {computer.idleReason !== undefined && <small>{computer.idleReason}</small>}
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes }: {
+export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, now }: {
+  computers: Computer[] | 'failed' | undefined
+  now: number
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
   onOpenProject: (id: string, orgId: string) => void
@@ -85,21 +88,6 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
   const [selected, setSelected] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [showAllProjects, setShowAllProjects] = useState(false)
-  const [now, setNow] = useState(Date.now)
-  const [computers, setComputers] = useState<Computer[] | 'failed'>()
-  useEffect(() => {
-    let active = true
-    const refresh = () => {
-      setNow(Date.now())
-      void window.perkos.home?.workload?.().then(result => {
-        if (active) setComputers(result.computers)
-      }, () => { if (active) setComputers('failed') })
-    }
-    refresh()
-    const timer = window.setInterval(refresh, 60_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [])
-
   const active = projects.filter(project => project.total > 0)
   const empty = projects.length - active.length
   const focus = projects.find(project => project.projectId === selected) ?? active[0] ?? projects[0]
@@ -134,16 +122,16 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
         {ordered.slice(0, expanded ? undefined : 3).map(item => {
           const project = projectNames.get(item.projectId) ?? item.projectId
           const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
-          const type = item.questionId !== undefined ? 'Question' :
+          const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' :
             item.action === 'open-pull-request' || /^(Ready to merge|Needs a decision)$/.test(item.reason) ? 'Approve' : 'Review'
           const subject = [item.code, item.taskId === undefined ? project : item.name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
-          const sentence = type === 'Question' ? `The coordinator has a question about “${subject}”.` :
+          const sentence = item.mergeStall ? item.reason : type === 'Question' ? `The coordinator has a question about “${subject}”.` :
             type === 'Approve' ? `“${subject}” needs a decision.` : `“${subject}” needs your review.`
           const pr = item.action === 'open-pull-request' ? item.pr : undefined
           const elapsed = age(item)
           return <li key={JSON.stringify([item.orgId, item.projectId, item.taskId, item.questionId])}>
             <span className="home-chip" data-kind={type}>{type}</span>
-            <div><p>{sentence}</p><small>{project} · {computer}</small></div>
+            <div><p>{sentence}</p><small>{project}{!item.mergeStall && ` · ${computer}`}</small></div>
             <div className="home-age" data-overdue={elapsed >= day}>
               <time>{duration(elapsed)}</time><i aria-hidden="true" style={width(Math.max(4, Math.min(100, elapsed / day * 100)))} />
             </div>

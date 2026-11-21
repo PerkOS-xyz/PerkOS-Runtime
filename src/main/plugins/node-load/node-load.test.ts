@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
+import { statfs } from 'node:fs/promises'
 import { freemem, totalmem } from 'node:os'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -9,6 +10,10 @@ import { checkLine } from '../../core/check-line'
 import { builderCapacity } from '../../core/work'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+vi.mock('node:fs/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs/promises')>(),
+  statfs: vi.fn(),
+}))
 
 const ticks = vi.hoisted(() => ({ at: 0 }))
 vi.mock('node:os', async importOriginal => ({
@@ -30,6 +35,26 @@ it('calculates busy CPU from the aggregate deltas across cores', () => {
   expect(cpuBusy(before, after)).toBe(45)
   expect(cpuBusy(before, before)).toBeUndefined()
   expect(cpuBusy(before, after.slice(0, 1))).toBeUndefined()
+})
+
+it('reads available disk space for the data volume and refreshes it every 30 seconds', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const ctx = new Context()
+  const readDisk = vi.mocked(statfs).mockResolvedValueOnce({
+    type: 0, bsize: 8192, frsize: 4096, blocks: 1000, bfree: 500, bavail: 250, files: 0, ffree: 0,
+  }).mockRejectedValueOnce(new Error('Volume unavailable'))
+  await ctx.plugin(NodeLoadSampler, { dataDir: '/app-data', appLoad: undefined })
+  try {
+    await vi.advanceTimersByTimeAsync(28_000)
+    expect(readDisk).toHaveBeenCalledExactlyOnceWith('/app-data')
+    expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBe(250 * 4096)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(readDisk).toHaveBeenCalledTimes(2)
+    expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
 
 it('samples every two seconds, retains ten minutes, and clears its timer on disposal', async () => {
