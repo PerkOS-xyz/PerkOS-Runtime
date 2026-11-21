@@ -32,6 +32,8 @@ it.each<ShotCase>([
   { view: 'desk-composer-sparky-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-project-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
+  { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 1440, height: 900 },
+  { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 520, height: 760 },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
   { view: 'board-notifications-closed', density: undefined, chat: 'open' },
@@ -136,6 +138,7 @@ it.each<ShotCase>([
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(JSON.stringify(readySelector).slice(1, -1))
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
+  if (view === 'sparky-pinned-proposal') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-pinned-proposal .sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (homeKnowledge) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.home-card .home-knowledge .brain canvas')
   if (view === 'home-knowledge-maximized') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('dialog[open] .brain canvas')

@@ -12,6 +12,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
+  ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false) => {
@@ -91,6 +92,15 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
         expect(host.querySelector('.kn-card-overview').textContent).toContain('several computers')
         expect(host.querySelector('.kn-facts').textContent).toContain('Test small tasks on the built-in model.')
       }
+      return
+    }
+    if (view === 'sparky-pinned-proposal') {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      const pinned = panel.querySelector('.project-composer .sparky-pinned-proposal')
+      expect(pinned.nextElementSibling).toBe(panel.querySelector('.composer-box'))
+      expect([...pinned.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Do it', 'Cancel'])
+      expect(panel.querySelector('.transcript [aria-label="Proposed actions"]')).toBeTruthy()
+      expect(panel.querySelector('.transcript').textContent).toContain('The update flow changes merged.')
       return
     }
     if (view === 'sparky-task-stop') {
