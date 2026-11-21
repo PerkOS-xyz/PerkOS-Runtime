@@ -814,7 +814,7 @@ it.each([
   expect(container.querySelector('[data-settings]')).toBeNull()
 })
 
-it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {
+it('applies the open project palette, restores the global palette on exit, and follows it for None', async () => {
   const theme = document.documentElement.dataset
   let go
   window.runtimeLifecycle = { onGo: listener => { go = listener; return () => {} } }
@@ -841,6 +841,14 @@ it('applies the open project palette and restores the app palette on Home, Nodes
     await act(async () => go('settings'))
     expect(container.querySelector('[data-settings]')).not.toBeNull()
     expect(theme.theme).toBe('ember-day')
+
+    await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [{ id: 'p', orgId: 'perkos', name: 'Runtime' }] })))
+    await press('1')
+    await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+    expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+    expect(theme.theme).toBe('ember-day')
+    act(() => window.perkosTheme.choose('matrix'))
+    expect(theme.theme).toBe('matrix')
   } finally {
     act(() => root.unmount())
     root = undefined
