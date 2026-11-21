@@ -77,6 +77,11 @@ it('merges on a legacy computer and then on an updated computer sharing the same
   const success = "Merged by PerkOS Runtime after Reviewer's review"
   const legacy = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
   const stop = AbortSignal.timeout(20_000)
+  const checkHolders: unknown[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async () => {
+    checkHolders.push(await legacy.observe!(stop))
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     ...options, runAttempt: (check, validate) => withMergeTurn(legacy, stop, validate, vi.fn(), vi.fn(), async turn => {
@@ -85,6 +90,7 @@ it('merges on a legacy computer and then on an updated computer sharing the same
     }, { pollMs: 10 }),
   })).toBe(success)
   expect(merged).toBe(true)
+  expect(checkHolders).toEqual([{ code: 'TASK-1', startedAt: expect.any(Number) }])
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
   sh(repo, 'switch', 'main')
   sh(repo, 'merge', '--no-ff', '-m', 'Merge first pull request', 'task')
@@ -104,12 +110,63 @@ it('merges on a legacy computer and then on an updated computer sharing the same
   const store = gitMergeTurnStore(task.pushRepo!, project.id)
   const journal = vi.fn()
   expect(await mergeReviewedTask(repo, project, task, review, 'updated', github, approved, undefined, {
-    ...options, runAttempt: (check, validate) => withMergeTurn(store, stop, validate, vi.fn(), journal, check, {
+    ...options, beforeTurn: vi.fn(), runAttempt: (check, validate) => withMergeTurn(store, stop, validate, vi.fn(), journal, check, {
       pollMs: 10, prepare: async () => ({ computer: 'Updated', limitMs: 30_000 }),
     }),
   })).toBe(success)
   expect(merged).toBe(true)
+  expect(checkHolders).toEqual([{ code: 'TASK-1', startedAt: expect.any(Number) }, undefined])
   expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])
+})
+
+it.each([false, true])('checks while another computer holds the turn and rechecks only if main moves (%s)', async moved => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const holder = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
+  const store = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-2')
+  const stop = AbortSignal.timeout(20_000)
+  const occupied = await holder.take(Date.now() + 30_000, stop)
+  expect(occupied).toBeDefined()
+  const checked: { base: string; holder?: string; feature: string }[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const owner = await store.observe!(stop)
+    checked.push({
+      base: sh(cwd, 'rev-parse', 'HEAD'),
+      holder: typeof owner === 'object' ? owner.code : owner,
+      feature: sh(cwd, 'show', ':feature'),
+    })
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  const waiting = vi.fn()
+  const reusedChecks = vi.fn()
+  const journal = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const api = async (args: string[]) => {
+    if (args.includes('PUT')) expect(await store.observe!(stop)).toMatchObject({ code: 'TASK-2' })
+    return github(args)
+  }
+  const result = mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+    ...options, beforeTurn: vi.fn(), reusedChecks, waitingToRetry: waiting,
+    runAttempt: (finish, validate, notice) => withMergeTurn(store, stop, validate, notice!, journal, finish, { pollMs: 30 }),
+  })
+  try {
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(expect.stringContaining('held by TASK-1')), { timeout: 15_000 })
+    expect(checked).toEqual([{ base: seedBase, holder: 'TASK-1', feature: 'new' }])
+    expect(merged).toBe(false)
+    if (moved) advance('main-only.txt', 'A different task merged\n')
+  } finally {
+    await holder.release(occupied!.lease)
+    await result
+  }
+  expect(await result).toContain('Merged by PerkOS Runtime')
+  expect(checked).toEqual([
+    { base: seedBase, holder: 'TASK-1', feature: 'new' },
+    ...(moved ? [{ base, holder: 'TASK-2', feature: 'new' }] : []),
+  ])
+  expect(reusedChecks).toHaveBeenLastCalledWith(moved ? 'Merge checks ran again because main moved.' : '')
+  if (moved) expect(waiting).toHaveBeenCalledWith(MERGE_BASE_MOVED)
+  expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])
+  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
 })
 
 it('lets the next computer take an abandoned turn at expiry and fences off stale releases', async () => {

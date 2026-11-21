@@ -54,7 +54,7 @@ beforeAll(() => {
 })
 afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
 
-it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' }, ...['check time', 'acceptance', 'branch files', 'send back'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' }, { change: 'send back', phase: 'in turn' }, ...['check time', 'acceptance', 'branch files', 'send back'].map(change => ({ change, phase: 'running' })), ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
@@ -62,6 +62,8 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
   const { base, head, tree } = approvalRefs
+  const inTurn = phase === 'in turn'
+  const movedBase = inTurn ? git(repo, 'commit-tree', base + '^{tree}', '-p', base, '-m', 'Advance main') : base
   scratchPush(dir, origin)
   let merged = false
   let readable = false
@@ -84,13 +86,30 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
           },
         }
       },
-    } : change === 'send back' ? { mergeTurnStore: gitModule.gitMergeTurnStore } : {}),
+    } : change === 'send back' ? {
+      mergeTurnStore: (repoName: string, projectId: string) => {
+        const store = gitModule.gitMergeTurnStore(repoName, projectId)
+        if (!inTurn) return store
+        return {
+          ...store,
+          take: async (...args: Parameters<typeof store.take>) => {
+            const taken = await store.take(...args)
+            if (taken) {
+              // The first check passed. Make the rerun inside the turn block until it is stopped.
+              git(repo, 'push', '-q', 'origin', movedBase + ':refs/heads/main')
+              rmSync(proceed)
+            }
+            return taken
+          },
+        }
+      },
+    } : {}),
     pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
     github: async args => {
       if (args.includes('PUT')) { merged = true; return JSON.stringify({ merged: true }) }
       if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
       if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', head: { sha: head, ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
-      if (args[1] === 'repos/a/b/git/ref/heads/main') { if (phase === 'checked') mutate(); return JSON.stringify({ object: { sha: base } }) }
+      if (args[1] === 'repos/a/b/git/ref/heads/main') { if (phase === 'checked') mutate(); return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } }) }
       throw new Error(`Unexpected GitHub call ${args}`)
     },
   })
@@ -108,16 +127,6 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
   const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
   try {
     await ctx.work.reviewTasks()
-    if (change === 'unreadable turn') {
-      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
-      expect(ctx.projects.task(task.id)?.status).toBe('Review')
-      expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
-        taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
-      }))
-      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
-      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.blocked', expect.anything())
-      readable = true
-    }
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe('Waiting for checks on OTHER')
     mutate = () => {
       if (change === 'update') {
@@ -146,11 +155,30 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     if (phase === 'queued') mutate()
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
     release(); await busy
+    if (change === 'unreadable turn' || change === 'update') {
+      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
+      expect(existsSync(checking)).toBe(true)
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
+      if (change === 'unreadable turn') {
+        expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
+          taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
+        }))
+        readable = true
+      } else {
+        ctx.nodes.updater = undefined
+      }
+    }
     if (phase === 'running') {
       await expect.poll(() => existsSync(checking), mergeWait).toBe(true)
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')
       mutate()
       if (change !== 'send back') writeFileSync(proceed, '')
+    }
+    if (inTurn) {
+      await expect.poll(() => existsSync(checking) && readFileSync(checking, 'utf8'), mergeWait).toBe('xx')
+      expect(journal).toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
+      mutate()
     }
     const shouldMerge = ['none', 'update', 'diff limit', 'check time', 'unreadable turn'].includes(change)
     const notices: Record<string, string> = {
@@ -168,10 +196,16 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
     expect(merged).toBe(shouldMerge)
     if (change === 'send back') {
-      if (phase === 'running') {
+      if (phase === 'running' || inTurn) {
         const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
         expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
-        expect(journal).toHaveBeenCalledWith('info', 'merge.turn_released', expect.objectContaining({ taskId: task.id }))
+      }
+      if (inTurn || phase === 'checked') {
+        expect(journal).toHaveBeenCalledWith('info', 'merge.turn_released', expect.objectContaining({
+          taskId: task.id, data: { version: expect.any(String), expiresAt: expect.any(Number) },
+        }))
+      } else {
+        expect(journal).not.toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
       }
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })
       expect(ctx.projects.task(task.id)?.approvedHead).toBeUndefined()
