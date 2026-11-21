@@ -1,6 +1,7 @@
 import { Cloud, Cpu } from 'lucide-react'
 import type { Bot, RuntimeStatus } from '../../../shared/contract'
 import { modelGroups, modelName, modelPlace, modelValue, readModelValue } from '../../../shared/model-choice'
+import { answers } from '../../../shared/setup'
 import { useOnDevice } from '../remote/device'
 
 /**
@@ -16,12 +17,12 @@ export function ModelSwitch({ bot, runtimes, disabled = false, onChange }: {
 }) {
   const onDevice = useOnDevice()
   const runtime = runtimes.find(each => each.id === bot.runtime)
-  const place = modelPlace(runtime)
+  const place = modelPlace(answers(runtime) ? runtime : undefined)
   const current = modelValue(bot.runtime, bot.model)
   const Mark = runtime?.local === true ? Cpu : Cloud
   const fixed = onDevice || onChange === undefined
   return (
-    <label className="model-switch" data-place={place} title={runtime === undefined ? `${bot.name} has nothing to think with here` : `${bot.name} thinks with ${modelName(runtime, bot.runtime, bot.model)}. ${runtime.where}.`}>
+    <label className="model-switch" data-place={place} title={runtime === undefined || !answers(runtime) ? `${bot.name} has nothing to think with here` : `${bot.name} thinks with ${modelName(runtime, bot.runtime, bot.model)}. ${runtime.where}.`}>
       <Mark size={13} aria-hidden="true" />
       <span className="model-switch-place">{place}</span>
       {fixed

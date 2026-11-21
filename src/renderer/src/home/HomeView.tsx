@@ -1,9 +1,11 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
-import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
+import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -35,7 +37,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, modelProblem, sparkyRecovery, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -54,7 +56,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
    * model for this computer is, when one is downloading; and the way to choose how he thinks. The way is left out
    * on a paired phone or browser, where it is not chosen.
    */
-  lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
+  modelProblem?: SparkyProblem | undefined
+  sparkyRecovery?: SparkyRecoveryControls | undefined
   history: ChatMessage[]
   live: LiveTurn | undefined
   completed?: ChatMessage | undefined
@@ -136,7 +139,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
-  const alone = sparky !== undefined && !talking && live === undefined
+  const alone = sparky !== undefined && !talking && live === undefined && waitingForSparky(history).size === 0
   const say = (text: string, proposalId?: string): void | Promise<boolean> => {
     setTalking(true)
     setDecisionError(undefined)
@@ -157,9 +160,33 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
   const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
 
+  const [workload, setWorkload] = useState<HomeWorkload | 'failed'>()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    let active = true
+    let pending = false
+    const refresh = async (): Promise<void> => {
+      const read = window.perkos.home?.workload
+      if (pending || read === undefined) return
+      pending = true
+      setNow(Date.now())
+      try {
+        const result = await read()
+        if (active) setWorkload(result)
+      } catch {
+        if (active) setWorkload('failed')
+      } finally {
+        pending = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 15_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [summary])
+  const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <HomeDataPanel projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (
         <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}
@@ -208,6 +235,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   return (
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
       <div className="home-dashboard" ref={dashboard}>
+        {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
         {!knowledge && (
           <aside className="home-map-rail" aria-label="What this computer knows">
             <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
@@ -281,15 +309,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
             {lastSaid !== undefined && <p className="home-sparky-heard"><strong>You said</strong> {lastSaid}</p>}
           </div>
         </header>
-        {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
-        {sparky !== undefined && lacksModel !== undefined && (
-          <p className="home-model" role="status">
-            {lacksModel.getting !== undefined
-              // The number is not read out at every step: the sentence is said once.
-              ? <>Getting my model ready<span aria-hidden="true">{lacksModel.getting.percent === undefined ? '' : `: ${lacksModel.getting.percent}%`}</span>. I will answer as soon as it is here.</>
-              : <>{lacksModel.waiting !== undefined ? `I am waiting for ${lacksModel.waiting}.` : 'I have no model to think with yet.'} {lacksModel.onChoose === undefined ? 'How I think is chosen at the computer itself.' : <button type="button" className="link-button" onClick={lacksModel.onChoose}>Choose how I think</button>}</>}
-          </p>
-        )}
+        {sparky !== undefined && modelProblem !== undefined && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}
         {sparky === undefined
           ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
           : (
@@ -298,6 +318,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               draftKey="home"
               speaker={sparky}
               history={alone ? [] : shown}
+              sparkyRecovery={sparkyRecovery}
               live={arriving}
               completed={completed}
               notice={alone ? undefined : decisionError ?? notice}
@@ -305,13 +326,14 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               startAtTop
               empty={null}
               liveTalk={!onDevice}
+              multilineComposer
               showVoiceLabels
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               card={message => {
                 const id = message.id
                 if (message.card?.kind !== 'proposal') return undefined
-                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && id === taskProposalId}
                   blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}

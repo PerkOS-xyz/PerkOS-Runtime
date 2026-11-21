@@ -153,6 +153,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       file: (id, path) => call('tasks.file', id, path),
       writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       finishEditing: id => call('tasks.finishEditing', id),
+      runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
@@ -164,6 +165,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
+      retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
       send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),

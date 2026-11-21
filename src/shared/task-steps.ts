@@ -1,3 +1,4 @@
+import { personApprovalLine } from './review-exits'
 /**
  * The steps a task goes through on its way to Done, as its card shows them: the work, the checks, the review and
  * the merge. Each step says whether it is done, going on now, stopped or still to come, so a glance at the card
@@ -48,9 +49,10 @@ export function taskSteps(mode: Project['review'], task: StepTask, pending?: Pic
 
   // A notice after an approval is about the merge; before one, it is about the review.
   // News of a merge, or of the person's own decision, stops nothing.
-  const notice = task.reviewNotice !== undefined && !/^(Merged|Already merged|Person decided)/.test(task.reviewNotice) ? task.reviewNotice : undefined
+  const approval = personApprovalLine(task)
+  const notice = task.reviewNotice !== undefined && approval === undefined && !/^(Merged|Already merged|Person decided)/.test(task.reviewNotice) ? task.reviewNotice : undefined
   const manual = manualMergeLine(task) !== undefined
-  const approved = task.reviewedBy !== undefined || task.dispatchState === 'awaiting_merge' || manual
+  const approved = approval !== undefined || task.reviewedBy !== undefined || task.dispatchState === 'awaiting_merge' || manual
   const mergeNotice = notice !== undefined && (approved || notice.startsWith('Waiting for you:'))
   const review: TaskStep = working ? { id: 'review', label: 'Review', state: 'todo', note: mode === 'person' ? 'You review it when the work is finished.' : 'A reviewer agent reads it when the work is finished.' }
     : mode === 'reviewer' && notice === REVIEW_AGAIN ? { id: 'review', label: 'Review', state: 'now', note: REVIEW_AGAIN }
@@ -64,8 +66,8 @@ export function taskSteps(mode: Project['review'], task: StepTask, pending?: Pic
     const blocked = manual || task.mergeRequest?.state === 'blocked' || (review.state === 'done' && mergeNotice)
     steps.push({
       id: 'merge', label: 'Merge',
-      state: review.state !== 'done' ? 'todo' : blocked ? 'stopped' : task.dispatchState === 'awaiting_merge' ? 'now' : 'todo',
-      note: review.state !== 'done' ? 'It is merged after it is approved.' : manual ? 'It needs a merge by hand on GitHub.' : blocked ? 'The merge stopped.' : task.dispatchState === 'awaiting_merge' ? 'Approved. Waiting for its merge.' : 'Approved. Waiting for the next step.',
+      state: review.state !== 'done' ? 'todo' : blocked ? 'stopped' : approval !== undefined || task.dispatchState === 'awaiting_merge' ? 'now' : 'todo',
+      note: review.state !== 'done' ? 'It is merged after it is approved.' : manual ? 'It needs a merge by hand on GitHub.' : blocked ? 'The merge stopped.' : approval ?? (task.dispatchState === 'awaiting_merge' ? 'Approved. Waiting for its merge.' : 'Approved. Waiting for the next step.'),
     })
   }
   return steps

@@ -13,7 +13,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { canRepairTask, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
+import { canRepairTask, CHECKS_WITHOUT_CHANGE, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CHECK_TIMEOUT, PERSON_ACTIONS, noticeLine, personApprovalLine, repairsToday, type ReviewExit, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -174,10 +174,11 @@ export function decisionForExit(exit: Pick<ReviewExit, 'kind' | 'reason'>): Deci
   return BY_REASON[exit.reason] ?? (exit.kind === 'retry' ? 'cancelled' : exit.kind === 'none' ? 'running' : 'decide')
 }
 
-const cut = (text: string): string => {
+const shorten = (text: string, limit: number): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length <= MOST_REASON ? flat : `${flat.slice(0, MOST_REASON - 1)}…`
+  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`
 }
+const cut = (text: string): string => shorten(text, MOST_REASON)
 
 const codeNumber = (item: { code?: string }): number => Number(/(\d+)$/.exec(item.code ?? '')?.[1] ?? Number.MAX_SAFE_INTEGER)
 const byCode = (a: { code?: string; name: string }, b: { code?: string; name: string }): number => codeNumber(a) - codeNumber(b) || a.name.localeCompare(b.name)
@@ -212,6 +213,35 @@ function personActionFor(reason: string): string | undefined {
   return NEXT_PERSON_ACTION[reason] ?? PERSON_ACTIONS[reason]
 }
 
+/** Current merge evidence for Sparky's task records and status. */
+export function mergeBlock(project: Project, task: Task, today: number): { reason: string; next: string; automatic?: boolean } | undefined {
+  if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge') return undefined
+  const card = task.mergeRequest
+  const blockedCard = card?.state === 'blocked'
+  const reason = blockedCard ? card.reason : task.reviewNotice
+  if (!reason) return undefined
+  const exit = reviewExit(reason)
+  if (!blockedCard && exit.reason !== 'the pull request has conflicts'
+    && !reason.startsWith('Needs a manual merge on GitHub:') && !reason.startsWith(CHECKS_WITHOUT_CHANGE)) return undefined
+  if (exit.reason === 'the pull request has conflicts') {
+    return canRepairTask(project.selfRepair !== false, task.repair, today)
+      ? { reason, next: 'Sparky brings the latest main next.', automatic: true }
+      : { reason, next: 'Resolve the conflicts and merge the pull request on GitHub.' }
+  }
+  if (reason.startsWith(CHECKS_WITHOUT_CHANGE)) {
+    return { reason, next: 'Fix the failing checks on the default branch so the merge can retry.' }
+  }
+  if (blockedCard && task.approvalBy === 'person' && task.approvedHead === card.head && mergeAgainAfter(reason, card.tries ?? 0) !== undefined) {
+    return { reason, next: 'The merge runs again by itself.', automatic: true }
+  }
+  if (exit.reason === 'it is larger than the merge limit') {
+    return { reason, next: 'Split the change or merge the pull request manually on GitHub.' }
+  }
+  const next = MERGE_CHECK_TIMEOUT.test(reason) ? 'Review the current change and approve it again from the task card.'
+    : personActionFor(exit.reason) ?? 'Open the merge card and address the reason shown there.'
+  return { reason, next }
+}
+
 type Classification = Pick<StatusItem, 'reason' | 'parentId' | 'causeCode' | 'repairing' | 'personAction' | 'activity'> & {
   decision: Decision
   sinceField?: string
@@ -236,6 +266,14 @@ function classify(input: StatusInput, task: Task, today: number): Classification
         causeCode: timedOut ? 'merge-check-timeout' : 'untouched-tests-failed', repairing: true, sinceField: 'mergeRequest' }
     }
   }
+  const block = mergeBlock(project, task, today)
+  if (block !== undefined) {
+    const exit = reviewExit(block.reason)
+    const reason = shorten(block.reason, MOST_REASON - block.next.length - 2)
+    return { decision: block.automatic ? 'running' : 'decide', reason: `${reason}${/[.!?…]$/.test(reason) ? '' : '.'} ${block.next}`,
+      causeCode: exit.reason === 'unknown' || exit.kind === 'none' ? 'merge-blocked' : causeCode(exit.reason),
+      repairing: block.automatic, personAction: block.automatic ? undefined : block.next, sinceField: card?.state === 'blocked' ? 'mergeRequest' : 'reviewNotice' }
+  }
   const autoMerge = task.approvalBy === 'person' && project.mergeAfterApproval && merge === 'ready' && task.approvedHead === card?.head
   if (card !== undefined && merge !== undefined && merge !== 'merged' && merge !== 'merging' && !autoMerge) {
     const pr = pullLabel(card.pr)
@@ -257,6 +295,8 @@ function classify(input: StatusInput, task: Task, today: number): Classification
       ?? (mergeNode === undefined && task.ownerNode === undefined ? input.here : 'Computer unknown'),
     state: card?.state === 'merging' || owner?.startsWith('Merging on') ? 'working' : 'queued',
   })
+  const approval = personApprovalLine(task)
+  if (approval !== undefined && task.dispatchState !== 'awaiting_merge') return { decision: 'running', reason: approval }
   if (task.dispatchState === 'awaiting_merge' && (task.pr || card?.pr)
     && (task.approvalBy === 'person' || (task.approvalBy === undefined && task.reviewNotice === 'Person decided.'))
     && task.reviewNotice !== 'Merge stopped by the person.'
@@ -423,7 +463,7 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   for (const message of open) {
     const task = message.taskId === undefined ? undefined : board.find(each => each.id === message.taskId)
     if (message.taskId !== undefined && (task === undefined || task.status === 'Done' || wasMerged(task))) continue
-    if (task !== undefined && items.get(task.id)?.reason === APPROVED_FOR_MERGE) continue
+    if (task !== undefined && (items.get(task.id)?.reason === APPROVED_FOR_MERGE || personApprovalLine(task) !== undefined)) continue
     const asked = { id: message.id, ...(message.action === undefined ? {} : { action: message.action.kind }) }
     const parentId = message.action?.kind === 'drop-wait' ? message.action.parentId : undefined
     const headline = cut(noticeParts(message, task).headline)

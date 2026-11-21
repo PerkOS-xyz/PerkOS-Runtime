@@ -74,7 +74,10 @@ it('saves Coordinate (no approvals) for a paired device', async () => {
 
 it('defaults reachability to the network and saves Only this computer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const status = { enabled: false, urls: [], devices: [] }
+  const fingerprint = '07C5-A6F2-D320-1B4F'
+  const status = { enabled: false, fingerprint, urls: [], devices: [] }
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
   const setReach = vi.fn(async reach => ({ ...status, reach }))
   const call = vi.fn(async (method, reach) => method === 'remote.status' ? status : setReach(reach))
   window.perkos = buildApi(call, () => () => {})
@@ -82,6 +85,9 @@ it('defaults reachability to the network and saves Only this computer', async ()
   const root = createRoot(container)
   try {
     await act(async () => { root.render(<DevicesSection />) })
+    expect(container.textContent).toContain(`This computer's fingerprint ${fingerprint}`)
+    await act(async () => { container.querySelector('button[aria-label="Copy fingerprint"]').click() })
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(fingerprint)
     const select = container.querySelector('button[aria-label="Who can reach it"]')
     expect(select.textContent).toBe('This computer and your network')
     await act(async () => { select.click() })

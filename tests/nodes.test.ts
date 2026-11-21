@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +8,8 @@ import type { ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contr
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
+import { Log } from '../src/main/core/log'
+import { KEY_CHANGED, NodeKey, type PublicJwk } from '../src/main/core/node-key'
 import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -53,6 +56,7 @@ function echoRuntime(delayMs: number): BotRuntime {
 async function computer(options: { delayMs?: number; serve?: boolean; dataDir?: string } = {}): Promise<Computer> {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'perkos-node-'))
   const ctx = new Context()
+  await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
   await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
@@ -93,6 +97,83 @@ afterEach(async () => {
     await machine.ctx.fiber.dispose()
     rmSync(machine.dataDir, { recursive: true, force: true })
   }
+})
+
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk }[] {
+  return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
+}
+
+function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
+  const legacy = records(machine, file).map(({ key: _key, ...rest }) => rest)
+  writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
+}
+
+it('creates one persistent key on the first run and journals only its fingerprint', async () => {
+  const first = await computer()
+  const key = first.ctx.nodes.key!
+  expect(first.ctx.nodes.self().id).toBe(key.thumbprint)
+  const fingerprint = first.ctx.nodes.self().fingerprint
+  expect(fingerprint).toMatch(/^[0-9A-F]{4}(-[0-9A-F]{4}){3}$/)
+  const secretsFile = join(first.dataDir, 'secrets.json')
+  const stored = readFileSync(secretsFile, 'utf8')
+  expect(Object.keys(JSON.parse(stored))).toEqual(['account/node-key'])
+  await first.ctx.fiber.dispose()
+
+  const second = await computer({ dataDir: first.dataDir })
+  expect(second.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(second.ctx.nodes.self().id).toBe(key.thumbprint)
+  expect(second.ctx.nodes.self().fingerprint).toBe(fingerprint)
+  expect(readFileSync(secretsFile, 'utf8')).toBe(stored)
+  const { entries } = await second.ctx.log.query({ eventPrefix: 'node.key_created' })
+  expect(entries.map(entry => entry.data)).toEqual([{ fingerprint }])
+})
+
+it('pins each public key at pairing and learns each missing key on a legacy link after reconnecting', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  await linkTo(laptop, home)
+
+  expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
+  expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
+  expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBe(home.ctx.nodes.self().fingerprint)
+  expect(home.remote?.status().devices[0]?.fingerprint).toBe(laptop.ctx.nodes.self().fingerprint)
+
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  leaveKeysUnknown(laptop, 'nodes.json')
+  leaveKeysUnknown(home, 'devices.json')
+  expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBeUndefined()
+  await home.remote?.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+
+  expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
+  expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
+  for (const [local, peer] of [[laptop, home], [home, laptop]] as const) {
+    const { entries } = await local.ctx.log.query({ eventPrefix: 'node.key_learned' })
+    expect(entries.map(entry => entry.data)).toEqual([{ fingerprint: peer.ctx.nodes.self().fingerprint }])
+  }
+})
+
+it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keeps the original pin', async changed => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  await linkTo(laptop, home)
+  const from = changed === 'home' ? home : laptop
+  const to = changed === 'home' ? laptop : home
+  const expectedFingerprint = from.ctx.nodes.self().fingerprint
+  const expectedKey = from.ctx.nodes.key!.jwk
+
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  from.ctx.nodes.key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  await home.remote?.enable()
+
+  await until(() => laptop.ctx.nodes.list()[0]?.problem === KEY_CHANGED)
+  expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline')
+  if (changed === 'laptop') expect(home.remote?.status().devices[0]).toMatchObject({ online: false, problem: KEY_CHANGED })
+  expect(records(to, changed === 'home' ? 'nodes.json' : 'devices.json')[0]?.key).toEqual(expectedKey)
+  const { entries } = await to.ctx.log.query({ eventPrefix: 'node.key_mismatch' })
+  expect(entries.map(entry => entry.data)).toEqual([{ expectedFingerprint, fingerprint: from.ctx.nodes.self().fingerprint }])
 })
 
 it('shows the sharing computer’s ended permission and clears it when renewed', async () => {

@@ -8,6 +8,8 @@ import { LiveStore, LiveStoreContext, useLiveTurn } from '../src/renderer/src/ch
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
+import { HomeView } from '../src/renderer/src/home/HomeView'
+import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -83,10 +85,113 @@ const click = async element => { await act(async () => element.click()) }
 const dialog = () => container.querySelector('dialog[open]')
 async function type(element, value) {
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(element, value)
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value)
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('shows the same model notice on Home and in project chat, with one action on the saved reply', async () => {
+  const runtime = { id: sparky.runtime, label: 'Codex', state: 'needs-setup', local: false,
+    models: ['gpt'], defaultModel: 'gpt', actions: [{ id: 'login' }], cli: { installed: true, signedIn: false } }
+  const modelProblem = sparkyAvailability(sparky, [runtime])
+  const openModels = vi.fn()
+  const retry = vi.fn()
+  const sparkyRecovery = { openModels, retry }
+  const request = { id: 'request', at: NOW, role: 'user', content: 'Add a task' }
+  const failure = { id: 'failure', at: NOW, role: 'assistant', replyTo: request.id,
+    content: 'I received your message. I am signed out of Codex on this computer. I kept it so I can try again.',
+    sparkyFailure: { ...modelProblem, runtime: runtime.id, model: '' } }
+  const listeners = new Set()
+  api.onEvent = callback => { listeners.add(callback); return () => listeners.delete(callback) }
+  api.desks.list = async () => []
+  api.knowledge = { scopes: async () => [] }
+  api.projects.sparky.history.mockResolvedValue([request, failure, card])
+  container = document.createElement('div')
+  root = createRoot(container)
+  document.body.append(container)
+  await act(async () => root.render(<>
+    <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[runtime]}
+      modelProblem={modelProblem} sparkyRecovery={sparkyRecovery} history={[]} onSend={() => {}} />
+    <SparkyPanel project={project} sparky={sparky} runtime={runtime} tasks={tasks} computers={1}
+      modelProblem={modelProblem} sparkyRecovery={sparkyRecovery} onRead={() => {}} onNotice={() => {}} />
+  </>))
+  expect([...container.querySelectorAll('.home-model')].map(element => element.textContent))
+    .toEqual(Array(2).fill('I am signed out of Codex on this computer. Sign in under Settings, Models'))
+  expect(container.querySelector('.msg.user small').textContent).toBe('Waiting for Sparky')
+  const reply = [...container.querySelectorAll('.msg.assistant')].find(element => element.textContent.includes('I received your message.'))
+  expect(buttons(reply).map(element => element.textContent)).toEqual(['Sign in under Settings, Models'])
+  await click(button('Sign in under Settings, Models', reply))
+  expect(openModels).toHaveBeenCalledOnce()
+
+  const emit = async message => act(async () => {
+    for (const listener of listeners) listener({ type: 'turn/done', chatId: 'sparky-p', turnId: message.id, botId: sparky.id, message })
+  })
+  await emit({ ...failure, id: 'alternate', sparkyFailure: { ...failure.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen' } } })
+  await click(button('Answer with Qwen this time'))
+  expect(retry).toHaveBeenCalledExactlyOnceWith(request.id)
+  await emit({ id: 'answer', role: 'assistant', content: 'Here is the proposed task.', at: NOW, replyTo: request.id })
+  expect(container.querySelector('.sparky-waiting')).toBeNull()
+  expect(button('Answer with Qwen this time')).toBeUndefined()
+})
+
+const searchField = () => container.querySelector('input[aria-label="Search messages"]')
+const matchCount = () => container.querySelector('.chat-search-count')?.textContent
+const activeMatch = () => container.querySelector('[data-search-match="active"]')
+const searchButton = label => container.querySelector(`.chat-search button[aria-label="${label}"]`)
+
+async function mountSearch() {
+  api.projects.sparky.history.mockResolvedValue([
+    { role: 'user', content: 'Can we check the checkout?', at: NOW - 2 },
+    { role: 'assistant', content: 'Checkout is ready in TASK-384.', at: NOW - 1 },
+    { role: 'assistant', content: 'The price list is in TASK-3840.', at: NOW },
+  ])
+  await mount()
+}
+
+it('finds a word, highlights matches, and scrolls between them and back to the latest message', async () => {
+  await mountSearch()
+  const transcript = container.querySelector('.transcript')
+  const [first, second] = transcript.querySelectorAll('.msg.user, .msg-row')
+  Object.defineProperty(transcript, 'scrollHeight', { value: 800 })
+  transcript.scrollTop = 800
+  vi.spyOn(first, 'getBoundingClientRect').mockImplementation(() => ({ top: 100 - transcript.scrollTop, height: 40 }))
+  vi.spyOn(second, 'getBoundingClientRect').mockImplementation(() => ({ top: 300 - transcript.scrollTop, height: 40 }))
+
+  await type(searchField(), ' Checkout ')
+  expect(matchCount()).toBe('1 of 2')
+  expect(transcript.querySelectorAll('[data-search-match]')).toHaveLength(2)
+  expect(activeMatch()).toBe(first)
+  expect(transcript.scrollTop).toBe(100)
+  await click(searchButton('Next match'))
+  expect(matchCount()).toBe('2 of 2')
+  expect(activeMatch()).toBe(second)
+  expect(transcript.scrollTop).toBe(300)
+  await click(searchButton('Previous match'))
+  expect(activeMatch()).toBe(first)
+  expect(transcript.scrollTop).toBe(100)
+
+  await click(searchButton('Clear search'))
+  expect(searchField().value).toBe('')
+  expect(transcript.querySelector('[data-search-match]')).toBeNull()
+  expect(transcript.scrollTop).toBe(800)
+})
+
+it('finds a complete task code regardless of case', async () => {
+  await mountSearch()
+  await type(searchField(), 'task-384')
+  expect(matchCount()).toBe('1 of 1')
+  expect(activeMatch().textContent).toContain('Checkout is ready in TASK-384.')
+  expect(searchButton('Next match').disabled).toBe(true)
+})
+
+it('shows when no messages match and disables navigation', async () => {
+  await mountSearch()
+  await type(searchField(), 'receipts')
+  expect(matchCount()).toBe('No matches')
+  expect(activeMatch()).toBeNull()
+  expect(searchButton('Next match').disabled).toBe(true)
+  expect(searchButton('Previous match').disabled).toBe(true)
+})
 
 it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
   await mount()
@@ -348,23 +453,50 @@ it.each([
   expect(button('Do it', proposal).disabled).toBe(false)
 })
 
-it('keeps separate stopped-task cards actionable alongside a newer proposal', async () => {
+it('lists stopped-task investigations with their age in notifications and dismisses one or all', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  window.runtimeLifecycle = {}
   const proposal = (id, label) => ({
-    id, role: 'assistant', at: NOW, content: label,
+    id, role: 'assistant', at: NOW - 180_000, content: label,
     card: { kind: 'proposal', available: true, intro: '', rows: [{ label, details: [] }] },
   })
-  api.projects.sparky.history.mockResolvedValue([
-    proposal('task-stop-rounds', 'Compare related diffs'),
-    proposal('task-stop-decision', 'Prepare decision options'),
-    proposal('regular-proposal', 'Create a task'),
-  ])
-  api.projects.sparky.decideProposal = vi.fn().mockResolvedValue()
-  await mount()
-  const actions = [...container.querySelectorAll('[aria-label="Proposed actions"]')]
-  expect(actions.map(section => button('Do it', section).disabled)).toEqual([false, false, false])
-  expect(api.projects.sparky.decideProposal).not.toHaveBeenCalled()
-  await click(button('Do it', actions[0]))
-  expect(api.projects.sparky.decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'task-stop-rounds', true, 'button')
+  const proposals = [1, 2, 3].map(number => proposal('task-stop-' + number, 'Investigate what stopped TASK-' + number))
+  const requested = proposal('regular-proposal', 'Create a task')
+  let history = [...proposals, requested]
+  api.projects.sparky.history.mockImplementation(async () => history)
+  api.projects.sparky.decideProposal = vi.fn(async (_project, id) => {
+    history = history.map(message => message.id === id ? { ...message, card: { ...message.card, available: false } } : message)
+  })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const panel = <SparkyPanel project={project} sparky={sparky} tasks={tasks} computers={1} onNotice={() => {}} onRead={() => {}} />
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} agents={[sparky]} crews={[]} work={[]} onEdit={() => {}} desk={{ sparky: panel }} />))
+  const open = container.querySelector('.desk-rail-sparky')
+  if (open !== null) await click(open)
+  const pinned = container.querySelector('.project-composer [aria-label="Pinned proposal"]')
+  expect(pinned.textContent).toContain('Create a task')
+  expect(pinned.querySelector('time').textContent).toBe('3 min ago')
+  expect(container.querySelector('.sparky-conversation').textContent).not.toContain('Investigate what stopped')
+  await click(container.querySelector('.project-notifications-button'))
+  const notices = container.querySelector('[aria-label="Sparky proposals"]')
+  expect(notices.textContent).toContain('Investigate what stopped TASK-3')
+  expect(notices.querySelector('time').textContent).toBe('3 min ago')
+  await click(button('Dismiss', notices))
+  expect(notices.textContent).not.toContain('Investigate what stopped TASK-3')
+  expect(notices.textContent).toContain('Investigate what stopped TASK-2')
+  expect(container.querySelector('.sparky-pinned-proposal')).toBe(pinned)
+  await click(button('Cancel', pinned))
+  expect(container.querySelector('.sparky-pinned-proposal')).toBeNull()
+  await click(container.querySelector('.project-notifications-button'))
+  await click(button('Dismiss all proposals', container.querySelector('[aria-label="Sparky proposals"]')))
+  expect(container.querySelector('[aria-label="Sparky proposals"]')).toBeNull()
+  expect(api.projects.sparky.decideProposal.mock.calls).toEqual(
+    ['task-stop-3', requested.id, 'task-stop-2', 'task-stop-1'].map(id => ['p', id, false, 'button']),
+  )
 })
 
 it.each(['Do it', 'Cancel', 'stale'])('keeps a proposal just above the composer after news arrives, until %s', async outcome => {
@@ -410,9 +542,9 @@ it.each(['Do it', 'Cancel', 'stale'])('keeps a proposal just above the composer 
   expect(button('Do it', original)).toBeUndefined()
 })
 
-it('unpins a stopped-task proposal when a board update makes it stale', async () => {
+it('unpins a requested proposal when a board update makes it stale', async () => {
   const proposal = {
-    id: 'task-stop-rounds', role: 'assistant', at: NOW, content: 'Compare related diffs',
+    id: 'requested-review', role: 'assistant', at: NOW, content: 'Compare related diffs',
     card: { kind: 'proposal', available: true, intro: '', rows: [{ label: 'Compare related diffs', details: [] }] },
   }
   api.projects.sparky.history.mockResolvedValue([proposal])

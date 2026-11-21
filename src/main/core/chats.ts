@@ -7,12 +7,13 @@ import { RunJournal } from './run-journal'
  * answers and the context it answers with. In a shared conversation several
  * agents speak: the first one answers, then the ones it hands over to.
  */
-import { buildContext, contextBriefs, journalTrim, modelWindow } from './context-budget'
+import { buildContext, contextBriefs, type ContextPart, journalTrim, modelWindow } from './context-budget'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import { builtInStatusReply, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
 import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
@@ -54,6 +55,13 @@ export interface ChatThread {
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
   finish?: (message: ChatMessage, turnId: string, signal: AbortSignal) => ChatMessage | Promise<ChatMessage>
+  sparky?: {
+    canPropose: boolean
+    resume?: string
+    choice?: SparkyModelChoice
+    settled: () => void
+    failure: (bot: Bot, error: string, status?: RuntimeStatus) => SparkyFailure
+  }
   /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
@@ -66,7 +74,17 @@ export interface ChatThread {
   allow?: () => string[] | undefined
 }
 
-type ChatBrief = string | { text: string; required: string }
+type ChatBrief = string | { text: string; required: string; extra?: ContextPart[] }
+
+function briefParts(brief: ChatBrief): ContextPart[] {
+  return [
+    ...contextBriefs(typeof brief === 'string' ? brief : brief.text).map(text => ({
+      name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text,
+    })),
+    ...(typeof brief === 'string' ? [] : brief.extra ?? []),
+    { name: 'Open tasks', priority: 0, required: true, text: typeof brief === 'string' ? '' : brief.required },
+  ]
+}
 
 /** The most teammates who answer after the first speaker, per message. */
 const FOLLOWERS = 3
@@ -85,6 +103,7 @@ export function transcript(messages: readonly ChatMessage[], nameOf: (botId: str
 
 /** How many earlier messages a turn sends to the runtime. */
 const HISTORY_WINDOW = 40
+const SPARKY_TIMEOUT_MS = 120_000
 
 /** Runtimes on this computer that can stand in for each other. */
 const LOCAL_RUNTIMES = ['builtin', 'ollama']
@@ -276,10 +295,12 @@ export class Chats extends Service {
   }
 
   /** Keep a person's message in the transcript even when it does not start a model turn. */
-  recordUserMessage(chatId: string, text: string, messageId?: string): void {
-    this.saveHistory(chatId, [...this.history(chatId), {
+  recordUserMessage(chatId: string, text: string, messageId?: string): ChatMessage {
+    const message: ChatMessage = {
       ...(messageId === undefined ? {} : { id: messageId }), role: 'user', content: text.trim(), at: Date.now(),
-    }])
+    }
+    this.saveHistory(chatId, [...this.history(chatId), message])
+    return message
   }
 
   /** Append a notice from an agent without starting a model turn. */
@@ -345,7 +366,7 @@ export class Chats extends Service {
    * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief'>): { turnId: string; duplicate?: boolean } {
+  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief' | 'sparky'>): { turnId: string; duplicate?: boolean } {
     const extraBrief = options?.brief
     return this.converse({
       id: botId, botId, ...options,
@@ -397,22 +418,64 @@ export class Chats extends Service {
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    this.recordUserMessage(thread.id, content, messageId)
+    const requestId = thread.sparky?.resume ?? `request-${turnId}`
     const controller = new AbortController()
-    this.running.set(thread.id, controller)
+    const user: ChatMessage | undefined = thread.sparky?.resume !== undefined ? undefined : {
+      role: 'user', content, at: Date.now(),
+      ...(messageId === undefined ? {} : { id: messageId }),
+      ...(thread.sparky === undefined ? {} : { id: requestId, sparkyRequest: { canPropose: thread.sparky.canPropose } }),
+    }
+    if (user !== undefined) this.saveHistory(thread.id, [...this.history(thread.id), user])
     this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
-    void this.runAll(thread, content, turnId, controller).finally(() => {
-      this.running.delete(thread.id)
-      if (!this.disposed) this.note(thread.id, undefined)
-    }).catch((error: unknown) => {
+    this.running.set(thread.id, controller)
+    if (thread.sparky !== undefined && user !== undefined) this.ctx.emit('turn/event', {
+      type: 'turn/message', botId: thread.botId, chatId: thread.id, turnId, message: user,
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const run = this.runAll(thread, content, turnId, controller)
+    const completion = thread.sparky === undefined ? run : Promise.race([run, new Promise<void>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const timeout = new DOMException('Sparky timed out.', 'TimeoutError')
+        controller.abort(timeout)
+        reject(timeout)
+      }, SPARKY_TIMEOUT_MS)
+      timer.unref()
+    })])
+    void completion.catch((error: unknown) => {
       if (this.disposed) return
+      const detail = error instanceof Error ? error.message : String(error)
+      if (thread.sparky !== undefined) {
+        if (controller.signal.aborted && controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, bot.id, turnId)
+        else this.sparkyFailure(thread, this.turnBot(bot, thread), turnId, detail)
+        return
+      }
       this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error)
       if (thread.finish !== undefined) this.ctx.emit('turn/event', {
-        type: 'turn/error', botId: thread.botId, chatId: thread.id, turnId,
-        error: error instanceof Error ? error.message : String(error),
+        type: 'turn/error', botId: thread.botId, chatId: thread.id, turnId, error: detail,
       })
-    })
+    }).finally(() => {
+      clearTimeout(timer)
+      this.running.delete(thread.id)
+      if (!this.disposed) {
+        this.note(thread.id, undefined)
+        thread.sparky?.settled()
+      }
+    }).catch(error => this.ctx.get('log')?.error('work.step', 'Finish chat turn', error))
     return { turnId }
+  }
+
+  private sparkyFailure(thread: ChatThread, bot: Bot, turnId: string, error: string, status?: RuntimeStatus): void {
+    const requestId = thread.sparky?.resume ?? `request-${turnId}`
+    if (this.disposed || !this.history(thread.id).some(message => message.id === requestId)) return
+    const failure = thread.sparky!.failure(bot, error, status)
+    this.ctx.get('log')?.write('warn', 'sparky.turn_failed', {
+      agentId: bot.id, runId: turnId, projectId: thread.projectId, data: { reason: failure.kind, requestId },
+    })
+    const statusText = error.startsWith(builtInStatusReply + '\n') ? error.slice(builtInStatusReply.length + 1) : ''
+    this.postOnce(thread.id, {
+      id: turnId, role: 'assistant', botId: bot.id, at: Date.now(), replyTo: requestId, sparkyFailure: failure,
+      content: `I received your message. ${failure.sentence} I kept it so I can try again.${statusText === '' ? '' : '\n\n' + statusText}`,
+    })
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
@@ -426,6 +489,11 @@ export class Chats extends Service {
     }
   }
 
+  private turnBot(bot: Bot, thread: ChatThread): Bot {
+    const choice = thread.sparky?.choice
+    return choice === undefined ? bot : { ...bot, runtime: choice.runtime, model: choice.model ?? '', effort: '' }
+  }
+
   /** @returns the answer, empty when there was none. */
   private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController): Promise<string> {
     const { id: chatId } = thread
@@ -433,22 +501,31 @@ export class Chats extends Service {
     const emit = (event: CoreEvent): void => {
       if (!this.disposed) this.ctx.emit('turn/event', event)
     }
-    const bot = this.ctx.bots.get(botId)
-    if (bot === undefined) {
+    const configured = this.ctx.bots.get(botId)
+    if (configured === undefined) {
       emit({ type: 'turn/error', botId, chatId, turnId, error: 'That agent no longer exists.' })
       return ''
     }
+    const bot = this.turnBot(configured, thread)
     // In a shared conversation the error says whose it is.
     const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
+    const fail = (error: string, status?: RuntimeStatus): void => {
+      if (thread.sparky === undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(error) })
+      else this.sparkyFailure(thread, bot, turnId, error, status)
+    }
     const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
     const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
     journalRun.runtime = bot.runtime
     journalRun.watch(controller.signal)
-    const picked = await this.pick(bot).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+    const picked = await this.pick(bot, thread.sparky?.choice === undefined).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
     if (this.disposed) { journalRun.finish(controller.signal); return '' }
+    if (thread.sparky !== undefined && controller.signal.aborted) {
+      if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)
+      return ''
+    }
     if ('error' in picked) {
       journalRun.finish(controller.signal, true)
-      emit({ type: 'turn/error', botId, chatId, turnId, error: whose(picked.error) })
+      fail(picked.error, 'status' in picked ? picked.status : undefined)
       return ''
     }
     const { runtime, status, model } = picked
@@ -458,7 +535,7 @@ export class Chats extends Service {
     const limit = this.ctx.get('usage')?.check(bot) ?? {}
     if (limit.stop !== undefined) {
       journalRun.finish(controller.signal, true)
-      emit({ type: 'turn/error', botId, chatId, turnId, error: whose(limit.stop) })
+      fail(limit.stop, status)
       return ''
     }
     const source = model === '' ? status.label : `${status.label} · ${model}`
@@ -502,44 +579,48 @@ export class Chats extends Service {
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
       const context = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
-      const brief = typeof context === 'string' ? context : context.text
-      const required = typeof context === 'string' ? '' : context.required
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
-      let speaker = brief === '' && required === '' ? bot : { ...bot, instructions: [bot.instructions, brief, required].filter(Boolean).join('\n\n') }
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
-      const history = this.history(chatId).filter(message => message.card === undefined)
-      const recent = history.slice(-HISTORY_WINDOW)
+      const stored = this.history(chatId)
+      const requestId = thread.sparky?.resume ?? `request-${turnId}`
+      const waiting = waitingForSparky(stored)
+      const history = stored.filter(message => message.card === undefined && message.sparkyFailure === undefined
+        && (message.id === undefined || !waiting.has(message.id)))
+      const request = thread.sparky?.resume === undefined ? undefined : stored.find(message => message.id === requestId)
+      // A resumed turn ends with the original request, even if newer messages have since arrived.
+      const recent = (request === undefined ? history : [...history, request]).slice(-HISTORY_WINDOW)
       const nameOf = (id: string | undefined): string => this.ctx.bots.get(id ?? '')?.name ?? 'An agent'
       const asMessages = (texts: string[]): ChatMessage[] => recent.map((message, i) => ({ ...message, content: texts[i]! }))
       const messagesOf = (texts: string[]): ChatMessage[] => shared
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
-      const briefs = contextBriefs(brief)
-      const offset = 2 + briefs.length
+      const briefs = briefParts(context)
+      const offset = 1 + briefs.length
       const parts = [
         { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
-        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
-        { name: 'Open tasks', priority: 0, required: true, text: required },
+        ...briefs,
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
-      if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
+      const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
+      const speaker = instructions === bot.instructions ? bot : { ...bot, instructions }
       const messages = messagesOf(fitted.slice(offset))
       let identity = journalRun.identity
-      if (runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
+      if (thread.sparky?.choice === undefined && runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
       const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
+          if (thread.sparky !== undefined && controller.signal.aborted) break
           journalRun.chunk(chunk)
           if (this.disposed) return ''
           if (chunk.type === 'identity') {
             identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
             journalRun.identity = identity
-            if (runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
+            if (thread.sparky?.choice === undefined && runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
             continue
           }
           if (chunk.type === 'text') {
@@ -580,18 +661,49 @@ export class Chats extends Service {
     } finally { journalRun.finish(controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
+    if (thread.sparky !== undefined) {
+      if (controller.signal.aborted) {
+        if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)
+        return ''
+      }
+      if (failure !== undefined || !answer.trim()) {
+        fail(failure ?? 'The agent returned an empty answer.', status)
+        return ''
+      }
+    }
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
-      const message = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal)
+      const finished = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal)
       if (this.disposed) return ''
+      if (thread.sparky !== undefined && controller.signal.aborted) {
+        if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)
+        return ''
+      }
+      if (thread.sparky !== undefined && !finished.content.trim() && finished.card === undefined) {
+        fail('The agent returned an empty answer.', status)
+        return ''
+      }
+      const message = thread.sparky === undefined ? finished : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
       this.saveHistory(chatId, [...this.history(chatId), message])
+      if (thread.sparky?.resume !== undefined) this.ctx.get('log')?.write('info', 'sparky.turn_resumed', {
+        ...journalFields, data: { requestId: thread.sparky.resume },
+      })
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
     else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
     return answer
+  }
+
+  private stopSparky(thread: ChatThread, botId: string, turnId: string): void {
+    const replyTo = thread.sparky?.resume ?? `request-${turnId}`
+    if (this.history(thread.id).some(message => message.id === replyTo)) {
+      this.postOnce(thread.id, { id: turnId, role: 'assistant', botId, replyTo, content: 'Stopped.', at: Date.now() })
+    } else {
+      this.ctx.emit('turn/event', { type: 'turn/error', botId, chatId: thread.id, turnId, error: 'Stopped.' })
+    }
   }
 
   /** A turn on the agent engine: the agent works in the conversation's folder with tools. */
@@ -637,22 +749,18 @@ export class Chats extends Service {
     let failure: string | undefined
     let stopped = false
     try {
-      const brief = typeof turn.brief === 'string' ? turn.brief : turn.brief.text
-      const required = typeof turn.brief === 'string' ? '' : turn.brief.required
-      const briefs = contextBriefs(brief)
-      const offset = 2 + briefs.length
+      const briefs = briefParts(turn.brief)
+      const offset = 1 + briefs.length
       const window = await modelWindow(turn.runtime, turn.model)
       if (this.disposed) return ''
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
-        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
-        { name: 'Open tasks', priority: 0, required: true, text: required },
+        ...briefs,
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
-      const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
-      persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, brief, required].filter(part => part.trim() !== '').join('\n\n')
+      persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
@@ -737,7 +845,7 @@ export class Chats extends Service {
    * @param bot - the agent.
    * @returns the runtime, its status and the model, or a sentence saying why none can answer.
    */
-  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
+  async pick(bot: Bot, allowLocalFallback = true): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await this.ctx.runtimes.read(own)
     if (this.disposed) return { error: 'Chat stopped.' }
@@ -746,7 +854,7 @@ export class Chats extends Service {
       const model = bot.model !== '' && own.oneModel !== true ? bot.model : own.id === 'codex' ? '' : ownStatus.defaultModel
       return { runtime: own, status: ownStatus, model }
     }
-    if (LOCAL_RUNTIMES.includes(bot.runtime)) {
+    if (allowLocalFallback && LOCAL_RUNTIMES.includes(bot.runtime)) {
       for (const id of LOCAL_RUNTIMES) {
         const other = id === bot.runtime ? undefined : this.ctx.runtimes.get(id)
         const otherStatus = other === undefined ? undefined : await this.ctx.runtimes.read(other)

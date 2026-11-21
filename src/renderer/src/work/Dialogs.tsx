@@ -371,6 +371,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const baseBlock = canRetryMergeCard(task?.mergeRequest) ? task?.mergeRequest : undefined
   const retryMerge = task && (canRetryOwnerMerge(task) ? task.id : baseBlock?.id)
   const [shipping, setShipping] = useState(false)
+  const [checkingFresh, setCheckingFresh] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
@@ -431,6 +432,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
+  const freshChecks = async () => {
+    if (!task) return
+    setCheckingFresh(true)
+    setError(undefined)
+    try { await window.perkos.tasks.runFreshChecks(task.id) }
+    catch (failure) { setError(reason(failure)) }
+    finally { setCheckingFresh(false) }
+  }
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
@@ -644,8 +654,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
+              {mergeReuse && <ul className="proof-list" aria-label="Reused merge checks">
+                {mergeReuse.split('\n').map((line, index) => <li key={index}>{line}</li>)}
+              </ul>}
+              {inReview && !onDevice && task?.worktree && task.dispatchState !== 'awaiting_merge' && !task.reviewAttempt && task.proof?.some(line => line.command) &&
+                <button type="button" className="ghost" disabled={checkingFresh || shipping} onClick={() => void freshChecks()}>
+                  {checkingFresh ? 'Running fresh checks…' : 'Run fresh checks'}
+                </button>}
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
-                editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
+                editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'
                       : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}

@@ -7,7 +7,7 @@
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou } from '../shared/needs-you'
-import { isWorkRetryNotice, noticeLine, repairsToday, reviewExit } from '../shared/review-exits'
+import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 import { latestSendBackReason } from '../shared/review-reasons'
@@ -106,7 +106,7 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
   const notices: Notice[] = []
   for (const task of tasks) {
     const notice = task.reviewNotice
-    if (isWorkRetryNotice(notice)) continue
+    if (isWorkRetryNotice(notice) || personApprovalLine(task) !== undefined) continue
     if (notice?.startsWith('Merged by PerkOS Runtime')) {
       const mergedKey = `merge:${task.id}:${notice}`
       if ((hub || task.ownerNode === self) && told.first(mergedKey, seeding)) notices.push({ key: mergedKey, projectId, title: taskLabel(task), body: notice })

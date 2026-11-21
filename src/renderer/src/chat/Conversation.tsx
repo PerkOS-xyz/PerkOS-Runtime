@@ -1,5 +1,7 @@
+import { waitingForSparky } from '../../../shared/sparky-recovery'
+import { SparkyRecoveryAction, type SparkyRecoveryControls } from './SparkyRecovery'
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUp, AudioLines, Square, Volume2, VolumeX } from 'lucide-react'
+import { ArrowUp, AudioLines, ChevronDown, ChevronUp, Square, Volume2, VolumeX, X } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
 import { DictationControl } from './DictationButton'
@@ -117,7 +119,7 @@ function ReplyText({ text, bubble }: { text: string; bubble: boolean }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, projectComposer = false, startAtTop = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -147,9 +149,10 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   onAnswer?: (approvalId: string, allow: boolean) => Promise<void>
   compact?: boolean
   messageBubbles?: boolean
-  projectComposer?: boolean
+  multilineComposer?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
+  searchable?: boolean
   /** Offer a live conversation: the agent listens, answers out loud and listens again. Only on this computer. */
   liveTalk?: boolean
   showVoiceLabels?: boolean
@@ -159,18 +162,68 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   /** Handle a spoken reply to an app card and return the id of the result to wait for. */
   onSpokenSend?: (text: string, proposalId: string) => string | undefined
   onStop: () => void
+  sparkyRecovery?: SparkyRecoveryControls | undefined
 }) {
   const scroller = useRef<HTMLDivElement>(null)
-  // Follow the latest message while the person is at the bottom. Anything that
-  // grows later, such as the lead filling in, keeps the end in view.
+  // Keep the end in view while the person is following the latest message.
   const follow = useRef(!startAtTop)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [selection, setSelection] = useState(0)
+  const term = query.trim().toLowerCase().replace(/\s+/g, ' ')
+  const searching = term !== ''
+  const matches = useMemo(() => {
+    const found = new Map<number, number>()
+    if (term === '') return found
+    const taskCode = /^task-\d+$/.test(term) ? new RegExp(`\\b${term}\\b`) : undefined
+    history.forEach((message, index) => {
+      const content = message.content.toLowerCase()
+      if (taskCode?.test(content) ?? content.replace(/\s+/g, ' ').includes(term)) found.set(index, found.size)
+    })
+    return found
+  }, [history, term])
+  const selected = Math.min(selection, matches.size - 1)
+  const activeMatch = useRef<HTMLDivElement>(null)
+
+  const updateSearch = (value: string): void => {
+    setQuery(value)
+    setSelection(0)
+  }
+  const moveMatch = (direction: number): void => {
+    if (matches.size > 0) setSelection((selected + direction + matches.size) % matches.size)
+  }
+
+  const wasSearching = useRef(false)
+  useEffect(() => {
+    const element = scroller.current
+    if (element === null) return
+    if (searching) {
+      const row = activeMatch.current
+      if (row !== null) {
+        const bounds = row.getBoundingClientRect()
+        const inset = Math.max(0, (element.clientHeight - bounds.height) / 2)
+        element.scrollTop += bounds.top - element.getBoundingClientRect().top - inset
+      }
+    } else if (wasSearching.current) {
+      follow.current = true
+      element.scrollTop = element.scrollHeight
+    }
+    wasSearching.current = searching
+  }, [searching, matches, selected, term])
   const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
   const liveAuthor = authorOf(live?.botId)
   const settled = useMemo(() => {
     const days = new Set<string>()
+    const waiting = waitingForSparky(history)
     const now = new Date()
     return history.map((message, index) => {
+      const match = matches.get(index)
+      const active = match !== undefined && match === selected
+      const highlight = {
+        'data-search-match': match === undefined ? undefined : active ? 'active' : 'true',
+        ref: active ? activeMatch : undefined,
+      }
       const when = messageTime(message.at, now)
       const divider = when !== undefined && !days.has(when.day)
       if (when !== undefined) days.add(when.day)
@@ -179,27 +232,34 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       if (message.role === 'user') return (
         <Fragment key={message.id ?? `${message.at}-${index}`}>
           {dateDivider}
-          <div className="msg user">{message.content}{timestamp}</div>
+          <div className="msg user" {...highlight}>{message.content}
+            {message.id !== undefined && waiting.has(message.id) && <small className="sparky-waiting">Waiting for Sparky</small>}
+            {timestamp}
+          </div>
         </Fragment>
       )
       const author = authorOf(message.botId)
       return (
         <Fragment key={message.id ?? `${message.at}-${index}`}>
           {dateDivider}
-          <div className="msg-row" data-workload={message.card?.kind === 'workload' || undefined}>
+          <div className="msg-row" {...highlight} data-workload={message.card?.kind === 'workload' || undefined}>
             <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
             <div className="msg assistant">
               <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
+              {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
+                && <SparkyRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} controls={sparkyRecovery} />}
               {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
             </div>
           </div>
         </Fragment>
       )
     })
-  }, [history, speaker, team, compact, card, messageBubbles])
+  }, [history, speaker, team, compact, card, messageBubbles, matches, selected, sparkyRecovery])
 
+  const searchInProgress = useRef(searching)
+  searchInProgress.current = searching
   useEffect(() => {
     const element = scroller.current
     if (element === null) return
@@ -208,9 +268,10 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       const last = element.lastElementChild
       if (last?.hasAttribute('data-workload') && last !== shownWorkload) {
         shownWorkload = last
+        if (searchInProgress.current) return
         follow.current = false
         element.scrollTop += last.getBoundingClientRect().top - element.getBoundingClientRect().top
-      } else if (follow.current) element.scrollTop = element.scrollHeight
+      } else if (follow.current && !searchInProgress.current) element.scrollTop = element.scrollHeight
     }
     const sizes = new ResizeObserver(toEnd)
     const watch = (): void => {
@@ -230,7 +291,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
 
   // An answer on its way: follow it, even when it started from a quick start.
   useEffect(() => {
-    if (live === undefined) return
+    if (live === undefined || searchInProgress.current) return
     follow.current = true
     const element = scroller.current
     if (element !== null) element.scrollTop = element.scrollHeight
@@ -243,6 +304,30 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
 
   return (
     <>
+      {searchable && (
+        <div className="chat-search" role="search" aria-label="Chat messages">
+          <input ref={searchInput} type="search" aria-label="Search messages" placeholder="Search messages" value={query}
+            onChange={event => updateSearch(event.currentTarget.value)}
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                updateSearch('')
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                moveMatch(event.shiftKey ? -1 : 1)
+              }
+            }} />
+          {searching && <>
+            <span className="chat-search-count" role="status">{matches.size === 0 ? 'No matches' : `${selected + 1} of ${matches.size}`}</span>
+            <button type="button" className="ghost" aria-label="Previous match" title="Previous match" disabled={matches.size < 2} onClick={() => moveMatch(-1)}><ChevronUp aria-hidden="true" /></button>
+            <button type="button" className="ghost" aria-label="Next match" title="Next match" disabled={matches.size < 2} onClick={() => moveMatch(1)}><ChevronDown aria-hidden="true" /></button>
+          </>}
+          {query !== '' && <button type="button" className="ghost" aria-label="Clear search" title="Clear search" onClick={() => {
+            updateSearch('')
+            searchInput.current?.focus()
+          }}><X aria-hidden="true" /></button>}
+        </div>
+      )}
       <div
         ref={scroller}
         className="transcript"
@@ -276,7 +361,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       {dock}
       <Composer
         key={draftKey}
-        {...{ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, projectComposer, liveTalk, showVoiceLabels, onStop }}
+        {...{ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, multilineComposer, liveTalk, showVoiceLabels, onStop }}
         {...(onTalk === undefined ? {} : { onTalk })}
         {...(onSpokenSend === undefined ? {} : { onSpokenSend })}
         onSend={onSend}
@@ -286,9 +371,9 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   )
 }
 
-function Composer({ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, projectComposer, liveTalk, showVoiceLabels, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
+function Composer({ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, multilineComposer, liveTalk, showVoiceLabels, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
   Parameters<typeof Conversation>[0],
-  'speaker' | 'history' | 'live' | 'completed' | 'notice' | 'placeholder' | 'draftKey' | 'above' | 'foot' | 'compact' | 'projectComposer' | 'liveTalk' | 'showVoiceLabels' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
+  'speaker' | 'history' | 'live' | 'completed' | 'notice' | 'placeholder' | 'draftKey' | 'above' | 'foot' | 'compact' | 'multilineComposer' | 'liveTalk' | 'showVoiceLabels' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
 > & { onTypedSend: (text: string) => void | Promise<boolean> }) {
   const [draft, showDraft] = useState(() => draftKey === undefined ? '' : readSparkyDraft(draftKey))
   const currentDraft = useRef(draft)
@@ -324,7 +409,7 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
   }
 
   const voiceControl = talking && (
-    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.on : undefined} aria-pressed={showVoiceLabels ? undefined : talk.on} aria-label={showVoiceLabels ? undefined : 'Live conversation'} disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
+    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.on : undefined} aria-pressed={showVoiceLabels ? undefined : talk.on} aria-label={showVoiceLabels ? 'Live' : 'Live conversation'} disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
       <AudioLines size={18} aria-hidden="true" />
       {showVoiceLabels && <span>Live</span>}
     </button>
@@ -334,21 +419,23 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
   const failedOnLiveLine = talk.state.failed === true && line === dictationError
   const voiceButtons = (
     <>
-      <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={projectComposer || failedOnLiveLine} />
+      <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={multilineComposer || failedOnLiveLine} />
       {voiceControl}
       {talking && talk.voice && (showVoiceLabels || talk.on) && (
-        <button type="button" className="ghost live-mute" data-voice={talk.muted ? 'off' : 'on'} aria-pressed={showVoiceLabels ? talk.muted : undefined} aria-label={showVoiceLabels ? undefined : talk.muted ? `Voice off. Press to hear ${speaker.name}` : `Voice on. Press to mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only. Press to hear him.` : `${speaker.name} answers out loud. Press to mute him.`} onClick={() => talk.setMuted(!talk.muted)}>
+        <button type="button" className="ghost live-mute" data-voice={talk.muted ? 'off' : 'on'} aria-pressed={showVoiceLabels ? talk.muted : undefined} aria-label={showVoiceLabels ? 'Mute' : talk.muted ? `Voice off. Press to hear ${speaker.name}` : `Voice on. Press to mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only. Press to hear him.` : `${speaker.name} answers out loud. Press to mute him.`} onClick={() => talk.setMuted(!talk.muted)}>
           {talk.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
           <span>{showVoiceLabels ? 'Mute' : talk.muted ? 'Voice off' : 'Voice on'}</span>
         </button>
       )}
     </>
   )
+  const emptyDraft = draft.trim() === ''
+  const focusableSend = multilineComposer && foot !== undefined
   const box = (
-    <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
+    <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={!multilineComposer && foot !== undefined ? 'true' : undefined}>
       <div className="composer-row">
         <textarea
-          rows={projectComposer ? 3 : 1}
+          rows={multilineComposer ? 3 : 1}
           value={draft}
           placeholder={placeholder}
           aria-label={placeholder}
@@ -360,26 +447,27 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
             }
           }}
         />
-        {!projectComposer && voiceButtons}
+        {!multilineComposer && voiceButtons}
         {live !== undefined
           ? <button type="button" className="ghost send-stop" aria-label="Stop" title="Stop the answer" onClick={onStop}><Square size={14} aria-hidden="true" /></button>
-          : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={draft.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>}
+          : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={!focusableSend && emptyDraft} aria-disabled={focusableSend && emptyDraft ? true : undefined}><ArrowUp size={18} aria-hidden="true" /></button>}
+        {multilineComposer && foot !== undefined && <div className="composer-foot">{foot}</div>}
       </div>
-      {foot !== undefined && <div className="composer-foot">{foot}</div>}
+      {!multilineComposer && foot !== undefined && <div className="composer-foot">{foot}</div>}
     </div>
   )
   return (
     <div className="composer" data-compact={compact}>
-      {!projectComposer && above}
+      {(!multilineComposer || foot !== undefined) && above}
       {saveFailed && <p role="alert">Sparky’s draft could not be saved.</p>}
       {line !== '' && <p className="live-line" role={talk.state.failed === true ? 'alert' : 'status'} data-phase={talk.state.phase} data-failed={talk.state.failed}>{line}</p>}
-      {projectComposer ? (
+      {multilineComposer ? (
         <>
           {dictationError && !failedOnLiveLine && <p className="live-line" role="alert" data-failed="true">{dictationError}</p>}
           <div className="project-composer">
-            {above}
+            {foot === undefined && above}
             {box}
-            {talk.dictation.supported && <div className="project-composer-voice">{voiceButtons}</div>}
+            {talk.dictation.supported && <div className="project-composer-voice" data-voice-labels={showVoiceLabels}>{voiceButtons}</div>}
           </div>
         </>
       ) : box}

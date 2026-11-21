@@ -95,7 +95,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing',
+  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -873,6 +873,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return taskFile(task.worktree, path)
     }),
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
+    'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
     [PR_DIAGNOSIS]: (projectId, taskId) => {
@@ -938,8 +939,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
     'home.send': (message, spokenProposalId) => {
-      if (!host.local) throw new Error('Use Sparky’s Home chat in the PerkOS Runtime window to propose task changes.')
-      return ctx.sparkyDesk.sendHome(text(message, 'message'), proposalWindow, optionalText(spokenProposalId, 'proposal'))
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      return ctx.sparkyDesk.sendHome(text(message, 'message'), host.local, proposalWindow, optionalText(spokenProposalId, 'proposal'))
+    },
+    'home.retrySparky': (chatId, requestId) => {
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'))
     },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
@@ -954,6 +959,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,
         ...(result.idleReason === undefined ? {} : { idleReason: result.idleReason, waitingGroups: result.waitingGroups }),
+        ...(result.idleNotice === undefined ? {} : { idleNotice: result.idleNotice }),
       }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that

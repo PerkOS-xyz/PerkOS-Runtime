@@ -174,13 +174,25 @@ it('offers all three blocked-proof actions on full and compact cards', async () 
   expect(approve.mock.calls).toEqual([[task.id], [task.id]])
 })
 
+it('shows when a passing check was reused in both card layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const note = 'Reused the passing run from 15:02 (same code)'
+  const tasks = [{ ...task, status: 'Review', proof: [{ label: 'Tests', status: 'passed', command: 'npm test', reusedFrom: 1, note, at: 2 }] }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain(note)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain(note)
+})
+
 it('pulses only moving pills and only when reduced motion is off', () => {
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   const animations = css.split('\n').filter(line => line.includes('.board-state-pill') && line.includes('animation:'))
   expect(animations).toHaveLength(1)
   expect([...animations[0].matchAll(/data-state='(\w+)'/g)].map(match => match[1])).toEqual(['working', 'reviewing', 'merging'])
   expect(css).toContain(`@media (prefers-reduced-motion: no-preference) {\n${animations[0]}\n}`)
-  expect(css).toContain(".board-card[data-needs-you='true']:not(.board-compact-task) { border-color: var(--ember-soft); box-shadow: inset 3px 0 0 var(--ember-soft); }")
+  expect(css).toContain(".board-card[data-needs-you='true']:not(.board-compact-task) { border-color: var(--ember-soft); box-shadow: var(--shadow-style, inset 3px 0 0 var(--ember-soft)); }")
 })
 
 it('shows that a fresh review follows an edit even when checks passed and self-repair is off', async () => {
@@ -309,11 +321,9 @@ it('mounts Done in batches and resets the batch when the project or cycle change
   expect(host.querySelectorAll('[data-status="Backlog"] .board-card')).toHaveLength(20)
   await approachEnd()
   expect(cards()).toHaveLength(20)
-  const select = host.querySelector('[aria-label="Cycle"]')
-  await act(async () => {
-    select.value = 'past'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  const select = host.querySelector('button[aria-label="Cycle"]')
+  await act(async () => select.click())
+  await act(async () => host.querySelector('[role="listbox"][aria-label="Cycle"] [role="option"]').click())
   expect(cards()).toHaveLength(10)
   await approachEnd()
   expect(cards()).toHaveLength(20)
@@ -831,4 +841,20 @@ it('shows a moved build’s destination wait in both board layouts', async () =>
       expect(host.querySelector(card).textContent).toContain(waitNotice)
     }
   }
+})
+
+it.each([
+  ['merging', 'Waiting for the project merge turn for 45s (held by TASK-343).'],
+  ['retry', 'The project merge turn did not open within 5 minutes, so the merge will try again after 2 minutes.'],
+])('shows the %s turn notice on full and compact cards', async (state, reason) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const merging = { ...project, merger: { nodeId: 'merger', name: 'Merger' } }
+  const waiting = { ...task, status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person',
+    mergeRequest: { id: 'turn', pr: 'https://github.com/a/b/pull/1', state, reason, summary: '' } }
+  await act(async () => root.render(<ProjectBoard project={merging} tasks={[waiting]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.merge-approval [role="status"]').textContent).toBe(reason)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task [role="status"]').textContent).toBe(reason)
 })

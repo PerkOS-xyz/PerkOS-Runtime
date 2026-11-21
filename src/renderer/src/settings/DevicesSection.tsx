@@ -1,3 +1,4 @@
+import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
@@ -75,6 +76,7 @@ export function DevicesSection() {
         <p>Open your agents from your phone or another computer on this network, or on your Tailscale network. Your agents, chats and keys stay on this computer; the other device shows them.</p>
       </div>
 
+      <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>
           <b>{status.enabled ? (status.reach === 'local' ? 'Programs on this computer can reach the board' : 'Other devices can reach this computer') : 'Remote access is off'}</b>
@@ -124,6 +126,8 @@ export function DevicesSection() {
               <div>
                 <b>{device.name}</b>
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
+                {device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
+                {device.problem !== undefined && <span role="alert">{device.problem}</span>}
                 {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
               {device.scope !== undefined && (

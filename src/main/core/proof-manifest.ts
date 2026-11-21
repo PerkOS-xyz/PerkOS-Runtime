@@ -1,4 +1,5 @@
 export const SHOT_MANIFEST = '.perkos/proof/shots.json'
+export const SHOT_MANIFEST_DIR = '.perkos/proof/shots'
 export const MAX_SHOTS = 8
 
 /** Read each side independently and keep the first occurrence of each shot in input order. */
