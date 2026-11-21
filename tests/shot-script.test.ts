@@ -27,6 +27,8 @@ it.each([
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
   { view: 'settings', density: undefined, chat: 'closed' },
+  { view: 'settings-updates-waiting', density: undefined, chat: 'closed', height: 1000, readySelector: '.settings-update-status' },
+  { view: 'settings-updates-current', density: undefined, chat: 'closed', height: 1000, readySelector: '.settings-update-status' },
   { view: 'voice', density: undefined, chat: 'closed', readySelector: '.speech-models' },
   { view: 'account', density: undefined, chat: 'closed', readySelector: '#profile-name' },
   { view: 'devices', density: undefined, chat: 'closed' },

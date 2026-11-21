@@ -1,4 +1,6 @@
 [
+  {"size":"1280x1000","view":"settings-updates-waiting"},
+  {"size":"1280x1000","view":"settings-updates-current"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"520x1600","view":"settings-models"},
   {"size":"1280x800","view":"settings"},
