@@ -138,10 +138,17 @@ export function DevicesSection() {
                 </div>
               )}
               {device.scope === 'coordinate' && (
-                <div className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
-                  <span>May create and edit agents</span>
-                  <SettingSwitch label="May create and edit agents" checked={device.manageAgents === true}
-                    onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
+                <div className="devices-agents">
+                  <div title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
+                    <span>May create and edit agents</span>
+                    <SettingSwitch label="May create and edit agents" checked={device.manageAgents === true}
+                      onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
+                  </div>
+                  <div title="This device can delete a whole project, including its tasks and chat. A deleted project cannot be brought back.">
+                    <span>May delete projects</span>
+                    <SettingSwitch label="May delete projects" checked={device.removeProjects === true}
+                      onChange={on => run(() => window.perkos.remote.setRemoveProjects(device.id, on))} />
+                  </div>
                 </div>
               )}
               {device.permission === undefined && <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>{device.computer ? 'End link' : 'Unpair'}</button>}
