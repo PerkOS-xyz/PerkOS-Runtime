@@ -1392,6 +1392,9 @@ export interface ChatMessage {
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
   card?: import('./sparky-status').SparkyCard
+  /** Full actions on a project proposal card, and per-action outcomes on its result. */
+  sparkyProposal?: import('./sparky-proposal').RememberedAction[]
+  sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
 }
 
 /** Events the core pushes to clients. */
