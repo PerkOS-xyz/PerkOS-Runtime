@@ -549,7 +549,7 @@ export class Nodes extends Service {
       throw new Error('That link request expired.')
     }
     const { url, channel, key, accountId } = pending
-    // A dropped connection can recover while the request is still waiting.
+    // Silent: a dropped connection leaves the request pending so the next poll can retry until expiry.
     const response = await this.ask(url, '/pair/computer/status', { id, poll: channel.poll }).catch(() => undefined)
     if (response === undefined || response.status === 202) return undefined
     if (response.status === 403 || response.status === 410) this.waiting.delete(id)
