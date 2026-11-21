@@ -674,6 +674,12 @@ describe("a project's own chat with Sparky", () => {
       expect(cards(history(), 'status')).toHaveLength(3)
       expect(history().at(-1)?.content).toContain('Merged since the last status: 0')
       expect(requests).toHaveLength(2)
+
+      ctx.projects.createTask({ projectId: project.id, name: 'Check shipping' })
+      answer = 'The shipping task is on the board.'
+      api['projects.sparky.send']!(project.id, 'Summarize the shipping task.')
+      await until(() => history().at(-1)?.content === answer)
+      expect(cards(history(), 'status')).toHaveLength(3)
     } finally { await ctx.fiber.dispose() }
   })
 
