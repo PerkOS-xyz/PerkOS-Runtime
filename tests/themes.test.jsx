@@ -104,7 +104,8 @@ it('shares one live global preference between General and Themes and restores it
   chooseGlobalTheme('Shared theme')
   expect(card('Shared theme').getAttribute('aria-pressed')).toBe('true')
   expect(localStorage.getItem('perkos.theme')).toBe(custom)
-  expect(Object.keys(localStorage).sort()).toEqual(['perkos.theme', 'perkos.theme.custom'])
+  const storedKeys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+  expect(storedKeys.sort()).toEqual(['perkos.theme', 'perkos.theme.custom'])
 
   act(() => root.unmount())
   window.eval(boot)
