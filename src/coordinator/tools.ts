@@ -45,7 +45,7 @@ export const tools = [
   tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
   tool('task_captures', 'List the proof captures shown on the task card, newest attempt first. Use the task ID or code.', { project: string, task: string }, ['project', 'task']),
   tool('task_capture', 'Read a proof capture as a PNG image. Use the image ID from task_captures.', { project: string, task: string, image: string }, ['project', 'task', 'image']),
-  tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
+  tool('sparky_questions', 'Read unanswered questions for the person, excluding rule proposals by default. Pass rules: true to read only open rule proposals.', { project: string, rules: { type: 'boolean' } }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
@@ -159,7 +159,10 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   }
   if (name === 'sparky_questions') {
     const data = await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [input.project])
-    return data.messages.filter(m => m.to === 'person' && m.ok !== true).map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
+    const rulesOnly = input.rules === true
+    return data.messages
+      .filter(m => m.to === 'person' && m.ok !== true && (m.action?.kind === 'accept-rule') === rulesOnly)
+      .map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
   }
   if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
   if (name === 'task_create') {

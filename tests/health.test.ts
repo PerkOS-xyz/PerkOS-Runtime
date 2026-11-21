@@ -202,17 +202,39 @@ it.each(['passed', 'failed', 'unavailable'] as const)('handles an untouched fail
     ctx.log.flush()
     const journal = await ctx.log.query({ eventPrefix: 'health.flaky-test' })
     expect(journal.entries[0]?.msg).toContain(`${ctx.nodes.self().name} looks overloaded (load average 8, 6, 4)`)
-  } else {
+  } else if (status === 'failed') {
     await vi.waitFor(() => expect(fixes()).toHaveLength(1))
     expect(fixes()[0]?.prompt).toContain('waits for the worker')
-    if (status === 'failed') {
-      expect(fixes()[0]?.prompt).toContain(`failed on main (${commit}) on Studio`)
-      expect(fixes()[0]?.prompt).toContain('Peer test output')
-    } else expect(fixes()[0]?.prompt).toContain('could not run on another available computer')
+    expect(fixes()[0]?.prompt).toContain(`failed on main (${commit}) on Studio`)
+    expect(fixes()[0]?.prompt).toContain('Peer test output')
+  } else {
+    await vi.waitFor(() => expect(remote).toHaveBeenCalledTimes(2))
+    expect(fixes()).toHaveLength(0)
+    expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(0)
   }
   expect(remote.mock.calls.map(([node, method, args]) => [node, method, args])).toEqual([
     ['older', MAIN_TEST_CALL, [made.id, TEST_FILE]], ['studio', MAIN_TEST_CALL, [made.id, TEST_FILE]],
   ])
+  if (status === 'unavailable') {
+    failedCheck(ctx, tasks[0]!)
+    await vi.waitFor(() => expect(remote).toHaveBeenCalledTimes(4))
+    expect(fixes()).toHaveLength(0)
+    expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(0)
+  }
+})
+
+it('defers an untouched failure when all linked computers are offline', async () => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+    { id: 'studio', name: 'Studio', url: '', state: 'offline', linkedAt: 0, queued: [] },
+  ])
+  const remote = vi.spyOn(ctx.nodes, 'call')
+  for (const task of tasks) failedCheck(ctx, task)
+  expect(remote).not.toHaveBeenCalled()
+  expect(ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)).toHaveLength(0)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(0)
 })
 
 it('needs three different tasks and ignores changed files and passing checks', async () => {
