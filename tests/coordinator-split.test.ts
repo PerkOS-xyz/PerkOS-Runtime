@@ -62,9 +62,11 @@ function board(ctx: Context, prompt = 'Do the change', acceptance = 'Screenshots
   return { project, task, author }
 }
 
-it.each([false, true])('creates split parts with only original requirements (proposed additions: %s)', async withAdditions => {
+it.each([[false, false], [true, true]])('creates split parts with only original requirements (proposed additions: %s, omission: %s)', async (withAdditions, withOmission) => {
   const ctx = await machine()
-  const { project, task } = board(ctx, '1. Update the parser.\n2. Update the caller.', 'Parser tests pass. Caller tests pass.')
+  const proof = 'Run the proof tests.'
+  const { project, task } = board(ctx, '1. Update the parser.\n2. Update the caller.',
+    'Parser tests pass. Caller tests pass.' + (withOmission ? ' ' + proof : ''))
   const extraWork = 'Reuse the screenshot list.'
   const extraCheck = 'Leave the screenshot list unchanged.'
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
@@ -77,7 +79,7 @@ it.each([false, true])('creates split parts with only original requirements (pro
   expect(await ctx.coordinator.rethink(task.id, extraWork)).toBe(true)
   expect(ctx.projects.board(project.id)).toEqual([
     expect.objectContaining({ name: 'Parser', prompt: 'Update the parser.', acceptance: 'Parser tests pass.' }),
-    expect.objectContaining({ name: 'Caller', prompt: 'Update the caller.', acceptance: 'Caller tests pass.' }),
+    expect.objectContaining({ name: 'Caller', prompt: 'Update the caller.', acceptance: 'Caller tests pass.' + (withOmission ? '\n- ' + proof : '') }),
   ])
   const [message] = ctx.coordinator.messages(project.id)
   if (withAdditions) {
@@ -86,6 +88,8 @@ it.each([false, true])('creates split parts with only original requirements (pro
   } else {
     expect(message?.text).not.toContain('removed')
   }
+  if (withOmission) expect(message?.text).toContain(`added “${proof}” to “Caller”`)
+  else expect(message?.text).not.toContain('Sparky added')
 })
 
 it.each([false, true])('inherits the builder only when eligible (excluded: %s)', async excluded => {
@@ -122,7 +126,7 @@ it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part with
   expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
   expect(ctx.projects.board(project.id)).toHaveLength(2)
   expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
-    .toBe('Works.\n\nAlso check: Run tests and check the layout')
+    .toBe('Works.\n\nAlso check:\nRun tests and check the layout\n- Checked')
 })
 
 it.each([true, false])('keeps the task together when first cannot build or only one remains (%s)', async firstMissing => {
@@ -270,7 +274,7 @@ it('waits for Sparky to approve a size split and preserves every whole-task chec
   const first = ctx.projects.task(task.id)!
   expect(ctx.projects.board(project.id)).toHaveLength(2)
   expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
-    .toBe('Second works.\n\nAlso check: Check the result\n\nAlso check, from the whole task: ' + task.acceptance)
+    .toBe('Second works.\n\nAlso check:\nCheck the result\n- Checked.\n- Screenshots at three widths and tests pass\n\nAlso check, from the whole task: ' + task.acceptance)
   expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
     text: expect.stringContaining('removed “Add screenshots at five widths.” because it was not found in the original task'),
   }))

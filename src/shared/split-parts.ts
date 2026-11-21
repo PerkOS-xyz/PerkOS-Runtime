@@ -37,3 +37,19 @@ export function keepSplitRequirements(
   }).join('').trim()
   return { name: part.name, prompt: keep(part.prompt), acceptance: keep(part.acceptance) }
 }
+
+export function restoreSplitRequirements(
+  parts: readonly { name: string; prompt: string; acceptance: string }[], original: ReadonlySet<string>, changes: string[],
+): void {
+  const last = parts.at(-1)
+  if (last === undefined) return
+  const missing = new Set(original)
+  for (const part of parts) {
+    for (const requirement of originalSplitRequirements(part)) missing.delete(requirement)
+  }
+  if (missing.size === 0) return
+  last.acceptance = [last.acceptance, ...Array.from(missing, requirement => `- ${requirement}`)].filter(Boolean).join('\n')
+  for (const requirement of missing) {
+    changes.push(`Sparky added “${requirement}” to “${last.name}” because the proposed parts did not cover it.`)
+  }
+}
