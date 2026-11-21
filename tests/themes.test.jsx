@@ -142,6 +142,13 @@ it('shows system matching in General and keeps the saved dark and light pair', a
   act(() => media.dispatchEvent(new Event('change')))
   expect(document.documentElement.dataset.theme).toBe('golden-hour')
   expect(globalTheme().textContent).toBe('Match the system')
+
+  act(() => system.click())
+  expect(globalTheme().textContent).toBe('Golden hour')
+  act(() => system.click())
+  expect(globalTheme().textContent).toBe('Match the system')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
 })
 
 it('applies a theme from its card and saves it on this computer', () => {
