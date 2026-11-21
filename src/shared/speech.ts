@@ -35,8 +35,11 @@ export interface SpeechStatus {
   models: SpeechModelStatus[]
 }
 
+export type MicrophonePermission = 'granted' | 'denied' | 'restricted' | 'not-determined' | 'prompt' | 'unknown'
+
 /** Desktop only. Audio never enters the API shared with linked computers. */
 export interface SpeechApi {
+  microphonePermission?(): Promise<MicrophonePermission>
   /** Download the model in use where it is missing, going on from what already arrived, and load it. */
   ready(): Promise<void>
   /** Stop a download that is running. What arrived stays, and the next `ready` goes on from there. */

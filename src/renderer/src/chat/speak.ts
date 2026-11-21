@@ -1,7 +1,9 @@
 import { type SpokenLanguage, spokenLanguage, spokenLimitMs, spokenPieces } from '../../../shared/live-talk'
 
+import { savedVoice, voiceMatches } from './voice-settings'
+
 /** A voice of this computer, as far as choosing one goes. */
-export interface VoiceChoice { name: string; lang: string; default?: boolean; localService?: boolean }
+export interface VoiceChoice { voiceURI?: string; name: string; lang: string; default?: boolean; localService?: boolean }
 
 /** The plain, natural voices of each language by name, best first: a system also lists novelty and robotic ones. */
 const NATURAL: Record<SpokenLanguage, readonly string[]> = {
@@ -23,12 +25,19 @@ const plainName = (name: string): string => name.normalize('NFD').replace(/[\u03
  */
 export function voiceFor<T extends VoiceChoice>(language: SpokenLanguage, voices: readonly T[], region: string): T | undefined {
   const tag = (value: string): string => value.toLowerCase().replace('_', '-')
-  const speaks = voices.filter(voice => tag(voice.lang).startsWith(language))
+  const speaks = voices.filter(voice => voiceMatches(language, voice.lang))
   const here = tag(region)
   const spain = here.endsWith('-es')
   const names = language === 'es' ? [...NATURAL.es].sort((a, b) => Number(OF_SPAIN.includes(a) !== spain) - Number(OF_SPAIN.includes(b) !== spain)) : NATURAL[language]
   const natural = names.map(name => speaks.find(voice => plainName(voice.name) === name)).find(voice => voice !== undefined)
   return speaks.find(voice => voice.default === true) ?? natural ?? speaks.find(voice => tag(voice.lang) === here) ?? speaks.find(voice => voice.localService === true) ?? speaks[0]
+}
+
+export function selectedVoice<T extends VoiceChoice>(language: SpokenLanguage, voices: readonly T[], region: string): T | undefined {
+  const saved = savedVoice(language)
+  if (saved === null || saved === 'automatic') return voiceFor(language, voices, region)
+  return (saved ? voices.find(voice => voice.localService && voice.voiceURI === saved && voiceMatches(language, voice.lang)) : undefined)
+    ?? voices.find(voice => voice.default && voiceMatches(language, voice.lang))
 }
 
 /** The tag a piece is said under when no voice was chosen for it. */
@@ -79,7 +88,7 @@ export function speak(text: string, onEnd: () => void, onStep?: (step: 'speak-st
     const mine = new SpeechSynthesisUtterance(piece)
     saying = mine
     // The voices arrive a moment after the window opens: each piece looks again, and the tag stands in until then.
-    const voice = voiceFor(language, typeof window.speechSynthesis.getVoices === 'function' ? window.speechSynthesis.getVoices() : [], typeof navigator === 'undefined' ? '' : navigator.language)
+    const voice = selectedVoice(language, typeof window.speechSynthesis.getVoices === 'function' ? window.speechSynthesis.getVoices() : [], typeof navigator === 'undefined' ? '' : navigator.language)
     if (voice !== undefined) mine.voice = voice
     mine.lang = voice?.lang ?? TAG[language]
     // Each piece moves on once, by its end or by its time.

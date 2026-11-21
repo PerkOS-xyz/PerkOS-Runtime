@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { MIC_ACCESS_HELP, microphoneChoice, openMicrophone, SYSTEM_MIC } from './voice-settings'
 import pcmWorkletUrl from './pcm-worklet.js?no-inline&url'
 
 /** Dictation on this computer: one recording at a time, cut where the person stops speaking. */
@@ -8,6 +9,9 @@ export interface Dictation {
   /** Empty when idle; otherwise what it is doing, in words the person reads. */
   state: string
   error: string
+  microphone: string
+  microphoneFallback: boolean
+  microphoneDenied: boolean
   /** How loud the microphone is and for how long it has recorded. Read with `useMeter`: it changes many times a second, and only what shows it should draw again. */
   meter: Meter
   /** Start, or stop and read what was said when it is recording. */
@@ -43,6 +47,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   const api = typeof window === 'undefined' ? undefined : window.runtimeSpeech
   const [state, setState] = useState('')
   const [error, setError] = useState('')
+  const [microphone, setMicrophone] = useState(SYSTEM_MIC)
+  const [microphoneFallback, setMicrophoneFallback] = useState(false)
+  const [microphoneDenied, setMicrophoneDenied] = useState(false)
   // Kept outside the component's own state: a frame arrives about thirty times a second, and a conversation must not draw itself again for each.
   const level = useRef({ level: 0, seconds: 0 })
   const watching = useRef(new Set<() => void>())
@@ -52,9 +59,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   })
   const setMeter = (next: { level: number; seconds: number }): void => { level.current = next; for (const listener of watching.current) listener() }
   // The microphone as it is open now, and whether it stays open once a recording ends.
-  const mic = useRef<{ stream: MediaStream; context: AudioContext; node: AudioWorkletNode } | undefined>(undefined)
+  const mic = useRef<{ stream: MediaStream; choice: string; context: AudioContext; node: AudioWorkletNode } | undefined>(undefined)
   const kept = useRef(false)
-  const active = useRef<{ id: string; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean } | undefined>(undefined)
+  const active = useRef<{ id: string; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean; unwatch: () => void } | undefined>(undefined)
   // A recording being read: a new one waits for it, since the computer reads one at a time.
   const reading = useRef<Promise<void> | undefined>(undefined)
   const alive = useRef(true)
@@ -74,13 +81,17 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     const session = active.current
     active.current = undefined
     // Its frames go nowhere from here on. The microphone closes with it, unless a live conversation keeps it.
-    if (session) session.node.port.onmessage = null
+    if (session) {
+      session.unwatch()
+      session.node.port.onmessage = null
+    }
     if (!kept.current) closeMic()
     return session
   }
   const fail = (failure: unknown): void => {
-    const why = failure instanceof DOMException && (failure.name === 'NotAllowedError' || failure.name === 'PermissionDeniedError')
-      ? 'Microphone access was denied. Allow microphone access for PerkOS in system privacy settings, then reopen the app.' : String(failure)
+    const denied = failure instanceof DOMException && ['NotAllowedError', 'PermissionDeniedError'].includes(failure.name)
+    setMicrophoneDenied(denied)
+    const why = denied ? `Microphone access was denied. ${MIC_ACCESS_HELP}` : String(failure)
     setError(why)
     setState('')
     failed.current?.(why)
@@ -122,6 +133,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     const mine = ++run.current
     const going = (): boolean => alive.current && run.current === mine
     setError('')
+    setMicrophoneDenied(false)
+    setMeter({ level: 0, seconds: 0 })
+    const choice = microphoneChoice()
     setState('Getting speech ready')
     // The one before is still being read: this one starts when that is done.
     if (reading.current !== undefined) {
@@ -138,12 +152,16 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     try {
       // A microphone kept from the turn before is used as it is. One whose device went away, or whose audio stopped
       // running (the computer slept, the output changed), is opened again: it would record a turn that never ends.
-      if (mic.current !== undefined && (mic.current.stream.getTracks().some(track => track.readyState === 'ended') || ['closed', 'suspended', 'interrupted'].includes(mic.current.context.state))) closeMic()
+      if (mic.current !== undefined && (mic.current.choice !== choice || mic.current.stream.getTracks().some(track => track.readyState === 'ended') || ['closed', 'suspended', 'interrupted'].includes(mic.current.context.state))) closeMic()
       let open = mic.current
       if (open === undefined) {
         // Permission is requested only after the person clicks. Downloads follow permission.
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true }, video: false })
+        setMicrophoneFallback(false)
+        const input = await openMicrophone(choice)
+        stream = input.stream
         if (!going()) return undo()
+        setMicrophone(stream.getAudioTracks?.()[0]?.label || SYSTEM_MIC)
+        setMicrophoneFallback(input.fallback)
       }
       await api.ready()
       preparing = false
@@ -160,7 +178,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
         made.port.start()
         context.createMediaStreamSource(stream).connect(made)
         made.connect(context.destination) // The processor outputs silence.
-        open = { stream, context, node: made }
+        open = { stream, choice, context, node: made }
         mic.current = open
         // Handed over: from here the microphone is closed as a whole.
         stream = undefined
@@ -172,7 +190,13 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
       // The microphone it was to record from was closed under it (the conversation ended): nothing is recorded.
       if (mic.current !== open) { await api.cancel(id); busy.current = false; setState(''); return }
       const node = open.node
-      const session = { id, node, queue: Promise.resolve(), dropped: false }
+      const tracks = open.stream.getTracks()
+      const ended = (): void => { if (active.current === session) void stop() }
+      const session = {
+        id, node, queue: Promise.resolve(), dropped: false,
+        unwatch: () => tracks.forEach(track => track.removeEventListener?.('ended', ended)),
+      }
+      tracks.forEach(track => track.addEventListener?.('ended', ended))
       active.current = session
       setState('Recording')
       let samples = 0
@@ -195,6 +219,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
           if (alive.current) fail(failure)
         })
       }
+      if (tracks.some(track => track.readyState === 'ended')) ended()
     } catch (failure) {
       undo()
       // A microphone that could not record is not kept: the next start opens it again.
@@ -215,6 +240,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     supported: api !== undefined,
     state,
     error,
+    microphone,
+    microphoneFallback,
+    microphoneDenied,
     meter: meter.current,
     toggle: () => void start(),
     begin: () => { if (active.current === undefined && !busy.current) void start() },

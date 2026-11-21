@@ -1,0 +1,27 @@
+import { expect, it } from 'vitest'
+import { runShot } from '../../../../tests/shot-fixture'
+
+it('captures the Nodes list directly', async () => {
+  const result = await runShot({ view: 'nodes' })
+  expect(result.query.shot).toBe('nodes')
+  expect(result.scripts).toHaveLength(1)
+  expect(result.captured).toBe(1)
+  expect(result.exitCode).toBe(0)
+})
+
+it.each([
+  { chat: 'open', width: 1440 },
+  { chat: 'closed', width: 2000 },
+])('paints the Nodes map after checking it is centered with the panel $chat', async ({ chat, width }) => {
+  const result = await runShot({ view: 'nodes-map', chat, width, height: 960 })
+  expect(result.query.shot).toBe('nodes-map')
+  expect(result.scripts).toHaveLength(3)
+  expect(result.scripts[1]).toContain('Cannot run commands')
+  expect(result.scripts[1]).toContain('Math.abs(left - expectedGap)')
+  expect(result.scripts[1]).toContain(`const panelOpen = ${chat !== 'closed'}`)
+  expect(result.scripts[1]).toContain(`innerWidth !== ${width}`)
+  expect(result.scripts[1]).toContain('of [4, 1, 3, 4]')
+  expect(result.painted).toBe(true)
+  expect(result.captured).toBe(0)
+  expect(result.exitCode).toBe(0)
+})

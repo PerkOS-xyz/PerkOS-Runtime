@@ -10,7 +10,7 @@ import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { GlobalThemeSetting, ThemesSection } from './ThemesSection'
-import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { MicrophoneTest, VoiceSample, type VoiceTestShot } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
@@ -18,8 +18,9 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot, nodes = [] }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot, voiceShot, nodes = [] }: {
   shot?: boolean
+  voiceShot?: VoiceTestShot
   nodes?: readonly ComputerVersion[]
   tab: SettingsTab
   onTab: (tab: SettingsTab) => void
@@ -146,8 +147,8 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       }],
       voice: [
         { names: ['Voice model'], content: <SpeechSetting /> },
-        { names: ['Test the microphone'], content: <MicrophoneTest /> },
-        { names: ['Hear the voice'], content: <VoiceSample /> },
+        { names: ['Microphone', 'Test the microphone'], content: <MicrophoneTest shot={voiceShot} /> },
+        { names: ['Hear the voice', 'English voice', 'Spanish voice'], content: <VoiceSample shot={voiceShot} /> },
       ],
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],

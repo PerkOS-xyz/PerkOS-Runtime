@@ -1,8 +1,11 @@
+import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
+import stellarLogo from '../assets/theme-marks/stellar-logo-white.png'
+import { stellarNotices } from '../../../shared/trademarks'
 
 import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
 type Appearance = NonNullable<Window['perkosTheme']>
@@ -65,7 +68,7 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
   const read = (token: string): string => style.getPropertyValue(token).trim()
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
   const tokens: Record<string, string> = {}
-  for (const token of [...appearance.colorTokens, '--radius', '--font-display', '--font-mono']) {
+  for (const token of [...appearance.colorTokens, ...styleTokens]) {
     const value = read(token)
     if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
   }
@@ -83,6 +86,10 @@ function downloadTheme(theme: ThemeFile) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
+function StellarNotices() {
+  return <div className="theme-notices">{stellarNotices.map(notice => <p key={notice}>{notice}</p>)}</div>
+}
+
 export function ThemesSection() {
   const appearance = window.perkosTheme
   if (!appearance) return <section className="settings-section"><h3>Themes</h3><p>Theme controls are unavailable.</p></section>
@@ -92,6 +99,8 @@ export function ThemesSection() {
 function ThemeControls({ appearance }: { appearance: Appearance }) {
   useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
+  const [stellarFocused, setStellarFocused] = useState(false)
+  const hasNativeAbout = navigator.userAgent.includes('Macintosh') && navigator.userAgent.includes('Electron/')
   const selected = appearance.getPreference()
   const choose = appearance.choose
   const [form, setForm] = useState<Form>()
@@ -223,14 +232,20 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             })}
           </div>
           <div className="theme-grid" role="group" aria-label="Themes">
-            {Object.entries(appearance.themes).map(([id, { label, scheme, caption }]) => {
+            {Object.entries(appearance.themes).map(([id, { label, scheme, caption, mark }]) => {
               const theme = appearance.getCustomTheme(id)
+              const stellar = mark === 'stellar-logo-white.png'
               return (
                 <div className="theme-entry" key={id} role="group" aria-label={label}>
-                  <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}>
-                    <ThemePreview id={id} theme={theme} />
+                  <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
+                    aria-label={stellar ? 'Stellar theme' : undefined}
+                    onFocus={stellar ? () => setStellarFocused(true) : undefined}
+                    onBlur={stellar ? () => setStellarFocused(false) : undefined}>
+                    <ThemePreview id={id} theme={theme}
+                      mark={stellar ? <img className="theme-preview-mark" src={stellarLogo} alt="" /> : undefined} />
                     <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
                   </button>
+                  {stellar && (selected === id || stellarFocused) && <StellarNotices />}
                   {caption && <small className="theme-caption">{caption}</small>}
                   <div className="theme-actions">
                     {(['Export', 'Duplicate'] as const).map(action => (
@@ -269,6 +284,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             })}
           </div>
         </>
+      )}
+      {!hasNativeAbout && (
+        <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
+          <h4 id="theme-trademarks-title">Trademarks</h4>
+          <StellarNotices />
+        </section>
       )}
     </section>
   )
