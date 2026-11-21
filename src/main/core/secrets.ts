@@ -40,6 +40,9 @@ export class Secrets extends Service {
     this.sealed = new Map(entries.filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
   }
 
+  /** Whether a secret is stored, even if the keychain cannot currently decrypt it. */
+  has(ref: string): boolean { return this.sealed.has(ref) }
+
   /**
    * @param ref - the secret's name, such as `connection/groq`.
    * @returns the secret, or undefined when none is stored or the keychain cannot open it.

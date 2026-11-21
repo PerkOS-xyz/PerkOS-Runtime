@@ -43,26 +43,30 @@ function ThemeSwatches({ label, theme, personalTheme }: { label: string; theme: 
   </div>
 }
 
-export function ProposalCard({ proposal: { intro, rows }, active, blockedReason, onDecision }: {
+export function ProposalCard({ proposal: { intro, rows }, active, blockedReason, onDecision, pinned = false }: {
   proposal: Extract<SparkyCard, { kind: 'proposal' }>
   active: boolean
+  pinned?: boolean
   blockedReason: string | undefined
   onDecision: (accept: boolean) => void
 }) {
+  const introduction = intro !== '' && <div className="sparky-proposal-text">{intro}</div>
+  const actions = <ul className="sparky-block">
+    {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
+      {row.details.length === 0 ? row.label : <details open={row.setting}>
+        <summary>{row.label}</summary>
+        {row.theme === undefined
+          ? row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)
+          : <ThemeComparison {...row.theme} />}
+      </details>}
+    </li>)}
+  </ul>
+  const label = pinned ? 'Pinned proposal' : 'Proposed actions'
   return <>
-    {intro !== '' && <div className="sparky-proposal-text">{intro}</div>}
-    <section className="sparky-card" aria-label="Proposed actions">
-      <div className="sparky-card-head">Proposed actions</div>
-      <ul className="sparky-block">
-        {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
-          {row.details.length === 0 ? row.label : <details open={row.setting}>
-            <summary>{row.label}</summary>
-            {row.theme === undefined
-              ? row.details.map((detail, at) => <p className="sparky-proposal-text" key={at}>{detail}</p>)
-              : <ThemeComparison {...row.theme} />}
-          </details>}
-        </li>)}
-      </ul>
+    {!pinned && introduction}
+    <section className={pinned ? 'sparky-card sparky-pinned-proposal' : 'sparky-card'} aria-label={label}>
+      <div className="sparky-card-head">{label}</div>
+      {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
       {active && blockedReason !== undefined && <p className="sparky-proposal-blocked" role="status">{blockedReason}</p>}
       {active && <div className="sparky-proposal-buttons">
         <button type="button" className="primary" disabled={blockedReason !== undefined} onClick={() => onDecision(true)}>Do it</button>

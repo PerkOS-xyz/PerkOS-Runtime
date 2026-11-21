@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { vi } from 'vitest'
 
-export function scratchPush(dir: string, origin: string): string {
+export function scratchPush(dir: string, origin: string, { loseTurnReply = false } = {}): string {
   const binary = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
   const bin = join(dir, 'transport')
   mkdirSync(bin)
@@ -20,7 +20,12 @@ const reaches=args.some(a=>a.startsWith('https://github.com/'));
 if(args.includes('push') && reaches) fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args,cwd:process.cwd()}));
 // What the host brings goes the same way: it reads no setting of the repository, so no rewrite there reaches it.
 if((args.includes('push') || args.includes('fetch') || args.includes('ls-remote')) && reaches) args=args.map(a=>a.startsWith('https://github.com/')?${JSON.stringify(origin)}:a);
-try { process.stdout.write(execFileSync(${JSON.stringify(binary)},args,{stdio:['ignore','pipe','pipe']})); }
+function transport() {
+  const output = execFileSync(${JSON.stringify(binary)},args,{stdio:['ignore','pipe','pipe']});
+  if (${loseTurnReply} && reaches && args.includes('push') && args.some(a=>!a.startsWith(':') && a.includes(':refs/tags/perkos-merge-turn/'))) process.exit(1);
+  return output;
+}
+try { process.stdout.write(transport()); }
 catch(e) { if(e.stdout) process.stdout.write(e.stdout); process.stderr.write(e.stderr||e.message); process.exit(1); }
 });
 `)

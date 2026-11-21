@@ -14,6 +14,7 @@ export interface NetworkLocal {
   name: string
   bots: Bot[]
   runtimes: RuntimeStatus[]
+  fingerprint?: string | undefined
   activity?: AgentActivity | undefined
   version?: string | undefined
   versionCommit?: string | undefined
@@ -45,6 +46,7 @@ export interface NetworkComputer {
   name: string
   here: boolean
   online: boolean
+  fingerprint?: string
   /** The linked computer as listed; absent for this computer. */
   node?: NodeView
   /** Its problem or update, in nodeLine()'s words, when it has one. */
@@ -127,6 +129,7 @@ export function networkModel({ local, nodes, teams, activity, projects, slots }:
     name: local.name,
     here: true,
     online: true,
+    ...(local.fingerprint === undefined ? {} : { fingerprint: local.fingerprint }),
     device: deviceKind(local.name, system(local.runtimes)),
     facts: factsOf(local.runtimes, slots[local.id], local),
     agents: agentsOf(local.bots, local.runtimes, local.activity, undefined),
@@ -141,6 +144,7 @@ export function networkModel({ local, nodes, teams, activity, projects, slots }:
       here: false,
       online: node.state === 'online',
       node,
+      ...(node.fingerprint === undefined ? {} : { fingerprint: node.fingerprint }),
       ...(notice === undefined ? {} : { notice }),
       device: deviceKind(node.name, system(runtimes)),
       facts: factsOf(runtimes, slots[node.id], node),

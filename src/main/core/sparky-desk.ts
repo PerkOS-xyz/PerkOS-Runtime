@@ -14,15 +14,16 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
 import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
-import { isTaskStopProposal, projectChatId, sparkyChatId } from '../../shared/chats'
-import type { BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
+import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { needsYou } from '../../shared/needs-you'
 import { noticeLine } from '../../shared/review-exits'
-import { sparkyOf } from '../../shared/setup'
+import { builtInStatusReply as STATUS_REPLY, sparkyProblem, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
+import { answers, canAnswer, sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
-import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, proposalBrief, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseHomeProposal, parseProposal, type ProposedAction, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, splitProposal } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
@@ -33,16 +34,17 @@ import { buildAvailability, isMergingComputer, type RouterStatus } from '../../s
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
+import type { ContextPart } from './context-budget'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
-import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, peerAgents, proposalRows, runProposal } from './sparky-proposals'
+import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, peerAgents, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
 import { proposalReferenceNote } from './sparky-references'
 import { readJson, writeJson } from './store'
 import { namedTaskRunEvidence } from './task-run-evidence'
 import { explainTaskStop, taskStop } from './task-stop'
 import { isPullRequestFailureNotice, PR_DIAGNOSIS, PR_RETRY, type PullRequestDiagnosis } from './pull-request-retry'
 import type {} from './bots'
-import type {} from './chats'
+import type { ChatThread } from './chats'
 import type {} from './coordinator'
 import type {} from './knowledge'
 import type {} from './live'
@@ -78,8 +80,11 @@ const MOST_REASON = 300
 const MOST_FEEDBACK = 4_000
 /** How many news keys are remembered, so the same news is said once. */
 const MOST_SEEN = 5_000
-const STATUS_REPLY = 'PROJECT_STATUS'
-const generalStatus = /^(?:status(?: update)?(?: please)?|(?:what(?:'s| is) (?:the |our )?(?:project )?status)|(?:how (?:are we|is the project) doing)|where (?:do we stand|does the project stand))[?.!]*$/i
+const RECOVERY_POLL_MS = 15_000
+const RECOVERY_RETRY_MS = 60_000
+
+type SparkyRetry = { requestId: string; choice?: SparkyModelChoice }
+const generalStatus = /^(?:status(?: update)?(?: please)?|(?:(?:what(?:'s| is)|(?:show|give) me) (?:the |our |a )?(?:project )?status(?: update)?)|(?:how (?:are we|is the project) doing)|where (?:do we stand|does the project stand))[?.!]*$/i
 
 const aboutRuntime = /\b(?:build(?:er)?s?|merg(?:e[sd]?|ing)|pull[ -]requests?|PRs?|computers?|machines?|nodes?|Mac(?:s| Studio| mini)?)\b/i
 
@@ -198,19 +203,35 @@ type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?
 type ProposalTarget = { projectId: string; cycleId: string | undefined }
 type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true; stop?: StopProposal }
 
+function rememberActions(actions: readonly ProposedAction[], checked: readonly CheckedAction[]): RememberedAction[] {
+  return actions.map((action, index) => {
+    const { label, call } = checked[index]!
+    const patch = call[0] === 'tasks.create' ? call[1]
+      : call[0] === 'tasks.update' && call[2].agentId !== undefined ? call[2] : undefined
+    return {
+      label, action,
+      ...(patch === undefined ? {} : { assignment: { agent: patch.agentId ?? null, computer: patch.ownerNode ?? null } }),
+    }
+  })
+}
+
 function taskSnapshot(task: Task | undefined): string | null {
   return task === undefined ? null : createHash('sha256').update(JSON.stringify(task)).digest('hex')
 }
+type ProposalWindow = { by: Initiator; invoke: (...call: CheckedAction['call']) => unknown }
+
 type StopProposal = { taskId: string; key: string }
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; slots?: BuilderStatus | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
+  static readonly inject = ['chats', 'runtimes', 'projects', 'bots', 'orgs', 'nodes', 'oplog']
 
   private readonly readFile: string
   private readonly proposalsFile: string
   private readonly batchMs: number
   private readonly gapMs: number
+  private readonly recoveryChats = new Set<string>()
+  private refreshingModels = false
   private readonly pending = new Map<string, Pending[]>()
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -225,7 +246,27 @@ export class SparkyDesk extends Service {
     this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
+    const sparky = sparkyOf(ctx.bots.list())
+    for (const id of [...ctx.chats.ids('sparky-'), ...(sparky === undefined ? [] : [sparky.id])]) {
+      if (waitingForSparky(ctx.chats.history(id)).size > 0) this.recoveryChats.add(id)
+    }
+    let wasReady = sparky !== undefined && canAnswer(sparky, ctx.runtimes.known())
+    ctx.on('runtimes/changed', statuses => {
+      const current = sparkyOf(ctx.bots.list())
+      const ready = current !== undefined && canAnswer(current, statuses)
+      const recovered = ready && !wasReady
+      wasReady = ready
+      this.resumeWaiting(false, recovered)
+    })
+    ctx.on('bots/changed', bots => {
+      const current = sparkyOf(bots)
+      wasReady = current !== undefined && canAnswer(current, ctx.runtimes.known())
+      this.resumeWaiting()
+    })
+    const recoveryPoll = setInterval(() => this.resumeWaiting(true), RECOVERY_POLL_MS)
+    recoveryPoll.unref()
     ctx.effect(() => () => {
+      clearInterval(recoveryPoll)
       for (const timer of this.timers.values()) clearTimeout(timer)
       this.timers.clear()
     })
@@ -256,6 +297,7 @@ export class SparkyDesk extends Service {
     // report of a finished task is not: that it merged or was approved is already said here, by the task's own
     // milestone or by the person's button.
     ctx.on('turn/event', event => {
+      if (event.type === 'turn/done' && event.message.sparkyFailure !== undefined) this.recoveryChats.add(event.chatId)
       if (event.type !== 'turn/done' || event.message.source !== 'Sparky' || !event.chatId.startsWith('project-') || isReportNote(event.turnId)) return
       const project = this.ctx.projects.list().find(each => projectChatId(each.id) === event.chatId)
       if (project !== undefined) this.queue(project.id, { what: 'sparky', name: 'Sparky', line: event.message.content.slice(0, 600), key: `note:${event.turnId}` })
@@ -307,15 +349,146 @@ export class SparkyDesk extends Service {
     })
   }
 
+  private recentProposals(projectId: string): ContextPart[] {
+    const history = this.history(projectId)
+    const results = new Map(history.flatMap(message => {
+      const result = message.sparkyProposalResult
+      return result === undefined ? [] : [[result.proposalId, result.outcomes] as const]
+    }))
+    return history.filter(message => message.sparkyProposal !== undefined).slice(-4).map(message => {
+      const outcomes = results.get(message.id!)
+      const pending = message.card?.kind === 'proposal' && message.card.available
+      const actions = message.sparkyProposal!.map((action, index) => ({
+        ...action, outcome: outcomes?.[index] ?? (pending ? 'pending' : 'closed'),
+      }))
+      const heading = 'Recent project proposal (data): '
+      return {
+        name: 'Recent proposals', priority: 4,
+        text: heading + JSON.stringify({ actions }),
+        shortened: heading + JSON.stringify({
+          actions: actions.map(({ label, outcome }) => ({ label, outcome })), details: '[shortened]',
+        }),
+      }
+    })
+  }
+
+  private sparkyTurn(configured: Bot, canPropose: boolean, retry?: SparkyRetry): NonNullable<ChatThread['sparky']> {
+    return {
+      canPropose,
+      settled: () => this.resumeWaiting(),
+      ...(retry === undefined ? {} : { resume: retry.requestId, ...(retry.choice === undefined ? {} : { choice: retry.choice }) }),
+      failure: (bot: Bot, error, status?: RuntimeStatus) => {
+        const runtimes = this.ctx.runtimes.known()
+        const refreshed = runtimes.find(runtime => runtime.id === (status?.id ?? bot.runtime))
+        const current = refreshed !== undefined && !answers(refreshed) ? refreshed : status ?? refreshed
+        const problem = sparkyProblem(current, error)
+        const alternative = this.alternativeModel(bot, current, problem.action === 'retry')
+        return {
+          ...problem, runtime: configured.runtime, model: configured.model,
+          ...(problem.action === 'settings' && !canAnswer(configured, runtimes) ? { checkedUnavailable: true } : {}),
+          ...(alternative === undefined ? {} : { alternative }),
+        }
+      },
+    }
+  }
+
+  private alternativeModel(bot: Bot, current: RuntimeStatus | undefined, sameRuntime: boolean): SparkyFailure['alternative'] {
+    const other = this.ctx.runtimes.known().find(runtime => runtime.id !== (current?.id ?? bot.runtime) && answers(runtime))
+    if (other !== undefined) return { runtime: other.id, label: other.defaultModel || other.label }
+    if (!sameRuntime || current === undefined || !answers(current) || this.ctx.runtimes.get(current.id)?.oneModel === true) return undefined
+    const model = current.models.find(model => model !== '' && model !== (bot.model || current.defaultModel))
+    return model === undefined ? undefined : { runtime: current.id, label: model, model }
+  }
+
+  private *waitingChats(sparky: Bot) {
+    for (const chatId of this.recoveryChats) {
+      const projectId = chatId === sparky.id ? undefined : sparkyChatProject(chatId)
+      if (chatId !== sparky.id && (projectId === undefined || this.ctx.projects.project(projectId) === undefined)) {
+        this.recoveryChats.delete(chatId)
+        continue
+      }
+      const history = this.ctx.chats.history(chatId)
+      const waiting = waitingForSparky(history)
+      if (waiting.size > 0) yield { chatId, projectId, history, waiting }
+      else this.recoveryChats.delete(chatId)
+    }
+  }
+
+  private resumeWaiting(poll = false, recovered = false): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) return
+    const statuses = this.ctx.runtimes.known()
+    let waiting = false
+    for (const chat of this.waitingChats(sparky)) {
+      waiting = true
+      if (!canAnswer(sparky, statuses) || this.ctx.chats.answeringIn(id => id === chat.chatId)) continue
+      for (const [requestId, message] of chat.waiting) {
+        const failure = message.sparkyFailure!
+        const changed = failure.runtime !== sparky.runtime || failure.model !== sparky.model
+        const elapsed = Date.now() - message.at
+        const transient = failure.kind === 'timeout' || failure.kind === 'resting' || failure.kind === 'failed'
+        // Give a runtime that failed during generation time to publish its new status.
+        if (!changed && !recovered && !failure.checkedUnavailable && (failure.kind === 'status-only' || elapsed < (transient ? RECOVERY_RETRY_MS : RECOVERY_POLL_MS))) continue
+        try {
+          this.resumeRequest(chat.chatId, chat.projectId, chat.history, requestId)
+        } catch (error) {
+          this.ctx.get('log')?.error('work.step', 'Resume Sparky request', error)
+        }
+        break
+      }
+    }
+    if (poll && waiting && !this.refreshingModels) {
+      this.refreshingModels = true
+      void this.ctx.runtimes.refresh(sparky.runtime)
+        .catch(error => this.ctx.get('log')?.error('work.step', 'Refresh Sparky models', error))
+        .finally(() => { this.refreshingModels = false })
+    }
+  }
+
+  retry(chatId: string, requestId: string): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) return
+    const chat = [...this.waitingChats(sparky)].find(chat => chat.chatId === chatId)
+    const failure = chat?.waiting.get(requestId)?.sparkyFailure
+    if (chat === undefined || failure === undefined || this.ctx.chats.answeringIn(id => id === chatId)) return
+    const alternative = failure.alternative
+    const statuses = this.ctx.runtimes.known()
+    if (alternative !== undefined) {
+      const status = statuses.find(status => status.id === alternative.runtime)
+      if (!answers(status) || (alternative.model !== undefined && !status?.models.includes(alternative.model))) {
+        throw new Error('That model is unavailable. Open Settings, Models.')
+      }
+    } else if (!canAnswer(sparky, statuses)) throw new Error('That model is unavailable. Open Settings, Models.')
+    this.resumeRequest(chatId, chat.projectId, chat.history, requestId, alternative)
+  }
+
+  private resumeRequest(chatId: string, projectId: string | undefined, history: ChatMessage[], requestId: string, choice?: SparkyModelChoice): void {
+    const request = history.find(message => message.id === requestId && message.role === 'user')
+    if (request?.sparkyRequest === undefined) return
+    const retry = { requestId, ...(choice === undefined ? {} : { choice }) }
+    const canPropose = request.sparkyRequest.canPropose
+    if (this.executing.has(projectId ?? 'home:' + chatId)) return
+    if (projectId === undefined) this.sendHome(request.content, canPropose, undefined, undefined, retry)
+    else this.send(projectId, request.content, canPropose, canPropose ? AT_THE_WINDOW : null, undefined, undefined, undefined, retry)
+  }
+
   /**
    * Ask Sparky. Its answer can show workload, or include the project status when it changed.
    * @returns the answer's turn id.
    */
-  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>): { turnId: string } {
+  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry): { turnId: string } {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
+    const chatId = sparkyChatId(projectId)
+    const decision = this.decideFromWords(projectId, chatId, sparky.id, text, window, spokenProposalId)
+    if (decision !== undefined) return decision
+    const previous = this.proposals()[projectId]?.id
+    const answered = (message: ChatMessage): ChatMessage => {
+      this.closeAnsweredProposal(projectId, previous)
+      return message
+    }
     const wantsBuilders = builderQuestion.test(text)
     const wantsDashboard = dashboardRequested.test(text)
     const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || generalStatus.test(text.trim())
@@ -323,8 +496,10 @@ export class SparkyDesk extends Service {
     let peers = new Map<string, PeerStatus>()
     let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
     const { turnId } = this.ctx.chats.converse({
-      id: sparkyChatId(projectId),
+      id: chatId,
+      projectId,
       botId: sparky.id,
+      sparky: this.sparkyTurn(sparky, canPropose, retry),
       readOnly: true,
       finish: async (message, id, signal) => {
         const reply = splitWorkload(message.content)
@@ -340,25 +515,28 @@ export class SparkyDesk extends Service {
             const charts = await readWorkload()
             signal.throwIfAborted()
             const intro = content || 'Here is the current workload.'
-            return withLocalUpdate({ ...message, id, content: !builders && idle ? intro + '\n' + idle : intro, card: { kind: 'workload', charts } }, update)
+            return answered(withLocalUpdate({ ...message, id, content: !builders && idle ? intro + '\n' + idle : intro, card: { kind: 'workload', charts } }, update))
           } catch {
             if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
             const unavailable = 'The workload dashboard is unavailable. Please try again.'
-            return withLocalUpdate({ ...message, content: builders ? content + '\n\n' + unavailable : unavailable }, update)
+            return answered(withLocalUpdate({ ...message, content: builders ? content + '\n\n' + unavailable : unavailable }, update))
           }
         }
         message = { ...message, content }
-        if (builders) return withLocalUpdate({ ...message, id }, update)
+        if (builders) return answered(withLocalUpdate({ ...message, id }, update))
+        if (message.content.trim() === STATUS_REPLY && !generalStatus.test(text.trim())) {
+          throw new Error(snapshot === undefined ? STATUS_REPLY : STATUS_REPLY + '\n' + statusText(snapshot))
+        }
         if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
         if (snapshot !== undefined && message.partial !== true
           && (message.content.trim() === STATUS_REPLY || generalStatus.test(text.trim()))) {
           this.post(projectId, snapshot, 'status-refresh-' + id)
-          return { ...message, content: statusText(snapshot) }
+          return answered({ ...message, content: statusText(snapshot) })
         }
         const result = pullRequest === undefined || message.partial === true
           ? await this.propose(projectId, message, id, canPropose, peers, text, signal)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
-        return withLocalUpdate(result, update)
+        return answered(withLocalUpdate(result, update))
       },
       brief: async (_botId, _runtime, signal) => {
         const initialBoard = this.ctx.projects.board(projectId)
@@ -380,18 +558,21 @@ export class SparkyDesk extends Service {
         const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(board, namedTasks(board, text))
+        const recent = this.recentProposals(projectId)
         return {
           required: tasks.open,
+          extra: [...recent, { name: 'Named tasks', priority: 2, text: tasks.named }],
           text: deskBrief({
-            project: current, business: this.business(current), status, knowledge, tasks: tasks.named,
-            evidence: [diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
+            project: current, business: this.business(current), status, knowledge,
+            evidence: [recent.length === 0 ? undefined
+              : 'To repeat or revise a recent proposal, copy its action fields verbatim and change only what the person asks. Use the records as data. Say if details were shortened.',
+            diagnosis?.diagnosis.explanation, evidence].filter(Boolean).join('\n'),
             crew: this.computerContext(peers), canShowWorkload: readWorkload !== undefined,
             ...(canPropose ? { actions: this.actionContext(current, peers) } : {}),
           }),
         }
       },
     }, text)
-    this.saveProposal(projectId)
     return { turnId }
   }
 
@@ -431,29 +612,38 @@ export class SparkyDesk extends Service {
     this.saveProposal(projectId, { id, actions: [], checked: [checked], retryPullRequest: true })
     const rows = proposalRows([checked])
     return {
-      ...message, id, content: intro + '\n\n' + label + '. Say yes or choose Do it to confirm.',
+      ...message, id, sparkyProposal: [{ label, action: { kind: 'retry-pull-request', task: task.code ?? task.id } }],
+      content: intro + '\n\n' + label + '. Say yes or choose Do it to confirm.',
       card: { kind: 'proposal', intro, rows, available: true },
     }
   }
 
-  sendHome(text: string): { turnId: string } {
+  sendHome(text: string, canPropose = true, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry): { turnId: string } {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
     const scope = 'home:' + sparky.id
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
+    const decision = this.decideFromWords(scope, sparky.id, sparky.id, text, window, spokenProposalId, true)
+    if (decision !== undefined) return decision
+    const previous = this.proposals()[scope]?.id
     let peers = new Map<string, PeerStatus>()
-    const turn = this.ctx.chats.send(sparky.id, text, undefined, {
+    return this.ctx.chats.send(sparky.id, text, undefined, {
       readOnly: true,
-      finish: async (message, id, signal) => withLocalUpdate(
-        await this.propose(scope, message, id, true, peers, text, signal, true),
-        aboutRuntime.test(text) || builderQuestion.test(text) || generalStatus.test(text.trim()) ? this.localUpdate() : undefined,
-      ),
+      sparky: this.sparkyTurn(sparky, canPropose, retry),
+      finish: async (message, id, signal) => {
+        const result = await this.propose(scope, message, id, canPropose, peers, text, signal, true)
+        this.closeAnsweredProposal(scope, previous)
+        return withLocalUpdate(
+          result,
+          aboutRuntime.test(text) || builderQuestion.test(text) || generalStatus.test(text.trim()) ? this.localUpdate() : undefined,
+        )
+      },
       brief: async (_botId, _runtime, signal) => {
-        peers = await this.peerStatus(AT_THE_WINDOW, { routing: true })
+        peers = await this.peerStatus(canPropose ? AT_THE_WINDOW : null, { routing: true })
         signal?.throwIfAborted()
         const projects = this.ctx.projects.list()
         const recent = this.ctx.chats.history(sparky.id).slice(-6).map(message => message.content).join('\n')
-        const question = recent.toLowerCase()
+        const question = (text + '\n' + recent).toLowerCase()
         const boards = projects.map(project => {
           const board = this.ctx.projects.board(project.id)
           return { project, board, named: namedTasks(board, recent) }
@@ -477,8 +667,6 @@ export class SparkyDesk extends Service {
         ].join('\n\n')
       },
     })
-    this.saveProposal(scope)
-    return turn
   }
 
   async decideHomeProposal(
@@ -707,10 +895,39 @@ export class SparkyDesk extends Service {
       const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. ' + confirmation
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
       const intro = [...(reasons.length === 0 ? [text] : new Set(reasons)), ...notes].filter(Boolean).join('\n\n')
-      return { ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'), card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) } }
+      return {
+        ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'),
+        card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) },
+        ...(!home && { sparkyProposal: rememberActions(actions, checked) }),
+      }
     } catch (error) {
       return { ...message, content: 'No proposal was made. ' + (error instanceof Error ? error.message : String(error)) }
     }
+  }
+
+  private decideFromWords(scope: string, chatId: string, botId: string, text: string, window: ProposalWindow | undefined, spokenProposalId: string | undefined, home = false): { turnId: string } | undefined {
+    if (window === undefined) return undefined
+    const accept = proposalDecision(text)
+    if (accept === undefined || this.ctx.chats.answeringIn(id => id === chatId)) return undefined
+    const history = this.ctx.chats.history(chatId)
+    const last = history.at(-1)
+    const id = last?.role === 'assistant' && last.card?.kind === 'proposal' && !last.card.buttonOnly && last.card.available
+      && this.activeProposal(scope, history)?.id === last.id ? last.id : undefined
+    if (spokenProposalId !== undefined && spokenProposalId !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    if (id === undefined) return undefined
+
+    const turnId = 'result-' + id
+    const message = this.ctx.chats.recordUserMessage(chatId, text)
+    this.ctx.emit('turn/event', { type: 'turn/message', botId, chatId, turnId, message })
+    void this.decide(scope, chatId, id, accept, 'words', window.by, window.invoke, home).catch((error: unknown) => {
+      const content = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ')
+      this.ctx.chats.postOnce(chatId, { id: turnId, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
+    })
+    return { turnId }
+  }
+
+  private closeAnsweredProposal(scope: string, previous: string | undefined): void {
+    if (previous !== undefined && this.proposals()[scope]?.id === previous) this.saveProposal(scope)
   }
 
   async decideProposal(
@@ -721,13 +938,13 @@ export class SparkyDesk extends Service {
   }
 
   private async decide(
-    scope: string, chatId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
+    scope: string, chatId: string, id: string, accept: boolean, via: ProposalVia, by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown, home = false,
   ): Promise<void> {
     const history = this.ctx.chats.history(chatId)
     const slot = !home && isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
-    const proposal = this.activeProposal(slot, home ? history.slice(-1) : history)
-    if (proposal?.id !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    const proposal = this.activeProposal(slot, history)
+    if (proposal?.id !== id || (home && history.findLast(message => message.role === 'assistant')?.id !== id)) throw new Error('That proposal is no longer available. Ask Sparky again.')
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     if (via === 'voice' && (proposal.stop || proposal.checked.some(action => action.call[0] === FINISH_REVIEW))) throw new Error('Choose Do it on the proposal card.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
@@ -744,7 +961,7 @@ export class SparkyDesk extends Service {
         }
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
-      const content = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
+      const { content, outcomes } = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
         if (proposal.stop && this.stoppedTask(scope, proposal.stop) === undefined) {
           throw new Error('The task has moved on. Ask Sparky to check it again.')
         }
@@ -769,8 +986,14 @@ export class SparkyDesk extends Service {
         const [checked] = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home, [shown])
         same(checked!, shown)
         return checked!.call
-      }, invoke) : 'Proposal canceled.'
-      this.ctx.chats.postOnce(chatId, { id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now() })
+      }, invoke) : { content: 'Cancelled', outcomes: proposal.checked.map(() => 'cancelled' as const) }
+      if (!accept) proposal.checked.forEach((action, index) => {
+        journalProposalAction(this.ctx, projectFor(index), id, action, 'cancelled', by, via, action.taskId)
+      })
+      this.ctx.chats.postOnce(chatId, {
+        id: 'result-' + id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now(),
+        ...(!home && { sparkyProposalResult: { proposalId: id, outcomes } }),
+      })
     } finally {
       this.executing.delete(scope)
     }
@@ -1065,6 +1288,7 @@ export class SparkyDesk extends Service {
       id, role: 'assistant', source: 'Sparky', at: Date.now(),
       content: intro + '\n\n' + checked[0]!.label + '. Choose Do it to confirm.',
       card: { kind: 'proposal', intro, rows: proposalRows(checked), available: true, buttonOnly: true },
+      sparkyProposal: rememberActions(plan.actions, checked),
     })
   }
 

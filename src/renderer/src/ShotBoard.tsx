@@ -1,10 +1,11 @@
+import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
-import { explainBuilderIdle } from '../../shared/builder-idle'
+import { builderIdleNotice, explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { connectionRetryNotice } from '../../shared/runtime-exits'
-import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE } from '../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -16,6 +17,7 @@ import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
 import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
+import { cycleId } from '../../shared/cycles'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -26,9 +28,23 @@ const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
+if (shotOptions.has('cycles')) {
+  const previous = cycleId(project.id, 1)
+  const current = cycleId(project.id, 2)
+  const startedAt = now - 7 * 24 * 60 * 60_000
+  project.currentCycleId = current
+  project.cycles = [
+    { id: previous, number: 1, startedAt: 0, closedAt: startedAt },
+    { id: current, number: 2, startedAt },
+  ]
+  for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
+}
 const notificationsShot = shotOptions.has('notifications')
+const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
+if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
-const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
+const idleBuildersShot = shotOptions.has('idleBuilders')
+const idleShot = idleBuildersShot || shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
   Object.assign(tasks[1]!, {
@@ -48,6 +64,14 @@ if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') ==
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
 if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
   const pr = 'https://github.com/perkos/runtime/pull/295'
+  Object.assign(tasks[1]!, {
+    code: 'TASK-340', pr: 'https://github.com/perkos/runtime/pull/340',
+    reviewNotice: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch',
+  } satisfies Partial<Task>)
+  Object.assign(tasks[2]!, {
+    reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.',
+    notes: [{ id: 'demo-note', text: 'Keep the title', author: 'Person', at: now, state: 'queued' }],
+  } satisfies Partial<Task>)
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   Object.assign(tasks[4]!, {
     pr, approvalBy: 'person',
@@ -55,15 +79,31 @@ if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get
   })
 }
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
+if (shotOptions.has('mergeTurn')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  const waiting = ['Waiting for the project merge turn for 1m 15s (held by TASK-343).', MERGE_TURN_TIMED_OUT]
+  for (const [index, reason] of waiting.entries()) {
+    const task = tasks[index === 0 ? 2 : 4]!
+    const pr = `https://github.com/perkos/runtime/pull/${295 + index}`
+    Object.assign(task, { pr, dispatchState: 'awaiting_merge', approvalBy: 'person',
+      mergeRequest: { id: task.id, pr, head: 'approved', state: index === 0 ? 'merging' : 'retry', reason, summary: '' },
+    } satisfies Partial<Task>)
+  }
+}
 tasks[3]!.statusAt = now
 // Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.
 if (density && !waitShot) {
   tasks[0]!.parents = [tasks[1]!.id]
   tasks[1]!.dispatchState = 'working'
+  if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('team') === 'minimized') {
+    Object.assign(shotCrews[0]!, { updateForcedUntil: Date.now() + 7 * 60_000 })
+    tasks[1]!.dispatchState = 'after_update'
+  }
   tasks.push(...Array.from({ length: 39 }, (_, i): Task => ({
     ...tasks[0]!, id: `dense-${i}`, code: `TASK-${100 + i}`, name: `Board task ${i + 1}: keep the queue visible`,
     parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',
     dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
+    ...(modelShot && i >= 30 && i < 35 ? { agentId: agents[1]!.id } : {}),
     ...(i >= 35 ? { ownerNode: 'away' } : {}),
     ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
   })))
@@ -95,6 +135,7 @@ if (idleShot) {
   Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
   Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
 }
+if (idleBuildersShot) project.merger = { nodeId: 'merge', agentId: agents[0]!.id, name: agents[0]!.name }
 const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [
   { id: 'demo', online: true, used: 0, allowed: 3, queued: 0 },
 ], 'demo') : undefined
@@ -154,18 +195,25 @@ const statusMessage: ChatMessage = {
 }
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
-const sparkyShot = workloadShot || stopShot
+const recoveryShot = shot === 'project-sparky-recovery'
+const searchShot = shot === 'sparky-search'
+const pinnedShot = shot === 'sparky-pinned-proposal'
+const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
+const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
 const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
+  if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
+  const narrow = window.matchMedia('(max-width: 1279px)').matches
+  const shotWidth = pinnedShot ? (narrow ? 320 : 480) : shot === 'sparky-workload-light' ? 320 : 360
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
-    files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
+    files: !sparkyShot && !narrow,
     center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
-    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? (shot === 'sparky-workload-light' ? 320 : 360) : Number(composerWidth),
+    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? shotWidth : Number(composerWidth),
   }))
   if (composerWidth !== null) {
     window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
@@ -174,7 +222,9 @@ if (shot === 'board' || deskShot) {
   }
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
-    ...(idle === undefined ? {} : { home: { workload: async () => idle } }),
+    ...(idle === undefined ? {} : { home: { workload: async () => ({ ...idle, ...(idleBuildersShot ? {
+      idleNotice: builderIdleNotice(idle, [project], [{ id: 'merge', name: 'PerkOS' }]),
+    } : {}) }) } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
@@ -214,8 +264,36 @@ if (shot === 'board' || deskShot) {
       git: { status: async () => ({ repo: false, files: [] }) },
       sparky: {
         history: async (): Promise<ChatMessage[]> => {
+          if (recoveryShot) return recoveryHistory.map(message => message.sparkyFailure === undefined ? message : {
+            ...message,
+            sparkyFailure: { ...message.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen 4B' } },
+          })
+          if (chatToneShot) return [
+            { role: 'user', content: 'What should we check before the release?', at: now - 60_000 },
+            { role: 'assistant', content: 'The demo is ready. Please check the runtime notes and the board layout before we ship.', at: now },
+          ]
           if (stopShot) return [stopMessage]
+          if (pinnedShot) return [{
+            id: 'proposal-demo', role: 'assistant', at: now - 120_000, content: 'Review the release checks.',
+            card: { kind: 'proposal', available: true, intro: 'I can create a task to review the release checks.',
+              rows: [{ label: 'Create Review the release checks', details: ['Compare the runtime checks across both computers.'] }] },
+          }, ...[
+            'Device pairing checks passed.',
+            'The release notes are ready for review.',
+            'The checkout tests finished on both computers.',
+            'The runtime checks finished on Mac Studio.',
+            'The update flow changes merged.',
+          ].map((line, i): ChatMessage => ({
+            id: 'news-' + i, role: 'assistant', at: now - (5 - i) * 10_000, content: line,
+            card: { kind: 'news', items: [{ what: 'sparky', name: 'Sparky', line }] },
+          }))]
           if (workloadShot) return [workloadMessage]
+          if (searchShot) return [
+            { role: 'user', content: 'What is left on TASK-384?', at: now - 4 * 60_000 },
+            { role: 'assistant', content: 'TASK-384 is ready for review. The builder added the empty state and checked the layout on a phone.', at: now - 3 * 60_000 },
+            { role: 'user', content: 'Thanks. Anything else waiting on me?', at: now - 2 * 60_000 },
+            { role: 'assistant', content: 'The release notes are ready for your approval.', at: now - 60_000 },
+          ]
           if (waitStatus) return [{
             id: 'builder-wait-demo', role: 'assistant', content: statusText(waitStatus), at: now, card: { kind: 'status', status: waitStatus },
           }]
@@ -241,7 +319,8 @@ export function ShotBoard() {
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
       <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
-        sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
+        sparky: <SparkyPanel project={project} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+          modelProblem={recoveryShot ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, retry: noop }} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
         { role: 'user', content: 'What should we finish before the release?', at: 0 },

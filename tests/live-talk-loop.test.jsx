@@ -62,18 +62,30 @@ it('restores separate Home and project drafts after the renderer is recreated', 
     coordination: { get: async () => ({ messages: [] }) },
     onEvent: () => () => {},
   }
-  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} />
+  const home = <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={[]} onSend={sent} onModel={vi.fn()} />
   const panel = id => <SparkyPanel project={{ id, name: id }} sparky={sparky} tasks={[]} computers={1} onNotice={vi.fn()} onRead={vi.fn()} />
   const render = element => act(async () => root.render(element))
   const draft = () => container.querySelector('textarea').value
   try {
     await render(home)
     const box = container.querySelector('textarea')
+    const composer = box.closest('.project-composer')
+    const controls = [...composer.querySelectorAll('textarea, .send-go, select, .project-composer-voice button')]
+    expect(box.rows).toBe(3)
+    expect(controls[1].disabled).toBe(false)
+    expect(controls[1].getAttribute('aria-disabled')).toBe('true')
+    expect(controls.map(control => control.getAttribute('aria-label'))).toEqual([
+      box.placeholder, 'Send', 'The model Sparky thinks with', 'Dictate', 'Live', 'Mute',
+    ])
+    expect(controls.slice(3).every(control => !box.closest('.composer-box').contains(control) && control.title)).toBe(true)
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'A question for Home')
       box.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await render(panel('coffee'))
+    const projectField = container.querySelector('.project-composer .composer-box .composer-row textarea')
+    expect(projectField.rows).toBe(box.rows)
+    expect(projectField.parentElement.className).toBe(box.parentElement.className)
     expect(draft()).toBe('')
     await hear('Coffee shop notes')
     await render(panel('bakery'))
@@ -222,8 +234,9 @@ it('starts and stops Home Live and mutes fast replies without stopping listening
     expect(face.querySelector('.home-sparky-glow')).not.toBeNull()
     expect(wave()).toBeNull()
     const box = container.querySelector('.home-sparky .composer-box')
-    const talk = box.querySelector('button[role="switch"]')
-    const mute = box.querySelector('button.live-mute')
+    const voiceButtons = box.nextElementSibling
+    const talk = voiceButtons.querySelector('button[role="switch"]')
+    const mute = voiceButtons.querySelector('button.live-mute')
     expect(box.querySelector('textarea')).not.toBeNull()
     expect(talk.textContent).toBe('Live')
     expect(talk.getAttribute('aria-checked')).toBe('false')
@@ -610,7 +623,7 @@ it.each([
   ['Go ahead!', true],
   ['¡Sí!', true],
   ['No', false],
-  ['Yes, but change the priority', false],
+  ['Yes, but change the priority', 'model'],
   ['', undefined],
   ['Yes', undefined, true],
 ])('handles the board proposal reply %j (decision %j, failed playback %j)', async (reply, accept, playbackFailed) => {
@@ -645,22 +658,25 @@ it.each([
     })
     expect(voice.said).toEqual([reply === '¡Sí!' ? '¿Confirmas los cambios de la tarjeta?' : 'Should I close Cycle 2?'])
     await hear('yes')
+    expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
     expect(decideProposal).not.toHaveBeenCalled()
     await act(async () => {
       if (playbackFailed) voice.step('speak-error', { code: 'audio-hardware' })
       voice.end()
     })
     await hear(reply)
-    expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
     if (accept === undefined) {
+      expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
       expect(decideProposal).not.toHaveBeenCalled()
       const doIt = container.querySelector('.sparky-proposal-buttons .primary')
       expect(doIt.disabled).toBe(false)
       await press(doIt)
       expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', true, 'button')
     } else {
-      await hear('yes')
-      expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', accept, 'voice')
+      expect(decideProposal).not.toHaveBeenCalled()
+      expect(sent).toHaveBeenCalledTimes(2)
+      if (accept === 'model') expect(sent).toHaveBeenLastCalledWith('p', reply)
+      else expect(sent).toHaveBeenLastCalledWith('p', reply, 'proposal')
     }
   } finally {
     delete window.perkos

@@ -33,7 +33,7 @@ it.each([
   ['queued', 'configured-model', { model: 'previous-run' }, 'Builder · configured-model'],
   ['queued', '', undefined, 'Builder'],
   ['working', 'configured-model', undefined, 'Builder · configured-model'],
-  ['working', 'configured-model', { model: '' }, 'Builder · Unknown model'],
+  ['working', 'configured-model', { model: '' }, 'Builder · configured-model'],
   ['working', 'configured-model', { model: 'reported-model' }, 'Builder · reported-model'],
 ])('shows the model for a %s task with configuration %j and report %j', async (dispatchState, model, observedRuntime, label) => {
   const agent = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'codex', model }
@@ -100,4 +100,24 @@ it('keeps controls separate and the card keyboard reachable', async () => {
   expect(document.activeElement).toBe(open)
   await act(async () => open.click())
   expect(host.querySelector('[role="dialog"]')).not.toBeNull()
+})
+
+it('updates the card and needs-you count as approval opens the pull request', async () => {
+  await render({ result: 'Done', reviewNotice: 'Stopped after 3 reviewer rounds.' })
+  expect(host.querySelector('.needs-you')?.textContent).toContain('1 need you')
+  await render({ result: 'Done', reviewNotice: 'Approved by the person.' })
+  expect(host.querySelector('.board-card-review')?.textContent).toBe('You approved it. Opening the pull request.')
+  expect(host.querySelector('.needs-you')).toBeNull()
+  await render({ result: 'Done', reviewNotice: 'Approved by the person.', dispatchState: 'awaiting_merge' })
+  expect(host.querySelector('.board-card-review')?.textContent).toBe('You approved it. Waiting for its merge turn.')
+  expect(host.textContent).not.toContain('The person stopped it')
+  expect(host.querySelector('.needs-you')).toBeNull()
+})
+
+it('shows the merge queue position in place of the review notice after approval', async () => {
+  const reviewNotice = 'Waiting for the project merge turn for 12s (held by Studio).'
+  await render({ result: 'Done', approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice })
+  expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
+  expect(host.querySelector('.board-card-review')).toBeNull()
+  expect(host.querySelector('.needs-you')).toBeNull()
 })

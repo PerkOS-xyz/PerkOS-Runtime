@@ -31,7 +31,7 @@ export interface BuilderStatus {
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default' | 'expected'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A runtime report about a command. */
 export type CommandOutcome = 'ran' | 'denied'
@@ -366,6 +366,8 @@ export interface TaskNote {
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
+  /** Automatic retries after a refused shell edit in the current build. */
+  editRetries?: number
   /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
@@ -843,6 +845,7 @@ export interface HomeWorkload {
   tasks: WorkloadResult['tasks']
   idleReason?: string
   waitingGroups?: import('./builder-idle').WaitingGroup[]
+  idleNotice?: string
 }
 
 export interface ProjectHome {
@@ -1233,6 +1236,8 @@ export interface LinkPermission extends LinkPermissionDraft {
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  fingerprint?: string
+  problem?: string
   id: string
   name: string
   /** Paired from Connect your agent, with coordination as its highest scope. */
@@ -1278,6 +1283,7 @@ export interface CheckSlots {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  fingerprint?: string
   pressure?: boolean
   thermalPressure?: true
   updateBlocked?: 'not on main' | 'uncommitted changes'
@@ -1292,6 +1298,7 @@ export interface ComputerVersion {
   keepLatest?: boolean
   updateDraining?: boolean
   updatePending?: boolean
+  updateForcedUntil?: number
   updatePendingSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
@@ -1319,6 +1326,7 @@ export interface NodeView extends ComputerVersion {
 export type RemoteReach = 'local' | 'network'
 
 export interface RemoteStatus {
+  fingerprint?: string
   reach?: RemoteReach
   enabled: boolean
   port: number
@@ -1372,6 +1380,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** Whether this Sparky request came from the local window and can produce proposals. */
+  sparkyRequest?: { canPropose: boolean }
+  replyTo?: string
+  sparkyFailure?: import('./sparky-recovery').SparkyFailure
   /** For assistant messages from the agent engine: the tools used on the way. */
   tools?: ToolView[]
   /** For assistant messages: runtime and model that answered. */
@@ -1382,6 +1394,9 @@ export interface ChatMessage {
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
   card?: import('./sparky-status').SparkyCard
+  /** Full actions on a project proposal card, and per-action outcomes on its result. */
+  sparkyProposal?: import('./sparky-proposal').RememberedAction[]
+  sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
 }
 
 /** Events the core pushes to clients. */
@@ -1526,6 +1541,7 @@ export type CoreEvent =
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; chatId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
+  | { type: 'turn/message'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
   // A tool started or finished; the same id comes again with its result.
@@ -1674,7 +1690,7 @@ export interface PerkosApi {
     sparky: {
       history(id: string): Promise<ChatMessage[]>
       /** Ask Sparky; the app shows where the project stands first when it changed. */
-      send(id: string, text: string): Promise<{ turnId: string }>
+      send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
@@ -1759,7 +1775,8 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
-    send(text: string): Promise<{ turnId: string }>
+    retrySparky(chatId: string, requestId: string): Promise<void>
+    send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>

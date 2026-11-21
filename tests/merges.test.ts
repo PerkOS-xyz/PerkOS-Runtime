@@ -1,20 +1,10 @@
 import { expect, it } from 'vitest'
-import { mergeCardState, mergeTurnWaiting, ownerMergeLine, pendingMerges } from '../src/shared/merges'
+import { mergeCardState, ownerMergeLine, pendingMerges } from '../src/shared/merges'
 import type { Task } from '../src/shared/contract'
 
 const request = (state: string, mergedBy?: string) => ({ id: 'r', head: 'h', pr: 'https://github.com/a/b/pull/1', summary: 's', state, reason: '', ...(mergedBy === undefined ? {} : { mergedBy }) })
 const task = (id: string, state: string, dispatchState: Task['dispatchState'] = 'awaiting_merge', mergedBy?: string) => ({ id, mergeRequest: request(state, mergedBy), dispatchState })
 const merger = { merger: { nodeId: 'n', agentId: 'a', name: 'Codex' } }
-
-it('shows the queue position from the computer handling the merge', () => {
-  const notice = 'Waiting for its merge turn: 3rd, behind TASK-340'
-  const owned = { ...task('owner', 'ready'), approvalBy: 'reviewer', ownerNode: 'other', reviewNotice: notice }
-  const selected = { ...task('selected', 'merging'), mergeRequest: { ...request('merging'), reason: notice } }
-  expect(ownerMergeLine(merger, owned)).toBe(notice)
-  expect(mergeTurnWaiting(owned)).toBe(notice)
-  expect(mergeTurnWaiting(selected)).toBe(notice)
-  expect(mergeTurnWaiting({ ...selected, dispatchState: undefined })).toBeUndefined()
-})
 
 it('keeps merged pull requests out of the tray and puts the ones waiting for the person first', () => {
   const tasks = [task('done', 'merged', 'queued', 'Merged by Codex'), task('blocked', 'blocked'), task('preparing', 'preparing'), task('ready', 'ready')]
@@ -31,6 +21,7 @@ it('shows no card without a merger, a merge request, or a task waiting to merge'
 it('holds a stale ready request while the owner merges and restores it on a fallback notice', () => {
   const remote = { ...task('remote', 'ready'), approvalBy: 'reviewer', ownerNode: 'other', ownerName: 'Laptop' }
   expect(ownerMergeLine(merger, remote)).toBe('Merging on Laptop')
+  expect(ownerMergeLine(merger, { ...remote, reviewNotice: 'Waiting for the project merge turn' })).toBe('Waiting for the project merge turn')
   expect(mergeCardState(merger, remote)).toBeUndefined()
   expect(pendingMerges(merger, [remote])).toEqual([])
   for (const reviewNotice of ['Waiting for you: GitHub is unavailable', 'Needs a manual merge on GitHub: the pull request has conflicts']) {

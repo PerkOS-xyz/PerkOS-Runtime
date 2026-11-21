@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
@@ -9,7 +10,7 @@ import type { StatFacts, StatReview, StatStep } from '../../shared/stats'
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Mac Studio', version: '0.1.1236', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0 },
+  { id: 'studio', name: 'Mac Studio', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', versionCommit: '1007917abc', state: 'online', url: 'http://100.64.0.2:3170', queued: [], linkedAt: 0 },
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://100.64.0.3:3170', queued: [], linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime() },
   { id: 'box', name: 'Build box', version: '0.1.1235', state: 'online', url: 'http://100.64.0.4:3170', queued: [], linkedAt: 0 },
 ]
@@ -80,7 +81,7 @@ export function installNodesMapShotApi() {
   } catch { /* Map and 7 days are the defaults. */ }
   window.perkos = {
     nodes: {
-      self: async () => ({ name: 'MacBook Pro', version: '0.1.1234', versionCommit: '21843bd' }),
+      self: async () => ({ name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd' }),
       call: async (id: string, method: string, [range]: [{ from: number; to: number }] = [{ from: 0, to: 0 }]) =>
         method === 'stats.get' ? stats(id, range) : id === 'studio' ? slots(24, 4) : slots(16, 3),
     },
@@ -96,9 +97,16 @@ export function installNodesMapShotApi() {
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
 
 export function ShotNodesMap() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
+  const [computerCount, setComputerCount] = useState(nodes.length + 1)
+  useEffect(() => {
+    const changeCount = (event: Event) => setComputerCount((event as CustomEvent<number>).detail)
+    window.addEventListener('shot:map-computers', changeCount)
+    return () => window.removeEventListener('shot:map-computers', changeCount)
+  }, [])
+  const linked = nodes.slice(0, computerCount - 1)
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={linked.length} onlineNodeCount={linked.filter(node => node.state === 'online').length} shotReady>
     <NodesView
-      nodes={nodes}
+      nodes={linked}
       teams={{
         studio: { bots: [bot('s1', 'Codex 1', 'builder'), bot('s2', 'Codex 2', 'builder'), bot('s3', 'Codex 3', 'builder'), bot('s4', 'Judge', 'reviewer')], runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M2 Ultra', 64)] },
         mini: { bots: [bot('m1', 'Scout', 'researcher'), bot('m2', 'Writer', 'writer')], runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M4', 16)] },

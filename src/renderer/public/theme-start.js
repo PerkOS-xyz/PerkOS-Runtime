@@ -1,4 +1,4 @@
-import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
+import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
 
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
@@ -10,6 +10,12 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
   const customThemes = Object.create(null)
   let draft
   let revision = 0
+  let settingsRevision = 0
+
+  function notifySettingsChanged() {
+    settingsRevision += 1
+    window.dispatchEvent(new Event('perkos:theme-settings-change'))
+  }
 
   function pickerColor(value) {
     return '#' + parseColor(value).channels.map(channel => channel.toString(16).padStart(2, '0')).join('')
@@ -83,7 +89,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
   function apply() {
     const preferred = preference === 'system' ? getSystemTheme(appearance.matches ? 'dark' : 'light') : preference
     const active = projectOverride() ?? preferred
-    const theme = draft ?? (typeof active === 'string' ? customThemes[active] : active)
+    const theme = draft ?? (typeof active === 'string' ? (customThemes[active] ?? builtInThemes[active]?.palette) : active)
     const id = draft ? 'preview' : typeof active === 'string' ? active : 'project-custom'
     const root = document.documentElement
     if (root.dataset.theme === id && appliedTheme === theme) return
@@ -146,7 +152,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
 
   const api = window.perkosTheme = {
     themes,
-    colorTokens,
+    colorTokens: [...colorTokens, ...optionalColorTokens],
     maxBytes,
     parseTheme,
     cssTokens,
@@ -154,6 +160,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
     serializeColor: (token, value) => token.endsWith('-rgb') ? pickerColor(`rgb(${value})`) : value,
     editColor,
     getRevision: () => revision,
+    getSettingsRevision: () => settingsRevision,
     getCustomTheme: id => customThemes[id],
     preview(theme) {
       draft = theme && validateTheme(theme)
@@ -166,7 +173,9 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
       api.choose(id)
     },
     renameTheme(id, name) {
-      if (customThemes[id]) storeTheme({ ...customThemes[id], name: themeName(name) }, id)
+      if (!customThemes[id]) return
+      storeTheme({ ...customThemes[id], name: themeName(name) }, id)
+      notifySettingsChanged()
     },
     deleteTheme(id) {
       if (!customThemes[id]) return
@@ -199,6 +208,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
       if (!matchesScheme(scheme, id)) return
       saveSystemTheme(scheme, id)
       apply()
+      notifySettingsChanged()
     },
     choose(value) {
       draft = undefined
@@ -211,6 +221,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, parseColor, parseTheme
       save(storageKey, preference)
       apply()
       syncNative()
+      notifySettingsChanged()
     },
   }
   appearance.addEventListener('change', apply)

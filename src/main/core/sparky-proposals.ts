@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -553,12 +553,24 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
   }
 }
 
+export type ProposalVia = 'button' | 'voice' | 'words'
+
+export function journalProposalAction(
+  ctx: Context, projectId: string, proposalId: string, action: CheckedAction, outcome: string,
+  by: Initiator, via: ProposalVia, taskId?: string,
+): void {
+  ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
+    by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
+  })
+}
+
 export async function runProposal(
-  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: 'button' | 'voice',
+  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: ProposalVia,
   actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
-): Promise<string> {
+): Promise<{ content: string; outcomes: ProposalOutcome[] }> {
   const results: string[] = []
+  const outcomes: ProposalOutcome[] = []
   const createdByProject = new Map<string, Map<string, string>>()
   let skipped = 0
   let stopped = false
@@ -566,14 +578,14 @@ export async function runProposal(
     preflight()
   } catch (error) {
     stopped = true
-    results.push('The proposal could not run. ' + errorText(error))
+    results.push('The proposal could not run. ' + errorText(error).replace(/\s+/g, ' '))
   }
   for (const [index, action] of actions.entries()) {
     const projectId = projectFor(index)
     const created = createdByProject.get(projectId) ?? new Map<string, string>()
     createdByProject.set(projectId, created)
     let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
-    let outcome = 'skipped'
+    let outcome: ProposalOutcome = 'skipped'
     if (!stopped) {
       try {
         const call = check(index, created)
@@ -604,10 +616,9 @@ export async function runProposal(
       }
     }
     if (outcome === 'skipped') skipped++
-    ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
-      by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
-    })
+    outcomes.push(outcome)
+    journalProposalAction(ctx, projectId, proposalId, action, outcome, by, via, taskId)
   }
-  if (skipped > 0) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
-  return results.join('\n')
+  if (skipped > 0 && skipped < actions.length) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
+  return { content: results.join('\n'), outcomes: skipped === actions.length ? outcomes.map(() => 'failed') : outcomes }
 }
