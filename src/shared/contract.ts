@@ -1672,7 +1672,7 @@ export interface PerkosApi {
     sparky: {
       history(id: string): Promise<ChatMessage[]>
       /** Ask Sparky; the app shows where the project stands first when it changed. */
-      send(id: string, text: string): Promise<{ turnId: string }>
+      send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
@@ -1757,7 +1757,7 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
-    send(text: string): Promise<{ turnId: string }>
+    send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>
