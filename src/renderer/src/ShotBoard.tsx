@@ -1,6 +1,6 @@
 import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
-import { explainBuilderIdle } from '../../shared/builder-idle'
+import { builderIdleNotice, explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
@@ -43,7 +43,8 @@ const notificationsShot = shotOptions.has('notifications')
 const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
-const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
+const idleBuildersShot = shotOptions.has('idleBuilders')
+const idleShot = idleBuildersShot || shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
   Object.assign(tasks[1]!, {
@@ -134,6 +135,7 @@ if (idleShot) {
   Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
   Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
 }
+if (idleBuildersShot) project.merger = { nodeId: 'merge', agentId: agents[0]!.id, name: agents[0]!.name }
 const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [
   { id: 'demo', online: true, used: 0, allowed: 3, queued: 0 },
 ], 'demo') : undefined
@@ -220,7 +222,9 @@ if (shot === 'board' || deskShot) {
   }
   window.runtimeLifecycle = { onQuit: () => noop, answer: noop }
   window.perkos = {
-    ...(idle === undefined ? {} : { home: { workload: async () => idle } }),
+    ...(idle === undefined ? {} : { home: { workload: async () => ({ ...idle, ...(idleBuildersShot ? {
+      idleNotice: builderIdleNotice(idle, [project], [{ id: 'merge', name: 'PerkOS' }]),
+    } : {}) }) } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },

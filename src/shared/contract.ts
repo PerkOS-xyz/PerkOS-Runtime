@@ -843,6 +843,7 @@ export interface HomeWorkload {
   tasks: WorkloadResult['tasks']
   idleReason?: string
   waitingGroups?: import('./builder-idle').WaitingGroup[]
+  idleNotice?: string
 }
 
 export interface ProjectHome {
