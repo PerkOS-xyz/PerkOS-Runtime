@@ -31,10 +31,12 @@ beforeEach(() => {
   mic.value = { supported: true, state: '', error: '', meter: { get: () => ({ level: mic.level, seconds: 0 }), subscribe: listener => { mic.watching.add(listener); return () => mic.watching.delete(listener) } }, toggle: vi.fn() }
   voice.can = true; voice.calls.length = 0; voice.stops = 0
   window.localStorage.clear()
+  window.runtimeSpeech = { microphonePermission: vi.fn(async () => 'granted') }
+  vi.stubGlobal('speechSynthesis', new EventTarget())
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals() })
+afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
 
 it('records a test sentence with the microphone and shows what the app understood', async () => {
   await show(<MicrophoneTest />)
@@ -42,8 +44,9 @@ it('records a test sentence with the microphone and shows what the app understoo
   await act(async () => { button('Start the test').click() })
   expect(mic.value.toggle).toHaveBeenCalledTimes(1)
   // Recording: the same button stops it, and the level and the time show.
-  mic.value = { ...mic.value, state: 'Recording' }
+  mic.value = { ...mic.value, state: 'Recording', microphone: 'USB Microphone' }
   await show(<MicrophoneTest />)
+  expect(text()).toContain('Listening on USB Microphone')
   expect(button('Stop and read').getAttribute('aria-pressed')).toBe('true')
   expect(button('Stop and read').disabled).toBe(false)
   expect(container.querySelector('meter').value).toBe(0.4)
@@ -65,7 +68,7 @@ it('records a test sentence with the microphone and shows what the app understoo
 it('says when nothing was heard, shows why a test could not run, and a download as it goes', async () => {
   await show(<MicrophoneTest />)
   await act(async () => { mic.heard('') })
-  expect(text()).toContain('Nothing was heard. If you spoke, check which microphone the system uses for input, and try again.')
+  expect(text()).toContain('Nothing was heard. Used System default microphone. Microphone access is allowed.')
   mic.value = { ...mic.value, state: 'Downloading the voice model, 12% of 671 MB' }
   await show(<MicrophoneTest />)
   expect(container.querySelector('[role="status"]').textContent).toBe('Downloading the voice model, 12% of 671 MB')
@@ -75,6 +78,64 @@ it('says when nothing was heard, shows why a test could not run, and a download 
   expect(alert().textContent).toBe('Microphone access was denied.')
   // What failed is not also told as silence.
   expect(text()).not.toContain('Nothing was heard')
+})
+
+it('names the microphone and explains how to restore denied permission', async () => {
+  window.runtimeSpeech.microphonePermission.mockResolvedValue('denied')
+  mic.value.microphone = 'USB Microphone'
+  await show(<MicrophoneTest />)
+  await act(async () => { mic.heard('') })
+  expect(text()).toContain('Nothing was heard. Used USB Microphone. Microphone access is denied.')
+  expect(text()).toContain('Allow microphone access for PerkOS in your system privacy settings')
+  mic.value = { ...mic.value, microphoneDenied: true, error: 'Denied' }
+  await show(<MicrophoneTest />)
+  expect(alert().textContent).toContain('Could not open System default microphone. Microphone access is denied.')
+})
+
+it('lists the system microphone first, restores a selection, and reports a disconnected microphone', async () => {
+  const media = new EventTarget()
+  const input = (deviceId, label) => ({ kind: 'audioinput', deviceId, label })
+  media.enumerateDevices = vi.fn(async () => [
+    input('default', 'Default - Built-in Microphone'), input('built-in', 'Built-in Microphone'), input('usb', 'USB Microphone'),
+  ])
+  vi.stubGlobal('navigator', { mediaDevices: media })
+  await show(<MicrophoneTest />)
+  const select = () => container.querySelector('[aria-label="Microphone"]')
+  await act(async () => { select().click() })
+  const options = [...container.querySelectorAll('[role="option"]')]
+  expect(options.map(option => option.textContent)).toEqual(['System default microphone', 'Built-in Microphone', 'USB Microphone'])
+  await act(async () => { options[2].click() })
+  await show(null)
+  await show(<MicrophoneTest />)
+  expect(select().textContent).toBe('USB Microphone')
+  media.enumerateDevices.mockResolvedValue([input('built-in', 'Built-in Microphone')])
+  await act(async () => { media.dispatchEvent(new Event('devicechange')) })
+  expect(select().textContent).toBe('System default microphone')
+  expect(text()).toContain('The selected microphone is unavailable.')
+})
+
+it('saves local voices independently by language and reports a removed voice', async () => {
+  const samantha = { voiceURI: 'samantha', name: 'Samantha', lang: 'en-US', localService: true }
+  const paulina = { voiceURI: 'paulina', name: 'Paulina', lang: 'es-MX', localService: true }
+  const online = { voiceURI: 'online', name: 'Online', lang: 'en-US', localService: false }
+  window.speechSynthesis.getVoices = vi.fn(() => [samantha, paulina, online])
+  await show(<VoiceSample />)
+  const select = language => container.querySelector(`[aria-label="${language} voice"]`)
+  for (const [language, name] of [['English', 'Samantha (en-US)'], ['Spanish', 'Paulina (es-MX)']]) {
+    await act(async () => { select(language).click() })
+    expect([...container.querySelectorAll('[role="option"]')].map(option => option.textContent))
+      .toEqual(['Automatic', 'System default', name])
+    await act(async () => { button(name).click() })
+  }
+  await show(null)
+  await show(<VoiceSample />)
+  expect(select('English').textContent).toBe('Samantha (en-US)')
+  expect(select('Spanish').textContent).toBe('Paulina (es-MX)')
+  window.speechSynthesis.getVoices.mockReturnValue([paulina])
+  await act(async () => { window.speechSynthesis.dispatchEvent(new Event('voiceschanged')) })
+  expect(select('English').textContent).toBe('System default')
+  expect(select('Spanish').textContent).toBe('Paulina (es-MX)')
+  expect(text()).toContain('The selected voice is unavailable. Using the system default voice.')
 })
 
 it('stops a test by itself when the microphone picks up no sound at all, and leaves one with sound to its pause', async () => {
