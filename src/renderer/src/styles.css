@@ -1662,6 +1662,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .board-card-review { align-self: flex-start; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; color: var(--warn); border: 1px solid var(--warn-40); background: var(--warn-08); }
 .board-card-review[data-long='true'] { align-self: stretch; min-width: 0; max-width: 100%; box-sizing: border-box; text-transform: none; letter-spacing: normal; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .board-card .board-card-review, .board-card-review[data-long='true'] { border-radius: 8px; }
+.board-card-review[data-sentence='true'], .board-card .merge-approval .board-card-review { text-transform: none; letter-spacing: normal; }
 .board-card-error { font-size: 12px; color: var(--danger); line-height: 1.4; }
 /* With a computer chip the foot can run out of room: the agent moves to its own line rather than being cut. */
 .board-card-foot:has(.board-computer) { flex-wrap: wrap; row-gap: 6px; }
