@@ -58,7 +58,8 @@ and Linux without a display needs `xvfb-run -a`.
 To register a capture view, add a `*.shot.mjs` file in
 `src/renderer/src/capture-views/` exporting an array of view definitions.
 Each definition has a `name` and a `component` matching a named export in a
-`Shot*.tsx` file. Set `ready` when the view needs a selector other than
+`Shot*.tsx` file. Set `componentFile` to the filename without its extension
+when it differs from the export name. Set `ready` when the view needs a selector other than
 `[data-shot-ready]`. The runner forwards `--chat`, `--team`, and `--density`;
 a definition can set additional query values with `query`. Put fixture
 expectations in a neighboring `*.test.mjs` file.

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { runInNewContext } from 'node:vm'
+import { Script, runInNewContext } from 'node:vm'
 import { vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
@@ -20,6 +20,7 @@ export async function runShot({ view, density, chat, team, width = 1280, height 
   const exit = vi.fn()
   const ready: Array<() => Promise<void>> = []
   const executeJavaScript = vi.fn(async (script: string) => {
+    new Script(script)
     if (!script.includes('Project desk did not render')) return
     const node = (left: number, right: number) => ({
       dataset: { open: 'true' },
