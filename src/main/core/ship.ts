@@ -13,7 +13,7 @@ import { git, gitChangesNothing, gitClosePullRequest, gitCommit, gitCommitsAhead
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
 export interface PullRequests {
   open(folder: string, title: string, body: string, destination?: { github: string; branch: string }): Promise<GitPullRequest>
-  find(folder: string, destination: { github: string; branch: string }): Promise<GitPullRequest | undefined>
+  find: typeof gitFindPullRequest
   view(folder: string, ref: string): Promise<GitPullRequest | undefined>
   close?(repo: string, number: number, head: string, base: string, comment: string): Promise<boolean>
 }
