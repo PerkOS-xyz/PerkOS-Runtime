@@ -241,8 +241,10 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
           ? <div className="transcript"><div className="empty"><h2>Sparky is not here</h2><p>Add an agent named Sparky to talk with him about this project.</p></div></div>
           : (
             <Conversation
+              key={project.id}
               compact
               projectComposer
+              searchable
               draftKey={'project:' + project.id}
               speaker={sparky}
               history={history}
