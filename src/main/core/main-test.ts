@@ -66,5 +66,7 @@ export async function checkTestOnMain(ctx: Context, projectId: string, file: str
       try { await git(folder, ['worktree', 'remove', '--force', checkout]) }
       finally { await removeRunTemp(temporary) }
     }
-  }).catch(() => undefined)
+  }).catch(() => { // Silent: An error leaves the peer result unavailable, so the caller uses the existing fix-task flow.
+    return undefined
+  })
 }
