@@ -219,10 +219,14 @@ function watchMerges(initial: Task[]) {
   }
   const events: Array<Extract<CoreEvent, { type: 'merge/stall' }>> = []
   const send = (_channel: string, event: CoreEvent) => { if (event.type === 'merge/stall') events.push(event) }
-  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send, on: vi.fn(), removeListener: vi.fn() } }
+  const on = vi.fn<(event: string, callback: () => void) => void>()
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send, on, removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   return {
     events, stop,
+    reload() {
+      on.mock.calls.find(([event]) => event === 'did-finish-load')![1]()
+    },
     change(next: Task[]) {
       tasks = next
       callbacks.get('tasks/changed')!()
@@ -264,6 +268,24 @@ it('raises one alert for the project after 30 minutes, carries it across retries
     expect(watch.events.at(-1)).toEqual({ type: 'merge/stall', projectId: 'p' })
     vi.advanceTimersByTime(29 * minute)
     expect(watch.events).toHaveLength(3)
+  } finally { watch.stop() }
+})
+
+it('replays the active merge stall on window reload without resetting the hourly reminder', () => {
+  const watch = watchMerges([{ ...approved, mergeRequest: waitingCard }])
+  try {
+    vi.advanceTimersByTime(31 * minute)
+    expect(watch.events).toHaveLength(1)
+    const first = watch.events[0]
+    vi.advanceTimersByTime(15 * minute)
+    watch.reload()
+    expect(watch.events).toEqual([first, first])
+
+    vi.advanceTimersByTime(44 * minute)
+    expect(watch.events).toHaveLength(2)
+    vi.advanceTimersByTime(minute)
+    expect(watch.events).toHaveLength(3)
+    expect(watch.events[2]?.alert?.at).toBe(start + 91 * minute)
   } finally { watch.stop() }
 })
 

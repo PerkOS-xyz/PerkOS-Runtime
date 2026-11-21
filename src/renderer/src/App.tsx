@@ -484,7 +484,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const project = orgProjects.find(item => item.id === projectId)
   const homeSummary = useMemo(() => summary === undefined ? undefined : {
     ...summary,
-    review: [...summary.review, ...projects.flatMap(project => {
+    review: [...(summary.review ?? []), ...projects.flatMap(project => {
       const stall = mergeStalls[project.id]
       return stall === undefined ? [] : [{
         name: 'Merge turn stalled', projectId: project.id, orgId: project.orgId, reason: stall.text,
