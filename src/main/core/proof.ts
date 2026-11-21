@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
 import type { CheckPhase } from './check-line'
 import type { Log, LogFields } from './log'
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ProofCaptureRun, TaskProof } from '../../shared/contract'
@@ -20,7 +20,7 @@ import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
 import { checkIdentity, type CheckCache } from './check-cache'
-import { MAX_SHOTS, SHOT_MANIFEST } from './proof-manifest'
+import { MAX_SHOTS, SHOT_MANIFEST, SHOT_MANIFEST_DIR } from './proof-manifest'
 
 export interface Check {
   label: string
@@ -491,6 +491,38 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
   return proof
 }
 
+async function readShotRequests(root: string): Promise<unknown[]> {
+  async function checkPath(path: string, label: string) {
+    const rel = relative(root, await realpath(path))
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`${label} must be inside the worktree`)
+    }
+  }
+
+  const groups = join(root, SHOT_MANIFEST_DIR)
+  const legacy = join(root, SHOT_MANIFEST)
+  const manifests: Array<{ name: string; path: string }> = []
+  if (existsSync(groups)) {
+    await checkPath(groups, 'Shot manifest directory')
+    for (const name of await readdir(groups)) {
+      if (name.endsWith('.json')) manifests.push({ name, path: join(groups, name) })
+    }
+  }
+  // Older tasks put their requests at the front of the legacy list.
+  if (existsSync(legacy)) manifests.push({ name: '50-legacy.json', path: legacy })
+  manifests.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  const shots: unknown[] = []
+  for (const { path } of manifests) {
+    const label = path.slice(path.lastIndexOf(sep) + 1)
+    await checkPath(path, label)
+    const entries = await readJsonFile(path)
+    if (!Array.isArray(entries)) throw new Error(`${label} must contain an array`)
+    shots.push(...entries.slice(0, MAX_SHOTS - shots.length))
+    if (shots.length === MAX_SHOTS) break
+  }
+  return shots
+}
+
 /** Run captures in the app's desktop session, after ordinary checks. */
 export async function runShots(folder: string, dataDir: string, captureRun: ProofCaptureRun, signal?: AbortSignal, onFinished?: CheckFinished, onRetried?: (retry: CaptureRetry) => void): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
@@ -499,15 +531,9 @@ export async function runShots(folder: string, dataDir: string, captureRun: Proo
   try {
     const scripts = await shotScripts(folder)
     if (typeof scripts?.shot !== 'string') return proof
-    const manifestPath = join(folder, SHOT_MANIFEST)
-    if (!existsSync(manifestPath)) return proof
-    const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
-    if (manifestRel === '..' || manifestRel.startsWith(`..${sep}`) || isAbsolute(manifestRel)) throw new Error('shots.json must be inside the worktree')
-    const manifest = await readJsonFile(manifestPath)
-    if (manifest === undefined) return proof
-    if (!Array.isArray(manifest)) throw new Error('shots.json must contain an array')
-    const shots = manifest.slice(0, MAX_SHOTS)
     const root = await realpath(folder)
+    const shots = await readShotRequests(root)
+    if (!shots.length) return proof
     const outputDir = join(root, '.perkos/proof')
     const rel = relative(root, await realpath(outputDir))
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')

@@ -5,7 +5,7 @@ import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
 import { HomeView } from './home/HomeView'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { builderIdleLine } from '../../shared/builder-idle'
+import { builderIdleLine, builderIdleNotice } from '../../shared/builder-idle'
 
 const hour = 3_600_000
 const project: ProjectProgress = {
@@ -90,7 +90,14 @@ const notes: KnowledgeNoteView[] = noteSamples.map(([category = '', title = ''],
   id: String(index), scopeId: 'project:runtime', category, title, path: `runtime/${index}.md`, updatedAt: 0, excerpt: title,
 }))
 
-const shot = new URLSearchParams(location.search).get('shot')
+const shotOptions = new URLSearchParams(location.search)
+const shot = shotOptions.get('shot')
+if (shotOptions.has('idleBuilders')) {
+  workload.idleNotice = builderIdleNotice({
+    idleReason: 'Nothing is ready to build.',
+    waitingGroups: [{ kind: 'parent', count: 2, taskIds: ['child1', 'child2'] }, { kind: 'person', count: 1, taskIds: ['review'] }],
+  }, [{ id: 'runtime', name: 'Runtime changes', merger: { nodeId: 'here', agentId: sparky.id, name: sparky.name } }], computers)
+}
 const recovery = shot === 'home-sparky-recovery'
 
 if (shot === 'home' || recovery) {

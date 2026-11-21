@@ -959,6 +959,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         load: result.charts[0], openTasks: result.charts[4], openTaskGroups: result.openTaskGroups ?? [],
         computers: result.computers, tasks: result.tasks,
         ...(result.idleReason === undefined ? {} : { idleReason: result.idleReason, waitingGroups: result.waitingGroups }),
+        ...(result.idleNotice === undefined ? {} : { idleNotice: result.idleNotice }),
       }
     },
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
