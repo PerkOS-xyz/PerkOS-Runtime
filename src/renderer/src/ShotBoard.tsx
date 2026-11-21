@@ -1,6 +1,7 @@
 import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
 import { builderIdleNotice, explainBuilderIdle } from '../../shared/builder-idle'
+import { SparkyUpdate } from './nodes/LocalUpdate'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
@@ -209,10 +210,11 @@ const statusMessage: ChatMessage = {
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const recoveryShot = shot === 'project-sparky-recovery'
+const updateShot = shot === 'sparky-update-wait'
 const searchShot = shot === 'sparky-search'
 const pinnedShot = shot === 'sparky-pinned-proposal'
 const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
-const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot
+const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot || updateShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
@@ -335,6 +337,7 @@ export function ShotBoard() {
         {...(params.has('agentNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+          updateNotice={updateShot && <SparkyUpdate computer={{ version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }} />}
           modelProblem={recoveryShot ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, retry: noop }} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
