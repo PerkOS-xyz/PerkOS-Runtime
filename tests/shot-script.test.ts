@@ -18,6 +18,8 @@ type ShotCase = {
 it.each<ShotCase>([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: undefined, chat: 'closed', disposed: true },
+  { view: 'board-idle-builders', chat: 'closed', readySelector: '.builder-idle-notice' },
+  { view: 'home-idle-builders', chat: 'closed', readySelector: '.builder-idle-notice' },
   { view: 'board', density: 'full', chat: 'closed' },
   ...boardThemes.map(theme => ({ view: 'board-' + theme, density: 'full', chat: 'closed' })),
   { view: 'board', density: 'compact', chat: 'closed' },
@@ -138,7 +140,8 @@ it.each<ShotCase>([
   const homeComposer = /^home-composer-(\d+)-(empty|draft|knowledge)$/.exec(view)
   const painted = themedBoard || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications || boardCycle ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
+  const idleBuilders = view.endsWith('-idle-builders')
+  expect(query).toEqual({ shot: idleBuilders ? view.split('-')[0] : maximized || settings || themedBoard || notifications || boardCycle ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(idleBuilders ? { idleBuilders: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' || view === 'sparky-search' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)) + Number(notifications) + Number(boardCycle))

@@ -479,8 +479,9 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const projectTasks = tasks.filter(task => task.projectId === project.id)
   const workload = useBuilderIdle(project.id, tasks)
   const [waitingFilter, setWaitingFilter] = useState<{ projectId: string; taskId: string }>()
-  const waitingGroups = workload?.waitingGroups !== undefined && !hasReadyBuild(projectTasks)
-    ? workload.waitingGroups : undefined
+  const idle = hasReadyBuild(projectTasks) ? undefined : workload
+  const idleNotice = idle?.idleNotice
+  const waitingGroups = idle?.waitingGroups
   const selectedGroup = waitingFilter?.projectId === project.id
     ? waitingGroups?.find(group => group.taskIds.includes(waitingFilter.taskId)) : undefined
   const cards = selectedGroup === undefined ? visible : projectTasks.filter(task => selectedGroup.taskIds.includes(task.id))
@@ -600,7 +601,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
 
   const board = (
     <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
-      <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
+      <header className="stage-head project-head" data-builder-idle={idleNotice !== undefined || undefined} style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
         <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : header.row2)}
           <div className="project-control project-control-more"><button ref={moreButton} type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>
@@ -611,6 +612,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           }
           <button type="button" className="ghost" onClick={() => showSettings(moreButton.current)}>Project settings</button>
         </section>
+        {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
       </header>
       <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': editing && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
         {legacyChat && <div className="project-chat-panel" ref={chatRef}>

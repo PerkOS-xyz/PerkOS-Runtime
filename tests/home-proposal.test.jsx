@@ -305,6 +305,18 @@ it('shows each reported reason beside the computer’s builder count', async () 
   )).toEqual(cases.map(([allowed, , line]) => ['Load per core', `0/${allowed} builder slots`, ...(line === undefined ? [] : [line])]))
 })
 
+it('hides the idle-builder notice when refreshed workload has no idle reason', async () => {
+  const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.'
+  const workload = vi.fn()
+    .mockResolvedValueOnce({ computers: [], idleNotice })
+    .mockResolvedValueOnce({ computers: [] })
+  window.perkos.home = { workload }
+  await home([], undefined, { summary })
+  expect(container.querySelector('.home-dashboard .builder-idle-notice')?.textContent).toBe(idleNotice)
+  await home([], undefined, { summary: { ...summary } })
+  expect(container.querySelector('.builder-idle-notice')).toBeNull()
+})
+
 it('shows global totals, project flow and computer gauges at the load thresholds', async () => {
   const baseline = summary.projects[0]
   const projects = [

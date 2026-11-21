@@ -36,6 +36,7 @@ import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
+import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
@@ -566,6 +567,43 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
+
+  it.each([
+    [MERGE_CARD_CONFLICT, true, 'Sparky brings the latest main next.'],
+    [MERGE_CARD_CONFLICT, false, 'Resolve the conflicts and merge the pull request on GitHub.'],
+    ['Checks fail without this change: Typecheck: missing types', true, 'Fix the failing checks on the default branch so the merge can retry.'],
+    ['Needs a manual merge on GitHub: 1200 changed lines, over the 1000-line limit', true, 'Split the change or merge the pull request manually on GitHub.'],
+  ])('gives Sparky the recorded merge block and next step for %s with self-repair %s', async (reason, selfRepair, next) => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      ctx.projects.setSelfRepair(project.id, selfRepair)
+      ctx.projects.setReview(project.id, 'person')
+      const self = ctx.nodes.self()
+      ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: sparkyOf(ctx.bots.list())!.id, name: self.name })
+      const blocked = ctx.projects.createTask({ projectId: project.id, name: 'Blocked change' })
+      const pr = 'https://github.com/a/b/pull/384'
+      ctx.projects.record(blocked.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr })
+      ctx.projects.recordMerge(blocked, { id: 'blocked', pr, head: 'head', summary: '', state: 'blocked', reason })
+      const approval = ctx.projects.createTask({ projectId: project.id, name: 'Reviewable change' })
+      ctx.projects.record(approval.id, { status: 'Review', result: 'Finished.' })
+
+      ctx.sparkyDesk.send(project.id, `What should happen to ${blocked.code} and ${approval.code}?`)
+      await until(() => requests.length > 0)
+      const instructions = requests[0]!.bot.instructions
+      const rows = instructions.split('\n').filter(line => line.startsWith('{"task":')).map(line => JSON.parse(line))
+      expect(rows.filter(row => row.task === blocked.code)).toEqual([
+        expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
+        expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
+      ])
+      expect(rows.filter(row => row.task === approval.code)).toEqual([
+        expect.objectContaining({ next: 'Waiting for your approval on the task card.' }),
+        expect.objectContaining({ next: 'Waiting for your approval on the task card.' }),
+      ])
+      expect(instructions.split('\n').find(line => line.startsWith(`${blocked.code} ${blocked.name} ·`))).toContain(next)
+      expect(instructions).not.toContain('Accept it on its card')
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('includes one line for the latest local main-thread warning in status', async () => {
     const ctx = await core()
