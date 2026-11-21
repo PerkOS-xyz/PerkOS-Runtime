@@ -65,7 +65,7 @@ interface Promised {
 type AvailabilityInput = Pick<RouteInput, 'project' | 'settings' | 'statuses' | 'now' | 'board' | 'promised'>
 
 export interface RouteInput {
-  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined }
+  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined; excludedBuildNodes?: readonly string[] }
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
@@ -77,9 +77,15 @@ export interface RouteInput {
   now: number
 }
 
+export const BUILD_NODE_EXCLUDED = 'Left out in Project settings'
+
+export function buildNodeExclusion(project: { excludedBuildNodes?: readonly string[] }, nodeId: string): typeof BUILD_NODE_EXCLUDED | undefined {
+  return project.excludedBuildNodes?.includes(nodeId) ? BUILD_NODE_EXCLUDED : undefined
+}
+
 export type DestinationReason = 'not answering' | 'old status' | 'other version' | 'stopped' | 'updating'
   | 'takes none' | 'excluded' | 'merger never builds' | 'no folder' | 'held there' | 'no builder'
-  | 'on trial' | 'no free slot' | 'no free builder'
+  | 'on trial' | 'no free slot' | 'no free builder' | typeof BUILD_NODE_EXCLUDED
 
 export interface RouterOverview {
   computer?: { id: string; name: string }
@@ -96,7 +102,7 @@ export interface RouterOverview {
 }
 
 type KeptReason = 'owner not answering' | 'owner can start it' | 'pinned' | 'started before'
-  | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached'
+  | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached' | typeof BUILD_NODE_EXCLUDED
 
 interface Destination {
   nodeId: string
@@ -156,6 +162,8 @@ export function isMergingComputer(project: { merger?: { nodeId: string } }, node
 }
 
 function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: AvailabilityInput): DestinationReason | undefined {
+  const exclusion = buildNodeExclusion(project, nodeId)
+  if (exclusion !== undefined) return exclusion
   const status = Object.hasOwn(statuses, nodeId) ? statuses[nodeId] : undefined
   const blocked = statusBlock(status, now)
   if (status === undefined || blocked !== undefined) return blocked
@@ -290,7 +298,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
     })
     const full = owner.working + owner.queued >= owner.limit
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
-    if (!owner.updating && !owner.stopped && !full && !freeMerger) {
+    const exclusion = buildNodeExclusion(input.project, from)
+    if (exclusion === undefined && !owner.updating && !owner.stopped && !full && !freeMerger) {
       keep('owner can start it')
       continue
     }
@@ -300,7 +309,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       continue
     }
     if (moves.length >= (input.moveLimit ?? 3) || eligible.length === 0) {
-      keep(eligible.length === 0 ? 'no computer can take it' : 'move limit reached')
+      keep(eligible.length === 0 ? exclusion ?? 'no computer can take it' : 'move limit reached')
       continue
     }
 
@@ -322,7 +331,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
     const winner = candidates[0]!
     const runnerUp = candidates[1]
     const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
-    const text = owner.updating ? `${owner.name} was updating.`
+    const text = exclusion !== undefined ? `${owner.name}: ${exclusion}.`
+      : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
       : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`
       : `${owner.name} was reserved for merging while another computer could build.`

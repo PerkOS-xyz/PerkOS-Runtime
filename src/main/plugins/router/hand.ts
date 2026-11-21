@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
-import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -100,6 +100,8 @@ export class RouterHand extends Service {
     if (task.ownerNode !== self.id) return refuse('not the owner')
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
+    const exclusion = project && buildNodeExclusion(project, to.ownerNode)
+    if (exclusion !== undefined) return refuse(exclusion)
     if (why.rule === 'placed') {
       if (project?.router?.moves !== true) return refuse('router moves are off')
       if (task.placement === undefined) return refuse('placement cleared')
