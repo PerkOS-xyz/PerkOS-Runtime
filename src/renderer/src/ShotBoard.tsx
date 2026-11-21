@@ -1,3 +1,4 @@
+import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
 import { explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
@@ -16,6 +17,7 @@ import { AGENT_WAIT, FULL_BUILDER_WAIT } from '../../shared/activity'
 import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Task, WorkState } from '../../shared/contract'
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
+import { cycleId } from '../../shared/cycles'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -26,6 +28,17 @@ const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
+if (shotOptions.has('cycles')) {
+  const previous = cycleId(project.id, 1)
+  const current = cycleId(project.id, 2)
+  const startedAt = now - 7 * 24 * 60 * 60_000
+  project.currentCycleId = current
+  project.cycles = [
+    { id: previous, number: 1, startedAt: 0, closedAt: startedAt },
+    { id: current, number: 2, startedAt },
+  ]
+  for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
+}
 const notificationsShot = shotOptions.has('notifications')
 const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
@@ -161,10 +174,11 @@ const statusMessage: ChatMessage = {
 }
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
+const recoveryShot = shot === 'project-sparky-recovery'
 const searchShot = shot === 'sparky-search'
 const pinnedShot = shot === 'sparky-pinned-proposal'
 const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
-const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot
+const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
@@ -227,6 +241,10 @@ if (shot === 'board' || deskShot) {
       git: { status: async () => ({ repo: false, files: [] }) },
       sparky: {
         history: async (): Promise<ChatMessage[]> => {
+          if (recoveryShot) return recoveryHistory.map(message => message.sparkyFailure === undefined ? message : {
+            ...message,
+            sparkyFailure: { ...message.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen 4B' } },
+          })
           if (chatToneShot) return [
             { role: 'user', content: 'What should we check before the release?', at: now - 60_000 },
             { role: 'assistant', content: 'The demo is ready. Please check the runtime notes and the board layout before we ship.', at: now },
@@ -278,7 +296,8 @@ export function ShotBoard() {
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
       <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
-        sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
+        sparky: <SparkyPanel project={project} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+          modelProblem={recoveryShot ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, retry: noop }} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
         { role: 'user', content: 'What should we finish before the release?', at: 0 },

@@ -10,6 +10,8 @@ import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, Runtime
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
+import type { SparkyProblem } from '../../../shared/sparky-recovery'
+import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { isSparkyAnswer, type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { splitWorkload } from '../../../shared/sparky-workload'
@@ -67,11 +69,13 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, tasks, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
   runtime: RuntimeStatus | undefined
+  modelProblem?: SparkyProblem | undefined
+  sparkyRecovery?: SparkyRecoveryControls | undefined
   tasks: Task[]
   /** The computers that work on the project, online now: this one and the linked ones. */
   computers: number
@@ -210,7 +214,6 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
 
   const send = (text: string, proposalId?: string): Promise<boolean> => {
     onNotice(undefined)
-    setHistory(current => [...current, { role: 'user', content: text, at: Date.now() }])
     const call = proposalId === undefined ? window.perkos.projects.sparky.send(project.id, text)
       : window.perkos.projects.sparky.send(project.id, text, proposalId)
     return call.then(() => true, (error: unknown) => { onNotice(reason(error)); return false })
@@ -254,6 +257,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
         <p className="sparky-activity" title={activity}><Radar aria-hidden="true" /><span>{activity}</span></p>
         {caption !== undefined && <p className="sparky-caption">{caption}</p>}
       </header>
+      {modelProblem !== undefined && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}
       <div className="room-conversation sparky-conversation">
         {sparky === undefined
           ? <div className="transcript"><div className="empty"><h2>Sparky is not here</h2><p>Add an agent named Sparky to talk with him about this project.</p></div></div>
@@ -267,6 +271,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
               draftKey={'project:' + project.id}
               speaker={sparky}
               history={history}
+              sparkyRecovery={sparkyRecovery}
               live={visibleLive}
               completed={completed}
               liveTalk

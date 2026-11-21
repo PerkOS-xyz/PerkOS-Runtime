@@ -50,6 +50,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
+import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, MERGE_TURN_WAITING, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, scopeProject, TASK, type BuildMove } from './board'
 import { PAUSED } from './brakes'
@@ -3056,7 +3057,7 @@ export class Work extends Service {
           const notice = timedOut && (bothRuntimes || new Set(timeoutReviewers).size < timeoutReviewers.length)
             ? `${bothRuntimes ? 'Both reviewers ran out of time' : 'The reviewer ran out of time twice'} (${record.changedLines ?? 0} changed lines). The person needs to review this task.`
             : record.note
-          recordTask(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - ((reviewSignedOut(record.note) || updateDraining) ? 1 : 0)), failed: record.state !== 'cancelled' && !updateDraining && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          recordTask(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - ((runtimeSignedOut(record.note) || updateDraining) ? 1 : 0)), failed: record.state !== 'cancelled' && !updateDraining && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
       const coordinator = this.ctx.get('coordinator')
@@ -3189,7 +3190,7 @@ export class Work extends Service {
       return !(retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= MAX_REVIEW_ATTEMPTS)
     }
     if (/stopped|cancelled|Person decided|^Sparky is rethinking/i.test(task.reviewNotice ?? '')) return false
-    if (reviewSignedOut(task.reviewNotice ?? '') || task.reviewNotice === REVIEW_UPDATE_DRAINING) {
+    if (runtimeSignedOut(task.reviewNotice ?? '') || task.reviewNotice === REVIEW_UPDATE_DRAINING) {
       const last = this.ctx.projects.taskReviews(task.projectId, task.id).findLast(record => record.state === 'failed' || record.state === 'not started' || record.state === 'cancelled')
       return last?.finishedAt !== undefined && Date.now() - last.finishedAt >= 5_000
     }
@@ -5221,9 +5222,4 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     if (cut.length) trimmed?.({ window: contextWindow, budget: Math.floor(contextWindow / 2), cut })
   }
   return fitted[1]!
-}
-
-/** Reviewer availability does not spend an attempt. */
-function reviewSignedOut(note: string): boolean {
-  return /sign in to |is signed out|not authenticated|not signed in/i.test(note)
 }

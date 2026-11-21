@@ -13,6 +13,8 @@ export const journalEvents = {
   'agent.created': ['computer', 'computerId', 'agent', 'fields'],
   'agent.updated': ['computer', 'computerId', 'agent', 'fields'],
   'sparky.action': ['proposalId', 'action', 'label', 'outcome', 'via'],
+  'sparky.turn_failed': ['reason', 'requestId'],
+  'sparky.turn_resumed': ['requestId'],
   'project.cycle_closed': ['cycle'],
   'project.setting_changed': ['field', 'value'],
   'agents.environment': ['names'],

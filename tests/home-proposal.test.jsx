@@ -4,10 +4,11 @@ import { createRoot } from 'react-dom/client'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeView } from '../src/renderer/src/home/HomeView'
+import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, foot, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}{foot}
   {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => { if (text === 'yes' || text === 'no') onSpokenSend(text, history.at(-1)?.id); else if (text !== '') onSend(text) }} />)}
   <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
@@ -33,7 +34,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -204,28 +205,17 @@ it('offers nothing from an answer that was cut short, and no desk on a paired ph
   expect(buttons()[0]).toBe('Open Cafe site')
 })
 
-it('says when Sparky has no model yet: how far it is, or the way to give him one', async () => {
+it('explains an unusable model even when the assistant still advertises models', async () => {
   await home([], undefined)
   expect(container.querySelector('.home-model')).toBeNull()
-  // His model is on its way.
-  await home([], undefined, { lacksModel: { getting: { label: 'Qwen3.5 4B', percent: 42 }, onChoose: () => {} } })
-  expect(container.querySelector('.home-model').getAttribute('role')).toBe('status')
-  expect(container.querySelector('.home-model').textContent).toBe('Getting my model ready: 42%. I will answer as soon as it is here.')
-  // The number is on screen and is not read out at every step.
-  expect(container.querySelector('.home-model [aria-hidden="true"]').textContent).toBe(': 42%')
-  // He waits for his subscription, with the way to choose another one press away: a plan's limit can last long.
-  await home([], undefined, { lacksModel: { waiting: 'Claude Code', onChoose: () => {} } })
-  expect(container.querySelector('.home-model').textContent).toBe('I am waiting for Claude Code. Choose how I think')
-  // Nothing is on its way: one press opens the choice.
-  const choose = vi.fn()
-  await home([], undefined, { lacksModel: { onChoose: choose } })
-  expect(container.querySelector('.home-model').textContent).toBe('I have no model to think with yet. Choose how I think')
+  const runtime = { id: sparky.runtime, label: 'Codex', state: 'needs-setup', local: false,
+    models: ['gpt'], defaultModel: 'gpt', actions: [{ id: 'login' }], cli: { installed: true, signedIn: false } }
+  const openModels = vi.fn()
+  await home([], undefined, { runtimes: [runtime], sparkyRecovery: { openModels } })
+  expect(container.querySelector('.home-model').textContent).toBe('I am signed out of Codex on this computer. Sign in under Settings, Models')
+  expect(container.querySelector('.model-switch-place').textContent).toBe('Not available')
   await act(async () => { container.querySelector('.home-model button').click() })
-  expect(choose).toHaveBeenCalledOnce()
-  // On a paired phone or browser it is said, with no button: it is chosen at the computer.
-  await home([], undefined, { onDevice: true, lacksModel: {} })
-  expect(container.querySelector('.home-model').textContent).toBe('I have no model to think with yet. How I think is chosen at the computer itself.')
-  expect(container.querySelector('.home-model button')).toBeNull()
+  expect(openModels).toHaveBeenCalledOnce()
 })
 
 it('displays the latest exchange in the voice panel and omits proposal metadata', async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Bot, RuntimeStatus } from '../src/shared/contract'
-import { answers, canAnswer, hasModel, lacking, modelAdvice, runtimeForSparky, sparkyOf } from '../src/shared/setup'
+import { sparkyAvailability } from '../src/shared/sparky-recovery'
+import { answers, canAnswer, hasModel, modelAdvice, runtimeForSparky, sparkyOf } from '../src/shared/setup'
 
 const status = (id: string, state: RuntimeStatus['state']): RuntimeStatus => ({
   id, label: id, where: 'Somewhere', local: id !== 'free', state, detail: '', models: [], defaultModel: '', actions: [],
@@ -148,17 +149,17 @@ describe('what Sparky recommends about the model he thinks with', () => {
   it('says what Home shows while nothing answers for him', () => {
     const onBuiltin = agent('Sparky', 'builtin', 'sparky')
     const coming = builtin(32, [model('small', 2.7, { haveGb: 1.15, download: { state: 'running' } })])
-    expect(lacking(onBuiltin, [status('builtin', 'ready')])).toBeUndefined()
+    expect(sparkyAvailability(onBuiltin, [status('builtin', 'ready')])).toBeUndefined()
     // Before the app has read what it can think with, nothing is said.
-    expect(lacking(onBuiltin, [])).toBeUndefined()
-    expect(lacking(onBuiltin, [builtin(32)])).toEqual({})
-    expect(lacking(onBuiltin, [coming])).toEqual({ getting: { label: 'small', percent: 42 } })
+    expect(sparkyAvailability(onBuiltin, [])).toBeUndefined()
+    expect(sparkyAvailability(onBuiltin, [builtin(32)])).toMatchObject({ kind: 'no-model' })
+    expect(sparkyAvailability(onBuiltin, [coming])).toMatchObject({ kind: 'no-model', progress: 42 })
     // A download does not make him answer when he thinks with something else: it is not promised.
-    expect(lacking(agent('Sparky', 'free', 'sparky'), [coming, status('free', 'needs-setup')])).toEqual({})
-    // His subscription is busy: its own sentence says when it is back.
+    expect(sparkyAvailability(agent('Sparky', 'free', 'sparky'), [coming, status('free', 'needs-setup')])).toMatchObject({ kind: 'no-model' })
+    // A busy subscription reports that it is resting.
     const resting: RuntimeStatus = { ...subscription('claude-code', { connected: true }, 'busy'), detail: 'Claude Code reached its limit. It is back at 3:40 PM.' }
-    expect(lacking(agent('Sparky', 'claude-code', 'sparky'), [coming, resting])).toEqual({ waiting: 'Claude Code' })
+    expect(sparkyAvailability(agent('Sparky', 'claude-code', 'sparky'), [coming, resting])).toMatchObject({ kind: 'resting' })
     // Another runtime answers, and he is not on it: he still lacks one until he is moved.
-    expect(lacking(agent('Sparky', 'claude-code', 'sparky'), [status('claude-code', 'needs-setup'), status('free', 'ready')])).toEqual({})
+    expect(sparkyAvailability(agent('Sparky', 'claude-code', 'sparky'), [status('claude-code', 'needs-setup'), status('free', 'ready')])).toMatchObject({ kind: 'no-model' })
   })
 })

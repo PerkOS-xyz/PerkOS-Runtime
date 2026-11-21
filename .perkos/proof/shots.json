@@ -77,5 +77,9 @@
   {"chat":"open","size":"1440x900","view":"sparky-chat-dark"},
   {"chat":"open","size":"1440x900","view":"sparky-chat-light"},
   {"chat":"open","size":"1440x900","view":"sparky-pinned-proposal"},
-  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"}
+  {"chat":"open","size":"520x760","team":"minimized","view":"sparky-pinned-proposal"},
+  {"chat":"open","size":"1440x900","view":"home-sparky-recovery"},
+  {"chat":"open","size":"1280x800","view":"project-sparky-recovery"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-closed"},
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"}
 ]

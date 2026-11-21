@@ -938,8 +938,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return saveCheckSlots(ctx.db.dataDir, setting)
     },
     'home.send': (message, spokenProposalId) => {
-      if (!host.local) throw new Error('Use Sparky’s Home chat in the PerkOS Runtime window to propose task changes.')
-      return ctx.sparkyDesk.sendHome(text(message, 'message'), proposalWindow, optionalText(spokenProposalId, 'proposal'))
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      return ctx.sparkyDesk.sendHome(text(message, 'message'), host.local, proposalWindow, optionalText(spokenProposalId, 'proposal'))
+    },
+    'home.retrySparky': (chatId, requestId) => {
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'))
     },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')

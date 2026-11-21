@@ -57,7 +57,7 @@ export function useSparkyThread(projectId: string): [ChatMessage[], Dispatch<Set
     }, () => undefined)
     const chatId = sparkyChatId(projectId)
     const off = window.perkos.onEvent((event: CoreEvent) => {
-      if (event.type !== 'turn/done' || event.chatId !== chatId) return
+      if ((event.type !== 'turn/done' && event.type !== 'turn/message') || event.chatId !== chatId) return
       const message = event.message
       setHistory(current => (message.id !== undefined && current.some(each => each.id === message.id) ? current : [...current, message]))
     })
