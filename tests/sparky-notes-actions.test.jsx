@@ -2,7 +2,7 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { SparkyNotes } from '../src/renderer/src/work/SparkyNotes'
+import { ProjectNotifications } from '../src/renderer/src/work/ProjectNotifications'
 
 let root, container
 afterEach(() => {
@@ -12,18 +12,23 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 const task = (id, extra = {}) => ({ id, name: `Task ${id}`, status: 'Review', result: 'Ready', ...extra })
-async function mount(tasks, desktop = true, message = () => ({})) {
+async function mount(tasks, desktop = true, message = () => ({}), handled = []) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   localStorage.clear()
   if (desktop) window.runtimeLifecycle = {}
   window.perkos = {
     tasks: { approve: vi.fn().mockResolvedValue({}), sendBack: vi.fn().mockResolvedValue(), update: vi.fn().mockResolvedValue({}) },
-    coordination: { done: vi.fn().mockResolvedValue() },
+    coordination: { act: vi.fn().mockResolvedValue(), done: vi.fn().mockResolvedValue() },
   }
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root.render(<SparkyNotes projectId="p" questions={tasks.map(t => ({ id: `notice-${t.id}`, taskId: t.id, text: 'Needs review', ...message(t) }))} handled={[]} tasks={tasks} onOpen={vi.fn()} onError={vi.fn()} />))
+  const onOpen = vi.fn()
+  const onToggle = vi.fn()
+  await act(async () => root.render(<ProjectNotifications count={tasks.length} open onToggle={onToggle} projectId="p"
+    questions={tasks.map(t => ({ id: `notice-${t.id}`, taskId: t.id, text: 'Needs review', ...message(t) }))}
+    handled={handled} tasks={tasks} onOpen={onOpen} onError={vi.fn()} />))
+  return { onOpen, onToggle }
 }
 const button = label => [...container.querySelectorAll('button')].find(element => element.textContent === label)
 const click = async element => { await act(async () => element.click()) }
@@ -112,4 +117,33 @@ it('keeps a failed individual decision and its reason in the notice', async () =
   await click(button('Approve'))
   expect(container.querySelector('[role="alert"]').textContent).toBe('Offline')
   expect(button('Approve').disabled).toBe(false)
+})
+
+it('puts decisions ahead of suggestions and keeps the original notice controls', async () => {
+  const suggestion = task('suggestion', { status: 'Backlog' })
+  const stopped = task('stopped', { code: 'TASK-42' })
+  const approval = task('approval', { worktree: '/work' })
+  const { onOpen, onToggle } = await mount([suggestion, stopped, approval], true, item => {
+    if (item === suggestion) return { action: { kind: 'accept-rule', label: 'Accept', rule: 'Keep the test output' } }
+    if (item === stopped) return { text: 'Stopped after 3 reviewer rounds', detail: 'Check the labels.' }
+    return { text: 'Waiting for approval' }
+  }, [{ id: 'handled', answer: 'Sparky retried the checks' }])
+  expect([...container.querySelectorAll('h3')].map(node => node.textContent)).toEqual(['Needs your decision', 'Suggestions to accept'])
+  expect([...container.querySelectorAll('.sparky-note-task')].map(node => node.textContent)).toEqual(['Task stopped', 'Task approval', 'Task suggestion'])
+  expect(container.querySelector('.sparky-note-headline').textContent).toContain('Stopped after 3 reviewer rounds')
+  expect(button('Approve and open a pull request')).toBeTruthy()
+  expect(container.querySelector('summary').textContent).toBe('Sparky handled 1 lately')
+  await click(button('Show reviewer note'))
+  expect(container.querySelector('.sparky-note-detail').textContent).toBe('Check the labels.')
+  await click(container.querySelector('[aria-label="Select Task stopped"]'))
+  expect(button('Approve 1')).toBeTruthy()
+  await click(button('Accept'))
+  expect(window.perkos.coordination.act).toHaveBeenCalledExactlyOnceWith('p', 'notice-suggestion')
+  await click(container.querySelector('[aria-label="Done"]'))
+  expect(window.perkos.coordination.done).toHaveBeenCalledExactlyOnceWith('p', 'notice-stopped')
+  await click(button('Open'))
+  expect(onOpen).toHaveBeenCalledWith(stopped)
+  await click(button('TASK-42'))
+  expect(onOpen).toHaveBeenCalledTimes(2)
+  expect(onToggle.mock.calls).toEqual([[false], [false]])
 })
