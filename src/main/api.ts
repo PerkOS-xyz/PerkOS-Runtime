@@ -1107,13 +1107,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return host.saveLogs(lines())
     },
-    'stats.get': range => {
+    'stats.get': async range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
       try {
-        return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+        return await ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
       } catch (error) {
         // The computer that requested a linked read journals its failure.
         if (host.peer === undefined) ctx.get('log')?.error('stats.read', 'api.ts stats.get', error)
