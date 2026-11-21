@@ -127,6 +127,45 @@ it('saves Coordinate (no approvals) for a paired device', async () => {
   }
 })
 
+it('shows project deletion permission only for coordinators and saves both switch values', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const devices = [
+    { id: 'helper', name: 'Helper', scope: 'coordinate' },
+    { id: 'planner', name: 'Planner', scope: 'coordinate', removeProjects: true },
+    { id: 'phone', name: 'Phone', scope: 'act' },
+    { id: 'viewer', name: 'Viewer', scope: 'view' },
+    { id: 'studio', name: 'Studio', computer: true },
+  ].map(device => ({ pairedAt: 1, online: false, ...device }))
+  let status = { enabled: false, urls: [], devices }
+  const setRemoveProjects = vi.fn(async (id, on) => {
+    status = { ...status, devices: status.devices.map(device => device.id === id ? { ...device, removeProjects: on } : device) }
+    return status
+  })
+  window.perkos = { remote: { status: async () => status, setRemoveProjects }, onEvent: () => () => {} }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const switches = [...container.querySelectorAll('[role="switch"][aria-label="May delete projects"]')]
+    expect(switches.map(button => button.closest('li').querySelector('b').textContent)).toEqual(['Helper', 'Planner'])
+    const [helper, planner] = switches
+    expect(helper.getAttribute('aria-checked')).toBe('false')
+    expect(planner.getAttribute('aria-checked')).toBe('true')
+    await act(async () => helper.click())
+    expect(setRemoveProjects).toHaveBeenNthCalledWith(1, 'helper', true)
+    expect(helper.getAttribute('aria-checked')).toBe('true')
+    await act(async () => planner.click())
+    expect(setRemoveProjects).toHaveBeenNthCalledWith(2, 'planner', false)
+    expect(helper.getAttribute('aria-checked')).toBe('true')
+    expect(planner.getAttribute('aria-checked')).toBe('false')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('defaults reachability to the network and saves Only this computer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '07C5-A6F2-D320-1B4F'

@@ -11,6 +11,7 @@ import { performanceReport } from './performance'
 import { overview } from './overview'
 import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
+import { linkedTimeout } from '../shared/linked-timeout'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -27,6 +28,7 @@ export const tools = [
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
+  tool('project_remove', 'Permanently delete a project along with its tasks and chat. Provide the project ID and its exact name. The person must have turned on May delete projects for this device in Settings, Devices.', { project: string, name: string }, ['project', 'name']),
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
   tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
   tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here or nobody. Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents takes a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
@@ -125,6 +127,12 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   }
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
+  if (name === 'project_remove') {
+    const project = (await client.call<Project[]>('projects.list')).find(p => p.id === input.project)
+    if (!project || project.name !== input.name) throw new Error('The project ID and exact name did not match. Check list_projects.')
+    await client.call('projects.remove', [project.id])
+    return 'Project deleted.'
+  }
   if (name === 'list_agents') {
     type Computer = { id: string; name: string } & ComputerVersion
     const self = await client.call<Computer>('nodes.self')
@@ -213,7 +221,15 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   }
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')
-  await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+  try {
+    await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+  } catch (error) {
+    if (task.ownerNode && error instanceof Error && error.message === 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.') {
+      const self = await client.call<{ id: string }>('nodes.self').catch(() => undefined)
+      if (self && task.ownerNode !== self.id) throw new Error(linkedTimeout(task.ownerName || task.ownerNode))
+    }
+    throw error
+  }
   if (name === 'task_note') return 'Note saved.'
   return name === 'task_send_back' ? 'Sent back with your note.' : name === 'task_start' ? 'Start requested.' : 'Stop requested.'
 }

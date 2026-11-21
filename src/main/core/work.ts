@@ -961,7 +961,9 @@ export class Work extends Service {
   }
 
   private freeForMergeChecks(remote: boolean): number | undefined {
-    const load = this.ctx.get('nodeLoad')?.read()
+    const nodeLoad = this.ctx.get('nodeLoad')
+    if (nodeLoad?.thermalPressure) return undefined
+    const load = nodeLoad?.read()
     const work = this.load()
     if (this.gone() || this.braked() || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.holdingStarts
       || this.peerMergeRunning || work.agents || work.reviews || ((remote || load) && (work.checks || checkLine.depth))) return undefined
@@ -1073,6 +1075,14 @@ export class Work extends Service {
     this.mergeCheckStops.set(task.id, controllers)
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
+    const coolingNotice = 'Waiting for the project merge turn while a computer cools.'
+    const tooHot = () => this.ctx.get('nodeLoad')?.thermalPressure === true
+    const park = () => {
+      if (!this.waitingForMergeTurn.has(controller)) {
+        this.waitingForMergeTurn.add(controller)
+        this.workFinished()
+      }
+    }
     const clearBaseFailure = () => {
       const current = this.ctx.projects.task(task.id)
       if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
@@ -1110,12 +1120,6 @@ export class Work extends Service {
       const queueStop = approvedAt === undefined
         ? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)]) : controller.signal
       let lastNotice: string | undefined
-      const park = () => {
-        if (!this.waitingForMergeTurn.has(controller)) {
-          this.waitingForMergeTurn.add(controller)
-          this.workFinished()
-        }
-      }
       const showWaiting = (notice: string) => {
         park()
         if (notice !== lastNotice) {
@@ -1136,7 +1140,8 @@ export class Work extends Service {
         const store = task.pushRepo ? this.mergeTurnStore?.(task.pushRepo, task.projectId, taskCode) : undefined
         let localHolder: MergeTurnHolder | undefined
         try {
-          return await withMergeTurn(store, controller.signal, validate, showWaiting,
+          return await withMergeTurn(store, controller.signal, validate, notice =>
+            showWaiting(!computer && tooHot() ? coolingNotice : notice),
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: started => {
@@ -1150,6 +1155,7 @@ export class Work extends Service {
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
                 computer = await chooseComputer(probe)
+                if (!computer && tooHot()) return undefined
                 budget = {
                   computer: computer?.name ?? this.ctx.nodes.self().name, fullTime,
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
@@ -1203,17 +1209,47 @@ export class Work extends Service {
         () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure,
           peerChecks: async (input, turn, ready) => {
             const self = this.ctx.nodes.self()
-            const selected = turn ? computer : await chooseComputer(controller.signal)
-            controller.signal.throwIfAborted()
-            if (!selected || selected.id === self.id) return false
-            ready?.()
-            const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
-            const signal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
-            const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal)
-            controller.signal.throwIfAborted()
-            turn?.assertHeld()
-            if (!passed && turn && budget) budget.computer = self.name
-            return passed
+            const waitSignal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
+            let selected = turn ? computer : await chooseComputer(waitSignal)
+            let cooling = false
+            for (;;) {
+              controller.signal.throwIfAborted()
+              turn?.assertHeld()
+              if (selected && selected.id !== self.id) {
+                this.waitingForMergeTurn.delete(controller)
+                ready?.()
+                const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
+                const signal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
+                const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal)
+                controller.signal.throwIfAborted()
+                turn?.assertHeld()
+                if (passed) return true
+                if (turn && budget) budget.computer = self.name
+              }
+              if (!tooHot()) {
+                this.waitingForMergeTurn.delete(controller)
+                return false
+              }
+              if (!cooling) {
+                cooling = true
+                const current = this.ctx.projects.task(task.id)
+                if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
+                  && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
+                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: coolingNotice }, fields.by)
+                } else {
+                  this.noteMerge(task.id, coolingNotice)
+                }
+                if (!turn) park()
+                this.mergeWaitNotifications.get(task.id)?.()
+              }
+              try {
+                await delay(MERGE_TURN_POLL_MS, undefined, { signal: waitSignal })
+              } catch (error) {
+                if (!turn && !controller.signal.aborted && waitSignal.aborted) throw new MergeTurnWaitExpired()
+                throw error
+              }
+              selected = await chooseComputer(waitSignal)
+            }
           },
         }))
     }
