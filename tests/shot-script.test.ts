@@ -18,6 +18,8 @@ it.each([
   { view: 'desk-composer-sparky-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-project-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
+  { view: 'home-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
+  { view: 'project-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },

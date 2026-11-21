@@ -1,3 +1,5 @@
+import { waitingForSparky } from '../../../shared/sparky-recovery'
+import { SparkyRecoveryAction, type SparkyRecoveryControls } from './SparkyRecovery'
 import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, AudioLines, Square, Volume2, VolumeX } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
@@ -112,7 +114,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, projectComposer = false, startAtTop = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, projectComposer = false, startAtTop = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -153,6 +155,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   /** Handle a spoken reply to an app card and return the id of the result to wait for. */
   onSpokenSend?: (text: string, proposalId: string) => string | undefined
   onStop: () => void
+  sparkyRecovery?: SparkyRecoveryControls | undefined
 }) {
   const scroller = useRef<HTMLDivElement>(null)
   // Follow the latest message while the person is at the bottom. Anything that
@@ -163,6 +166,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   const liveAuthor = authorOf(live?.botId)
   const settled = useMemo(() => {
     const days = new Set<string>()
+    const waiting = waitingForSparky(history)
     const now = new Date()
     return history.map((message, index) => {
       const when = messageTime(message.at, now)
@@ -173,7 +177,10 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       if (message.role === 'user') return (
         <Fragment key={message.id ?? `${message.at}-${index}`}>
           {dateDivider}
-          <div className="msg user">{message.content}{timestamp}</div>
+          <div className="msg user">{message.content}
+            {message.id !== undefined && waiting.has(message.id) && <small className="sparky-waiting">Waiting for Sparky</small>}
+            {timestamp}
+          </div>
         </Fragment>
       )
       const author = authorOf(message.botId)
@@ -186,13 +193,15 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
               <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <AnswerText text={message.content} />)}
+              {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
+                && <SparkyRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} controls={sparkyRecovery} />}
               {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
             </div>
           </div>
         </Fragment>
       )
     })
-  }, [history, speaker, team, compact, card])
+  }, [history, speaker, team, compact, card, sparkyRecovery])
 
   useEffect(() => {
     const element = scroller.current

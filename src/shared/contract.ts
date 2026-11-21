@@ -1370,6 +1370,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** Whether this Sparky request came from the local window and can produce proposals. */
+  sparkyRequest?: { canPropose: boolean }
+  replyTo?: string
+  sparkyFailure?: import('./sparky-recovery').SparkyFailure
   /** For assistant messages from the agent engine: the tools used on the way. */
   tools?: ToolView[]
   /** For assistant messages: runtime and model that answered. */
@@ -1524,6 +1528,7 @@ export type CoreEvent =
   | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; chatId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
+  | { type: 'turn/message'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
   // A tool started or finished; the same id comes again with its result.
@@ -1757,6 +1762,7 @@ export interface PerkosApi {
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
+    retrySparky(chatId: string, requestId: string): Promise<void>
     send(text: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>

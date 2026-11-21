@@ -558,18 +558,17 @@ class SubscriptionRuntime implements BotRuntime {
         actions: [{ id: 'login', label: 'Sign in again', primary: true }, { id: 'test', label: 'Test connection' }, ...check],
       }
     }
-    const update = this.outdated !== undefined && vendor.updateArgs !== undefined
+    if (this.outdated !== undefined) {
+      return { ...base, state: 'needs-setup', detail: this.outdated, actions: updateFirst }
+    }
     const tested = this.tested === undefined ? '' : this.tested.ok ? ` ${this.tested.text}` : ` Test failed: ${this.tested.text}`
     return {
       ...base,
       state: 'ready',
-      detail: this.outdated === undefined
-        ? `${account.detail} Answers come from your own ${vendor.label}, not this app.${this.connected.own(vendor.id) ? ' Your agents use a sign-in of their own here, apart from yours.' : ''}${tested}`
-        : `${account.detail} ${this.outdated}`,
+      detail: `${account.detail} Answers come from your own ${vendor.label}, not this app.${this.connected.own(vendor.id) ? ' Your agents use a sign-in of their own here, apart from yours.' : ''}${tested}`,
       models: vendor.modelCatalog === undefined ? account.models : base.models,
       defaultModel: vendor.modelCatalog === undefined ? account.defaultModel : base.defaultModel,
       actions: [
-        ...(update ? [{ id: 'update', label: `Update ${vendor.label}`, primary: true }] : []),
         { id: 'test', label: 'Test connection' },
         ...check,
         ...this.homeActions(),

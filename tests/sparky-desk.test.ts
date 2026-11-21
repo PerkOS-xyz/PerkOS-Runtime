@@ -6,7 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, parseProposal, splitProposal, spokenProposalDecision } from '../src/shared/sparky-proposal'
-import type { ChatMessage, CoreEvent, ReviewRecord, Task } from '../src/shared/contract'
+import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
@@ -64,7 +65,7 @@ const echo: BotRuntime = {
 }
 
 /** @param lead - with the coordinator, whose settled messages the chat reads. */
-async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests): Promise<Context> {
+async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests, keepRuntime = false): Promise<Context> {
   const ctx = new Context()
   const dataDir = testDataDir
   await ctx.plugin(Runtimes)
@@ -86,9 +87,168 @@ async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequ
   ctx.effect(() => ctx.runtimes.add(echo))
   const sparky = sparkyOf(ctx.bots.list())
   if (sparky === undefined) throw new Error('Sparky is missing.')
-  ctx.bots.update(sparky.id, { runtime: 'echo' })
+  if (!keepRuntime) ctx.bots.update(sparky.id, { runtime: 'echo' })
   return ctx
 }
+
+const signedOut: RuntimeStatus = {
+  id: 'subscription', label: 'Test Assistant', where: 'Using your plan', local: false, subscription: true,
+  state: 'needs-setup', detail: 'Sign in to Test Assistant to use your plan.',
+  models: ['plan-model'], defaultModel: 'plan-model', actions: [{ id: 'login', label: 'Sign in' }],
+  cli: { installed: true, signedIn: false, connected: true, login: 'login' },
+}
+
+describe('Sparky recovery', () => {
+  it('keeps a signed-out request through restart, then answers it once after sign-in', async () => {
+    const ctx = await core()
+    const { project } = stuck(ctx)
+    const sparky = sparkyOf(ctx.bots.list())!
+    const chatId = sparkyChatId(project.id)
+    const request = 'Add a task to check the checkout page'
+    let requestId: string
+    try {
+      ctx.effect(() => ctx.runtimes.add({ ...echo, id: signedOut.id, status: async () => signedOut }))
+      ctx.bots.update(sparky.id, { runtime: signedOut.id })
+      ctx.sparkyDesk.send(project.id, request)
+      await until(() => waitingForSparky(ctx.chats.history(chatId)).size === 1)
+      const history = ctx.chats.history(chatId)
+      requestId = history[0]!.id!
+      expect(history[0]).toMatchObject({ role: 'user', content: request })
+      expect(waitingForSparky(history).get(requestId)).toMatchObject({
+        role: 'assistant', content: expect.stringContaining('I received your message. I am signed out of Test Assistant on this computer.'),
+        sparkyFailure: { kind: 'signed-out', action: 'settings' },
+      })
+      expect(requests).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+
+    const reopened = await core(false, dataDir, undefined, true)
+    try {
+      await reopened.plugin(Log, { dataDir })
+      let runtime = signedOut
+      reopened.runtimes.add({ ...echo, id: signedOut.id, status: async () => runtime })
+      reopened.bots.update(sparky.id, { runtime: signedOut.id })
+      await reopened.runtimes.refresh(signedOut.id)
+      expect(waitingForSparky(reopened.chats.history(chatId)).has(requestId)).toBe(true)
+      runtime = { ...signedOut, state: 'ready', actions: [], cli: { ...signedOut.cli!, signedIn: true } }
+      await reopened.runtimes.refresh(signedOut.id)
+      await until(() => waitingForSparky(reopened.chats.history(chatId)).size === 0)
+      await reopened.runtimes.refresh()
+      reopened.sparkyDesk.retry(chatId, requestId)
+      expect(requests.map(each => each.messages.at(-1)?.content)).toEqual([request])
+      expect(reopened.chats.history(chatId).filter(message => message.role === 'user')).toHaveLength(1)
+      expect((await reopened.log.query({ eventPrefixes: ['sparky.turn_resumed'] })).entries).toEqual([
+        expect.objectContaining({ event: 'sparky.turn_resumed', data: { requestId } }),
+      ])
+    } finally { await reopened.fiber.dispose() }
+  })
+
+  it('offers another ready model and uses it once without changing the Home model', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.runtimes.add({ ...echo, id: signedOut.id, status: async () => signedOut })
+      await ctx.runtimes.refresh()
+      ctx.bots.update(sparky.id, { runtime: signedOut.id })
+      ctx.sparkyDesk.sendHome('What can you help with?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      const [requestId, failure] = [...waitingForSparky(history())][0]!
+      expect(failure.sparkyFailure?.alternative).toEqual({ runtime: 'echo', label: 'm' })
+      expect((await ctx.log.query({ eventPrefixes: ['sparky.turn_failed'] })).entries).toEqual([
+        expect.objectContaining({ event: 'sparky.turn_failed', data: { reason: 'signed-out', requestId } }),
+      ])
+      ctx.sparkyDesk.retry(sparky.id, requestId)
+      ctx.sparkyDesk.retry(sparky.id, requestId)
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(ctx.bots.get(sparky.id)?.runtime).toBe(signedOut.id)
+      expect(requests.map(each => each.bot.runtime)).toEqual(['echo'])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('answers the waiting request when the person chooses a model', async () => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      await ctx.runtimes.refresh()
+      ctx.bots.update(sparky.id, { runtime: 'no-model' })
+      ctx.sparkyDesk.sendHome('What can you help with?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('no-model')
+      ctx.bots.update(sparky.id, { runtime: 'echo', model: 'm' })
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(requests.map(each => each.messages.at(-1)?.content)).toEqual(['What can you help with?'])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('resumes as soon as a resting provider comes back', async () => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      let runtime: RuntimeStatus = {
+        ...signedOut, state: 'busy', detail: 'The assistant is resting after reaching its limit.', cli: { ...signedOut.cli!, signedIn: true }, actions: [],
+        cooling: [{ label: signedOut.label, reason: 'usage limit reached', until: Date.now() + 60_000 }],
+      }
+      ctx.runtimes.add({ ...echo, id: runtime.id, status: async () => runtime })
+      ctx.bots.update(sparky.id, { runtime: runtime.id })
+      await ctx.runtimes.refresh()
+      ctx.sparkyDesk.sendHome('What needs me?')
+      const history = () => ctx.chats.history(sparky.id)
+      await until(() => waitingForSparky(history()).size === 1)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('resting')
+      runtime = { ...runtime, state: 'ready', cooling: [] }
+      await ctx.runtimes.refresh(runtime.id)
+      await until(() => waitingForSparky(history()).size === 0)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps the request after a timeout and discards a late answer', async () => {
+    const ctx = await core()
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const sparky = sparkyOf(ctx.bots.list())!
+      const id = 'slow'
+      let begin!: () => void
+      let release!: () => void
+      const started = new Promise<void>(resolve => { begin = resolve })
+      const delayed = new Promise<void>(resolve => { release = resolve })
+      ctx.runtimes.add({
+        ...echo, id, status: async () => ({ ...await echo.status(), id }),
+        async *chat() {
+          begin()
+          await delayed
+          yield { type: 'text', delta: 'This answer arrived too late' }
+        },
+      })
+      ctx.bots.update(sparky.id, { runtime: id })
+      ctx.sparkyDesk.sendHome('What happened today?')
+      await started
+      await vi.advanceTimersByTimeAsync(120_000)
+      const history = () => ctx.chats.history(sparky.id)
+      expect(history().at(-1)?.sparkyFailure?.kind).toBe('timeout')
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(history().map(message => message.role)).toEqual(['user', 'assistant'])
+      expect(waitingForSparky(history()).size).toBe(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('puts an explanation before built-in status for a request that was not handled', async () => {
+    const ctx = await core()
+    try {
+      answer = 'PROJECT_STATUS'
+      const { project } = stuck(ctx)
+      ctx.sparkyDesk.send(project.id, 'Add a task to test checkout')
+      await until(() => waitingForSparky(ctx.sparkyDesk.history(project.id)).size > 0)
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.role === 'assistant')
+      expect(reply?.content).toMatch(/^I received your message\. I could only show the project status\. I did not handle your request\./)
+      expect(reply?.sparkyFailure?.kind).toBe('status-only')
+      expect(reply?.content).toContain('Checkout page')
+    } finally { await ctx.fiber.dispose() }
+  })
+})
 
 const until = async (check: () => boolean): Promise<void> => {
   for (let i = 0; i < 300 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))

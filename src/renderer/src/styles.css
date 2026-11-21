@@ -3315,6 +3315,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 /* Keep a metadata line reserved even for older messages without timestamps. */
 .msg-time, .msg-date { font-family: var(--font-mono); font-size: 11px; font-weight: 400; color: var(--text-faint); }
 .msg-time { display: inline-block; min-height: 16px; line-height: 16px; }
+.sparky-waiting { display: block; margin-top: 4px; font-size: 11px; }
 .msg.user > .msg-time { display: block; text-align: right; margin-top: 4px; }
 .msg-date { align-self: stretch; text-align: center; line-height: 20px; margin: 8px 0; }
 

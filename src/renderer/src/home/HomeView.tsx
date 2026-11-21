@@ -4,6 +4,8 @@ import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScop
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
+import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -35,7 +37,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, modelProblem, sparkyRecovery, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -54,7 +56,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
    * model for this computer is, when one is downloading; and the way to choose how he thinks. The way is left out
    * on a paired phone or browser, where it is not chosen.
    */
-  lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
+  modelProblem?: SparkyProblem | undefined
+  sparkyRecovery?: SparkyRecoveryControls | undefined
   history: ChatMessage[]
   live: LiveTurn | undefined
   completed?: ChatMessage | undefined
@@ -134,7 +137,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
-  const alone = sparky !== undefined && !talking && live === undefined
+  const alone = sparky !== undefined && !talking && live === undefined && waitingForSparky(history).size === 0
   const say = (text: string): void | Promise<boolean> => {
     setTalking(true)
     setDecisionError(undefined)
@@ -279,15 +282,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
             {lastSaid !== undefined && <p className="home-sparky-heard"><strong>You said</strong> {lastSaid}</p>}
           </div>
         </header>
-        {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
-        {sparky !== undefined && lacksModel !== undefined && (
-          <p className="home-model" role="status">
-            {lacksModel.getting !== undefined
-              // The number is not read out at every step: the sentence is said once.
-              ? <>Getting my model ready<span aria-hidden="true">{lacksModel.getting.percent === undefined ? '' : `: ${lacksModel.getting.percent}%`}</span>. I will answer as soon as it is here.</>
-              : <>{lacksModel.waiting !== undefined ? `I am waiting for ${lacksModel.waiting}.` : 'I have no model to think with yet.'} {lacksModel.onChoose === undefined ? 'How I think is chosen at the computer itself.' : <button type="button" className="link-button" onClick={lacksModel.onChoose}>Choose how I think</button>}</>}
-          </p>
-        )}
+        {sparky !== undefined && modelProblem !== undefined && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}
         {sparky === undefined
           ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
           : (
@@ -296,6 +291,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               draftKey="home"
               speaker={sparky}
               history={alone ? [] : shown}
+              sparkyRecovery={sparkyRecovery}
               live={arriving}
               completed={completed}
               notice={alone ? undefined : decisionError ?? notice}

@@ -8,6 +8,8 @@ import { LiveStore, LiveStoreContext, useLiveTurn } from '../src/renderer/src/ch
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
+import { HomeView } from '../src/renderer/src/home/HomeView'
+import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -85,6 +87,50 @@ async function type(element, value) {
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('shows the same model notice on Home and in project chat, with one action on the saved reply', async () => {
+  const runtime = { id: sparky.runtime, label: 'Codex', state: 'needs-setup', local: false,
+    models: ['gpt'], defaultModel: 'gpt', actions: [{ id: 'login' }], cli: { installed: true, signedIn: false } }
+  const modelProblem = sparkyAvailability(sparky, [runtime])
+  const openModels = vi.fn()
+  const retry = vi.fn()
+  const sparkyRecovery = { openModels, retry }
+  const request = { id: 'request', at: NOW, role: 'user', content: 'Add a task' }
+  const failure = { id: 'failure', at: NOW, role: 'assistant', replyTo: request.id,
+    content: 'I received your message. I am signed out of Codex on this computer. I kept it so I can try again.',
+    sparkyFailure: { ...modelProblem, runtime: runtime.id, model: '' } }
+  const listeners = new Set()
+  api.onEvent = callback => { listeners.add(callback); return () => listeners.delete(callback) }
+  api.desks.list = async () => []
+  api.knowledge = { scopes: async () => [] }
+  api.projects.sparky.history.mockResolvedValue([request, failure, card])
+  container = document.createElement('div')
+  root = createRoot(container)
+  document.body.append(container)
+  await act(async () => root.render(<>
+    <HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[runtime]}
+      modelProblem={modelProblem} sparkyRecovery={sparkyRecovery} history={[]} onSend={() => {}} />
+    <SparkyPanel project={project} sparky={sparky} runtime={runtime} tasks={tasks} computers={1}
+      modelProblem={modelProblem} sparkyRecovery={sparkyRecovery} onRead={() => {}} onNotice={() => {}} />
+  </>))
+  expect([...container.querySelectorAll('.home-model')].map(element => element.textContent))
+    .toEqual(Array(2).fill('I am signed out of Codex on this computer. Sign in under Settings, Models'))
+  expect(container.querySelector('.msg.user small').textContent).toBe('Waiting for Sparky')
+  const reply = [...container.querySelectorAll('.msg.assistant')].find(element => element.textContent.includes('I received your message.'))
+  expect(buttons(reply).map(element => element.textContent)).toEqual(['Sign in under Settings, Models'])
+  await click(button('Sign in under Settings, Models', reply))
+  expect(openModels).toHaveBeenCalledOnce()
+
+  const emit = async message => act(async () => {
+    for (const listener of listeners) listener({ type: 'turn/done', chatId: 'sparky-p', turnId: message.id, botId: sparky.id, message })
+  })
+  await emit({ ...failure, id: 'alternate', sparkyFailure: { ...failure.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen' } } })
+  await click(button('Answer with Qwen this time'))
+  expect(retry).toHaveBeenCalledExactlyOnceWith(request.id)
+  await emit({ id: 'answer', role: 'assistant', content: 'Here is the proposed task.', at: NOW, replyTo: request.id })
+  expect(container.querySelector('.sparky-waiting')).toBeNull()
+  expect(button('Answer with Qwen this time')).toBeUndefined()
+})
 
 it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
   await mount()

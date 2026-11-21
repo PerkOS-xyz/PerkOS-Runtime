@@ -1,3 +1,4 @@
+import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
 import { explainBuilderIdle } from '../../shared/builder-idle'
 import { waitingBuildLine } from '../../shared/build-version'
@@ -131,7 +132,8 @@ const statusMessage: ChatMessage = {
 }
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
-const sparkyShot = workloadShot || stopShot
+const recoveryShot = shot === 'project-sparky-recovery'
+const sparkyShot = workloadShot || stopShot || recoveryShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
@@ -191,6 +193,10 @@ if (shot === 'board' || deskShot) {
       git: { status: async () => ({ repo: false, files: [] }) },
       sparky: {
         history: async (): Promise<ChatMessage[]> => {
+          if (recoveryShot) return recoveryHistory.map(message => message.sparkyFailure === undefined ? message : {
+            ...message,
+            sparkyFailure: { ...message.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen 4B' } },
+          })
           if (stopShot) return [stopMessage]
           if (workloadShot) return [workloadMessage]
           if (waitStatus) return [{
@@ -218,7 +224,8 @@ export function ShotBoard() {
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
       <ProjectBoard {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
-        sparky: <SparkyPanel project={project} sparky={agents[0]} runtime={undefined} tasks={tasks} computers={2} live={undefined}
+        sparky: <SparkyPanel project={project} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+          modelProblem={recoveryShot ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, retry: noop }} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [
         { role: 'user', content: 'What should we finish before the release?', at: 0 },

@@ -140,6 +140,18 @@ describe('connections', () => {
     await ctx.fiber.dispose()
   })
 
+  it('reports a resting runtime when its only provider is rate limited', async () => {
+    const busy = await fakeProvider({ models: ['good-model'], status: 429 })
+    const ctx = await core([provider('busy', busy, false)])
+    try {
+      await ctx.connections.connect('busy')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('BUSY is busy right now.')
+      expect(await ctx.runtimes.get('free')?.status()).toMatchObject({
+        state: 'busy', cooling: [{ label: 'BUSY', reason: 'busy (rate limited)' }],
+      })
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('stops using a provider that starts refusing its key', async () => {
     const revoked = await fakeProvider({ key: 'k1', models: ['good-model'] })
     const ctx = await core([provider('revoked', revoked, true)])

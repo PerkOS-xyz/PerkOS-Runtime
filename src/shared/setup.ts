@@ -22,7 +22,7 @@ export function hasModel(runtimes: readonly RuntimeStatus[]): boolean {
  * downloads). The core uses this same rule to pick what answers.
  */
 export function answers(status: RuntimeStatus | undefined): boolean {
-  return status !== undefined && (status.state === 'ready' || (status.state !== 'unavailable' && status.models.length > 0))
+  return status !== undefined && (status.state === 'ready' || (status.state === 'busy' && isLocal(status.id) && status.models.length > 0))
 }
 
 /**
@@ -215,18 +215,4 @@ export function modelAdvice(runtimes: readonly RuntimeStatus[], online: boolean,
     ...(memoryGb === undefined ? {} : { memoryGb }),
     ...(local !== undefined ? {} : view?.computer.blocked !== undefined ? { why: view.computer.blocked } : builtin !== undefined && builtin.detail !== '' ? { why: builtin.detail } : {}),
   }
-}
-
-/**
- * What Home says while nothing answers for Sparky, or undefined when a message to him would be answered.
- * @returns `waiting` with the name of his subscription when it is busy; `getting` while a model for this computer
- *   downloads and he thinks with one on this computer; else nothing more than that he lacks one.
- */
-export function lacking(sparky: Bot, runtimes: readonly RuntimeStatus[]): { waiting?: string; getting?: { label: string; percent?: number } } | undefined {
-  if (runtimes.length === 0 || canAnswer(sparky, runtimes)) return undefined
-  const advice = modelAdvice(runtimes, true, sparky)
-  if (advice.kind === 'waiting') return { waiting: advice.runtime.label }
-  // Only a model for this computer makes him answer by itself, and only when that is what he thinks with.
-  if (advice.kind === 'getting' && isLocal(sparky.runtime)) return { getting: { label: advice.label, ...(advice.percent === undefined ? {} : { percent: advice.percent }) } }
-  return {}
 }

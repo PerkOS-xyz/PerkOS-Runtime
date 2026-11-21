@@ -11,7 +11,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['minimized', undefined, 'desk-project-chat', true, 'open', 360],
   ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
-  ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
+  ['closed', undefined, 'home-sparky-recovery'], ['closed', undefined, 'project-sparky-recovery'], ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', 'full', 'board', false, 'closed'],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}`)
@@ -36,6 +36,14 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   const root = createRoot(host)
   try {
     vi.resetModules()
+    if (view === 'home-sparky-recovery') {
+      window.perkos = undefined
+      const { ShotHome } = await import('../src/renderer/src/ShotHome')
+      await act(async () => { root.render(<ShotHome />) })
+      expect(host.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
+      expect(host.querySelector('.home-model button').textContent).toBe('Sign in under Settings, Models')
+      return
+    }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
     if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
@@ -78,6 +86,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
         expect(host.querySelector('.kn-card-overview').textContent).toContain('several computers')
         expect(host.querySelector('.kn-facts').textContent).toContain('Test small tasks on the built-in model.')
       }
+      return
+    }
+    if (view === 'project-sparky-recovery') {
+      const panel = host.querySelector('.desk-right[data-open="true"]')
+      expect(panel.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
+      expect(panel.querySelector('.msg.assistant button').textContent).toBe('Answer with Qwen 4B this time')
       return
     }
     if (view === 'sparky-task-stop') {

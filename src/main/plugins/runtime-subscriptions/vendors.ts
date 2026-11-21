@@ -1,3 +1,4 @@
+export { runtimeNeedsUpdate as needsUpdate } from '../../../shared/runtime-failure'
 /**
  * The subscriptions an agent can run on through the person's own CLI: how to
  * tell whether they are signed in (the vendor's status command), how to sign
@@ -419,9 +420,6 @@ export function usageLimit(message: string, now: number = Date.now()): { until?:
   }
   return {}
 }
-
-/** Whether a vendor error says the installed CLI must be updated before it can answer. */
-export const needsUpdate = (message: string): boolean => /outdated|upgrade required|update to version|too old/i.test(message)
 
 /**
  * @param allow - commands the person also allows, such as `npm run e2e`.
