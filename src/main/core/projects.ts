@@ -13,6 +13,7 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
+import { type DeskOrigin, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
@@ -84,6 +85,7 @@ export type WorkRecord = Partial<{
   commandBlockId: string | null
   attempt: Task['attempt']
   waitNotice: string | null
+  connectionRetry: Task['connectionRetry'] | null
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
@@ -372,9 +374,18 @@ export class Projects extends Service {
   private desk(id: string): Pick<Project, 'desk' | 'team'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const desk = saved?.['desk']
-    const origin = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
+    const origin: DeskOrigin | undefined = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
       ? { id: (desk as { id: string }).id, version: (desk as { version: number }).version, name: (desk as { name: string }).name }
       : undefined
+    const descriptor = field(desk, 'descriptor')
+    if (origin !== undefined && descriptor !== undefined) {
+      try {
+        const checked = readDesk(descriptor)
+        if (checked.id === origin.id && checked.version === origin.version) origin.descriptor = checked
+      } catch {
+        // A project with an unreadable descriptor can still use its original catalogue version.
+      }
+    }
     const team = Array.isArray(saved?.['team'])
       ? saved['team'].flatMap((seat): import('../../shared/desks').ProjectSeat[] => {
         const each = seat as Record<string, unknown> | null
@@ -392,7 +403,7 @@ export class Projects extends Service {
    */
   setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name, ...(origin.descriptor === undefined ? {} : { descriptor: origin.descriptor }) }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
     return this.project(id)!
   }
 
@@ -1112,7 +1123,8 @@ export class Projects extends Service {
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
       ...(reassigned || place ? assignment : {}),
-      ...(reassigned ? { error: null, waitNotice: null } : {}),
+      ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
+      ...(current.connectionRetry !== undefined && patch.status !== undefined && patch.status !== 'In progress' ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -1182,6 +1194,10 @@ export class Projects extends Service {
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
+      if (current.connectionRetry !== undefined && record.status !== 'In progress') {
+        fields.connectionRetry = null
+        fields.waitNotice = null
+      }
       fields.status = record.status
       fields.statusAt = Date.now()
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
@@ -1192,7 +1208,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1240,6 +1256,8 @@ export class Projects extends Service {
       reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
+      ...(decision.status !== undefined && decision.status !== 'In progress' && current.connectionRetry !== undefined
+        ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
     this.transition(current, this.task(id)!, by)

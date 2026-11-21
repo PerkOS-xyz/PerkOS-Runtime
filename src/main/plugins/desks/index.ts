@@ -1,6 +1,6 @@
 /**
  * The `desks` plugin: the templates a project starts from. A desk is a file of data (see `src/shared/desks.ts`);
- * this plugin holds the ones shipped with the app, says what is in a folder the person chose, and makes a project
+ * this plugin keeps the PerkOS catalogue, says what is in a folder the person chose, and makes a project
  * from a desk and the person's answers.
  *
  * Everything that can refuse is checked before anything is made, and what was made is taken back if a later
@@ -10,7 +10,7 @@
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project } from '../../../shared/contract'
-import { type Desk, type DeskAnswers, type DeskCard, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard, readDesk } from '../../../shared/desks'
+import { type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
@@ -21,7 +21,8 @@ import type {} from '../../core/nodes'
 import type {} from '../../core/orgs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
-import development from './builtin/development.json'
+import type {} from '../../core/log'
+import { DeskCatalogue } from './catalogue'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -29,38 +30,38 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** The desks shipped with the app, read through the same check as any other desk file. */
-const BUILT_IN: readonly unknown[] = [development]
-
 /** What a person is told when an answer is theirs to give at the computer itself. */
 export const AT_THE_COMPUTER = 'Who merges, merging after approval and what happens to stuck work are chosen in PerkOS Runtime on the computer itself.'
 
 export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
-  private readonly desks: Desk[]
+  private readonly catalogue: DeskCatalogue
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
-    // A built-in desk this app cannot read is a mistake in the app: it is left out and said in the journal, never half shown.
-    this.desks = BUILT_IN.flatMap(file => {
-      try {
-        return [readDesk(file)]
-      } catch (error) {
-        ctx.get('log')?.write('error', 'desks.unreadable', { data: { why: error instanceof Error ? error.message : String(error) } })
-        return []
-      }
+    this.catalogue = new DeskCatalogue(config.dataDir, config.fetcher ?? fetch, (event, data) => {
+      ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
     })
+    ctx.effect(() => () => this.catalogue.dispose())
+  }
+
+  picker(): Promise<DeskPickerCatalogue> {
+    return this.catalogue.picker()
+  }
+
+  forProject(origin: DeskOrigin | undefined): Desk | undefined {
+    return origin === undefined ? undefined : origin.descriptor ?? this.catalogue.version(origin.id, origin.version)
   }
 
   /** @returns every desk this computer has, as a list shows them. */
   list(): DeskCard[] {
-    return this.desks.map(deskCard)
+    return this.catalogue.desks().map(deskCard)
   }
 
   /** @returns one desk, whole. */
-  get(id: string): Desk {
-    const desk = this.desks.find(each => each.id === id)
+  get(id: string, version?: number): Desk {
+    const desk = version === undefined ? this.catalogue.desks().find(each => each.id === id) : this.catalogue.version(id, version)
     if (desk === undefined) throw new Error('This computer does not have that desk.')
     return desk
   }
@@ -93,8 +94,9 @@ export class Desks extends Service {
    * @returns the project, and the agents made for its seats.
    * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
    */
-  async create(input: { deskId: string; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
+  async create(input: { deskId: string; version?: number; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
     const desk = this.get(input.deskId)
+    if (input.version !== undefined && desk.version !== input.version) throw new Error('This desk has changed. Open the desk again to start a project.')
     let answers: DeskAnswers
     try {
       answers = checkAnswers(desk, input.answers)
@@ -149,7 +151,7 @@ export class Desks extends Service {
       }
       if (power['project.mergeAfterApproval'] === true) this.ctx.projects.setMergeAfterApproval(project.id, true)
       if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
-      this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name }, team)
+      this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name, descriptor: desk }, team)
       // Last: a board that runs on its own starts as soon as it has work.
       if (power['project.autoRun'] === true) this.ctx.projects.setAutoRun(project.id, true)
     } catch (error) {

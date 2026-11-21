@@ -1,8 +1,9 @@
 import type { OfflineRecognizer, Vad } from 'sherpa-onnx-node'
+import { PERKOS_API } from '../shared/perkos-addresses'
 import { PcmFrames, SPEECH_MODEL_IDS, type SpeechModelId } from '../shared/speech'
 
 /** Where PerkOS serves these files itself. Each file is asked for here first, then at its publisher's own address. */
-export const OUR_VOICE_FILES = 'https://api.perkos.xyz/downloads/voice'
+export const OUR_VOICE_FILES = `${PERKOS_API}/downloads/voice`
 
 const base = 'https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c'
 /** The small model and the detector that tells when someone speaks. The detector is the last of them. */

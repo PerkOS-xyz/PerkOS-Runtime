@@ -18,11 +18,16 @@ declare module '@deepseek-ai/cordis' {
 
 export class Runtimes extends Service {
   private readonly entries = new Map<string, BotRuntime>()
+  private readonly connectionRests = new Map<string, { until: number; timer: NodeJS.Timeout }>()
   private last = ''
   private latest: RuntimeStatus[] = []
 
   constructor(ctx: Context) {
     super(ctx, 'runtimes')
+    ctx.effect(() => () => {
+      for (const rest of this.connectionRests.values()) clearTimeout(rest.timer)
+      this.connectionRests.clear()
+    })
   }
 
   /**
@@ -53,8 +58,34 @@ export class Runtimes extends Service {
     return Promise.all([...this.entries.values()].map(runtime => this.read(runtime, force)))
   }
 
-  private async read(runtime: BotRuntime, force: boolean): Promise<RuntimeStatus> {
-    const status = await runtime.status(force)
+  connectionRestUntil(id: string): number | undefined {
+    const until = this.connectionRests.get(id)?.until
+    return until !== undefined && until > Date.now() ? until : undefined
+  }
+
+  restConnection(id: string, until: number): void {
+    clearTimeout(this.connectionRests.get(id)?.timer)
+    const refresh = () => {
+      // Silent: the next regular status refresh can publish the change.
+      void this.refresh(id).catch(() => undefined)
+    }
+    const timer = setTimeout(() => {
+      this.connectionRests.delete(id)
+      refresh()
+    }, until - Date.now())
+    timer.unref()
+    this.connectionRests.set(id, { until, timer })
+    refresh()
+  }
+
+  async read(runtime: BotRuntime, force = false): Promise<RuntimeStatus> {
+    const current = await runtime.status(force)
+    const until = this.connectionRestUntil(runtime.id)
+    const reason = 'The model service dropped the connection.'
+    const status: RuntimeStatus = until === undefined ? current : {
+      ...current, state: 'busy', models: [], detail: reason,
+      cooling: [...(current.cooling ?? []), { label: current.label, until, reason }],
+    }
     return (runtime.route !== undefined && runtime.chatOnly !== true) || runtime.worksInFolders === true ? { ...status, tools: true } : status
   }
 
