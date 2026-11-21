@@ -352,7 +352,7 @@ console.log(JSON.stringify(value));
     // Once Done, the person reads what to look at in the project chat, once.
     await ctx.work.checkMerges()
     const code = ctx.projects.task(task.id)!.code
-    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(code!))).toEqual([
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${code} merged:`))).toEqual([
       expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
     ])
   } else if (automatic || savedBaseMove || waitsForTurn) {

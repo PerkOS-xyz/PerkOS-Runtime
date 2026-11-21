@@ -1,3 +1,4 @@
+import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
@@ -177,7 +178,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     id: t.id, code: t.code, name: t.name, status: t.status,
     agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode,
     waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [],
-    notice: t.reviewNotice ?? t.error,
+    notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
+      : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
+      : t.reviewNotice ?? t.error,
     ...(t.pin ? { pinned: true } : {}),
     ...(t.rebalanceNotice === undefined ? {} : { moved: t.rebalanceNotice }),
     ...(t.warning === undefined ? {} : { warning: t.warning }),
