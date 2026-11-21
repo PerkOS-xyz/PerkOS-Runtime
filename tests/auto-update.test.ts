@@ -75,7 +75,7 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt'>
+type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
 
 async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
@@ -233,7 +233,10 @@ it('relaunches when the last blocking check finishes without a periodic look', a
 it('reports starts and reviews held before the drain target changes', async () => {
   const f = await setup()
   f.busy()
-  await f.updater.updateNow()
+  await f.updater.check(true)
+  advanceClock(40 * 60_000)
+  await f.updater.check(true)
+  expect(await f.updater.beforeWork()).toBe(true)
   f.updater.noteHeld('starts', 'TASK-1')
   f.updater.noteHeld('reviews', 'TASK-2')
   // Give this test its own origin so advancing it cannot affect other fixtures.
@@ -249,8 +252,8 @@ it('reports starts and reviews held before the drain target changes', async () =
   f.updater.noteHeld('starts', 'TASK-3')
   f.idle()
   await f.updater.workFinished()
-  expect(f.log).toHaveBeenCalledWith('update.relaunched', {
-    target: newer, waitedMs: expect.any(Number), heldStarts: 2, heldReviews: 1,
+  expect(f.relaunch).toHaveBeenCalledWith({
+    target: newer, waitedMs: expect.any(Number), heldStarts: 2, heldReviews: 1, beganStarts: 0,
   })
 })
 
@@ -381,21 +384,24 @@ describe('idle source updates', () => {
     ])
     expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
   })
-  it('reserves the next dispatch while busy, then updates before work even during startup', async () => {
-    const f = await setup()
+  it('allows dispatch while busy, then updates before work even during startup', async () => {
+    const f = await setup(false, undefined, { settleMs: 0, freeBuilders: () => 4 })
     vi.mocked(Date.now).mockRestore()
     f.busy()
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status.updatingTo).toBe(f.target.slice(0, 7))
     expect(f.updater.applying).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
-    f.updater.noteHeld('starts', 'TASK-2')
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.starts_allowed')).toEqual([
+      ['update.starts_allowed', { target: f.target, freeBuilders: 4 }],
+    ])
     f.updater.noteHeld('starts', 'TASK-2')
     f.updater.noteHeld('reviews', 'TASK-3')
     f.idle()
     expect(await f.updater.beforeWork()).toBe(true)
-    expect(f.log).toHaveBeenCalledWith('update.relaunched', {
-      target: f.target, waitedMs: expect.any(Number), heldStarts: 1, heldReviews: 1,
+    expect(f.relaunch).toHaveBeenCalledWith({
+      target: f.target, waitedMs: expect.any(Number), heldStarts: 0, heldReviews: 1, beganStarts: 0,
     })
     expect(f.relaunch).toHaveBeenCalledOnce()
     expect(f.updater.applying).toBe(true)
@@ -646,7 +652,7 @@ it('restores the old build after a failed manual relaunch and limits the retry d
   advanceClock(29 * 60_000)
   expect(await f.updater.beforeWork()).toBe(false)
   advanceClock(60_000)
-  expect(await f.updater.beforeWork()).toBe(true)
+  expect(await f.updater.beforeWork()).toBe(false)
   advanceClock(900_000)
   expect(await f.updater.beforeWork()).toBe(false)
   expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 900_000 })
@@ -685,7 +691,7 @@ describe('settling and bounded draining', () => {
     f.newer('latest-commit')
     await f.updater.check(true, true)
     advanceClock((18 - minute) * 60_000)
-    expect(await f.updater.beforeWork()).toBe(minute === 15)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status).toMatchObject({
       updatingTo: 'latest-',
       updatePendingSince: pendingSince,
@@ -708,7 +714,7 @@ describe('settling and bounded draining', () => {
       advanceClock(5 * 60_000)
       latest = f.newer(`merge-at-minute-${minute}`)
       await f.updater.check(true, true)
-      if (minute === 20) expect(await f.updater.beforeWork()).toBe(true)
+      if (minute === 20) expect(await f.updater.beforeWork()).toBe(false)
     }
     expect(f.updater.status).toMatchObject({ updatePendingSince: pendingSince, updateWaitReason: 'merge check' })
     expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
@@ -724,7 +730,7 @@ describe('settling and bounded draining', () => {
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status.updatePending).toBe(true)
     advanceClock(100)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(200)
     await f.updater.check(true)
     expect(f.updater.updating).toBe(false)
@@ -732,7 +738,7 @@ describe('settling and bounded draining', () => {
     advanceClock(299)
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(1)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
   })
 
@@ -740,7 +746,30 @@ describe('settling and bounded draining', () => {
     const f = await setup(false, undefined, { settleMs: 100 })
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(100)
-    expect(await f.updater.beforeWork()).toBe(true)
+    const run = f.run.getMockImplementation()!
+    let buildStarted!: () => void
+    let finishBuild!: () => void
+    const started = new Promise<void>(resolve => { buildStarted = resolve })
+    const building = new Promise<void>(resolve => { finishBuild = resolve })
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'npm' && args[0] === 'run') {
+        buildStarted()
+        await building
+      }
+      return run(cwd, command, args)
+    })
+    const installing = f.updater.beforeWork()
+    try {
+      await Promise.race([started, installing])
+      expect(f.updater.applying).toBe(true)
+      expect(f.updater.holdingStarts).toBe(true)
+      expect(await f.updater.beforeWork()).toBe(true)
+      expect(f.relaunch).not.toHaveBeenCalled()
+    } finally {
+      finishBuild()
+      await installing
+    }
+    expect(await installing).toBe(true)
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
 
@@ -775,7 +804,7 @@ describe('settling and bounded draining', () => {
     advanceClock(599_999)
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(1)
-    expect(await f.updater.beforeWork()).toBe(true)
+    expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(900_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.log).toHaveBeenCalledWith('update.deferred', { target: latest, drainedMs: 900_000 })
@@ -974,6 +1003,29 @@ describe('busy update turns', () => {
     }
   })
 
+  it('holds builder starts during a reserved merge gap without taking a forced turn', async () => {
+    let checking = true
+    let canTakeGap = true
+    const turnTaken = vi.fn()
+    const f = await setup(false, () => checking, {
+      settleMs: 0,
+      checkingMerges: () => checking,
+      canTakeGap: () => canTakeGap,
+      turnTaken,
+    })
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.updater.takingGap).toBe(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+    canTakeGap = false
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 40 * 60_000)
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.updater.status.updateForcedUntil).toBeUndefined()
+    expect(turnTaken).not.toHaveBeenCalled()
+    checking = false
+    await f.updater.workFinished()
+    expect(f.relaunch).toHaveBeenCalledOnce()
+  })
+
   it('honors the persisted two-hour cooldown', async () => {
     const drain = vi.fn(() => [])
     const lastTurnAt = Date.now() + 120_001
@@ -1026,7 +1078,7 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     gone: () => false, braked: () => false,
     caught: () => (error: unknown) => { throw error },
     updatedRepositories: new Set(), runs: new Map(), reviewing: new Set(), shipping: new Map(),
-    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(),
+    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(),
     editOperations: new Set(), retryingPullRequests: new Set(),
     reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
   })
@@ -1067,4 +1119,24 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
   work = makeWork()
   await work.checkMerges()
   expect(order).toEqual(['first', 'relaunch', 'second', 'third'])
+})
+
+it('installs a pending update while the merge scan is waiting on a project turn', async () => {
+  const merge = new AbortController()
+  const waitingForMergeTurn = new Set<AbortController>()
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes: {} }, runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(['task']),
+    checking: new Promise(() => {}), checkingMergeTask: 'task',
+    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn,
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+  })
+  const { updater, relaunch } = await setup(false, () => work.computerBusy(), { settleMs: 0 })
+  await updater.check(true)
+  expect(updater.status.updatingTo).toBeDefined()
+  expect(relaunch).not.toHaveBeenCalled()
+
+  waitingForMergeTurn.add(merge)
+  expect(work.checkingMerges()).toBe(false)
+  await updater.workFinished()
+  expect(relaunch).toHaveBeenCalledOnce()
 })

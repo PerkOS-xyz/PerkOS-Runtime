@@ -59,6 +59,7 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   await render()
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
   expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
+  expect(card.textContent).not.toContain('Starts after this computer updates')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
   const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
@@ -97,6 +98,19 @@ it.each([true, false])('shows the local build in General with an update waiting:
   const localCard = container.querySelector('[aria-label="This computer"]')
   await act(async () => updateButton(localCard).click())
   expect(updateNow.mock.calls).toEqual([[], []])
+})
+
+it('shows the forced builder hold and its remaining time', async () => {
+  vi.useFakeTimers()
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'current work',
+    updatePendingSince: Date.now() - 40 * 60_000, updateForcedUntil: Date.now() + 7 * 60_000,
+  })
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 7 min)')
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 6 min)')
 })
 
 function routerOverview() {

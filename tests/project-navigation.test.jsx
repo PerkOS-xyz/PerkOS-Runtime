@@ -2,6 +2,7 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { SparkyModelNotice } from '../src/renderer/src/chat/SparkyRecovery'
 import { App } from '../src/renderer/src/App'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { OnDevice } from '../src/renderer/src/remote/device'
@@ -25,11 +26,11 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
   {onProjectSettings && <button data-project-menu-settings onClick={onProjectSettings}>Project settings</button>}
 </> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, lacksModel }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, modelProblem, sparkyRecovery }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button>{modelProblem && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting }) => {
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting, open }) => {
   boardRenders++
-  return <div data-board={project.id} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
+  return <div data-board={project.id} data-notifications={open?.notifications} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
 } }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
   <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
@@ -250,9 +251,9 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   // No screen stands in the way: the app is open, and Home says it.
   expect(container.querySelector('.app')).not.toBeNull()
   expect(container.querySelector('[data-model]')).toBeNull()
-  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('a model')
+  expect(container.querySelector('.home-model button').textContent).toBe('Choose how I think')
   // From there the setup opens on what Sparky recommends, and going on returns to the app.
-  await act(async () => { container.querySelector('[data-lacks]').click() })
+  await act(async () => { container.querySelector('.home-model button').click() })
   expect(container.querySelector('[data-model]')).not.toBeNull()
   // Opened from the app it stands alone: it is no third question, and has no question to lead back to.
   expect(container.querySelector('[data-model]').dataset.firstRun).toBe('false')
@@ -260,10 +261,10 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   expect(container.querySelector('.app')).not.toBeNull()
   // While his model downloads, Home says how far it is.
   await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [local({ state: 'running' })] })) })
-  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('getting 42')
+  expect(container.querySelector('.home-model').textContent).toContain('42%')
   // With a model that answers, Home says nothing about it.
   await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [{ ...local(), state: 'ready' }] })) })
-  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('nothing')
+  expect(container.querySelector('.home-model')).toBeNull()
 
   // A paired phone or browser is told the same, without the way to choose: that is done at the computer.
   act(() => root.unmount())
@@ -271,7 +272,8 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   root = createRoot(container)
   await act(async () => { root.render(<OnDevice.Provider value><App /></OnDevice.Provider>) })
   await act(async () => { vi.advanceTimersByTime(10001) })
-  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('a model, chosen elsewhere')
+  expect(container.querySelector('.home-model').textContent).toContain('on the computer running Sparky')
+  expect(container.querySelector('.home-model button')).toBeNull()
 
   // His subscription is only busy: Home names what he waits for, with the way to choose another still there.
   act(() => root.unmount())
@@ -279,7 +281,9 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   thinksWith = [local(), { id: 'claude-code', label: 'Claude Code', state: 'busy', subscription: true, models: [], actions: [], detail: 'Back at 3:40 PM.' }]
   root = undefined
   await start()
-  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('waiting: Claude Code (with a button)')
+  expect(container.querySelector('.home-model').textContent).toContain('I am waiting for Claude Code to be ready again.')
+  await act(async () => { container.querySelector('.home-model button').click() })
+  expect(container.querySelector('[data-settings]').dataset.settings).toBe('models')
   team = [sparky]
 })
 it('counts the model as the third question only during the first run, not when the setup is opened again', async () => {
@@ -294,7 +298,7 @@ it('counts the model as the third question only during the first run, not when t
   await act(async () => { container.querySelector('[data-model]').click() })
   expect(container.querySelector('.app')).not.toBeNull()
   // The same question, opened again from Home in the same visit, stands alone.
-  await act(async () => { container.querySelector('[data-lacks]').click() })
+  await act(async () => { container.querySelector('.home-model button').click() })
   expect(container.querySelector('[data-model]').dataset.firstRun).toBe('false')
 })
 it('lists no project in the sidebar until one is open, then shows that one with the way back', async () => {
@@ -324,6 +328,24 @@ it('restores and persists the last project business on startup', async () => {
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })
+it('opens notifications from the yellow line for the project on screen', async () => {
+  await start({ id: 'p', orgId: 'perkos' })
+  await act(async () => {
+    for (const receive of listeners) {
+      receive({ type: 'work/notice', projectId: 'other', text: '1 task waits for you in Other' })
+      receive({ type: 'work/notice', projectId: 'p', text: '2 tasks wait for you in Runtime', reason: 'Review' })
+    }
+  })
+  const [other, current] = container.querySelectorAll('.work-notice')
+  expect(other.querySelector('button')).toBeNull()
+  expect(other.textContent).toBe('1 task waits for you in Other')
+  expect(current.textContent).toBe('Review 2 tasks wait for you in Runtime')
+  const board = container.querySelector('[data-board="p"]')
+  expect(board.dataset.notifications).toBeUndefined()
+  await act(async () => current.querySelector('button').click())
+  expect(board.dataset.notifications).toBe('true')
+})
+
 it('uses local ownership and shows the board when the business is unknown', async () => {
   await start({ id: 'p', orgId: 'stale' }, true)
   expect(setActive).toHaveBeenCalledWith('perkos')
@@ -792,7 +814,7 @@ it.each([
   expect(container.querySelector('[data-settings]')).toBeNull()
 })
 
-it('applies the open project palette and restores the app palette on Home, Nodes, Agents and Settings', async () => {
+it('applies the open project palette, restores the global palette on exit, and follows it for None', async () => {
   const theme = document.documentElement.dataset
   let go
   window.runtimeLifecycle = { onGo: listener => { go = listener; return () => {} } }
@@ -819,6 +841,14 @@ it('applies the open project palette and restores the app palette on Home, Nodes
     await act(async () => go('settings'))
     expect(container.querySelector('[data-settings]')).not.toBeNull()
     expect(theme.theme).toBe('ember-day')
+
+    await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [{ id: 'p', orgId: 'perkos', name: 'Runtime' }] })))
+    await press('1')
+    await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+    expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+    expect(theme.theme).toBe('ember-day')
+    act(() => window.perkosTheme.choose('matrix'))
+    expect(theme.theme).toBe('matrix')
   } finally {
     act(() => root.unmount())
     root = undefined

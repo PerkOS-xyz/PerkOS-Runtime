@@ -70,21 +70,18 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
   )
 }
 
-/**
- * What Sparky needs from the person in this project, above the board: a
- * short list that folds away, with what Sparky handled lately underneath.
- */
-export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false }: {
+export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false, inNotifications = false }: {
   projectId: string
   sparky: Bot | undefined
   questions: readonly CoordinationMessage[]
   handled: readonly CoordinationMessage[]
   initiallyExpanded?: boolean
+  inNotifications?: boolean
   tasks: readonly Task[]
   onOpen: (task: Task) => void
   onError: (message: string) => void
 }) {
-  const [isFolded, setFolded] = useState(() => !initiallyExpanded && folded(projectId))
+  const [isFolded, setFolded] = useState(() => !inNotifications && !initiallyExpanded && folded(projectId))
   const desktop = window.runtimeLifecycle !== undefined
   const [selected, setSelected] = useState<string[]>([])
   const [removed, setRemoved] = useState<string[]>([])
@@ -94,10 +91,14 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   const [note, setNote] = useState('')
   const [report, setReport] = useState('')
   const listId = useId()
-  if (questions.length === 0 && handled.length === 0 && !report) return null
+  if (questions.length === 0 && handled.length === 0 && !report && !inNotifications) return null
   // Notices that repeat each other are one row, and the count is of what needs the person, not of messages.
   const visible = questions.filter(message => !removed.includes(message.id))
   const rows = groupNotices(visible)
+  const groups = inNotifications ? [
+    { title: 'Needs your decision', group: rows.filter(row => row.message.action?.kind !== 'accept-rule') },
+    { title: 'Suggestions to accept', group: rows.filter(row => row.message.action?.kind === 'accept-rule') },
+  ] : [{ title: '', group: rows }]
   const summary = noticeSummary(visible)
   const eligible = (task: Task | undefined): task is Task => task !== undefined && (task.status === 'Review' || (task.status !== 'Done' && wasMerged(task))) && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
   const chosen = tasks.filter(task => eligible(task) && rows.some(row => row.message.taskId === task.id && selected.includes(row.message.id)))
@@ -137,16 +138,17 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
     <button className="sparky-note-primary" disabled={busy || !note.trim()} type="submit">Send back{bulk ? ` ${targets.length}` : ''}</button>
     <button className="ghost" type="button" disabled={busy} onClick={() => setEditing(undefined)}>Cancel</button>
   </form>
+  const title = questions.length > 0 ? 'Sparky needs you' : handled.length > 0 ? 'Sparky handled it' : 'Sparky notices'
   const fold = (): void => { setFolded(value => { remember(projectId, !value); return !value }) }
   return (
-    <section className="sparky-notes" aria-label={questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'} data-folded={isFolded}>
+    <section className="sparky-notes" aria-label={title} data-folded={isFolded}>
       <header>
         {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
-        <strong>{questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}</strong>
+        <strong>{title}</strong>
         {questions.length > 0 && <span className="sparky-notes-count">{rows.length}</span>}
         {summary !== '' && <span className="sparky-notes-summary">{summary}</span>}
         {desktop && rows.length > 0 && <label><input type="checkbox" aria-label="Select all" disabled={busy} checked={rows.every(row => selected.includes(row.message.id))} onChange={event => setSelected(event.target.checked ? rows.map(row => row.message.id) : [])} />Select all</label>}
-        {questions.length > 0 && (
+        {!inNotifications && questions.length > 0 && (
           <button type="button" className="ghost sparky-notes-fold" aria-expanded={!isFolded} aria-controls={listId} onClick={fold} title={isFolded ? 'Show what Sparky needs' : 'Fold away'}>
             {isFolded ? 'Show' : 'Fold'}<ChevronDown aria-hidden="true" />
           </button>
@@ -161,23 +163,27 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
         {editing === 'bulk' && back.length > 0 && noteForm(back, true)}
         {report && <p role="status">{report}</p>}
       </div>}
-      {!isFolded && visible.length > 0 && (
-        <ol id={listId} className="sparky-notes-list">
-          {rows.map(({ message, all }, index) => {
-            const task = tasks.find(item => item.id === message.taskId)
-            return <Note key={message.id} blocked={busy} projectId={projectId} message={message} same={all} task={task} index={index} onOpen={onOpen} onError={onError} decisions={desktop && <>
-              <input type="checkbox" aria-label={`Select ${task?.name ?? 'Computer health'}`} disabled={busy} checked={selected.includes(message.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, message.id] : previous.filter(id => id !== message.id))} />
-              {eligible(task) && <>
-                {wasMerged(task) ? <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'done')}>Mark done</button> : <>
-                  {task.dispatchState !== 'awaiting_merge' && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
-                  {editing === message.id ? noteForm([task]) : <button className="ghost" disabled={busy} onClick={() => { setEditing(message.id); setNote('') }}>Send back</button>}
+      {!isFolded && rows.length > 0 && <div id={listId} className="sparky-notes-groups">
+        {groups.map(({ title, group }) => group.length > 0 && <div key={title}>
+          {title && <h3 className="sparky-notes-group">{title}</h3>}
+          <ol className="sparky-notes-list">
+            {group.map(({ message, all }, index) => {
+              const task = tasks.find(item => item.id === message.taskId)
+              return <Note key={message.id} blocked={busy} projectId={projectId} message={message} same={all} task={task} index={index} onOpen={onOpen} onError={onError} decisions={desktop && <>
+                <input type="checkbox" aria-label={`Select ${task?.name ?? 'Computer health'}`} disabled={busy} checked={selected.includes(message.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, message.id] : previous.filter(id => id !== message.id))} />
+                {eligible(task) && <>
+                  {wasMerged(task) ? <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'done')}>Mark done</button> : <>
+                    {task.dispatchState !== 'awaiting_merge' && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
+                    {editing === message.id ? noteForm([task]) : <button className="ghost" disabled={busy} onClick={() => { setEditing(message.id); setNote('') }}>Send back</button>}
+                  </>}
                 </>}
-              </>}
-              {task !== undefined && errors[task.id] && <span className="error-line" role="alert">{errors[task.id]}</span>}
-            </>} />
-          })}
-        </ol>
-      )}
+                {task !== undefined && errors[task.id] && <span className="error-line" role="alert">{errors[task.id]}</span>}
+              </>} />
+            })}
+          </ol>
+        </div>)}
+      </div>}
+      {inNotifications && rows.length === 0 && <p className="sparky-notes-empty">No notices from Sparky.</p>}
       {handled.length > 0 && (
         <details className="sparky-notes-handled">
           <summary>Sparky handled {handled.length} lately</summary>

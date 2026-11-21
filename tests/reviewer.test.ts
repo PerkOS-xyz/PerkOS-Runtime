@@ -1761,7 +1761,7 @@ it('runs merges on one computer one after another, and does not count a failed c
   const order: string[] = []
   let release!: () => void
   const work = ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: (options: mergePolicy.MergeOptions) => Promise<T>): Promise<T> }
-  const attempt = <T>(run: () => Promise<T>) => work.inMergeLine(t, options => options.runAttempt!(run))
+  const attempt = <T>(run: () => Promise<T>) => work.inMergeLine(t, options => options.runAttempt!(run, () => {}))
   const first = attempt(async () => { order.push('first starts'); await new Promise<void>(resolve => { release = resolve }); order.push('first ends'); return 1 })
   const second = attempt(async () => { order.push('second starts'); return 2 })
   await expect.poll(() => order).toEqual(['first starts'])
@@ -2131,7 +2131,7 @@ it('saves the reported review identity independently of later agent changes', as
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
 })
 
-it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+it('records an unnamed default when the reviewer runtime names no model', async () => {
   const ctx = await machine()
   const { task: t } = task(ctx)
   reviewer(ctx)
@@ -2140,7 +2140,7 @@ it('keeps a new review model unknown when the runtime has no default and names n
   vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '', modelSource: 'default' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
@@ -3376,10 +3376,12 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   const usage = vi.spyOn(ctx.usage, 'record')
   runtimeTelemetry = true
   const { task: t, author, project } = task(ctx)
-  const reader = reviewer(ctx)
+  const builtin = ctx.runtimes.get('builtin')!
+  ctx.effect(() => ctx.runtimes.add({ ...builtin, id: 'claude-code', status: async () => ({ ...await builtin.status(), id: 'claude-code', defaultModel: 'sonnet', models: ['sonnet'] }) }))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')!
   ctx.work.start(t.id)
   await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
+  const reader = reviewer(ctx, 'Reviewer', 'claude-code')
   const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id })
   await ctx.work.reviewTasks()
   const { turnId } = ctx.chats.send(author.id, 'Say hello')
@@ -3392,12 +3394,17 @@ it('journals one run per build, review, chat and coordinator turn and links usag
     expect(entries.filter(entry => (entry.data as { kind: string }).kind === kind)).toEqual([expect.objectContaining({
       agentId, attemptId: expect.any(String), runId: expect.any(String),
       data: expect.objectContaining({
-        runtime: expect.any(String), model: 'actual-model-20261118', cliVersion: '1.2.3', effort: 'high',
+        runtime: expect.any(String), model: 'actual-model-20261118', modelSource: 'reported', cliVersion: '1.2.3', effort: 'high',
         firstOutputMs: expect.any(Number), durationMs: expect.any(Number), outcome: 'done', turns: 1,
         tokens: { input: 1200, output: 30, cached: 100 },
       }),
     })])
   }
+  const started = (await ctx.log.query({ eventPrefix: 'review.started' })).entries.find(entry => entry.reviewId === review.id)
+  expect(started?.data).toMatchObject({ runtime: 'claude-code', modelSource: 'default' })
+  expect(started?.data).not.toHaveProperty('model')
+  await expect.poll(async () => (await ctx.log.query({ eventPrefix: 'review.verdict' })).entries.find(entry => entry.reviewId === review.id)?.data)
+    .toMatchObject({ runtime: 'claude-code', model: 'actual-model-20261118', modelSource: 'reported' })
   const build = entries.find(entry => (entry.data as { kind: string }).kind === 'build')!
   expect(usage).toHaveBeenCalledWith(expect.objectContaining({
     taskId: t.id, projectId: project.id, attemptId: build.attemptId, runId: build.runId, model: 'actual-model-20261118',
@@ -3405,7 +3412,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   expect(usage).toHaveBeenCalledWith(expect.objectContaining({ chatId: author.id, runId: turnId }))
 })
 
-it('journals an unknown model and omits counts when the runtime reports neither', async () => {
+it('omits the model and counts when the runtime reports neither', async () => {
   const ctx = await machine()
   await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
   vi.spyOn(ctx.runtimes.get('builtin')!, 'status').mockResolvedValue({
@@ -3414,7 +3421,7 @@ it('journals an unknown model and omits counts when the runtime reports neither'
   await ctx.work.consult('Pick an agent')
   const { entries } = await ctx.log.query({ eventPrefix: 'run.finished' })
   expect(entries).toHaveLength(1)
-  expect(entries[0]?.data).toMatchObject({ model: 'unknown' })
+  expect(entries[0]?.data).not.toHaveProperty('model')
   expect(entries[0]?.data).not.toHaveProperty('tokens')
 })
 

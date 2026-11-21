@@ -1,7 +1,8 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
+import { MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -125,7 +126,7 @@ export interface MergeOptions {
   /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
   idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
-  runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
+  runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void) => Promise<T>
   waitingToRetry?: (notice: string) => void
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
@@ -238,11 +239,21 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     }
     let result: Awaited<ReturnType<typeof mergeOnce>>
     try {
-      const run = () => {
+      const run = (turn?: MergeTurn) => {
         startedAt = performance.now()
-        const attemptOptions = retryingBaseMove && options.checkTurn
-          ? { ...options, checkTurn: { ...options.checkTurn, waiting: undefined, ready: undefined } } : options
-        return mergeOnce(folder, project, task, review, nodeId, github, validate, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
+        const attemptOptions = {
+          ...options,
+          checkTurn: options.checkTurn || turn ? {
+            code: task.code ?? task.id, ...options.checkTurn,
+            signal: turn?.signal ?? signal,
+            ...(retryingBaseMove ? { waiting: undefined, ready: undefined } : {}),
+          } : undefined,
+        }
+        const validateAttempt = () => {
+          turn?.assertHeld()
+          validate()
+        }
+        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, rerunChecks, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -250,13 +261,17 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           branch ??= { head: localHead, diff }
         })
       }
-      result = await (options.runAttempt ? options.runAttempt(run) : run())
+      result = await (options.runAttempt ? options.runAttempt(run, validate, options.waitingToRetry) : run())
     } catch (error) {
       if (signal?.aborted) {
         finished('stopped', 'Merge stopped by the person.')
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof MergeTurnWaitExpired) {
+        finished('stopped', reason, MERGE_TURN_RETRY_MS)
+        return reason
+      }
       if (error instanceof MergeBaseMoved) {
         consecutiveBaseMoves += 1
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}

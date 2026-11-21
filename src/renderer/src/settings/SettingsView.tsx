@@ -9,7 +9,7 @@ import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
-import { ThemesSection } from './ThemesSection'
+import { GlobalThemeSetting, ThemesSection } from './ThemesSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
@@ -90,6 +90,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
     entries={{
       general: [
+        { names: ['Global theme'], content: <GlobalThemeSetting /> },
         { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
           <section className="settings-card" aria-labelledby="notifications-title">
             <header><h3 id="notifications-title">Notifications</h3>

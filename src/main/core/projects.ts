@@ -1,6 +1,6 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type MergePath } from './task-journal'
-import { journalModel } from './run-journal'
+import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -85,6 +85,7 @@ export type WorkRecord = Partial<{
   commandBlockId: string | null
   attempt: Task['attempt']
   waitNotice: string | null
+  connectionRetry: Task['connectionRetry'] | null
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
@@ -1054,7 +1055,10 @@ export class Projects extends Service {
       ...reviewJournal(subject, task), pr: task?.pr, by,
       data: {
         verdict: patch.state, reason: patch.note,
-        ...(patch.state === 'reviewing' && { runtime: record.runtime ?? 'unknown', ...patch.observedRuntime, model: journalModel(patch.observedRuntime ?? { model: '' }, record.runtime) }),
+        ...(patch.state === 'reviewing' && { runtime: record.runtime, ...journalIdentity(patch.observedRuntime ?? { model: '' }, record.runtime, true) }),
+        ...(patch.finishedAt !== undefined && progress.state === 'reviewing' && {
+          runtime: record.runtime, ...journalIdentity(readRuntimeIdentity(progress.observedRuntime) ?? { model: '' }, record.runtime),
+        }),
         ...(patch.finishedAt !== undefined && reviewTiming(record, startedAt, patch.firstLineMs ?? progress.firstLineMs, patch.finishedAt)),
         ...((event === 'review.verdict' || event === 'review.failed' || event === 'review.cancelled') &&
           reviewResult(cancellation?.reason ?? patch.note ?? '', task?.reviewRoundLimit ?? this.reviewRoundLimit(record.projectId), metadata)),
@@ -1121,7 +1125,8 @@ export class Projects extends Service {
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
       ...(reassigned || place ? assignment : {}),
-      ...(reassigned ? { error: null, waitNotice: null } : {}),
+      ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
+      ...(current.connectionRetry !== undefined && patch.status !== undefined && patch.status !== 'In progress' ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -1191,6 +1196,10 @@ export class Projects extends Service {
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
+      if (current.connectionRetry !== undefined && record.status !== 'In progress') {
+        fields.connectionRetry = null
+        fields.waitNotice = null
+      }
       fields.status = record.status
       fields.statusAt = Date.now()
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
@@ -1201,7 +1210,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1249,6 +1258,8 @@ export class Projects extends Service {
       reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
+      ...(decision.status !== undefined && decision.status !== 'In progress' && current.connectionRetry !== undefined
+        ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
     this.transition(current, this.task(id)!, by)
@@ -1392,6 +1403,7 @@ export class Projects extends Service {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
+      else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)
       else if (event) this.step(after, event, by)
     }
   }

@@ -2,10 +2,24 @@ import { readFile } from 'node:fs/promises'
 import { Script, runInNewContext } from 'node:vm'
 import { expect, it, vi } from 'vitest'
 
-it.each([
+const boardThemes = ['ethereum', 'base', 'solana', 'robinhood-chain', 'stellar', 'stacks']
+
+type ShotCase = {
+  view: string
+  density?: string
+  chat?: string
+  width?: number
+  height?: number
+  staleFiles?: boolean
+  readySelector?: string
+  disposed?: boolean
+}
+
+it.each<ShotCase>([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: undefined, chat: 'closed', disposed: true },
   { view: 'board', density: 'full', chat: 'closed' },
+  ...boardThemes.map(theme => ({ view: 'board-' + theme, density: 'full', chat: 'closed' })),
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900 },
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900, staleFiles: true },
@@ -17,12 +31,29 @@ it.each([
   { view: 'desk-composer-sparky-480-empty', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-sparky-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-project-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
+  { view: 'home-composer-420-empty', density: undefined, chat: 'open', width: 960, height: 950 },
+  { view: 'home-composer-420-draft', density: undefined, chat: 'open', width: 960, height: 950 },
+  { view: 'home-composer-900-empty', density: undefined, chat: 'open', width: 1440, height: 950 },
+  { view: 'home-composer-900-draft', density: undefined, chat: 'open', width: 1440, height: 950 },
+  { view: 'home-composer-560-knowledge', density: undefined, chat: 'closed', width: 1120, height: 950 },
+  { view: 'sparky-chat-dark', readySelector: '.sparky-conversation .msg-reply' },
+  { view: 'sparky-chat-light', readySelector: '.sparky-conversation .msg-reply' },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
+  { view: 'home-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
+  { view: 'project-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
+  { view: 'sparky-search', chat: 'open', readySelector: '.sparky-conversation .msg.user' },
+  { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 1440, height: 900 },
+  { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 520, height: 760 },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
+  { view: 'board-cycle-closed', density: 'full', chat: 'closed' },
+  { view: 'board-cycle-open', density: 'full', chat: 'closed' },
+  { view: 'board-notifications-closed', density: undefined, chat: 'open' },
+  { view: 'board-notifications-open', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
-  { view: 'nodes-map', density: undefined, chat: 'open' },
+  { view: 'nodes-map', density: undefined, chat: 'open', width: 1440, height: 960 },
+  { view: 'nodes-map', density: undefined, chat: 'closed', width: 2000, height: 960 },
   { view: 'project-settings', density: undefined, chat: 'closed' },
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
@@ -48,6 +79,7 @@ it.each([
   { view: 'knowledge', density: undefined, chat: 'open', width: 1440, height: 960, readySelector: '.brain canvas' },
   { view: 'home-knowledge', density: undefined, chat: 'closed' },
   { view: 'home-knowledge-maximized', density: undefined, chat: 'closed' },
+  { view: 'desk-picker', chat: 'closed', readySelector: '.desk-picker [role="status"]' },
   { view: 'welcome', density: undefined, chat: 'closed' },
 ])('checks the $view fixture with density $density', async ({ view, density, chat, width = 1280, height = 800, staleFiles, readySelector, disposed }) => {
   const loadFile = vi.fn()
@@ -96,27 +128,56 @@ it.each([
   await ready[0]!()
   expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 75000)
   const query = loadFile.mock.calls[0]![1].query
+  const themedBoard = boardThemes.find(theme => view === 'board-' + theme)
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
+  const boardCycle = view.startsWith('board-cycle-')
+  const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
-  const painted = settings || view === 'nodes-map'
+  const homeComposer = /^home-composer-(\d+)-(empty|draft|knowledge)$/.exec(view)
+  const painted = themedBoard || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications || boardCycle ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' || view === 'sparky-search' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)) + Number(notifications) + Number(boardCycle))
+  if (themedBoard) {
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
+    expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
+    expect(executeJavaScript.mock.invocationCallOrder[2]).toBeLessThan(invalidate.mock.invocationCallOrder[0]!)
+  }
   if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(composer[3] === 'draft' ? 'await write(draft(5))\n          checkClearance()' : "await write('')\n          checkClearance()")
+  if (boardCycle) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`const open = ${view.endsWith('-open')}`)
+  if (notifications) {
+    expect(executeJavaScript.mock.calls[0]?.[0]).toContain('37 items need you')
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`if (${view.endsWith('-open')}) button.click()`)
+  }
+  if (homeComposer) {
+    const checks = executeJavaScript.mock.calls[1]?.[0]
+    expect(checks).toContain('const home = true')
+    expect(checks).toContain('const width = ' + homeComposer[1])
+    expect(checks).toContain(homeComposer[2] === 'empty' ? "await write('')\n            return" : 'await write(draft(5))\n            return')
+  }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
-  if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
+  if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(JSON.stringify(readySelector).slice(1, -1))
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
+  if (view === 'sparky-search') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('TASK-384')
+  if (view === 'sparky-pinned-proposal') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-pinned-proposal .sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (homeKnowledge) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.home-card .home-knowledge .brain canvas')
   if (view === 'home-knowledge-maximized') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('dialog[open] .brain canvas')
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
   if (view === 'devices') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.devices-mcp')
-  if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
+  if (view === 'nodes-map') {
+    const layoutCheck = executeJavaScript.mock.calls[1]?.[0]
+    expect(layoutCheck).toContain('Cannot run commands')
+    expect(layoutCheck).toContain('Math.abs(left - expectedGap)')
+    expect(layoutCheck).toContain(`const panelOpen = ${chat !== 'closed'}`)
+    expect(layoutCheck).toContain(`innerWidth !== ${width}`)
+    expect(layoutCheck).toContain('of [4, 1, 3, 4]')
+  }
   if (painted) {
     expect(once).toHaveBeenCalledWith('paint', expect.any(Function))
     expect(invalidate).toHaveBeenCalledOnce()

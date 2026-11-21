@@ -10,7 +10,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { gitExclude } from '../src/main/core/git'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
-import { CLAUDE_CODE, CODEX, GROK, readLogin, usageLimit, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { usageLimit } from '../src/shared/runtime-exits'
+import { CLAUDE_CODE, CODEX, GROK, readLogin, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 // These tests start real processes (stand-in CLIs) and whole cores: a busy machine needs more than five seconds.
 vi.setConfig({ testTimeout: 20_000 })
@@ -213,6 +214,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hi there"}
     fakeCli('fake-codex', `
 if [ "$1" = "login" ]; then echo "Logged in using ChatGPT"; exit 0; fi
 echo '{"type":"thread.started"}'
+echo '{"type":"error","message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable)"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"From Codex"}}'
 echo '{"type":"turn.completed","usage":{}}'`)
     fakeCli('fake-grok', `echo "You are not authenticated."; echo "Default model: grok-4.6"; echo "  * grok-4.6 (default)"`)
@@ -818,6 +820,7 @@ JSON`)
     const ctx = await core([as(GROK, 'fake-grok')])
     await expect(answer(ctx, 'grok')).rejects.toThrow(/^Your Grok CLI version \(1\.0\.4\) is outdated\. Please update\.$/)
     const stale = await ctx.runtimes.get('grok')?.status()
+    expect(stale?.state).toBe('needs-setup')
     expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
     expect(stale?.detail).toContain('is outdated')
     await ctx.runtimes.act('grok', 'update')
