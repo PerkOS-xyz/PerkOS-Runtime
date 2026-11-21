@@ -6,7 +6,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, Notification } from 'electron'
-import type { ApprovalView, CoreEvent } from '../shared/contract'
+import type { ApprovalView, CoreEvent, MergeStall } from '../shared/contract'
 import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
@@ -15,6 +15,7 @@ import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import type {} from './milestones'
+import { MergeStallWatch } from './merge-stall'
 import { Told, waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
@@ -93,6 +94,18 @@ export function notifyClosedLinks(ctx: Context, window: BrowserWindow): () => vo
  * @returns a disposer.
  */
 export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
+  const stalls = new Map<string, MergeStallWatch>()
+  const shownStalls = new Map<string, MergeStall>()
+  const checkStall = (projectId: string, now: number, replay = false): void => {
+    const alert = stalls.get(projectId)?.current(now)
+    const previous = shownStalls.get(projectId)
+    if (alert === previous && (!replay || alert === undefined)) return
+    if (alert === undefined) shownStalls.delete(projectId)
+    else shownStalls.set(projectId, alert)
+    window.webContents.send('perkos:event', {
+      type: 'merge/stall', projectId, ...(alert === undefined ? {} : { alert }),
+    } satisfies CoreEvent)
+  }
   const clocks = new Map<string, ReminderState>()
   const commandNotices = new Told()
   const holds = new Set<string>()
@@ -128,7 +141,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   }
   /** The total waiting on the app's icon. */
   const badge = (): void => {
-    let total = 0
+    let total = shownStalls.size
     for (const value of waiting.values()) total += value.count
     if (lastBadge === total) return
     lastBadge = total
@@ -139,8 +152,11 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     if (window.isDestroyed()) return
     const projects = ctx.projects.list()
     const prefs = ctx.profile.noticePrefs()
+    const now = Date.now()
     for (const id of known) {
       if (projects.some(project => project.id === id)) continue
+      stalls.delete(id)
+      checkStall(id, now)
       clocks.delete(id)
       holds.delete(id)
       known.delete(id)
@@ -151,7 +167,12 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     }
     for (const project of projects) {
       known.add(project.id)
-      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit, merger: project.merger, prefs })
+      const tasks = ctx.projects.board(project.id)
+      const stall = stalls.get(project.id) ?? new MergeStallWatch()
+      stall.observe(tasks, now)
+      stalls.set(project.id, stall)
+      checkStall(project.id, now, startup)
+      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit, merger: project.merger, prefs })
       if (value.notice === undefined) waiting.delete(project.id)
       else waiting.set(project.id, value)
       remind(project.id, value, startup)
@@ -173,6 +194,9 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const timer = setInterval(() => {
     if (window.isDestroyed()) return
     for (const [id, value] of waiting) remind(id, value)
+    const now = Date.now()
+    for (const id of stalls.keys()) checkStall(id, now)
+    badge()
   }, 60_000)
   const ready = (): void => { sent.clear(); look(true) }
   window.webContents.on('did-finish-load', ready)

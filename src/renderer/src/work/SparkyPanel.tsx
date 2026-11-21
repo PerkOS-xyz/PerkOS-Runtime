@@ -6,7 +6,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
 import { isTaskStopProposal } from '../../../shared/chats'
-import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, Project, RuntimeStatus, Task } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, MergeStall, Project, RuntimeStatus, Task } from '../../../shared/contract'
 import { deskSparky, SPARKY_GREETING, type SparkyGroup } from '../../../shared/desks'
 import { readRuntimeIdentity } from '../../../shared/model'
 import { needsYou } from '../../../shared/needs-you'
@@ -69,7 +69,7 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, updateNotice, tasks, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, updateNotice, tasks, mergeStall, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
@@ -77,6 +77,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   modelProblem?: SparkyProblem | undefined
   sparkyRecovery?: SparkyRecoveryControls | undefined
   updateNotice?: ReactNode
+  mergeStall?: MergeStall | undefined
   tasks: Task[]
   /** The computers that work on the project, online now: this one and the linked ones. */
   computers: number
@@ -109,8 +110,15 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   }, [history])
   const pinned = history.findLast(({ id }) => id !== undefined && activeProposals.has(id))
   const pinnedId = pinned?.id
-  const transcript = useMemo(() => history.filter(message => !isTaskStopProposal(message.id)
-    && !(isTaskStopProposal(message.sparkyProposalResult?.proposalId) && message.content === 'Cancelled')), [history])
+  const transcript = useMemo(() => {
+    const messages = history.filter(message => !isTaskStopProposal(message.id)
+      && !(isTaskStopProposal(message.sparkyProposalResult?.proposalId) && message.content === 'Cancelled'))
+    if (mergeStall !== undefined) {
+      messages.push({ id: 'merge-stall', role: 'assistant', content: mergeStall.text, at: mergeStall.at })
+      messages.sort((a, b) => a.at - b.at)
+    }
+    return messages
+  }, [history, mergeStall])
   useEffect(() => {
     if (pinnedId === undefined) return
     let current = true
@@ -199,7 +207,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   // Counted from the board alone, by the status card's own rule, so a streamed word of any chat does not count it again.
   const running = useMemo(() => runningTasks(project, tasks).length, [project, tasks])
   // The board's own rule for what waits on the person, so both say the same number.
-  const needs = useMemo(() => needsYou(project, tasks, messages).length, [project, tasks, messages])
+  const needs = useMemo(() => needsYou(project, tasks, messages).length, [project, tasks, messages]) + Number(mergeStall !== undefined)
   const line = [`Watching ${plural(computers, 'computer', 'computers')}`, `${plural(running, 'task', 'tasks')} running`, needs === 0 ? 'nothing needs you' : `${needs} ${needs === 1 ? 'needs' : 'need'} you`].join(' · ')
 
   const phase: SparkyPhase = job !== undefined ? 'acting'

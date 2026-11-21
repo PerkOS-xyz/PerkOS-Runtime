@@ -164,3 +164,17 @@ it('writes the seen mark from the quick action and opens the Today details next'
   await maximize('Recap')
   expect(container.querySelector('.recap-head h3').textContent).toBe('Today')
 })
+
+it('shows the merge stall details in Home’s Needs you list and opens the project', async () => {
+  const onOpenNeedsYou = vi.fn()
+  const alert = {
+    ...waiting[0], taskId: undefined, code: undefined, ownerNode: undefined, mergeStall: true,
+    name: 'Merge turn stalled', reason: '2 approved tasks are waiting. TASK-343 holds the merge turn.',
+  }
+  await home({ nodes }, { ...summary, review: [alert] }, { onOpenNeedsYou })
+  const item = container.querySelector('.home-attention li')
+  expect(item.querySelector('p').textContent).toBe(alert.reason)
+  expect(item.querySelector('button').textContent).toBe('Open project')
+  await act(async () => item.querySelector('button').click())
+  expect(onOpenNeedsYou).toHaveBeenCalledWith(alert)
+})
