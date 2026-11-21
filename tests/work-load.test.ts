@@ -39,7 +39,7 @@ it('holds queued reviews for the gap while builder reservations and active merge
   const waitingForMergeTurn = new Set<AbortController>()
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: { nodes: { updater } }, runs, merging, mergeCheckStops, waitingForMergeTurn, reviewing: new Set(), mergeBusy: new Set(),
-    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(), mergeWaitNotifications: new Map(),
   })
 
   expect(work.canTakeUpdateGap()).toBe(true)

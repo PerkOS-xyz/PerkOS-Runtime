@@ -180,10 +180,10 @@ export class Repair extends Service {
     const card = task.mergeRequest
     if (card?.state !== 'blocked' || card.head !== task.approvedHead || card.pr !== task.pr
       || task.agentId === undefined || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return
+    if (this.ctx.nodes.updater?.updating) return
     const since = Math.max(card.blockedAt ?? this.ctx.work.mergeCardReasonSince(task), task.mergeApproval?.at ?? 0)
     if (!Number.isFinite(since) || now - since < 5 * 60_000) return
     const signature = repairSignature(card.id, card.head, String(task.mergeApproval?.at ?? since))
-    if (task.conflictCardRepair === signature) return
     const stillApproved = (): boolean => {
       const current = this.ctx.projects.task(task.id)
       return current?.status === 'Review' && this.ctx.projects.owns(current)
@@ -193,9 +193,8 @@ export class Repair extends Service {
     if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
     const currentCard = this.ctx.projects.task(task.id)?.mergeRequest
     if (currentCard?.id !== card.id || currentCard.state !== 'blocked' || currentCard.reason !== MERGE_CARD_CONFLICT
-      || this.ctx.projects.project(project.id)?.selfRepair === false || this.ctx.get('brakes')?.stopped) return
-    // The owner remembers this approval even when the merge cannot finish or the app restarts.
-    this.ctx.projects.record(task.id, { conflictCardRepair: signature })
+      || this.ctx.projects.project(project.id)?.selfRepair === false || this.ctx.get('brakes')?.stopped
+      || this.ctx.nodes.updater?.updating) return
     const reason = 'the pull request has conflicts'
     this.journal('repair.merging_main', task, reason, since, { data: { card: true } })
     try {
@@ -206,12 +205,13 @@ export class Repair extends Service {
           if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
           this.ctx.work.sendBack(task.id, resolveConflictsNote(result.files), 'sparky', { kind: 'sparky' }, result.files)
           sent = true
+          this.ctx.projects.record(task.id, { conflictCardRepair: signature })
           this.journal('repair.sent_back', task, reason, since, { data: { card: true, files: result.files } })
         } finally {
           if (!sent) await git(task.worktree, ['merge', '--abort'])
         }
       } else if ((result.kind === 'merged' || result.kind === 'current') && stillApproved()) {
-        const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null } as const
+        const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null, conflictCardRepair: signature } as const
         if (this.ctx.projects.project(project.id)?.review === 'reviewer') {
           const repair = task.repair ?? this.fresh(this.version())
           const started = this.ctx.work.repairReview(task.id, { ...repair, note: 'The latest main was merged into it, so it is reviewed again.' }, true)

@@ -5,7 +5,7 @@ import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { connectionRetryNotice } from '../../shared/runtime-exits'
-import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_CARD_CONFLICT, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -91,6 +91,13 @@ if (shotOptions.has('mergeTurn')) {
       mergeRequest: { id: task.id, pr, head: 'approved', state: index === 0 ? 'merging' : 'retry', reason, summary: '' },
     } satisfies Partial<Task>)
   }
+}
+if (shotOptions.has('mergeConflict')) {
+  const task = tasks[4]!
+  const pr = 'https://github.com/perkos/runtime/pull/367'
+  Object.assign(task, { pr, dispatchState: 'awaiting_merge', approvalBy: 'person', reviewNotice: 'Person decided.',
+    mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', reason: MERGE_CARD_CONFLICT, summary: '' },
+  } satisfies Partial<Task>)
 }
 tasks[3]!.statusAt = now
 // Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.

@@ -73,6 +73,10 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, undefined, today)
   if (task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)) return task.reviewNotice
   if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
+  if (task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
+    const conflict = manualMergeLine(task, sparky, today)
+    if (conflict !== undefined) return conflict
+  }
   const approval = personApprovalLine(task)
   if (approval !== undefined) return approval
   if (task.reviewNotice === PERSON_STOPPED || task.reviewNotice?.startsWith('Review stopped.')) return noticeLine(task.reviewNotice)
@@ -175,6 +179,11 @@ export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'
   const card = task.mergeRequest
   const closedConflictCard = card?.reason === MERGE_CARD_CONFLICT && task.dispatchState !== 'awaiting_merge'
     && (task.approvalBy === 'person' || task.conflictCardRepair !== undefined)
+  // These handoffs do not spend a stuck-work repair try.
+  if (card?.state === 'blocked' && card.reason === MERGE_CARD_CONFLICT
+    && task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && sparky) {
+    return 'Its pull request conflicts with main. Sparky brings in main, then sends any conflicts to its builder.'
+  }
   const line = card?.state === 'blocked' && !closedConflictCard ? card.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line, sparky, task.repair, undefined, today) : line) : undefined
 }
