@@ -348,6 +348,7 @@ export const REVIEW_RESUMED = 'Resumed after a restart.'
 const REVIEW_RESUME_MS = 20 * 60_000
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
+const MERGE_OFFLINE_GRACE_MS = 5 * 60_000
 const CANCELLED_REVIEW = 'Review cancelled because the task or project changed'
 /** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
 export const REVIEWER_WAIT_MS = 15_000
@@ -1038,6 +1039,8 @@ export class Work extends Service {
   private earlierMerge(task: Task, approvedAt: number): Task | undefined {
     let first: Task | undefined
     let firstAt = approvedAt
+    const offlineBefore = Date.now() - MERGE_OFFLINE_GRACE_MS
+    let nodes: ReturnType<typeof this.ctx.nodes.list> | undefined
     for (const other of this.ctx.projects.board(task.projectId)) {
       if (other.id === task.id || other.status !== 'Review' || other.dispatchState !== 'awaiting_merge') continue
       const card = other.mergeRequest
@@ -1045,6 +1048,12 @@ export class Work extends Service {
       if (other.approvalBy === 'reviewer' && other.reviewNotice && mergeAgainAfter(other.reviewNotice, other.mergeAgain?.tries ?? 0) === undefined) continue
       const at = other.mergeApproval?.at ?? other.reviewedAt
       if (at !== undefined && (at < firstAt || (at === firstAt && other.id < (first?.id ?? task.id)))) {
+        const owner = other.approvalBy === 'reviewer' ? other.ownerNode : undefined
+        const computerId = owner ?? this.ctx.projects.project(task.projectId)?.merger?.nodeId
+        if (computerId !== undefined && computerId !== this.ctx.nodes.self().id) {
+          const computer = (nodes ??= this.ctx.nodes.list()).find(node => node.id === computerId)
+          if (computer?.state === 'offline' && computer.lastSeenAt !== undefined && computer.lastSeenAt < offlineBefore) continue
+        }
         first = other
         firstAt = at
       }
