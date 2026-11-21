@@ -1,5 +1,5 @@
 [
-  {"size":"1280x800","view":"board","chat":"open"},
+  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"closed","size":"1280x800","view":"board"},
   {"size":"1280x800","view":"nodes"},
   {"chat":"closed","size":"1440x1050","view":"home"},
@@ -20,7 +20,6 @@
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"themes"},
   {"size":"1280x800","view":"account"},
-  {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"open","size":"1440x1000","view":"home"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"1440x960","view":"settings-voice"},
@@ -55,5 +54,7 @@
   {"size":"1440x960","view":"settings"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-draft"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-empty"},
-  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"}
+  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"},
+  {"size":"1280x800","view":"desk-picker"},
+  {"size":"420x900","view":"desk-picker"}
 ]
