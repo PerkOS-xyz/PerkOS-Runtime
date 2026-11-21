@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import type { MergeStall, Task } from '../shared/contract'
 import { wasMerged } from '../shared/leftover'
 import { mergeTurnCardNotice } from '../shared/merges'
@@ -5,6 +6,19 @@ import { isMergeTurnWaiting, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } fro
 
 const WAIT_MS = 30 * 60_000
 const REMINDER_MS = 60 * 60_000
+
+const activeByContext = new WeakMap<Context, Map<string, MergeStall>>()
+
+/** Share the alerts posted by the window notifier with status readers in this runtime. */
+export function activeMergeStalls(ctx: Context): Map<string, MergeStall> {
+  const root = ctx.root ?? ctx
+  let active = activeByContext.get(root)
+  if (active === undefined) {
+    active = new Map()
+    activeByContext.set(root, active)
+  }
+  return active
+}
 
 function mergedAt(task: Task): number | undefined {
   return task.mergeRequest?.mergedAt
