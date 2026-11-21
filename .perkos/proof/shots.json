@@ -1,4 +1,6 @@
 [
+  {"size":"1280x800","view":"board-cycle-closed","chat":"closed","density":"full"},
+  {"size":"1280x800","view":"board-cycle-open","chat":"closed","density":"full"},
   {"size":"1440x1050","view":"themes"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-ethereum"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-base"},

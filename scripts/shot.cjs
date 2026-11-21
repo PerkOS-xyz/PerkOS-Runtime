@@ -9,6 +9,7 @@ const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 const editorWithChat = view === 'editor' && option('--chat') !== 'closed'
 const boardTheme = /^board-(ethereum|base|solana|robinhood-chain|stellar|stacks)$/.exec(view)?.[1]
 const maximized = view === 'board-maximized'
+const boardCycle = view === 'board-cycle-closed' || view === 'board-cycle-open'
 const notifications = view === 'board-notifications-closed' || view === 'board-notifications-open'
 const homeKnowledgeMaximized = view === 'home-knowledge-maximized'
 const homeKnowledge = view === 'home-knowledge' || homeKnowledgeMaximized
@@ -16,7 +17,7 @@ const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -42,8 +43,8 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
     })
     window.webContents.on('render-process-gone', (_, details) => toolFailure('Renderer exited: ' + details.reason))
     try {
-      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications ? 'board' : homeKnowledge ? 'home' : view
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
+      const shot = composer ? (composer[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat') : maximized || projectSettings || boardTheme || notifications || boardCycle ? 'board' : homeKnowledge ? 'home' : view
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(maximized ? { maximized: 'true' } : {}), ...(option('--density') ? { density: option('--density') } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(boardCycle ? { cycles: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) } })
       const readySelector = notifications ? '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
@@ -66,6 +67,24 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
           window.perkosTheme.setUseProjectThemes(false)
           window.perkosTheme.choose(${theme})
           if (document.documentElement.dataset.theme !== ${theme}) throw new Error('Board theme did not apply')
+        })()`)
+      }
+      if (boardCycle) {
+        await window.webContents.executeJavaScript(`(async () => {
+          const button = document.querySelector('.project-head button[aria-label="Cycle"]')
+          const open = ${view === 'board-cycle-open'}
+          if (!button || button.textContent !== 'Cycle 2') throw new Error('Cycle fixture must show the current cycle')
+          if (open) button.click()
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const list = document.querySelector('.project-head [role="listbox"][aria-label="Cycle"]')
+          if (Boolean(list) !== open) throw new Error('Cycle dropdown is in the wrong state')
+          if (list) {
+            const bounds = list.getBoundingClientRect()
+            const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)
+            if (list.querySelectorAll('[role="option"]').length !== 2 || !list.contains(hit)) {
+              throw new Error('Cycle dropdown must show both cycles above the board')
+            }
+          }
         })()`)
       }
       if (notifications) {

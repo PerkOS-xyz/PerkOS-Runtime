@@ -291,11 +291,9 @@ it('mounts Done in batches and resets the batch when the project or cycle change
   expect(host.querySelectorAll('[data-status="Backlog"] .board-card')).toHaveLength(20)
   await approachEnd()
   expect(cards()).toHaveLength(20)
-  const select = host.querySelector('[aria-label="Cycle"]')
-  await act(async () => {
-    select.value = 'past'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  const select = host.querySelector('button[aria-label="Cycle"]')
+  await act(async () => select.click())
+  await act(async () => host.querySelector('[role="listbox"][aria-label="Cycle"] [role="option"]').click())
   expect(cards()).toHaveLength(10)
   await approachEnd()
   expect(cards()).toHaveLength(20)
