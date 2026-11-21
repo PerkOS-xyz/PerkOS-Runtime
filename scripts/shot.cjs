@@ -11,11 +11,18 @@ const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
 const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
+// --measure-cpu watches the page for that many seconds in place of capturing it.
+const measuring = args.includes('--measure-cpu')
+const seconds = Number(option('--measure-cpu'))
+const pausing = args.includes('--pause-animation')
+const pausedAnimation = option('--pause-animation')
+// A measured page runs in a real window in front, unless --offscreen keeps the capture surface.
+const offscreen = !measuring || args.includes('--offscreen')
 const { discoverViews } = require('./shot-views.cjs')
 const views = discoverViews()
 const capture = views.get(view)
-if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error(`Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
+if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  console.error(`Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen])`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -28,14 +35,74 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
   const waitMs = Math.min(120000, Math.max(30000, Number(process.env.PERKOS_SHOT_WAIT_MS) || 30000))
   const timeout = setTimeout(() => {
     if (rendererErrors.length) checkFailure(pageError())
-    else toolFailure('Screenshot timed out waiting for the page or frame')
-  }, waitMs)
+    else toolFailure(`${measuring ? 'CPU measurement' : 'Screenshot'} timed out waiting for the page or frame`)
+  }, waitMs + (measuring ? seconds * 1000 : 0))
+  // Reports the CPU each process used while the ready page ran, as a share of one
+  // core, with the animations that ran throughout. A view's measure entry adds its
+  // own query, a check of its fixture and a check of those animations.
+  const measureCpu = async context => {
+    const { contents } = context
+    const { setTimeout: delay } = require('node:timers/promises')
+    await capture.measure?.check?.(context)
+    if (pausing) {
+      const paused = await contents.executeJavaScript(`(() => {
+        const matches = document.getAnimations().filter(animation =>
+          animation.playState === 'running' && animation.animationName === ${JSON.stringify(pausedAnimation)})
+        matches.forEach(animation => animation.pause())
+        return matches.length
+      })()`)
+      if (!paused) throw new Error(`No running animation named ${pausedAnimation}`)
+      console.log(`Paused ${paused} instance(s) of ${pausedAnimation}`)
+    }
+    const runningAnimations = async () => {
+      const { foreground, animations } = await contents.executeJavaScript(`({
+        foreground: !document.hidden && document.hasFocus(),
+        animations: document.getAnimations()
+          .filter(animation => animation.playState === 'running')
+          .map(animation => {
+            const effect = animation.effect
+            const target = effect?.target
+            const properties = effect?.getKeyframes().flatMap(frame =>
+              Object.keys(frame).filter(key => !['offset', 'computedOffset', 'easing', 'composite'].includes(key))) ?? []
+            return {
+              name: animation.animationName || animation.transitionProperty || animation.id || '(unnamed)',
+              target: target?.getAttribute('class') || target?.localName || '',
+              pseudoElement: effect?.pseudoElement || '',
+              properties: [...new Set(properties)].sort(),
+            }
+          }),
+      })`)
+      capture.measure?.animations?.(animations)
+      if (!foreground) throw new Error('The shot document must be visible and focused for CPU measurement.')
+      return animations
+    }
+    await runningAnimations()
+    const rendererPid = contents.getOSProcessId()
+    const before = app.getAppMetrics()
+    const start = performance.now()
+    await delay(seconds * 1000)
+    const after = app.getAppMetrics()
+    const elapsed = (performance.now() - start) / 1000
+    const cpu = matches => {
+      const end = after.find(matches)
+      const begin = before.find(metric => metric.pid === end?.pid)
+      const from = begin?.cpu.cumulativeCPUUsage
+      const to = end?.cpu.cumulativeCPUUsage
+      return Number.isFinite(from) && Number.isFinite(to) && to >= from
+        ? `${((to - from) * 100 / elapsed).toFixed(2)}% of one core` : 'unavailable'
+    }
+    const animations = await runningAnimations()
+    if (rendererErrors.length) throw new Error(pageError())
+    console.log(`CPU over ${elapsed.toFixed(2)}s: renderer ${cpu(metric => metric.pid === rendererPid)}, GPU ${cpu(metric => metric.type === 'GPU')}`)
+    console.log('Running animations:', JSON.stringify(animations.map(animation => animation.name)))
+    console.log('Animation targets and properties:', JSON.stringify(animations))
+  }
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
-  console.log(`Starting ${view} capture at ${size[1]}x${size[2]}`)
+  console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
     let window
     try {
-      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: false, webPreferences: { offscreen: true, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: !offscreen, webPreferences: { offscreen, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
       window.webContents.on('console-message', details => {
         if (details.level === 'error') rendererErrors.push(details.message)
       })
@@ -45,14 +112,34 @@ if (!size || !option('--out') || !capture || (option('--chat') && !['open', 'clo
     }
     try {
       const contents = window.webContents
-      const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query }
-      await window.loadFile(resolve('out/renderer/index.html'), { query })
+      const emulation = []
+      if (measuring) {
+        // Measure with motion on, whatever this computer's own setting is. A window
+        // answers these commands only once its page loads, so they are sent before
+        // the page and awaited with it.
+        contents.debugger.attach()
+        emulation.push(contents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+        }))
+        if (offscreen) emulation.push(contents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }))
+      }
+      const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query, ...(measuring ? capture.measure?.query : {}) }
+      await Promise.all([window.loadFile(resolve('out/renderer/index.html'), { query }), ...emulation])
+      if (measuring && !offscreen) {
+        if (process.platform === 'darwin') app.focus({ steal: true })
+        window.focus()
+      }
       const readySelector = capture.ready ?? '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
-      const out = resolve(option('--out'))
+      const out = measuring ? undefined : resolve(option('--out'))
       const context = { contents, view, size, option, out, writeArtifact }
       await capture.prepare?.(context)
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+      if (measuring) {
+        await measureCpu(context)
+        clearTimeout(timeout); finish(0)
+        return
+      }
       await capture.check?.(context)
       let unthemed
       if (capture.projectTheme) {

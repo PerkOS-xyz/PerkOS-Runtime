@@ -33,9 +33,25 @@ async function check({ contents, option, out, writeArtifact }) {
   console.log('Chat layout assertions passed:', JSON.stringify(layout))
 }
 
+// CPU is measured on the board with tasks running, where the cards and Sparky animate.
+const measure = {
+  query: { active: 'true' },
+  async check({ contents }) {
+    if (!await contents.executeJavaScript(
+      `[['working', 4], ['reviewing', 2], ['merging', 1]].every(([state, count]) =>
+        document.querySelectorAll('.board-card .board-state-pill[data-state="' + state + '"]').length === count)`
+    )) throw new Error('CPU measurement requires the full board fixture with four working, two reviewing and one merging card.')
+  },
+  animations(running) {
+    if (running.length === 0) {
+      throw new Error('Running animations: []; the active board must animate during CPU measurement. Check the shot document focus and motion settings.')
+    }
+  },
+}
+
 export default [
-  { name: 'board', component: 'ShotBoard', check },
-  { name: 'board-maximized', component: 'ShotBoard', query: { shot: 'board', maximized: 'true' } },
+  { name: 'board', component: 'ShotBoard', check, measure },
+  { name: 'board-maximized', component: 'ShotBoard', query: { shot: 'board', maximized: 'true' }, measure },
   { name: 'desk-sparky', component: 'ShotBoard', prepare: context => checkDeskLayout(context) },
   { name: 'desk-project-chat', component: 'ShotBoard' },
   { name: 'sparky-workload', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-workload' },

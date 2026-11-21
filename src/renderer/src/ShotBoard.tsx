@@ -29,6 +29,7 @@ const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
+const activeBoard = shotOptions.get('active') === 'true'
 if (shotOptions.has('cycles')) {
   const previous = cycleId(project.id, 1)
   const current = cycleId(project.id, 2)
@@ -45,9 +46,9 @@ const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat')
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleBuildersShot = shotOptions.has('idleBuilders')
-const idleShot = idleBuildersShot || shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
+const idleShot = idleBuildersShot || !activeBoard && shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
-if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
+if (!activeBoard && shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
   Object.assign(tasks[1]!, {
     dispatchState: 'queued', connectionRetry: { drops: 2, at: now + 120_000 },
     waitNotice: connectionRetryNotice(now + 120_000, 2),
@@ -63,7 +64,7 @@ if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') ==
   } satisfies Partial<Task>)
 }
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
-if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
+if (!activeBoard && shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
   const pr = 'https://github.com/perkos/runtime/pull/295'
   Object.assign(tasks[1]!, {
     code: 'TASK-340', pr: 'https://github.com/perkos/runtime/pull/340',
@@ -142,7 +143,23 @@ if (density && !waitShot) {
   })))
 }
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
-const messages: CoordinationMessage[] = [2, 4, 5].map(i => ({
+const work: WorkState[] = []
+if (activeBoard) {
+  tasks[4]!.result = 'Merge checks are running.'
+  tasks[4]!.mergeRequest = { id: 'demo-merge', head: 'demo-branch', pr: 'https://github.com/perkos/runtime/pull/75', summary: 'Review the board layout', state: 'merging', reason: '' }
+  const working: Task[] = [tasks[1]!, ...tasks.slice(0, 3).map((task, i): Task => ({
+    ...task, id: `working-${i}`, code: `TASK-${71 + i}`, status: 'In progress', statusAt: now,
+    parents: [], result: undefined, worktree: undefined,
+  }))]
+  for (const task of working) {
+    task.dispatchState = 'working'
+    work.push({ taskId: task.id, projectId: project.id, agentId: task.agentId!, state: 'working', text: '', activityAt: now, activity: 'Checking the changes' })
+  }
+  tasks.push(...working.slice(1), ...reviewTasks.slice(0, 2).map((task, i): Task => ({
+    ...task, code: `TASK-${74 + i}`, status: 'Review', statusAt: now, parents: [],
+  })))
+}
+const messages: CoordinationMessage[] = (activeBoard ? [2, 5] : [2, 4, 5]).map(i => ({
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
@@ -162,7 +179,6 @@ if (notificationsShot) {
   messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
 }
 const attention = needsYou(project, tasks, messages)
-const work: WorkState[] = []
 if (idleShot) {
   tasks[0]!.parents = [tasks[4]!.id]
   Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
@@ -242,7 +258,7 @@ const sparkyShot = mergeStallShot || workloadShot || stopShot || searchShot || p
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
-const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
+const deskShot = activeBoard || notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
   if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
@@ -252,7 +268,7 @@ if (shot === 'board' || deskShot) {
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
     files: !sparkyShot && !narrow,
     center: editorShot ? 'editor' : 'board', ...(editorShot ? { picked: 'README.md' } : {}),
-    sparky: true, conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? shotWidth : Number(composerWidth),
+    sparky: !activeBoard || shotOptions.get('chat') !== 'closed', conversation: projectChatShot ? 'chat' : 'sparky', width: composerWidth === null ? shotWidth : Number(composerWidth),
   }))
   if (composerWidth !== null) {
     window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi

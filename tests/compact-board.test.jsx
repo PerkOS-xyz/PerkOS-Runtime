@@ -249,6 +249,7 @@ it('pulses only moving pills and only when reduced motion is off', () => {
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   const animations = css.split('\n').filter(line => line.includes('.board-state-pill') && line.includes('animation:'))
   expect(animations).toHaveLength(1)
+  expect(animations[0]).toContain('will-change: opacity')
   expect([...animations[0].matchAll(/data-state='(\w+)'/g)].map(match => match[1])).toEqual(['working', 'reviewing', 'merging'])
   expect(css).toContain(`@media (prefers-reduced-motion: no-preference) {\n${animations[0]}\n}`)
   expect(css).toContain(".board-card[data-needs-you='true']:not(.board-compact-task) { border-color: var(--ember-soft); box-shadow: var(--shadow-style, inset 3px 0 0 var(--ember-soft)); }")

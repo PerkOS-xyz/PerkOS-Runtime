@@ -24,8 +24,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
-])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false) => {
-  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}`)
+  ['closed', 'full', 'board', false, 'closed', undefined, false, false, true],
+  ['closed', undefined, 'board', false, 'open', undefined, false, false, true],
+  ['closed', 'full', 'board', false, 'open', undefined, false, false, true],
+  ['closed', undefined, 'board', false, 'closed', undefined, false, false, true],
+])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false, active = false) => {
+  history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}${active ? '&active=true' : ''}`)
   if (view === 'task-agent-note') {
     const params = new URLSearchParams(location.search)
     for (const [name, value] of Object.entries(taskAgentNoteViews[0].query)) params.set(name, value)
@@ -85,6 +89,14 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    if (active) {
+      for (const [state, count] of [['working', 4], ['reviewing', 2], ['merging', 1]]) {
+        expect(host.querySelectorAll(`.board-card .board-state-pill[data-state="${state}"]`)).toHaveLength(count)
+      }
+      expect(host.querySelectorAll('.board-card-current[data-moving="true"]')).toHaveLength(4)
+      expect(Boolean(host.querySelector('.desk-right[data-open="false"] .desk-rail-orb'))).toBe(chat === 'closed')
+      return
+    }
     if (notifications) {
       const tabs = host.querySelector('.desk-center-tabs')
       const button = host.querySelector('.project-notifications-button')
