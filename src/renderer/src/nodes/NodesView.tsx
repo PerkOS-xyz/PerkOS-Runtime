@@ -1,3 +1,4 @@
+import { NodeFingerprint } from './NodeFingerprint'
 import { LocalUpdate } from './LocalUpdate'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
@@ -158,6 +159,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     runtimes: local?.runtimes ?? [],
     activity: local?.activity,
     version: computer.version,
+    fingerprint: computer.fingerprint,
     versionCommit: computer.versionCommit,
   }
   const shownTeams = Object.fromEntries(Object.entries(teams).map(([id, team]) => [id, { ...team, bots: withSaved(team.bots, saved[id]) }]))
@@ -270,6 +272,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               <h2 title={computer.versionCommit}>{computerLabel(computer.name ?? 'This computer', { version: computer.version })}</h2>
               <span>{buildStatus(computer.version, latestBuild)}</span>
               <span>This computer</span>
+              <NodeFingerprint value={computer.fingerprint} local />
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
               {localUpdate}
             </div>
@@ -291,6 +294,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
                 <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
+                <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
