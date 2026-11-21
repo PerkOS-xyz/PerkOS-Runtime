@@ -523,7 +523,7 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      contextWindow = 9_000
+      contextWindow = 10_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
       const computer = ctx.nodes.self().id
