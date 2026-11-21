@@ -23,6 +23,7 @@ import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkL
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 import { useBuilderIdle } from './useBuilderIdle'
+import { LinkedBuilderLimit } from './LinkedBuilderLimit'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 const updateAnswerText: Record<UpdateAnswer, string> = {
@@ -282,6 +283,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                   {selectedComputer.here && localUpdate}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
+                  {selectedComputer.node && <LinkedBuilderLimit node={selectedComputer.node} />}
                   <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
                 </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
@@ -334,6 +336,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               {loadPanel(node.id, node.state !== 'online')}
               {routing(node.id, node.state === 'online')}
             </header>
+            <LinkedBuilderLimit node={node} />
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online' || node.permissionEnded !== undefined}

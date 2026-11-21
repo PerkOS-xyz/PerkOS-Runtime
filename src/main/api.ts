@@ -102,7 +102,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -1217,7 +1217,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.work.getBuilderLimit()
     },
     'nodes.setBuilderLimit': limit => {
-      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) throw new Error(NOT_AT_THE_WINDOW)
       if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
         throw new Error('Choose Auto or 1 to 8 builder runs.')
       }

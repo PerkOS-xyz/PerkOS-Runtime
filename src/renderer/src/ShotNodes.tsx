@@ -12,7 +12,7 @@ const shot = new URLSearchParams(location.search)
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const older: NodeView = { id: 'older', name: 'Office Mac', version: '0.1.1180', state: 'online', url: 'http://office:3170', queued: [], linkedAt: 0 }
 const nodes: NodeView[] = [
-  { id: 'studio', name: 'Linux workstation', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
+  { id: 'studio', name: 'Linux workstation', builderLimitEditable: true, fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
   ...(shot.has('updateReport') ? [older] : []),
 ]
@@ -83,7 +83,9 @@ if (shot.get('shot') === 'nodes') {
         { id: 'mini', name: 'Mac mini', answer: 'no-answer' },
         ...(shot.has('updateReport') ? [{ id: older.id, name: older.name, answer: 'unsupported' }] : []),
       ],
-      call: async () => shotActivity(13, true),
+      call: async (_id: string, method: string) => method === 'nodes.builderStatus'
+        ? { cores: 12, limit: 0, running: 0, queued: 0, setting: 'auto' }
+        : shotActivity(13, true),
     },
     onEvent: () => noop,
   } as unknown as PerkosApi
