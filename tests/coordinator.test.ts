@@ -295,7 +295,8 @@ describe('project rules', () => {
     const consult = vi.spyOn(ctx.work, 'consult')
       .mockResolvedValueOnce('Run the type check before handing in.')
       .mockResolvedValueOnce('  1. RUN THE TYPE CHECK BEFORE HANDING IN.  ')
-    for (const name of ['First', 'Second']) {
+      .mockResolvedValueOnce('Run the type check before handing in')
+    for (const name of ['First', 'Second', 'Punctuation variant']) {
       const task = ctx.projects.createTask({ projectId: project.id, name, agentId: builder.id })
       ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
       await ctx.work.approve(task.id)
