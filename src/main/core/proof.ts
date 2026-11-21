@@ -505,12 +505,17 @@ async function readShotRequests(root: string): Promise<unknown[]> {
   if (existsSync(groups)) {
     await checkPath(groups, 'Shot manifest directory')
     for (const name of await readdir(groups)) {
-      if (name.endsWith('.json')) manifests.push({ name, path: join(groups, name) })
+      if (!name.endsWith('.json')) continue
+      const sortName = name === '01-capture-registry.json' ? '90-inherited-00-capture-registry.json' : name
+      manifests.push({ name: sortName, path: join(groups, name) })
     }
   }
   // Older tasks put their requests at the front of the legacy list.
   if (existsSync(legacy)) manifests.push({ name: '50-legacy.json', path: legacy })
-  manifests.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  manifests.sort((a, b) => {
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+  })
   const shots: unknown[] = []
   for (const { path } of manifests) {
     const label = path.slice(path.lastIndexOf(sep) + 1)

@@ -1,3 +1,4 @@
+import { MIC_FALLBACK } from './voice-settings'
 import { Mic } from 'lucide-react'
 import { type Dictation, type Meter, useDictation, useMeter } from './useDictation'
 
@@ -19,6 +20,7 @@ export function DictationControl({ dictation, quiet = false, disabled = false }:
       <Mic size={18} aria-hidden="true" />
       {state === 'Recording' ? <Level meter={dictation.meter} /> : state}
     </button>
+    {dictation.microphoneFallback && <span className="hint" role="status">{MIC_FALLBACK}</span>}
     {error && !quiet && <span role="alert">{error}</span>}
   </span>
 }

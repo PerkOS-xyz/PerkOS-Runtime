@@ -122,6 +122,8 @@ it('ignores manifests without a shot script and gates agent instructions', async
   expect(workPrompt(input)).not.toContain('.perkos/proof/shots/')
   expect(workPrompt({ ...input, shots: true })).toContain('.perkos/proof/shots/01-<task-code>.json')
   expect(workPrompt({ ...input, shots: true })).toContain('captures only the first 8 entries')
+  expect(workPrompt({ ...input, shots: true })).toContain('Keep registry proof in 90-inherited-00-capture-registry.json')
+  expect(workPrompt({ ...input, shots: true })).toContain('01-capture-registry.json is reserved')
 })
 
 it('reads separate capture groups in filename order with legacy compatibility', async () => {
@@ -151,20 +153,22 @@ it('rejects a group symlink that points outside the worktree', async () => {
   expect(proof[0]?.note).toContain('escape.json must be inside the worktree')
 })
 
-it('gives a new task all eight capture slots ahead of the retained registry proof', async () => {
-  const dir = await fixture()
-  const groups = join(dir, '.perkos/proof/shots')
-  await mkdir(groups)
-  await mkdir(join(dir, 'out/renderer'), { recursive: true })
-  await writeFile(join(dir, 'out/renderer/index.html'), '')
-  await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { shot: 'exit 1' } }))
-  const entries = (prefix: string) => Array.from({ length: 8 }, (_, i) => ({ size: '1280x800', view: `${prefix}-${i}` }))
-  await writeFile(join(groups, '90-inherited-00-capture-registry.json'), JSON.stringify(entries('registry')))
-  const current = entries('current')
-  await writeFile(join(groups, '01-next-task.json'), JSON.stringify(current))
-  const proof = await runShots(dir, dir, captureRun)
-  expect(proof.map(line => line.capture?.shot.view)).toEqual(current.map(shot => shot.view))
-})
+it.each(['01-capture-registry.json', '90-inherited-00-capture-registry.json'])(
+  'gives a new task all eight capture slots ahead of %s', async registry => {
+    const dir = await fixture()
+    const groups = join(dir, '.perkos/proof/shots')
+    await mkdir(groups)
+    await mkdir(join(dir, 'out/renderer'), { recursive: true })
+    await writeFile(join(dir, 'out/renderer/index.html'), '')
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { shot: 'exit 1' } }))
+    const entries = (prefix: string) => Array.from({ length: 8 }, (_, i) => ({ size: '1280x800', view: `${prefix}-${i}` }))
+    await writeFile(join(groups, registry), JSON.stringify(entries('registry')))
+    const current = entries('current')
+    await writeFile(join(groups, '01-next-task.json'), JSON.stringify(current))
+    const proof = await runShots(dir, dir, captureRun)
+    expect(proof.map(line => line.capture?.shot.view)).toEqual(current.map(shot => shot.view))
+  },
+)
 
 it('processes the first eight entries of a larger merged manifest', async () => {
   const dir = await fixture()

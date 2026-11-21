@@ -333,7 +333,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               card={message => {
                 const id = message.id
                 if (message.card?.kind !== 'proposal') return undefined
-                return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
+                return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && id === taskProposalId}
                   blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}
