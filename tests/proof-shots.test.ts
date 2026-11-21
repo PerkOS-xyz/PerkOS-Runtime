@@ -120,7 +120,7 @@ it('ignores manifests without a shot script and gates agent instructions', async
   expect(await runShots(dir, dir, captureRun)).toEqual([])
   const input = { project: { name: 'Test', goal: '' }, business: 'Test', task: { name: 'Test', prompt: '' }, agent: {} } as Parameters<typeof workPrompt>[0]
   expect(workPrompt(input)).not.toContain('.perkos/proof/shots/')
-  expect(workPrompt({ ...input, shots: true })).toContain('.perkos/proof/shots/<prefix>-<task-code>.json')
+  expect(workPrompt({ ...input, shots: true })).toContain('.perkos/proof/shots/01-<task-code>.json')
   expect(workPrompt({ ...input, shots: true })).toContain('captures only the first 8 entries')
 })
 
@@ -149,6 +149,21 @@ it('rejects a group symlink that points outside the worktree', async () => {
   await symlink(join(outside, 'escape.json'), join(groups, 'escape.json'))
   const proof = await runShots(dir, dir, captureRun)
   expect(proof[0]?.note).toContain('escape.json must be inside the worktree')
+})
+
+it('gives a new task all eight capture slots ahead of the retained registry proof', async () => {
+  const dir = await fixture()
+  const groups = join(dir, '.perkos/proof/shots')
+  await mkdir(groups)
+  await mkdir(join(dir, 'out/renderer'), { recursive: true })
+  await writeFile(join(dir, 'out/renderer/index.html'), '')
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { shot: 'exit 1' } }))
+  const entries = (prefix: string) => Array.from({ length: 8 }, (_, i) => ({ size: '1280x800', view: `${prefix}-${i}` }))
+  await writeFile(join(groups, '90-inherited-00-capture-registry.json'), JSON.stringify(entries('registry')))
+  const current = entries('current')
+  await writeFile(join(groups, '01-next-task.json'), JSON.stringify(current))
+  const proof = await runShots(dir, dir, captureRun)
+  expect(proof.map(line => line.capture?.shot.view)).toEqual(current.map(shot => shot.view))
 })
 
 it('processes the first eight entries of a larger merged manifest', async () => {
