@@ -352,6 +352,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
     ? phoneRings(model)
     : networkLayout(model.computers, model.mergerId, JSON.parse(orderKey)), [model, orderKey, phone])
   const scale = width === undefined || layout.width === 0 ? 1 : Math.min(1, width / layout.width)
+  const left = phone || width === undefined ? undefined : Math.max(0, (width - layout.width) / 2)
   const agents = model.computers.flatMap(computer => computer.agents)
   const working = agents.filter(agent => agent.state === 'working').length
   const byId = new Map(model.computers.map(computer => [computer.id, computer]))
@@ -374,7 +375,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes, rend
         {(['builder', 'reviewer', 'coordinator'] as const).map(role => <li key={role}><RoleBadge role={role} />{ROLE_NAME[role]}</li>)}
       </ul>
       <div className="netmap-frame" data-phone={phone} ref={frame} style={{ height: layout.height * scale }}>
-        <div className="netmap-stage" style={{ width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
+        <div className="netmap-stage" style={{ left, width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
           <svg className="netmap-lines" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} aria-hidden="true">
             {layout.lines.map(line => <line key={line.id} className="netmap-link" data-offline={byId.get(line.id)?.online === false} x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />)}
             {layout.agents.map(point => {

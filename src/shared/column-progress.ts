@@ -1,5 +1,5 @@
 import type { CoreEvent, Project, Task, WorkState } from './contract'
-import { mergeTurnWaiting, ownerMergeLine } from './merges'
+import { ownerMergeLine } from './merges'
 import type { NeedsYouItem } from './needs-you'
 import type { ProjectComputer } from './project-computers'
 import { shortNodeName } from './projects-across-nodes'
@@ -51,7 +51,7 @@ function pendingReview(task: Task) {
 }
 
 function mergeRunning(task: Task): boolean {
-  return !mergeTurnWaiting(task) && task.reviewNotice !== MERGE_STOPPED && (task.reviewNotice === 'Running merge checks'
+  return task.reviewNotice !== MERGE_STOPPED && (task.reviewNotice === 'Running merge checks'
     || task.mergeRequest?.state === 'merging' || task.mergeRequest?.state === 'retry')
 }
 

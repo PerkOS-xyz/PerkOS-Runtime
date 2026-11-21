@@ -180,7 +180,7 @@ export class RouterHand extends Service {
       nodeId: self.id,
       name: self.name,
       stopped: brakes.stopped,
-      updating: nodes.updater?.updating === true || nodes.updater?.applying === true,
+      updating: nodes.updater?.holdingStarts === true,
       updatePending: self.updatePending === true,
       takes: this.takes,
       limit,

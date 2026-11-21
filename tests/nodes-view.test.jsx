@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 import { OnDevice } from '../src/renderer/src/remote/device'
@@ -73,11 +74,58 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   await render()
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
   expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
+  expect(card.textContent).not.toContain('Starts after this computer updates')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
   const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
   await act(async () => button.click())
   expect(window.perkos.nodes.updateNow).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('shows the local build in General with an update waiting: %s', async waiting => {
+  vi.useFakeTimers()
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', version: waiting ? '1.4.182' : '1.4.241', latestBuild: 241,
+    updatesSupported: true, keepLatest: true,
+    ...(waiting ? {
+      updatingTo: 'abcdef0', updatePendingSince: Date.now() - 48 * 60_000, updateWaitReason: 'merge check',
+    } : {}),
+  })
+  const updateNow = window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
+  const noop = () => {}
+  await act(async () => root.render(<SettingsView tab="general" onTab={noop} runtimes={[]}
+    connections={[]} profile={{ name: 'Alex', introduced: true }} onProfile={noop} onRunSetup={noop} />))
+  const updates = container.querySelector('[aria-labelledby="updates-title"]')
+  const updateButton = parent => [...parent.querySelectorAll('button')].find(button => button.textContent === 'Update now')
+  expect(updates.textContent).toContain(waiting ? 'Installed version v1.4.182' : 'Installed version v1.4.241')
+  expect(updates.querySelector('select, input[type="checkbox"]')).toBeNull()
+  if (!waiting) {
+    expect(updates.textContent).toContain('Up to date')
+    expect(updateButton(updates)).toBeUndefined()
+    return
+  }
+  expect(updates.textContent).toContain('59 builds behind main')
+  expect(updates.textContent).toContain('Update waiting 48 min · Waiting for a running merge check')
+  await act(async () => updateButton(updates).click())
+  expect(updateNow.mock.calls).toEqual([[]])
+
+  await render()
+  const localCard = container.querySelector('[aria-label="This computer"]')
+  await act(async () => updateButton(localCard).click())
+  expect(updateNow.mock.calls).toEqual([[], []])
+})
+
+it('shows the forced builder hold and its remaining time', async () => {
+  vi.useFakeTimers()
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'current work',
+    updatePendingSince: Date.now() - 40 * 60_000, updateForcedUntil: Date.now() + 7 * 60_000,
+  })
+  window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
+  await render()
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 7 min)')
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  expect(container.textContent).toContain('Starts after this computer updates (forced, about 6 min)')
 })
 
 function routerOverview() {

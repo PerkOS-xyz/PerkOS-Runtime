@@ -52,6 +52,8 @@ it('gives the wait before an approved task is merged again by itself', () => {
   expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
   expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
   expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()
+  expect(mergeAgainAfter('Waiting for the project merge turn', 4)).toBe(0)
+  expect(reviewExit('Waiting for the project merge turn').kind).toBe('none')
   // No notice: approved and never shipped.
   expect(mergeAgainAfter(undefined, 0)).toBe(2 * minute)
   for (const notice of ['Waiting for you: sensitive path: package.json', 'Merged by Someone', 'Merge checks keep failing in tests this task did not change: a', 'Merge stopped by the person.']) expect(mergeAgainAfter(notice, 0), notice).toBeUndefined()
