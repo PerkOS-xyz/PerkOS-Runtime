@@ -145,7 +145,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               key={speaker ?? 'team'}
               draftKey={'team:' + projectChatId(project.id, speaker)}
               compact
-              projectComposer
+              multilineComposer
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}
               lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP}</p>)}

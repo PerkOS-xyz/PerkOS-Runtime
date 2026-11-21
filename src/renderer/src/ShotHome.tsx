@@ -1,4 +1,4 @@
-import type { Bot, ChatMessage, HomeSummary, HomeWorkload, KnowledgeNoteView, PerkosApi, ProjectProgress } from '../../shared/contract'
+import type { Bot, ChatMessage, HomeSummary, HomeWorkload, KnowledgeNoteView, PerkosApi, ProjectProgress, RuntimeStatus } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
@@ -111,21 +111,31 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
   } as unknown as PerkosApi
 }
 
+const online: RuntimeStatus = {
+  id: 'online', label: 'Online', where: 'Online', local: false, state: 'ready', detail: '',
+  models: ['GPT-5.4'], defaultModel: 'GPT-5.4', actions: [],
+}
+
 export function ShotHome() {
-  const history: ChatMessage[] = new URLSearchParams(location.search).get('chat') === 'open' ? [
+  const params = new URLSearchParams(location.search)
+  const composer = params.has('composerWidth')
+  const history: ChatMessage[] = params.get('chat') === 'open' ? [
     { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
-    { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
-      kind: 'proposal', available: true, intro: '',
-      rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
-    } },
+    composer
+      ? { role: 'assistant', content: 'I can help check the local model limits.', at: Date.now() }
+      : { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
+        kind: 'proposal', available: true, intro: '',
+        rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
+      } },
   ] : []
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={3} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
-        profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
+        profile={{ name: 'Ana', introduced: true }} sparky={composer ? { ...sparky, runtime: online.id, model: online.defaultModel } : sparky} firstDay={false}
         summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={history} live={undefined} notice={undefined}
+        bots={[sparky]} orgs={[]} runtimes={composer ? [online] : []} history={history} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
+        {...(composer ? { onModel: noop } : {})}
         onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />
     </AppShell>

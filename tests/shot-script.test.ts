@@ -17,6 +17,11 @@ it.each([
   { view: 'desk-composer-sparky-480-empty', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-sparky-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'desk-composer-project-480-draft', density: undefined, chat: 'open', width: 1440, height: 900 },
+  { view: 'home-composer-420-empty', density: undefined, chat: 'open', width: 960, height: 950 },
+  { view: 'home-composer-420-draft', density: undefined, chat: 'open', width: 960, height: 950 },
+  { view: 'home-composer-900-empty', density: undefined, chat: 'open', width: 1440, height: 950 },
+  { view: 'home-composer-900-draft', density: undefined, chat: 'open', width: 1440, height: 950 },
+  { view: 'home-composer-560-knowledge', density: undefined, chat: 'closed', width: 1120, height: 950 },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
   { view: 'sparky-workload', density: undefined, chat: 'open' },
   { view: 'sparky-workload-light', density: undefined, chat: 'open' },
@@ -98,13 +103,20 @@ it.each([
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
+  const homeComposer = /^home-composer-(\d+)-(empty|draft|knowledge)$/.exec(view)
   const painted = settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings ? 'board' : (homeKnowledge || homeComposer) ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(composer || homeComposer ? { composerWidth: composer?.[2] ?? homeComposer?.[1] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
-  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)))
+  expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer || homeComposer)))
   if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(composer[3] === 'draft' ? 'await write(draft(5))\n          checkClearance()' : "await write('')\n          checkClearance()")
+  if (homeComposer) {
+    const checks = executeJavaScript.mock.calls[1]?.[0]
+    expect(checks).toContain('const home = true')
+    expect(checks).toContain('const width = ' + homeComposer[1])
+    expect(checks).toContain(homeComposer[2] === 'empty' ? "await write('')\n            return" : 'await write(draft(5))\n            return')
+  }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
   if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')

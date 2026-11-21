@@ -303,6 +303,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               startAtTop
               empty={null}
               liveTalk={!onDevice}
+              multilineComposer
               showVoiceLabels
               onTalk={setTalkPhase}
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
