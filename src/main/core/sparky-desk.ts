@@ -29,7 +29,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { buildAvailability, isMergingComputer, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
@@ -366,7 +366,7 @@ export class SparkyDesk extends Service {
           return answered({ ...message, content: statusText(snapshot) })
         }
         const result = pullRequest === undefined || message.partial === true
-          ? await this.propose(projectId, message, id, canPropose, peers, text, signal)
+          ? await this.propose(projectId, message, id, canPropose, peers, text, signal, false, asking)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
         return answered(withLocalUpdate(result, update))
       },
@@ -457,7 +457,7 @@ export class SparkyDesk extends Service {
     return this.ctx.chats.send(sparky.id, text, undefined, {
       readOnly: true,
       finish: async (message, id, signal) => {
-        const result = await this.propose(scope, message, id, true, peers, text, signal, true)
+        const result = await this.propose(scope, message, id, true, peers, text, signal, true, AT_THE_WINDOW)
         this.closeAnsweredProposal(scope, previous)
         return withLocalUpdate(
           result,
@@ -681,10 +681,29 @@ export class SparkyDesk extends Service {
     return checked
   }
 
-  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, home = false): Promise<ChatMessage> {
+  /**
+   * A turn on a slow model can outlast a status read at its start, and a computer may not have answered yet.
+   * Ask again for those and use the new status as soon as it arrives.
+   */
+  private async currentPeers(peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<ReadonlyMap<string, PeerStatus>> {
+    if (asking === null) return peers
+    const now = Date.now()
+    const needed = this.ctx.nodes.list().some(node => {
+      if (node.state !== 'online') return false
+      const routing = peers.get(node.id)?.routing
+      return routing === undefined || now - routing.at > ROUTER_STATUS_MAX_AGE_MS
+    })
+    if (!needed) return peers
+    const fresh = await this.peerStatus(asking, { routing: true })
+    return new Map([...peers, ...[...fresh].filter(([id, peer]) => peer.routing !== undefined || !peers.has(id))
+      .map(([id, peer]) => [id, { ...peers.get(id), ...peer, routing: peer.routing ?? peers.get(id)?.routing }] as const)])
+  }
+
+  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, home = false, asking: Asking | null = null): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     try {
+      const peers = await this.currentPeers(held, asking)
       const homeActions = home ? parseHomeProposal(json) : undefined
       const actions = homeActions?.map(each => each.action) ?? parseProposal(json)
       const [action] = actions
