@@ -86,12 +86,15 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
   copyApprovalRepos(origin, repo)
+  const turnStarted = join(dir, 'turn-started')
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
-    : overrunsTurn ? 'node -e "setTimeout(() => {}, 30_000)"'
+    : overrunsTurn ? 'node check.cjs'
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  if (overrunsTurn) writeFileSync(join(repo, 'check.cjs'),
+    `if (require('node:fs').existsSync(${JSON.stringify(turnStarted)})) setTimeout(() => {}, 30_000);`)
   if (baseFailure) writeFileSync(join(repo, 'typecheck.cjs'), `console.error(${JSON.stringify(error)}); process.exitCode = 1;`)
   if (outsideTest) {
     const diagnostic = [
@@ -170,8 +173,16 @@ console.log(JSON.stringify(value));
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   const budgets: number[] = []
+  let nextBase = base
+  const advanceMainInTurn = () => {
+    git(repo, 'commit', '--allow-empty', '-qm', 'Advance main during the merge')
+    nextBase = git(repo, 'rev-parse', 'HEAD')
+  }
+  if (overrunsTurn) advanceMainInTurn()
   const shortLease: MergeTurnStore = {
     take: async expiresAt => {
+      git(repo, 'push', '-q', 'origin', `${nextBase}:refs/heads/main`)
+      writeFileSync(turnStarted, '')
       const now = Date.now()
       budgets.push(expiresAt - now)
       return { lease: { version: 'test-turn', expiresAt: now + 9_000 } }
@@ -211,6 +222,7 @@ console.log(JSON.stringify(value));
     const self = ctx.nodes.self()
     const current = () => ctx!.projects.task(task.id)!
     const runAgain = async (count: number, state = 'retry') => {
+      rmSync(turnStarted, { force: true })
       const time = current().mergeRequest?.blockedAt
       const offset = time === undefined ? 0 : Math.max(0, time + MERGE_TURN_RETRY_MS - realNow())
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
@@ -223,11 +235,14 @@ console.log(JSON.stringify(value));
     }
     const realNow = Date.now.bind(Date)
     await runAgain(1)
+    // Replay the same main movement so all three overruns are on the same head and base.
+    git(origin, 'update-ref', 'refs/heads/main', base)
     await runAgain(2)
     expect(budgets[0]).toBeLessThan(9 * 60_000)
     for (const budget of budgets) expect(Number.isSafeInteger(budget)).toBe(true)
     expect(budgets[1]).toBeGreaterThanOrEqual(9 * 60_000)
     expect(budgets[1]).toBeLessThanOrEqual(9 * 60_000 + 5_000)
+    git(origin, 'update-ref', 'refs/heads/main', base)
     await runAgain(3, 'blocked')
     expect(current()).toMatchObject({ approvedHead, approvalBy: 'person', status: 'Review', dispatchState: 'awaiting_merge' })
     const stopped = current().mergeRequest!
@@ -240,6 +255,7 @@ console.log(JSON.stringify(value));
 
     git(repo, 'commit', '--allow-empty', '-qm', 'Advance main')
     git(repo, 'push', '-q', 'origin', 'main')
+    advanceMainInTurn()
     await runAgain(1)
     expect(current().mergeRequest?.mergeTurnOverruns?.base).toBe(git(repo, 'rev-parse', 'HEAD'))
 
@@ -247,6 +263,7 @@ console.log(JSON.stringify(value));
     git(worktree, 'push', '-q', 'origin', 'task')
     const newHead = git(worktree, 'rev-parse', 'HEAD')
     ctx.projects.record(task.id, { approvedHead: newHead })
+    git(origin, 'update-ref', 'refs/heads/main', `${nextBase}^`)
     await runAgain(1)
     expect(current().mergeRequest?.mergeTurnOverruns?.head).toBe(newHead)
     expect(budgets).toHaveLength(5)
