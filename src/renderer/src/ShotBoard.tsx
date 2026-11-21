@@ -63,6 +63,13 @@ if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') ==
 Object.assign(tasks[4]!, { status: 'Review', statusAt: now - 60 * 60_000, result: 'Approved and awaiting merge.', dispatchState: 'awaiting_merge' })
 if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'closed') {
   const pr = 'https://github.com/perkos/runtime/pull/295'
+  Object.assign(tasks[1]!, {
+    code: 'TASK-340', pr: 'https://github.com/perkos/runtime/pull/340',
+    reviewNotice: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch',
+  } satisfies Partial<Task>)
+  Object.assign(tasks[2]!, {
+    reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.',
+  } satisfies Partial<Task>)
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   Object.assign(tasks[4]!, {
     pr, approvalBy: 'person',

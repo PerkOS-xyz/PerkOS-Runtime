@@ -150,7 +150,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       expect(document.documentElement.dataset.theme).toBe(view.endsWith('-light') ? 'ember-day' : undefined)
       return
     }
-    expect(host.querySelector('.board-col-hold').textContent).toBe('New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
+    expect(host.querySelector('.board-col-hold')?.textContent).toBe(chat === 'closed' ? undefined
+      : 'New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
     expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
     expect(host.querySelector('.room .project-computers')).toBeNull()
     expect(host.querySelector('.app').dataset.railMinimized).toBe(team === 'minimized' ? 'true' : undefined)
@@ -174,7 +175,18 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       if (density === 'compact') expect(host.querySelector('.board-columns').textContent).toContain('Show all 21')
     }
     if (chat === 'closed') {
-      expect(host.querySelector('.board-columns .merge-approval button')?.textContent).toBe('Try the merge again')
+      expect(host.querySelector('[data-status="Review"] .merge-approval button')?.textContent).toBe('Try the merge again')
+      const conflict = host.querySelector('[data-status="In progress"] .board-card .board-card-review')
+      const review = host.querySelector('[data-status="Review"] .board-card .board-card-review')
+      expect(conflict.textContent).toBe('Its pull request conflicts with main. Sparky brings the latest main next.')
+      expect(review.textContent).toContain('The reviewer round limit was reached')
+      // Load the notice rules into jsdom to check their cascade on both rendered cards.
+      const stylesheet = document.createElement('style')
+      const styles = readFileSync('src/renderer/src/styles.css', 'utf8')
+      stylesheet.textContent = styles.match(/^[^{}\n]*\.board-card-review[^{}\n]*\{[^{}]*\}/gm).join('\n')
+      host.append(stylesheet)
+      expect(getComputedStyle(conflict).borderRadius).toBe('8px')
+      expect(getComputedStyle(review).borderRadius).toBe('8px')
       return
     }
     // Use the real Conversation: its fragment must leave these as direct siblings.
