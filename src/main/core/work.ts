@@ -1629,7 +1629,13 @@ export class Work extends Service {
       return
     }
     const run = this.runs.get(taskId)
-    if (run === undefined) return
+    if (run === undefined) {
+      if (subject?.status !== 'In progress' || subject.reviewAttempt !== undefined || !this.ctx.projects.owns(subject)) return
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
+      this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject.code, projectId: subject.projectId, agentId: subject.agentId, by })
+      this.push(true)
+      return
+    }
     this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject?.code, projectId: run.state.projectId, agentId: run.state.agentId, by })
     if (run.state.state === 'working') {
       if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
