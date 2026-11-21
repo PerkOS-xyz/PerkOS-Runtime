@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { Bot, HealthReport, NodeView, UsageReport } from '../../shared/contract'
 import type { LogEntry } from '../../shared/logs'
-import { ActivityShell, type ActivityTab } from './activity/ActivityView'
+import { ActivityShell, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { AppShell } from './AppShell'
 import { HealthView } from './settings/HealthSection'
 import { LogsSection } from './settings/LogsSection'
@@ -60,6 +60,11 @@ const health: HealthReport = {
   computers: [{ nodeId: self.id, name: self.name, local: true, online: true, agents: 3, reviewers: ['Reviewer'] }],
   problems: [],
   mainThreadWarnings: [{ at: Date.UTC(2026, 10, 20, 15), op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 }],
+}
+
+export function ShotActivityPage() {
+  const shot = new URLSearchParams(location.search).get('shot')
+  return <ShotActivity initialTab={shot && isActivityTab(shot) ? shot : 'usage'} />
 }
 
 export function ShotActivity({ initialTab }: { initialTab: ActivityTab }) {
