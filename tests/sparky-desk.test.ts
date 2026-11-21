@@ -246,6 +246,7 @@ describe('Sparky recovery', () => {
       expect(reply?.content).toMatch(/^I received your message\. I could only show the project status\. I did not handle your request\./)
       expect(reply?.sparkyFailure?.kind).toBe('status-only')
       expect(reply?.content).toContain('Checkout page')
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(0)
     } finally { await ctx.fiber.dispose() }
   })
 })
@@ -450,9 +451,9 @@ describe("a project's own chat with Sparky", () => {
 
       answer = 'The checkout task is waiting on checks.'
       api['projects.sparky.send']!(project.id, 'Why is the checkout task blocked?')
-      await until(() => ctx.sparkyDesk.history(project.id).length === 5)
-      expect(ctx.sparkyDesk.history(project.id).at(-2)?.card?.kind).toBe('status')
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.card).toBeUndefined()
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(0)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)).toMatchObject({ role: 'assistant', content: answer })
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -609,19 +610,22 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
-  it('shows no second card for an unchanged board, and Status always shows one without asking the model', async () => {
+  it('posts one card per status request, and the Status button bypasses the model', async () => {
     const ctx = await core()
-    const { project } = stuck(ctx)
-    ctx.sparkyDesk.send(project.id, 'What needs me?')
-    await until(() => ctx.sparkyDesk.history(project.id).length === 3)
-    ctx.sparkyDesk.send(project.id, 'And now?')
-    await until(() => ctx.sparkyDesk.history(project.id).length === 5)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(1)
-    await ctx.sparkyDesk.status(project.id)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status')).toHaveLength(2)
-    expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)?.content).toContain('Merged since the last status: 0')
-    expect(requests).toHaveLength(2)
-    await ctx.fiber.dispose()
+    try {
+      const { project } = stuck(ctx)
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+      const history = () => ctx.sparkyDesk.history(project.id)
+      for (const [index, question] of ['How are we doing?', 'Could you give me a project status update?'].entries()) {
+        api['projects.sparky.send']!(project.id, question)
+        await until(() => history().length === (index + 1) * 3)
+        expect(cards(history(), 'status')).toHaveLength(index + 1)
+      }
+      await api['projects.sparky.status']!(project.id)
+      expect(cards(history(), 'status')).toHaveLength(3)
+      expect(history().at(-1)?.content).toContain('Merged since the last status: 0')
+      expect(requests).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('includes the idle reason and groups in the status card and answer', async () => {
