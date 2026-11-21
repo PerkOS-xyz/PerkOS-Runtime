@@ -81,7 +81,6 @@ export class AutoUpdate {
     enabled: boolean
     relaunched?: boolean
     freeBuilders?: () => number
-    runningBuilders?: () => boolean
     busy: () => boolean
     checkingMerges?: () => boolean
     canTakeGap?: () => boolean
@@ -108,7 +107,7 @@ export class AutoUpdate {
   get updating(): boolean {
     return this.installing || (this.status.keepLatest === true && this.drainingAt !== undefined)
   }
-  get holdingStarts(): boolean { return this.applying || (this.status.keepLatest === true && this.forcedAt !== undefined) }
+  get holdingStarts(): boolean { return this.applying || this.takingGap || (this.status.keepLatest === true && this.forcedAt !== undefined) }
 
   private target = ''
   private pendingSince = 0
@@ -264,7 +263,7 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Hold builders only for a forced turn or installation. */
+  /** Hold builders for a forced turn, reserved merge gap, or installation. */
   async beforeWork(): Promise<boolean> {
     if (this.applying) return true
     if (!this.status.keepLatest) return false
@@ -290,8 +289,7 @@ export class AutoUpdate {
       return
     }
     this.holdForGap()
-    // A reserved merge gap can still have a builder start while the current check finishes.
-    if (this.target && (!this.takingGap || this.options.runningBuilders?.()) && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
+    if (this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)

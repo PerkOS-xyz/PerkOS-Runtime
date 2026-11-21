@@ -1003,21 +1003,27 @@ describe('busy update turns', () => {
     }
   })
 
-  it('holds builders at the forced turn if new work overlaps a reserved merge gap', async () => {
-    let building = false
-    const f = await policySetup('old', false, undefined, () => true, {
-      checkingMerges: () => true,
-      canTakeGap: () => !building,
-      runningBuilders: () => building,
+  it('holds builder starts during a reserved merge gap without taking a forced turn', async () => {
+    let checking = true
+    let canTakeGap = true
+    const turnTaken = vi.fn()
+    const f = await setup(false, () => checking, {
+      settleMs: 0,
+      checkingMerges: () => checking,
+      canTakeGap: () => canTakeGap,
+      turnTaken,
     })
-    await f.updater.check(true)
-    expect(f.updater.takingGap).toBe(true)
-    expect(await f.updater.beforeWork()).toBe(false)
-    building = true
-    advanceClock(40 * 60_000)
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.updater.takingGap).toBe(true)
-    expect(f.updater.status.updateForcedUntil).toBe(Date.now() + 10 * 60_000)
+    expect(f.relaunch).not.toHaveBeenCalled()
+    canTakeGap = false
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 40 * 60_000)
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.updater.status.updateForcedUntil).toBeUndefined()
+    expect(turnTaken).not.toHaveBeenCalled()
+    checking = false
+    await f.updater.workFinished()
+    expect(f.relaunch).toHaveBeenCalledOnce()
   })
 
   it('honors the persisted two-hour cooldown', async () => {

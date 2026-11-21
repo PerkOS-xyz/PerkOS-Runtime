@@ -223,7 +223,6 @@ async function main(): Promise<void> {
           saveWaitingSince: waitingSince => ctx.nodes.saveUpdateSettings({ waitingSince }),
           turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
           drainForUpdate: pause => ctx.work.drainForUpdate(pause),
-          runningBuilders: () => ctx.work.load().agents > 0,
           freeBuilders: () => {
             const { limit, running, queued } = ctx.work.builderStatus()
             return Math.max(0, limit - running - queued)

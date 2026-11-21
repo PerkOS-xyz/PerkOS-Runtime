@@ -636,7 +636,7 @@ export class Work extends Service {
     checkLine.holdForUpdate(true)
     this.deferQueued()
     for (const [id, run] of this.runs) {
-      if (!run.review || run.state.state !== 'queued' || this.ctx.nodes.updater?.takingGap) continue
+      if (!run.review || run.state.state !== 'queued') continue
       const review = this.ctx.projects.reviewRecord(run.state.projectId, id)
       if (review) {
         this.ctx.nodes.updater?.noteHeld?.('reviews', review.taskId)
