@@ -28,7 +28,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
-import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
@@ -518,11 +518,27 @@ export class Projects extends Service {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
     const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
+    if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
+      card.reason = this.legacyMergeTurnNotice(card.reason, this.merger(projectId)?.nodeId)
+    }
     const overruns = readMergeTurnOverruns(mergeTurnOverruns)
     return { ...card, ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
       ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
+  }
+
+  private legacyMergeTurnNotice(notice: string, nodeId?: string, nodeName?: string): string {
+    if (!isMergeTurnWaiting(notice) || !notice.endsWith(' (holder unknown).')) return notice
+    const nodes = this.ctx.get('nodes')
+    const self = nodes?.self()
+    const computer = nodeName ?? (nodeId === self?.id ? self?.name : nodes?.list().find(node => node.id === nodeId)?.name)
+      ?? nodeId ?? self?.name ?? 'the merge computer'
+    return notice.replace(' (holder unknown).', ` (held by ${computer}).`)
+  }
+
+  private showOwnerMergeTurn(task: Task): void {
+    if (task.reviewNotice) task.reviewNotice = this.legacyMergeTurnNotice(task.reviewNotice, task.ownerNode, task.ownerName)
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
@@ -807,6 +823,7 @@ export class Projects extends Service {
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
         if (task === undefined) return []
+        this.showOwnerMergeTurn(task)
         if (task.reviewNotice && (UNTOUCHED_FAILURES.test(task.reviewNotice) || MERGE_CHECK_TIMEOUT.test(task.reviewNotice))) {
           noticeDates ??= this.ctx.oplog.changedAt(scope, TASK, 'reviewNotice')
           const at = Date.parse(noticeDates.get(task.id) ?? '')
@@ -1196,6 +1213,7 @@ export class Projects extends Service {
     const fields = found?.fields ?? this.ctx.oplog.get(scope, TASK, id)
     if (fields === undefined) return undefined
     const task = readTask(projectId, id, fields, this.ctx.oplog.changedAt(scope, TASK).get(id), this.ctx.oplog.conflicts(scope, TASK))
+    if (task) this.showOwnerMergeTurn(task)
     return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, id) }
   }
 

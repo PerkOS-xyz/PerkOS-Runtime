@@ -33,6 +33,24 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'researcher', runtime: 'free', model: '', instructions: '' }
 
+it('names the computer on merge waits saved by older versions', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', status: 'Review' })
+    const scope = `project:${project.id}`
+    const self = ctx.nodes.self()
+    const notice = 'Waiting for the project merge turn for 5s'
+    const reason = notice + ' (holder unknown).'
+    ctx.oplog.write(scope, 'project', project.id, { merger: { nodeId: self.id, agentId: 'merge', name: 'Merger agent' } })
+    ctx.oplog.write(scope, 'task', task.id, { ownerNode: 'peer', ownerName: 'Workshop', reviewNotice: reason })
+    ctx.oplog.write(scope, 'merge-request', task.id, { id: 'request', head: 'head', pr: 'pr', summary: '', state: 'merging', reason })
+    const expected = { reviewNotice: notice + ' (held by Workshop).', mergeRequest: { reason: notice + ` (held by ${self.name}).` } }
+    expect(ctx.projects.task(task.id)).toMatchObject(expected)
+    expect(ctx.projects.board(project.id)).toMatchObject([expected])
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('clears only waiting reviewer notices in Review when the person takes over', async () => {
   const ctx = await core()
   try {
