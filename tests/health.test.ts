@@ -18,6 +18,9 @@ import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
+// Each machine opens a SQLite database and replays its journal on disk.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
+
 const machines: Array<{ ctx: Context; dir: string }> = []
 afterEach(async () => {
   vi.restoreAllMocks()
