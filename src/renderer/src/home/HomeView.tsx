@@ -5,7 +5,7 @@ import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
-import { spokenProposalDecision, splitProposal } from '../../../shared/sparky-proposal-text'
+import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
 import sparkyHead from '../avatars/sparky-head.webp'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
@@ -69,7 +69,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
-  onSend: (text: string) => void | Promise<boolean>
+  onSend: (text: string, proposalId?: string) => void | Promise<boolean>
   onNewProject: () => void
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
@@ -98,22 +98,24 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const deciding = useRef(false)
   const [decided, setDecided] = useState<string>()
   const [decisionError, setDecisionError] = useState<string>()
-  const taskProposalId = !onDevice && lastMessage?.card?.kind === 'proposal'
-    && lastMessage.card.available && lastMessage.id !== decided ? lastMessage.id : undefined
+  const lastAnswer = history.findLast(message => message.role === 'assistant')
+  const taskProposalId = !onDevice && lastAnswer?.card?.kind === 'proposal'
+    && lastAnswer.card.available && lastAnswer.id !== decided ? lastAnswer.id : undefined
   const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
-  const decide = (id: string, accept: boolean, via: 'button' | 'voice'): boolean => {
+  const decide = (id: string, accept: boolean): boolean => {
     if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
     deciding.current = true
     setDecided(id)
     setDecisionError(undefined)
-    void window.perkos.home.decideProposal(id, accept, via)
+    void window.perkos.home.decideProposal(id, accept, 'button')
       .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
       .finally(() => { deciding.current = false })
     return true
   }
   const spokenSend = (text: string, id: string): string | undefined => {
-    const answer = spokenProposalDecision(text)
-    return answer !== undefined && decide(id, answer, 'voice') ? 'result-' + id : undefined
+    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return undefined
+    void say(text, id)
+    return 'result-' + id
   }
   const lastReply = shown.findLast(message => message.role === 'assistant')
   const reply = completed?.role === 'assistant' && (lastReply === undefined || completed.at >= lastReply.at)
@@ -135,10 +137,10 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
   const alone = sparky !== undefined && !talking && live === undefined
-  const say = (text: string): void | Promise<boolean> => {
+  const say = (text: string, proposalId?: string): void | Promise<boolean> => {
     setTalking(true)
     setDecisionError(undefined)
-    return onSend(text)
+    return proposalId === undefined ? onSend(text) : onSend(text, proposalId)
   }
   // Where a live conversation stands, so his face shows that he listens or speaks.
   const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
@@ -310,7 +312,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
                 const id = message.id
                 if (message.card?.kind !== 'proposal') return undefined
                 return <ProposalCard proposal={message.card} active={id !== undefined && id === taskProposalId}
-                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept, 'button') }} />
+                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}
               {...(onDevice ? {} : { onSpokenSend: spokenSend })}

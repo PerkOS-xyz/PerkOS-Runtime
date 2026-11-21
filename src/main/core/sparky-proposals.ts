@@ -553,8 +553,19 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
   }
 }
 
+export type ProposalVia = 'button' | 'voice' | 'words'
+
+export function journalProposalAction(
+  ctx: Context, projectId: string, proposalId: string, action: CheckedAction, outcome: string,
+  by: Initiator, via: ProposalVia, taskId?: string,
+): void {
+  ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
+    by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
+  })
+}
+
 export async function runProposal(
-  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: 'button' | 'voice',
+  ctx: Context, projectFor: (index: number) => string, proposalId: string, by: Initiator, via: ProposalVia,
   actions: readonly CheckedAction[], preflight: () => void, check: (index: number, created: ReadonlyMap<string, string>) => WindowCall,
   invoke: (...call: WindowCall) => unknown,
 ): Promise<string> {
@@ -566,7 +577,7 @@ export async function runProposal(
     preflight()
   } catch (error) {
     stopped = true
-    results.push('The proposal could not run. ' + errorText(error))
+    results.push('The proposal could not run. ' + errorText(error).replace(/\s+/g, ' '))
   }
   for (const [index, action] of actions.entries()) {
     const projectId = projectFor(index)
@@ -604,10 +615,8 @@ export async function runProposal(
       }
     }
     if (outcome === 'skipped') skipped++
-    ctx.get('log')?.write(outcome === 'failed' ? 'warn' : 'info', 'sparky.action', {
-      by, projectId, taskId, data: { proposalId, action: action.call[0] === 'nodes.call' ? action.call[2] : action.call[0], label: action.label, outcome, via },
-    })
+    journalProposalAction(ctx, projectId, proposalId, action, outcome, by, via, taskId)
   }
-  if (skipped > 0) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
+  if (skipped > 0 && skipped < actions.length) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
   return results.join('\n')
 }
