@@ -9,7 +9,7 @@ import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
-import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
 import { sparkyAvailability, type SparkyProblem } from '../../shared/sparky-recovery'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -87,6 +87,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   // Whose messages `history` holds: an agent's conversation shows them only when they are its own.
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   const [answeringByChat, setAnsweringByChat] = useState(() => new Map<string, string>())
+  const [mergeStalls, setMergeStalls] = useState<Record<string, MergeStall>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   const [linkRequests, setLinkRequests] = useState(0)
   const [joinedNotice, setJoinedNotice] = useState<string>()
@@ -305,6 +306,14 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             openCurrentProject.current(event.projectId)
           })
           break
+        case 'merge/stall':
+          setMergeStalls(previous => {
+            const next = { ...previous }
+            if (event.alert === undefined) delete next[event.projectId]
+            else next[event.projectId] = event.alert
+            return next
+          })
+          return
         case 'work/notice':
           setWorkNotices(previous => {
             if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
@@ -473,6 +482,16 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const brakes = useEmergencyStop()
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
+  const homeSummary = useMemo(() => summary === undefined ? undefined : {
+    ...summary,
+    review: [...(summary.review ?? []), ...projects.flatMap(project => {
+      const stall = mergeStalls[project.id]
+      return stall === undefined ? [] : [{
+        name: 'Merge turn stalled', projectId: project.id, orgId: project.orgId, reason: stall.text,
+        since: stall.since, action: 'open' as const, mergeStall: true as const,
+      }]
+    })],
+  }, [summary, projects, mergeStalls])
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
@@ -946,7 +965,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             key={homeVisit}
             profile={profile}
             sparky={sparky}
-            summary={summary}
+            summary={homeSummary}
             firstDay={firstDay}
             bots={bots}
             orgs={orgs}
@@ -962,11 +981,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
-            onOpenNeedsYou={({ projectId, orgId, taskId, questionId }) => {
-              if (taskId !== undefined || questionId !== undefined) {
+            onOpenNeedsYou={({ projectId, orgId, taskId, questionId, mergeStall }) => {
+              if (taskId !== undefined || questionId !== undefined || mergeStall) {
                 setOpenRequest({
                   projectId, taskIds: taskId === undefined ? [] : [taskId],
                   ...(questionId === undefined ? {} : { questionId }),
+                  ...(mergeStall ? { notifications: true } : {}),
                   version: ++openRequestVersion.current,
                 })
               }
@@ -1037,6 +1057,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onFocused={() => setSettingFocus(undefined)}
             leaveSettings={leaveProjectSettings}
             tasks={tasks}
+            mergeStall={mergeStalls[project.id]}
             agents={agents}
             crews={crews}
             localId={localId}
@@ -1063,6 +1084,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
                   updateNotice={<SparkyUpdate computer={computer} />}
                   sparkyRecovery={sparkyRecovery(sparkyChatId(project.id))}
                   tasks={tasks}
+                  mergeStall={mergeStalls[project.id]}
                   computers={crews.filter(crew => !crew.offline).length}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
                   onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}

@@ -122,16 +122,16 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
         {ordered.slice(0, expanded ? undefined : 3).map(item => {
           const project = projectNames.get(item.projectId) ?? item.projectId
           const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
-          const type = item.questionId !== undefined ? 'Question' :
+          const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' :
             item.action === 'open-pull-request' || /^(Ready to merge|Needs a decision)$/.test(item.reason) ? 'Approve' : 'Review'
           const subject = [item.code, item.taskId === undefined ? project : item.name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
-          const sentence = type === 'Question' ? `The coordinator has a question about “${subject}”.` :
+          const sentence = item.mergeStall ? item.reason : type === 'Question' ? `The coordinator has a question about “${subject}”.` :
             type === 'Approve' ? `“${subject}” needs a decision.` : `“${subject}” needs your review.`
           const pr = item.action === 'open-pull-request' ? item.pr : undefined
           const elapsed = age(item)
           return <li key={JSON.stringify([item.orgId, item.projectId, item.taskId, item.questionId])}>
             <span className="home-chip" data-kind={type}>{type}</span>
-            <div><p>{sentence}</p><small>{project} · {computer}</small></div>
+            <div><p>{sentence}</p><small>{project}{!item.mergeStall && ` · ${computer}`}</small></div>
             <div className="home-age" data-overdue={elapsed >= day}>
               <time>{duration(elapsed)}</time><i aria-hidden="true" style={width(Math.max(4, Math.min(100, elapsed / day * 100)))} />
             </div>

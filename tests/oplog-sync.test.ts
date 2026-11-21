@@ -225,7 +225,10 @@ it('shares roster, listings and project data within the grant, then replaces the
   await until(() => roster()?.length === 0)
   expect(laptop.ctx.nodes.knownBots(homeId)).toEqual([])
   expect([...laptop.ctx.nodes.boardSnapshots()]).toEqual([])
-  expect((await sharing.log.query({ eventPrefix: 'link.filtered' })).entries).toHaveLength(1)
+  const initial = (await sharing.log.query({ eventPrefix: 'link.filtered' })).entries
+  expect(initial).toContainEqual(expect.objectContaining({
+    data: expect.objectContaining({ agentsWithheld: 0, projectsWithheld: 0 }),
+  }))
 
   const newcomer = await machine(false)
   const applyGrant = sharing.on('remote/changed', status => {

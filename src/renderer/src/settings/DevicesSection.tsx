@@ -1,4 +1,5 @@
 import { NodeFingerprint } from '../nodes/NodeFingerprint'
+import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
@@ -123,7 +124,9 @@ export function DevicesSection() {
                   <span>Linked {new Date(device.pairedAt).toLocaleString()} · {device.invitationId !== undefined
                     ? <>Invitation <code>{device.invitationId}</code></> : device.linkedByAccount ? 'Same account' : 'Invitation unavailable'}</span>
                   <span>Last seen {device.lastSeenAt === undefined ? (device.online ? 'just now' : 'unavailable') : ago(device.lastSeenAt)}</span>
+                  <span>{encryptionLine(device)}</span>
                 </> : <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>}
+                {!device.computer && device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
                 {device.problem !== undefined && <span role="alert">{device.problem}</span>}
                 {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>

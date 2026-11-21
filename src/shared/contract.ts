@@ -1276,6 +1276,7 @@ export interface LinkPermission extends LinkPermissionDraft {
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  encrypted?: boolean
   fingerprint?: string
   problem?: string
   id: string
@@ -1357,6 +1358,7 @@ export interface ComputerVersion {
 }
 
 export interface NodeView extends ComputerVersion {
+  encrypted?: boolean
   id: string
   name: string
   /** Its address, such as http://100.64.0.2:3170. */
@@ -1569,9 +1571,16 @@ export interface LinkShare {
   builderLimitEditable?: boolean
 }
 
+export interface MergeStall {
+  since: number
+  at: number
+  text: string
+}
+
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; stopKey?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'merge/stall'; projectId: string; alert?: MergeStall }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
