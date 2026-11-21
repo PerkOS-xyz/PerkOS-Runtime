@@ -199,7 +199,7 @@ it('links two computers of the same account with no code, and they connect', asy
   const waiting = await laptop.ctx.nodes.link(home.address, '')
   expect(letIn(home)).toEqual([])
   expect(await laptop.ctx.nodes.finishLink(waiting.id)).toBeUndefined()
-  expect(home.remote?.linkRequests()).toMatchObject([{ id: waiting.id, check: waiting.check, nodeId: laptop.ctx.nodes.self().id }])
+  expect(home.remote?.linkRequests()).toMatchObject([{ id: waiting.id, nodeId: laptop.ctx.nodes.self().id }])
   const node = await approvePending(laptop.ctx.nodes, home.remote!, waiting)
   expect(node.id).toBe(home.ctx.nodes.self().id)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')

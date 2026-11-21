@@ -65,8 +65,24 @@ async function prepareUpdateReport({ contents }) {
   })`)
 }
 
+async function prepareWaiting({ contents }) {
+  await contents.executeJavaScript(`new Promise((resolve, reject) => {
+    const address = document.querySelector('#link-address')
+    const form = address?.form
+    if (!form) return reject(new Error('Computer link form missing'))
+    const observer = new MutationObserver(() => {
+      if (form.querySelector('.link-waiting')) { observer.disconnect(); resolve() }
+    })
+    observer.observe(form, { childList: true, subtree: true })
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(address, 'studio.local:3170')
+    address.dispatchEvent(new Event('input', { bubbles: true }))
+    requestAnimationFrame(() => form.requestSubmit())
+  })`)
+}
+
 export default [
   { name: 'nodes', component: 'ShotNodes' },
+  { name: 'node-link-waiting', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, prepare: prepareWaiting, paint: true },
   { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },
   { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
 ]

@@ -119,6 +119,7 @@ interface Linked {
   permissionEnded?: number | null
   permission?: LinkPermission
   share?: LinkShare
+  joinNotices?: Array<{ id: string; name: string }>
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
 }
@@ -257,6 +258,7 @@ export class Nodes extends Service {
   private readonly storedId: string | undefined
   key?: NodeKey
   private readonly links = new Map<string, NodeLink>()
+  private readonly seenJoins = new Set<string>()
   private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string }>()
   private readonly adopting = new Set<string>()
   private readonly mergedUpdates = new Set<string>()
@@ -447,6 +449,35 @@ export class Nodes extends Service {
     })
   }
 
+  announceJoin(id: string, name: string): void {
+    const linked = this.linked()
+    if (linked.length === 0) return
+    this.save(linked.map(node => ({ ...node, joinNotices: [...(node.joinNotices ?? []).slice(-127), { id, name }] })))
+    for (const node of linked) this.sendJoin(node.id, id, name)
+  }
+
+  private sendJoin(nodeId: string, id: string, name: string): void {
+    const link = this.links.get(nodeId)
+    if (!link?.open) return
+    void link.call<boolean>('link.joined', [id, name], undefined).then(accepted => {
+      if (!accepted) return
+      const linked = this.linked()
+      if (!linked.some(node => node.id === nodeId && node.joinNotices?.some(notice => notice.id === id))) return
+      this.save(linked.map(node => node.id === nodeId
+        ? { ...node, joinNotices: node.joinNotices?.filter(notice => notice.id !== id) } : node))
+    }, () => { /* The next connection retries the notice. */ })
+  }
+
+  receiveJoin(id: unknown, name: unknown): boolean {
+    if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id) || typeof name !== 'string' || name.length > 80) return false
+    if (!this.seenJoins.has(id)) {
+      if (this.seenJoins.size >= 256) this.seenJoins.delete(this.seenJoins.values().next().value!)
+      this.seenJoins.add(id)
+      this.ctx.emit('link/joined', { type: 'link/joined', id, name: cleanComputerName(name) || 'A computer' })
+    }
+    return true
+  }
+
   private changed(): void {
     this.ctx.emit('nodes/changed', this.list())
   }
@@ -494,8 +525,21 @@ export class Nodes extends Service {
     const expiresAt = now + 600_000
     for (const [id, pending] of this.waiting) if (pending.expiresAt <= now) this.waiting.delete(id)
     if (this.waiting.size >= 32) this.waiting.delete(this.waiting.keys().next().value!)
+    const name = body.waiting === undefined ? '' : objectOf(channel.open('waiting', body.waiting)).name
     this.waiting.set(id, { url, channel, key, expiresAt, accountId })
-    return { id, check: channel.check, expiresAt }
+    return { id, check: channel.check, expiresAt, fingerprint: nodeFingerprint(key),
+      name: (typeof name === 'string' ? cleanComputerName(name) : '') || new URL(url).hostname }
+  }
+
+  async cancelLink(id: string): Promise<boolean> {
+    const pending = this.waiting.get(id)
+    if (pending === undefined) return false
+    const response = await this.ask(pending.url, '/pair/computer/status', { id, poll: pending.channel.poll, cancel: true })
+    if (response.status === 403 || response.status === 410) {
+      this.waiting.delete(id)
+      return true
+    }
+    return false
   }
 
   async finishLink(id: string): Promise<NodeView | undefined> {
@@ -505,8 +549,9 @@ export class Nodes extends Service {
       throw new Error('That link request expired.')
     }
     const { url, channel, key, accountId } = pending
-    const response = await this.ask(url, '/pair/computer/status', { id, poll: channel.poll })
-    if (response.status === 202) return undefined
+    // Silent: a dropped connection leaves the request pending so the next poll can retry until expiry.
+    const response = await this.ask(url, '/pair/computer/status', { id, poll: channel.poll }).catch(() => undefined)
+    if (response === undefined || response.status === 202) return undefined
     if (response.status === 403 || response.status === 410) this.waiting.delete(id)
     const body = await this.linkAnswer(response, 'That computer did not finish the link.')
     if (this.waiting.get(id) !== pending) throw new Error('That link request is no longer waiting.')
@@ -593,7 +638,7 @@ export class Nodes extends Service {
       const others = this.linked().filter(each => each.id !== id)
       // A link made again with a code no longer depends on the account.
       const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
-      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }) }])
+      this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, joinNotices: before?.joinNotices, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }) }])
     } finally {
       this.adopting.delete(id)
     }
@@ -892,6 +937,7 @@ export class Nodes extends Service {
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
+          for (const { id, name } of this.linked().find(node => node.id === nodeId)?.joinNotices ?? []) this.sendJoin(nodeId, id, name)
           for (const run of this.ctx.get('work')?.states() ?? []) {
             if (run.activityAt !== undefined) this.sendActivity(nodeId, link, { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
           }
@@ -1044,6 +1090,8 @@ export class Nodes extends Service {
   }
 
   private receive(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void {
+    if (event.type === 'link/joined') { this.receiveJoin(event.id, event.name); return }
+    if (event.type === 'link/requests' || event.type === 'link/open') return
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
     if (event.type === 'computer-name') {

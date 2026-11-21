@@ -18,7 +18,13 @@ export function ShotDevices() {
     runtimeAgentConnection: connection,
     perkos: {
       onEvent: () => () => {},
-      remote: { status: async () => ({
+      remote: { linkRequests: async () => new URLSearchParams(location.search).has('linkRequest') ? [{
+        id: 'joining', name: 'Workshop Mac', system: 'macOS', version: '0.1.1236',
+        address: '100.92.18.42', network: 'Private overlay network', requestedAt: Date.now(),
+        fingerprint: '56E9-D81A-390B-05D2', permissionSource: 'invitation',
+        permission: { agents: ['agent'], projects: ['project'], may: ['see state', 'assign tasks'],
+          until: new Date(2026, 10, 27).getTime(), taskLimit: 10 },
+      }] : [], status: async () => ({
         fingerprint: '07C5-A6F2-D320-1B4F', enabled: true, port: 3170, reach: 'network', urls: ['http://studio.local:3170/'],
         devices: [
           { id: 'phone', name: 'Ana’s phone', online: true, pairedAt: Date.now(), scope: 'act' },

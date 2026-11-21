@@ -1290,6 +1290,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
     },
+    'nodes.cancelLink': id => {
+      linksHere()
+      return ctx.nodes.cancelLink(text(id, 'request'))
+    },
     'nodes.finishLink': id => {
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
@@ -1357,7 +1361,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.pair': () => remoteOf(host).pair(),
     'remote.invite': (address, permission) => remoteOf(host).invite(text(address, 'address'), permission),
     'remote.linkRequests': () => remoteOf(host).linkRequests(),
-    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number')),
+    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number'), true),
     'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {

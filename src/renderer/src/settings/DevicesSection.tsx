@@ -3,8 +3,9 @@ import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
-import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
+import type { CoreEvent, DeviceScope, LinkRequest, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
+import { LinkRequestCard } from './LinkRequestCard'
 import { LinkPermissionRow } from './LinkPermissionRow'
 
 function ago(at: number | undefined): string {
@@ -24,6 +25,8 @@ const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], [
  * agents on this one, pair it with a one-time code, and unpair it.
  */
 export function DevicesSection() {
+  const [requests, setRequests] = useState<LinkRequest[]>([])
+  const [decision, setDecision] = useState<string>()
   const [status, setStatus] = useState<RemoteStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [invitation, setInvitation] = useState<{ code: string; expiresAt: number }>()
@@ -32,9 +35,20 @@ export function DevicesSection() {
 
   useEffect(() => {
     window.perkos.remote.status().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
-    return window.perkos.onEvent((event: CoreEvent) => {
+    let active = true
+    let revision = 0
+    const refresh = (): void => {
+      const read = ++revision
+      void window.perkos.remote.linkRequests?.().then(value => {
+        if (active && read === revision) setRequests(value)
+      }, failure => { if (active && read === revision) setError(String(failure)) })
+    }
+    const off = window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'remote') setStatus(event.remote)
+      if (event.type === 'link/requests') refresh()
     })
+    refresh()
+    return () => { active = false; off() }
   }, [])
 
   const themeRevision = useThemeRevision()
@@ -77,6 +91,8 @@ export function DevicesSection() {
         <p>Open your agents from your phone or another computer on this network, or on your Tailscale network. Your agents, chats and keys stay on this computer; the other device shows them.</p>
       </div>
 
+      {decision !== undefined && <p className="notice" role="status">{decision}</p>}
+      {requests.map(request => <LinkRequestCard key={request.id} request={request} onDecision={setDecision} />)}
       <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>

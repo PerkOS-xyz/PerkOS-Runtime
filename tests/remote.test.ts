@@ -15,12 +15,21 @@ import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
 import { writeJson } from '../src/main/core/store'
-import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
+import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
+
+it.each([
+  ['8.8.8.8', 'Outside your network'],
+  ['::ffff:192.168.1.20', 'Same network'],
+  ['100.111.238.93', 'Private overlay network'],
+  ['fd7a:115c:a1e0::1', 'Private overlay network'],
+])('describes %s as %s using the address alone', (ip, expected) => {
+  expect(linkNetwork(ip)).toBe(expected)
+})
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {

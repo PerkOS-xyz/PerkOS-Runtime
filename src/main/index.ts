@@ -27,7 +27,7 @@ import { restartAfterUpdate } from './update-restart'
 import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork } from './notify'
 import { noteStopping, startCore } from './core/app'
 import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
@@ -189,12 +189,14 @@ async function main(): Promise<void> {
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
+  const stopLinkRequests = notifyLinkRequests(ctx, window)
   // With the window open a person may be at this computer: an approval waits for them, as it always did.
   const stopWatching = ctx.chats.watching(() => !window.isDestroyed())
   const stopNotices = (): void => {
     stopApprovals()
     stopWork()
     stopClosed()
+    stopLinkRequests()
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
