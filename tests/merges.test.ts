@@ -1,10 +1,20 @@
 import { expect, it } from 'vitest'
-import { mergeCardState, ownerMergeLine, pendingMerges } from '../src/shared/merges'
+import { mergeCardState, mergeTurnWaiting, ownerMergeLine, pendingMerges } from '../src/shared/merges'
 import type { Task } from '../src/shared/contract'
 
 const request = (state: string, mergedBy?: string) => ({ id: 'r', head: 'h', pr: 'https://github.com/a/b/pull/1', summary: 's', state, reason: '', ...(mergedBy === undefined ? {} : { mergedBy }) })
 const task = (id: string, state: string, dispatchState: Task['dispatchState'] = 'awaiting_merge', mergedBy?: string) => ({ id, mergeRequest: request(state, mergedBy), dispatchState })
 const merger = { merger: { nodeId: 'n', agentId: 'a', name: 'Codex' } }
+
+it('shows the queue position from the computer handling the merge', () => {
+  const notice = 'Waiting for its merge turn: 3rd, behind TASK-340'
+  const owned = { ...task('owner', 'ready'), approvalBy: 'reviewer', ownerNode: 'other', reviewNotice: notice }
+  const selected = { ...task('selected', 'merging'), mergeRequest: { ...request('merging'), reason: notice } }
+  expect(ownerMergeLine(merger, owned)).toBe(notice)
+  expect(mergeTurnWaiting(owned)).toBe(notice)
+  expect(mergeTurnWaiting(selected)).toBe(notice)
+  expect(mergeTurnWaiting({ ...selected, dispatchState: undefined })).toBeUndefined()
+})
 
 it('keeps merged pull requests out of the tray and puts the ones waiting for the person first', () => {
   const tasks = [task('done', 'merged', 'queued', 'Merged by Codex'), task('blocked', 'blocked'), task('preparing', 'preparing'), task('ready', 'ready')]
