@@ -95,7 +95,7 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
     ['ready', 'Ready', { code: 'TASK-41' }],
     ['waiting', 'Waiting for TASK-41', { parents: ['ready'] }],
     ['working', 'Working', { status: 'In progress' }],
-    ['queued', 'Queued', { status: 'In progress', dispatchState: 'queued' }],
+    ['queued', 'Queued', { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 2, at: 1 }, waitNotice: 'The model service dropped the connection. Trying again at 15:12 (2 of 5)' }],
     ['reviewing', 'Reviewing', { status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }] }],
     ['merging', 'Merging', { status: 'Review', dispatchState: 'awaiting_merge' }],
     ['attention', 'Needs you', { status: 'Review' }],
@@ -106,6 +106,7 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
   const work = [{ taskId: 'working', projectId: project.id, agentId: 'a', state: 'working', text: '' }]
   await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={work} onEdit={() => {}} />))
   expect(host.querySelectorAll('.board-state-pill')).toHaveLength(cases.length)
+  expect(host.textContent).toContain('The model service dropped the connection. Trying again at 15:12 (2 of 5)')
   for (const [kind, label] of cases) {
     const pill = host.querySelector(`.board-card-heading > .board-state-pill[data-state="${kind}"]`)
     expect(pill.textContent).toBe(label)
