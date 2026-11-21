@@ -575,7 +575,11 @@ it('times out a silent remote owner after three seconds', async () => {
   await advance(3_299)
   expect(lines('router.move_refused')).toEqual([])
   await advance(1)
-  expect(lines('router.move_refused')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner did not answer within 3 seconds' } }])
+  expect(lines('router.move_refused')).toMatchObject([{
+    taskId: waiting.id,
+    data: { reason: "Linked did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying." },
+  }])
+  expect(lines('router.move_refused')[0]?.msg).not.toContain(ctx.nodes.self().name)
   expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toHaveLength(1)
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(remote)
   expect(write).not.toHaveBeenCalled()

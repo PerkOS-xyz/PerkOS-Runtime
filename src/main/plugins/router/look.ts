@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task } from '../../../shared/contract'
 import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
+import { linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
 import { placeNew, readyToRoute, routeMoves, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
@@ -329,9 +330,11 @@ export class RouterLook {
           this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<ReturnType<Context['router']['handover']>>,
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
         ])
-      if (move.from !== self && Date.now() >= why.deadline) return 'owner did not answer within 3 seconds'
+      if (move.from !== self && (result === undefined || Date.now() >= why.deadline)) {
+        return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      }
       if (result?.moved === true) return undefined
-      return result?.reason ?? 'owner did not answer within 3 seconds'
+      return result?.reason ?? 'The owner declined the handover.'
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
     } finally {

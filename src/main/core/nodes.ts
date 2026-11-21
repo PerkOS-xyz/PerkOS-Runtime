@@ -668,7 +668,7 @@ export class Nodes extends Service {
           if (/still answering/i.test(reason)) {
             busy.add(item.botId)
             this.retryLater(nodeId)
-          } else if (/took too long/i.test(reason)) {
+          } else if (error instanceof Error && error.name === 'TimeoutError') {
             this.retryLater(nodeId)
             return
           } else {
@@ -854,6 +854,7 @@ export class Nodes extends Service {
     }, {
       ...this.config.link,
       version: () => this.version.version,
+      computerName: () => this.linked().find(node => node.id === nodeId)?.name ?? nodeId,
       positionFile: join(this.folder(nodeId), 'position.json'),
       acceptKey: key => this.acceptKey(nodeId, key),
       learnKey: key => this.learnKey(nodeId, key),
