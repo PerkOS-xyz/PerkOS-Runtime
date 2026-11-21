@@ -235,7 +235,13 @@ function taskSnapshot(task: Task | undefined): string | null {
 }
 type ProposalWindow = { by: Initiator; invoke: (...call: CheckedAction['call']) => unknown }
 
-type StopProposal = { taskId: string; key: string }
+type StopProposal = { taskId: string; key: string; snapshot?: string }
+
+function proposalTaskIds(proposal: PendingProposal): string[] {
+  return proposal.stop === undefined
+    ? proposal.checked.flatMap(({ taskId }) => taskId === undefined || taskId.startsWith('@') ? [] : [taskId])
+    : [proposal.stop.taskId]
+}
 type PeerStatus = { work: WorkState[] | undefined; memory: boolean | undefined; routing: RouterStatus | undefined; slots?: BuilderStatus | undefined; unavailable: string[] }
 
 export class SparkyDesk extends Service {
@@ -354,14 +360,50 @@ export class SparkyDesk extends Service {
   history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
     const history = this.ctx.chats.history(sparkyChatId(projectId))
-    const active = this.activeProposal(projectId, history)?.id
-    const pending = this.proposals()
+    const pending = this.projectProposals(projectId, history)
     return history.map(message => {
       if (message.card?.kind !== 'proposal') return message
-      const stop = message.id === undefined ? undefined : pending[this.stopSlot(projectId, message.id)]?.stop
-      const available = canConfirm && (message.id === active || (stop !== undefined && this.stoppedTask(projectId, stop) !== undefined))
+      const available = canConfirm && message.id !== undefined && pending.has(message.id)
       return { ...message, card: { ...message.card, available } }
     })
+  }
+
+  /** Retire stale and duplicate stored plans while keeping their wording in the transcript. */
+  private projectProposals(projectId: string, history: ChatMessage[]): Map<string, PendingProposal> {
+    const stored = this.proposals()
+    const messages = new Map(history.map((message, index) => [message.id, { message, index }]))
+    const slots = Object.keys(stored).filter(slot => slot.startsWith(this.stopSlot(projectId, '')))
+    slots.sort((a, b) => (messages.get(stored[b]!.id)?.index ?? -1) - (messages.get(stored[a]!.id)?.index ?? -1))
+    const active = new Map<string, PendingProposal>()
+    const claimed = new Set<string>()
+    let removed = false
+    // The person's plan takes precedence over an automatic suggestion for the same task.
+    for (const slot of [projectId, ...slots]) {
+      const proposal = stored[slot]
+      if (proposal === undefined) continue
+      const message = messages.get(proposal.id)?.message
+      // The model's finish callback stores the plan just before chat saves its reply.
+      if (message === undefined && slot === projectId && this.ctx.chats.answeringIn(id => id === sparkyChatId(projectId))) continue
+      const targets = proposalTaskIds(proposal)
+      const stale = message?.card?.kind !== 'proposal' || targets.some(id => claimed.has(id))
+        || targets.some(id => {
+          const task = this.ctx.projects.task(id, projectId)
+          if (task === undefined || task.status === 'Done') return true
+          const index = proposal.checked.findIndex(action => action.taskId === id)
+          const snapshot = proposal.stop?.snapshot ?? proposal.taskSnapshots?.[index]
+          return typeof snapshot === 'string' ? taskSnapshot(task) !== snapshot : task.updatedAt > message.at
+        })
+        || (proposal.stop !== undefined && this.stoppedTask(projectId, proposal.stop) === undefined)
+      if (stale) {
+        delete stored[slot]
+        removed = true
+      } else {
+        active.set(proposal.id, proposal)
+        targets.forEach(id => claimed.add(id))
+      }
+    }
+    if (removed) writeJson(this.proposalsFile, stored)
+    return active
   }
 
   private recentProposals(projectId: string): ContextPart[] {
@@ -624,7 +666,8 @@ export class SparkyDesk extends Service {
       label, details: [], taskId: task.id,
       call: [PR_RETRY, task.id, task.ownerNode ?? this.ctx.nodes.self().id, token],
     }
-    this.saveProposal(projectId, { id, actions: [], checked: [checked], retryPullRequest: true })
+    this.saveProposal(projectId, { id, actions: [], checked: [checked],
+      taskSnapshots: [taskSnapshot(this.ctx.projects.task(task.id, projectId))], retryPullRequest: true })
     const rows = proposalRows([checked])
     return {
       ...message, id, sparkyProposal: [{ label, action: { kind: 'retry-pull-request', task: task.code ?? task.id } }],
@@ -927,8 +970,10 @@ export class SparkyDesk extends Service {
     if (accept === undefined || this.ctx.chats.answeringIn(id => id === chatId)) return undefined
     const history = this.ctx.chats.history(chatId)
     const last = history.at(-1)
+    const pending = home ? this.activeProposal(scope, history)
+      : last?.id === undefined ? undefined : this.projectProposals(scope, history).get(last.id)
     const id = last?.role === 'assistant' && last.card?.kind === 'proposal' && !last.card.buttonOnly && last.card.available
-      && this.activeProposal(scope, history)?.id === last.id ? last.id : undefined
+      && pending?.id === last.id ? last.id : undefined
     if (spokenProposalId !== undefined && spokenProposalId !== id) throw new Error('That proposal is no longer available. Ask Sparky again.')
     if (id === undefined) return undefined
 
@@ -959,7 +1004,7 @@ export class SparkyDesk extends Service {
   ): Promise<void> {
     const history = this.ctx.chats.history(chatId)
     const slot = !home && isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
-    const proposal = this.activeProposal(slot, history)
+    const proposal = home ? this.activeProposal(slot, history) : this.projectProposals(scope, history).get(id)
     if (proposal?.id !== id || (home && history.findLast(message => message.role === 'assistant')?.id !== id)) throw new Error('That proposal is no longer available. Ask Sparky again.')
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     if (via === 'voice' && (proposal.stop || proposal.checked.some(action => action.call[0] === FINISH_REVIEW))) throw new Error('Choose Do it on the proposal card.')
@@ -1110,7 +1155,9 @@ export class SparkyDesk extends Service {
     for (const project of this.ctx.projects.list()) {
       const since = reads[project.id] ?? 0
       // What the person's own buttons did is not news to them.
-      const count = this.ctx.chats.history(sparkyChatId(project.id)).filter(message => message.role === 'assistant' && message.at > since && message.card?.kind !== 'done').length
+      const count = this.ctx.chats.history(sparkyChatId(project.id)).filter(message => message.role === 'assistant' && message.at > since
+        && message.card?.kind !== 'done' && !isTaskStopProposal(message.id)
+        && !(isTaskStopProposal(message.sparkyProposalResult?.proposalId) && message.content === 'Cancelled')).length
       if (count > 0) counts[project.id] = count
     }
     return counts
@@ -1153,6 +1200,12 @@ export class SparkyDesk extends Service {
       delete proposals[projectId]
     } else {
       proposals[projectId] = proposal
+      if (proposal.stop === undefined && proposal.targets === undefined) {
+        const targets = new Set(proposalTaskIds(proposal))
+        for (const [slot, other] of Object.entries(proposals)) {
+          if (slot.startsWith(this.stopSlot(projectId, '')) && other.stop && targets.has(other.stop.taskId)) delete proposals[slot]
+        }
+      }
     }
     writeJson(this.proposalsFile, proposals)
   }
@@ -1293,13 +1346,15 @@ export class SparkyDesk extends Service {
       && this.ctx.get('coordinator')?.lead(projectId) !== undefined) return
     const chatId = sparkyChatId(projectId)
     const id = 'task-stop-' + stop.key
-    if (this.ctx.chats.history(chatId).some(message => message.id === id)) return
+    const history = this.ctx.chats.history(chatId)
+    if (history.some(message => message.id === id)) return
+    if ([...this.projectProposals(projectId, history).values()].some(proposal => proposalTaskIds(proposal).includes(task.id))) return
     const project = this.projectOf(projectId)
     const { action, intro } = explainTaskStop(task, kind)
     const cycleId = project.currentCycleId
     const plan = { actions: [action], ...(cycleId === undefined ? {} : { cycleId }) }
     const checked = this.checkProposal(projectId, plan, new Map())
-    this.saveProposal(this.stopSlot(projectId, id), { id, ...plan, checked, stop })
+    this.saveProposal(this.stopSlot(projectId, id), { id, ...plan, checked, stop: { ...stop, snapshot: taskSnapshot(task)! } })
     this.ctx.chats.postOnce(chatId, {
       id, role: 'assistant', source: 'Sparky', at: Date.now(),
       content: intro + '\n\n' + checked[0]!.label + '. Choose Do it to confirm.',

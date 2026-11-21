@@ -54,7 +54,7 @@ if (root !== null) {
               </div>
             ) : shot !== null && isActivityTab(shot) ? <ShotActivity initialTab={shot} /> : shotSettingsTab !== undefined ? <ShotSettings tab={shotSettingsTab} /> : (shot === 'home' || shot === 'home-sparky-recovery') ? <ShotHome /> : (shot === 'board' || shot === 'knowledge' || (shot === 'editor' && params.get('chat') === 'open') || shot === 'desk-sparky' || shot === 'desk-project-chat' || shot === 'sparky-workload' || shot === 'sparky-workload-light' || shot === 'sparky-task-stop' || shot === 'sparky-search' || shot === 'sparky-pinned-proposal' || shot === 'sparky-chat-dark' || shot === 'sparky-chat-light' || shot === 'project-sparky-recovery') ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'devices' ? <ShotDevices /> : shot === 'editor' ? <ShotEditor /> : shot === 'theme-proposal' ? (
               <main className="shot-chat" data-shot-ready>
-                <ProposalCard active blockedReason={undefined} onDecision={() => {}} proposal={{
+                <ProposalCard active at={Date.now() - 120_000} blockedReason={undefined} onDecision={() => {}} proposal={{
                   kind: 'proposal', available: true, intro: 'I suggest Matrix for this project.',
                   rows: [{ label: 'Change the project theme', setting: true,
                     details: ['Current: Ember', 'Proposed: Matrix'], theme: { current: 'ember-night', proposed: 'matrix' } }],
