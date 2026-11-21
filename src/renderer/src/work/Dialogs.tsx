@@ -657,7 +657,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {mergeReuse && <ul className="proof-list" aria-label="Reused merge checks">
                 {mergeReuse.split('\n').map((line, index) => <li key={index}>{line}</li>)}
               </ul>}
-              {inReview && !onDevice && task?.worktree && !task.reviewAttempt && task.proof?.some(line => line.command) &&
+              {inReview && !onDevice && task?.worktree && task.dispatchState !== 'awaiting_merge' && !task.reviewAttempt && task.proof?.some(line => line.command) &&
                 <button type="button" className="ghost" disabled={checkingFresh || shipping} onClick={() => void freshChecks()}>
                   {checkingFresh ? 'Running fresh checks…' : 'Run fresh checks'}
                 </button>}
