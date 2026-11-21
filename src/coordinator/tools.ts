@@ -217,7 +217,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   try {
     await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
   } catch (error) {
-    if (task.ownerNode && error instanceof Error && error.message === 'PerkOS did not answer. Read the board before retrying.') {
+    if (task.ownerNode && error instanceof Error && error.message === 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.') {
       const self = await client.call<{ id: string }>('nodes.self').catch(() => undefined)
       if (self && task.ownerNode !== self.id) throw new Error(linkedTimeout(task.ownerName || task.ownerNode))
     }
