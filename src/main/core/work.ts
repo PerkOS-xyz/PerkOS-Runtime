@@ -2690,8 +2690,6 @@ export class Work extends Service {
 
   private async lookAtMerges(): Promise<number> {
     let merged = 0
-    // Keep scanning for other approved cards while each one prepares its checked tree.
-    const automaticMerges: Promise<void>[] = []
     for (const project of this.ctx.projects.list()) {
       if (this.gone()) return merged
       const board = this.ctx.projects.board(project.id)
@@ -2747,16 +2745,16 @@ export class Work extends Service {
         if (ready && project.merger?.nodeId === this.ctx.nodes.self().id
           && (mergeTurnCardNotice(ready) !== undefined || (ready.state === 'retry' && ready.reason === MERGE_BASE_MOVED)
             || (ready.state === 'ready' && this.ctx.projects.project(project.id)?.mergeAfterApproval))) {
-          automaticMerges.push(this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
+          // Give a due update the next gap before starting another approved merge.
+          const mergedHere = await this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
             .then(async () => !this.gone() && await this.reconcilePullRequest(task) === 'MERGED')
             .catch(this.caught('work.merge_check', 'work.ts acceptMerge', false, { taskId: task.id })))
-            .then(mergedHere => { if (mergedHere) merged += 1 }))
+          if (mergedHere) merged += 1
           continue
         }
         if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
       }
     }
-    await Promise.all(automaticMerges)
     return merged
   }
 
