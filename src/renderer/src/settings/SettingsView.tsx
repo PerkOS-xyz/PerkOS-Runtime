@@ -2,7 +2,7 @@ import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -18,8 +18,9 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 
 export type { SettingsTab } from './SettingsShell'
 
-export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot }: {
+export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, profile, onProfile, onRunSetup, shot, nodes = [] }: {
   shot?: boolean
+  nodes?: readonly ComputerVersion[]
   tab: SettingsTab
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
@@ -118,7 +119,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
             {dailyStatus && <p className="hint" role="alert">{dailyStatus}</p>}
           </section>,
         },
-        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting /> },
+        { names: ['Updates', ...computerUpdateNames], content: <ComputerUpdateSetting nodes={nodes} /> },
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
