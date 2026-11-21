@@ -3,6 +3,7 @@ import { agentModel } from '../../shared/model'
 import { READ_CACHE_MS } from '../../shared/read-cache'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
+import { SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
@@ -671,7 +672,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   }, [view, chatRow?.key, chatList, selectedId, nodes])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
-    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+    <Stage key={item.id} bot={item} updateNotice={item.id === sparky?.id ? <SparkyUpdate computer={computer} /> : undefined} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
@@ -970,6 +971,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             orgs={orgs}
             runtimes={runtimes}
             modelProblem={modelProblem}
+            updateNotice={<SparkyUpdate computer={computer} />}
             sparkyRecovery={sparky === undefined ? undefined : sparkyRecovery(sparky.id)}
             onModel={(runtime, model) => {
               if (sparky === undefined) return
@@ -1079,6 +1081,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
                   sparky={sparky}
                   runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
                   modelProblem={modelProblem}
+                  updateNotice={<SparkyUpdate computer={computer} />}
                   sparkyRecovery={sparkyRecovery(sparkyChatId(project.id))}
                   tasks={tasks}
                   mergeStall={mergeStalls[project.id]}
@@ -1192,8 +1195,9 @@ function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' 
   return <SparkyPanel {...props} live={live} completed={completed} />
 }
 
-function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {
+function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {
   bot: Bot
+  updateNotice?: ReactNode
   runtime: RuntimeStatus | undefined
   history: ChatMessage[]
   notice: string | undefined
@@ -1308,6 +1312,7 @@ function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onS
 
       <Conversation
         speaker={bot}
+        above={updateNotice}
         history={shown}
         live={arriving}
         notice={notice}

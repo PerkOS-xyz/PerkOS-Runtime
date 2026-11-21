@@ -3,7 +3,7 @@
  * and pulses while it thinks or acts, what it does now, what it runs on, its latest words) and, under it, the
  * person's own chat with Sparky about the project, where where-things-stand shows as cards with buttons.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
 import { isTaskStopProposal } from '../../../shared/chats'
 import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, MergeStall, Project, RuntimeStatus, Task } from '../../../shared/contract'
@@ -69,13 +69,14 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, tasks, mergeStall, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, updateNotice, tasks, mergeStall, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
   runtime: RuntimeStatus | undefined
   modelProblem?: SparkyProblem | undefined
   sparkyRecovery?: SparkyRecoveryControls | undefined
+  updateNotice?: ReactNode
   mergeStall?: MergeStall | undefined
   tasks: Task[]
   /** The computers that work on the project, online now: this one and the linked ones. */
@@ -267,6 +268,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
         {caption !== undefined && <p className="sparky-caption">{caption}</p>}
       </header>
       {modelProblem !== undefined && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}
+      {sparky !== undefined && updateNotice}
       <div className="room-conversation sparky-conversation">
         {sparky === undefined
           ? <div className="transcript"><div className="empty"><h2>Sparky is not here</h2><p>Add an agent named Sparky to talk with him about this project.</p></div></div>
