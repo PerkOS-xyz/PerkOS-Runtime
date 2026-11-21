@@ -796,7 +796,7 @@ button { cursor: pointer; }
 
 .primary:hover { filter: brightness(1.06); }
 .primary:active { transform: translateY(1px); }
-.primary:disabled { filter: grayscale(0.7) brightness(0.7); cursor: default; box-shadow: none; }
+.primary:disabled, .send-go[aria-disabled='true'] { filter: grayscale(0.7) brightness(0.7); cursor: default; box-shadow: none; }
 
 .card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 14px; margin-bottom: 12px; animation: rise 420ms ease both; }
 
@@ -1305,6 +1305,7 @@ button { cursor: pointer; }
 .settings-card > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; }
 .settings-card h3 { margin: 0; flex: 1 0 auto; }
 .settings-card .setting-row { padding: 8px 14px; border-width: 1px 0 0; border-radius: 0; background: none; }
+.settings-update-status p { margin: 4px 0; }
 .settings-card > p { margin: 0; padding: 8px 14px; }
 .settings-card:has(.setting-options) { position: relative; z-index: 2; }
 .theme-system-settings { margin-bottom: 16px; }
@@ -3855,22 +3856,22 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-sparky-face[data-talk='speaking'] .home-sparky-glow { background: var(--flat-clear, radial-gradient(circle, var(--sparky-75), var(--sparky-30) 50%, var(--transparent) 72%)); animation-duration: 0.9s; }
 
 /* What the agent thinks with, inside the box to write in: on this computer or online, and a list to switch. */
-/* The words and the buttons share one row; with a foot the box stacks the row over it. In a narrow column the
-   buttons drop under the words together instead of squeezing them. */
 .composer-row { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 10px; }
+
 .composer-box[data-foot='true'] { flex-direction: column; align-items: stretch; gap: 6px; }
 .composer-box[data-foot='true'] .composer-row { flex: none; flex-wrap: wrap; justify-content: flex-end; }
 .composer-box[data-foot='true'] .composer-row textarea { flex: 1 1 170px; }
-.composer-foot { display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
+.composer-box[data-foot='true'] > .composer-foot { display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
 
 .project-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
 .project-composer > .sparky-starters { grid-area: 1 / 1; align-self: end; margin-bottom: 4px; }
 .project-composer .room-starter { max-width: 100%; overflow-wrap: anywhere; }
 .project-composer > .composer-box { grid-area: 2 / 1 / 3 / -1; padding-top: 14px; }
 .project-composer:has(> .sparky-pinned-proposal) > .composer-box { grid-area: 3 / 1 / 4 / -1; }
-.project-composer .composer-row { flex-direction: column; align-items: stretch; }
+.project-composer .composer-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.project-composer .composer-foot { grid-area: 2 / 1; min-width: 0; }
 .project-composer textarea {
-  flex: none;
+  grid-area: 1 / 1 / 2 / -1;
   width: 100%;
   min-width: 0;
   field-sizing: content;
@@ -3883,13 +3884,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 }
 .project-composer textarea::placeholder { white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-composer textarea:focus-visible { outline: 2px solid var(--ember-soft); }
-.project-composer .composer-row > button { align-self: flex-end; }
+.project-composer .composer-row > button { grid-area: 2 / 2; }
 .project-composer-voice {
   grid-area: 1 / 2;
   align-self: end;
   display: flex;
   gap: 4px;
-  margin: 0 11px -8px 0;
+  margin: 0 var(--composer-voice-inset, 11px) -8px 0;
   z-index: 1;
 }
 .project-composer-voice .ghost { min-width: 32px; min-height: 32px; padding: 4px 6px; background-color: var(--bg-raised); }
@@ -3897,7 +3898,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-composer-voice .dictation svg { flex: none; }
 .project-composer-voice .dictation meter { width: 24px; }
 .project-composer-voice .dictation button[aria-pressed='true'] { color: var(--ember-soft); border-color: var(--ember-soft-45); }
-.project-composer-voice .live-mute span { display: none; }
+.project-composer-voice[data-voice-labels='false'] .live-mute span { display: none; }
+.home-sparky .composer { flex: none; }
+.home[data-alone='true'] .project-composer { --composer-voice-inset: 13px; }
 
 .model-switch { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 2px 4px 2px 9px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--text-muted); }
 .model-switch svg { flex: none; }
@@ -3908,6 +3911,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .model-switch[data-place='Not available'] { border-color: var(--warn-45); color: var(--warn); }
 .model-switch select { min-width: 0; max-width: 260px; padding: 3px 4px; border: 0; border-radius: 999px; background: var(--transparent); color: var(--text); font: inherit; outline: none; text-overflow: ellipsis; cursor: pointer; }
 .model-switch select:hover:not(:disabled), .model-switch select:focus-visible { background: var(--white-05); }
+.project-composer .model-switch select:focus-visible { outline: 2px solid var(--ember-soft); }
 .model-switch select:disabled { cursor: default; opacity: 0.6; }
 .model-switch-name { padding: 3px 6px 3px 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

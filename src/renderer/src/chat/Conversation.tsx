@@ -119,7 +119,7 @@ function ReplyText({ text, bubble }: { text: string; bubble: boolean }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, projectComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
+export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -149,7 +149,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   onAnswer?: (approvalId: string, allow: boolean) => Promise<void>
   compact?: boolean
   messageBubbles?: boolean
-  projectComposer?: boolean
+  multilineComposer?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
   searchable?: boolean
@@ -361,7 +361,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
       {dock}
       <Composer
         key={draftKey}
-        {...{ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, projectComposer, liveTalk, showVoiceLabels, onStop }}
+        {...{ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, multilineComposer, liveTalk, showVoiceLabels, onStop }}
         {...(onTalk === undefined ? {} : { onTalk })}
         {...(onSpokenSend === undefined ? {} : { onSpokenSend })}
         onSend={onSend}
@@ -371,9 +371,9 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   )
 }
 
-function Composer({ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, projectComposer, liveTalk, showVoiceLabels, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
+function Composer({ speaker, history, live, completed, notice, placeholder, draftKey, above, foot, compact, multilineComposer, liveTalk, showVoiceLabels, onTalk, onSend, onSpokenSend, onTypedSend, onStop }: Pick<
   Parameters<typeof Conversation>[0],
-  'speaker' | 'history' | 'live' | 'completed' | 'notice' | 'placeholder' | 'draftKey' | 'above' | 'foot' | 'compact' | 'projectComposer' | 'liveTalk' | 'showVoiceLabels' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
+  'speaker' | 'history' | 'live' | 'completed' | 'notice' | 'placeholder' | 'draftKey' | 'above' | 'foot' | 'compact' | 'multilineComposer' | 'liveTalk' | 'showVoiceLabels' | 'onTalk' | 'onSend' | 'onSpokenSend' | 'onStop'
 > & { onTypedSend: (text: string) => void | Promise<boolean> }) {
   const [draft, showDraft] = useState(() => draftKey === undefined ? '' : readSparkyDraft(draftKey))
   const currentDraft = useRef(draft)
@@ -409,7 +409,7 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
   }
 
   const voiceControl = talking && (
-    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.on : undefined} aria-pressed={showVoiceLabels ? undefined : talk.on} aria-label={showVoiceLabels ? undefined : 'Live conversation'} disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
+    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.on : undefined} aria-pressed={showVoiceLabels ? undefined : talk.on} aria-label={showVoiceLabels ? 'Live' : 'Live conversation'} disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
       <AudioLines size={18} aria-hidden="true" />
       {showVoiceLabels && <span>Live</span>}
     </button>
@@ -419,21 +419,23 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
   const failedOnLiveLine = talk.state.failed === true && line === dictationError
   const voiceButtons = (
     <>
-      <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={projectComposer || failedOnLiveLine} />
+      <DictationControl dictation={talk.dictation} disabled={talk.state.phase === 'speaking'} quiet={multilineComposer || failedOnLiveLine} />
       {voiceControl}
       {talking && talk.voice && (showVoiceLabels || talk.on) && (
-        <button type="button" className="ghost live-mute" data-voice={talk.muted ? 'off' : 'on'} aria-pressed={showVoiceLabels ? talk.muted : undefined} aria-label={showVoiceLabels ? undefined : talk.muted ? `Voice off. Press to hear ${speaker.name}` : `Voice on. Press to mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only. Press to hear him.` : `${speaker.name} answers out loud. Press to mute him.`} onClick={() => talk.setMuted(!talk.muted)}>
+        <button type="button" className="ghost live-mute" data-voice={talk.muted ? 'off' : 'on'} aria-pressed={showVoiceLabels ? talk.muted : undefined} aria-label={showVoiceLabels ? 'Mute' : talk.muted ? `Voice off. Press to hear ${speaker.name}` : `Voice on. Press to mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only. Press to hear him.` : `${speaker.name} answers out loud. Press to mute him.`} onClick={() => talk.setMuted(!talk.muted)}>
           {talk.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
           <span>{showVoiceLabels ? 'Mute' : talk.muted ? 'Voice off' : 'Voice on'}</span>
         </button>
       )}
     </>
   )
+  const emptyDraft = draft.trim() === ''
+  const focusableSend = multilineComposer && foot !== undefined
   const box = (
-    <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
+    <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={!multilineComposer && foot !== undefined ? 'true' : undefined}>
       <div className="composer-row">
         <textarea
-          rows={projectComposer ? 3 : 1}
+          rows={multilineComposer ? 3 : 1}
           value={draft}
           placeholder={placeholder}
           aria-label={placeholder}
@@ -445,26 +447,27 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
             }
           }}
         />
-        {!projectComposer && voiceButtons}
+        {!multilineComposer && voiceButtons}
         {live !== undefined
           ? <button type="button" className="ghost send-stop" aria-label="Stop" title="Stop the answer" onClick={onStop}><Square size={14} aria-hidden="true" /></button>
-          : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={draft.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>}
+          : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={!focusableSend && emptyDraft} aria-disabled={focusableSend && emptyDraft ? true : undefined}><ArrowUp size={18} aria-hidden="true" /></button>}
+        {multilineComposer && foot !== undefined && <div className="composer-foot">{foot}</div>}
       </div>
-      {foot !== undefined && <div className="composer-foot">{foot}</div>}
+      {!multilineComposer && foot !== undefined && <div className="composer-foot">{foot}</div>}
     </div>
   )
   return (
     <div className="composer" data-compact={compact}>
-      {!projectComposer && above}
+      {(!multilineComposer || foot !== undefined) && above}
       {saveFailed && <p role="alert">Sparky’s draft could not be saved.</p>}
       {line !== '' && <p className="live-line" role={talk.state.failed === true ? 'alert' : 'status'} data-phase={talk.state.phase} data-failed={talk.state.failed}>{line}</p>}
-      {projectComposer ? (
+      {multilineComposer ? (
         <>
           {dictationError && !failedOnLiveLine && <p className="live-line" role="alert" data-failed="true">{dictationError}</p>}
           <div className="project-composer">
-            {above}
+            {foot === undefined && above}
             {box}
-            {talk.dictation.supported && <div className="project-composer-voice">{voiceButtons}</div>}
+            {talk.dictation.supported && <div className="project-composer-voice" data-voice-labels={showVoiceLabels}>{voiceButtons}</div>}
           </div>
         </>
       ) : box}

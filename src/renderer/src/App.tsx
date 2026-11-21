@@ -1095,7 +1095,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         : view === 'activity'
         ? <ActivityView tab={activityTab} onTab={setActivityTab} bots={bots} />
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+        ? <SettingsView nodes={nodes} tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
           computer: computer.name ?? "this computer",
           peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
         }} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />

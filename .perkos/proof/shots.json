@@ -87,5 +87,12 @@
   {"chat":"open","size":"1440x900","view":"home-sparky-recovery"},
   {"chat":"open","size":"1280x800","view":"project-sparky-recovery"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-closed"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"}
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"},
+  {"size":"1280x1000","view":"settings-updates-waiting"},
+  {"size":"1280x1000","view":"settings-updates-current"},
+  {"chat":"open","size":"960x950","view":"home-composer-420-empty"},
+  {"chat":"open","size":"960x950","view":"home-composer-420-draft"},
+  {"chat":"open","size":"1440x950","view":"home-composer-900-empty"},
+  {"chat":"open","size":"1440x950","view":"home-composer-900-draft"},
+  {"chat":"closed","size":"1120x950","view":"home-composer-560-knowledge"}
 ]

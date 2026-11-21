@@ -4,7 +4,8 @@ import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
 
 const shot = new URLSearchParams(location.search).get('shot')
-export const shotSettingsTab = shot === 'settings' ? 'general'
+const updateWaiting = shot === 'settings-updates-waiting'
+export const shotSettingsTab = shot === 'settings' || updateWaiting || shot === 'settings-updates-current' ? 'general'
   : shot === 'themes' ? 'themes'
   : shot === 'account' ? 'account'
   : shot === 'settings-computer' || shot === 'settings-computer-held' ? 'computer'
@@ -67,7 +68,14 @@ if (shotSettingsTab !== undefined && !window.perkos) {
     reports: { dailyHour: async () => 17 },
     notices: { prefs: async () => ({ ...DEFAULT_NOTICE_PREFS, conflicts: false }) },
     nodes: {
-      self: async () => ({ id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true }),
+      self: async () => ({
+        id: 'demo', name: 'Studio Mac', updatesSupported: true, keepLatest: true,
+        version: updateWaiting ? '1.4.182' : '1.4.241', latestBuild: 241,
+        ...(updateWaiting ? {
+          updatingTo: 'abcdef0', updatePending: true,
+          updatePendingSince: Date.now() - 48 * 60_000, updateWaitReason: 'merge check' as const,
+        } : {}),
+      }),
       builderLimit: async () => 2,
       watchLoad: async (open: boolean) => {
         if (open) for (const tell of loadListeners) {
