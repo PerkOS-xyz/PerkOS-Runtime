@@ -520,11 +520,13 @@ describe("a project's own chat with Sparky", () => {
   })
 
   it('reads full named tasks from this project and compact records for other open tasks', async () => {
+    writeFileSync(join(dataDir, 'node.json'), JSON.stringify({ name: 'Test computer' }))
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      // Leave room for the full named row after the 70 required open rows,
-      // while still forcing some optional briefs to be trimmed.
+      // Fresh computers use a 43-character key hash. Across the 70 active
+      // rows alone, that takes 490 more characters than legacy UUIDs.
+      // Keep those rows and the named record in scope while trimming the goal.
       contextWindow = 10_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
