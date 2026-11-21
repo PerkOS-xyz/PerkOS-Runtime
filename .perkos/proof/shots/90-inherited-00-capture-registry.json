@@ -1,0 +1,10 @@
+[
+  {"size":"1280x800","view":"usage"},
+  {"size":"1280x800","view":"health"},
+  {"size":"1280x800","view":"logs"},
+  {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-draft"},
+  {"size":"1440x900","team":"minimized","view":"desk-composer-project-480-draft"},
+  {"size":"1280x800","view":"settings-computer-held"},
+  {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
+  {"size":"1280x800","view":"desk-picker"}
+]
