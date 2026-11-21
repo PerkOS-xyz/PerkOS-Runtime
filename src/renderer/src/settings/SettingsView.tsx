@@ -123,13 +123,25 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         { names: ["This computer's name"], content: <ComputerNameForm /> },
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
-      models: [
-        { names: ['On this computer', ...runtimes.filter(runtime => runtime.local).map(runtime => runtime.label)], content: <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} /> },
-        { names: ['Your subscriptions', ...runtimes.filter(runtime => runtime.subscription).map(runtime => runtime.label)], content: <RuntimeSection id="subscriptions" cliComparison={cliComparison}
-          title="Your subscriptions" lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
-          runtimes={runtimes.filter(runtime => runtime.subscription === true)} /> },
-        { names: ['Free online', ...connections.map(connection => connection.label)], content: <FreeProviders connections={connections} /> },
-      ],
+      models: [{
+        names: [
+          'On this computer', 'Your subscriptions', 'Free online',
+          ...runtimes.flatMap(runtime => [runtime.label, ...(runtime.builtin?.models.map(model => model.label) ?? [])]),
+          ...connections.map(connection => connection.label),
+        ],
+        content: <div className="models-layout">
+          <div>
+            <RuntimeSection id="local" title="On this computer" lead="Runs locally without an account."
+              runtimes={runtimes.filter(runtime => runtime.local)} />
+          </div>
+          <div>
+            <RuntimeSection id="subscriptions" cliComparison={cliComparison}
+              title="Your subscriptions" lead="Use your plan through the vendor’s app."
+              runtimes={runtimes.filter(runtime => runtime.subscription === true)} />
+            <FreeProviders connections={connections} />
+          </div>
+        </div>,
+      }],
       voice: [
         { names: ['Voice model'], content: <SpeechSetting /> },
         { names: ['Test the microphone'], content: <MicrophoneTest /> },
