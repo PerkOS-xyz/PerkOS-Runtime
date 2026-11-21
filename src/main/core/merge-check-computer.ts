@@ -24,7 +24,8 @@ export interface MergeCheckInput {
 
 export function checkBudget(typicalMs: number | undefined, checkMinutes = DEFAULT_CHECK_MINUTES): number {
   const expected = typicalMs ?? COLD_CHECK_MS
-  return Math.min(checkMinutes * 60_000, MAX_TURN_MS, expected + Math.max(MIN_MARGIN_MS, expected / 2))
+  // Past check times carry fractions of a millisecond; timers and the stored turn take whole ones.
+  return Math.ceil(Math.min(checkMinutes * 60_000, MAX_TURN_MS, expected + Math.max(MIN_MARGIN_MS, expected / 2)))
 }
 
 export function checkLoad(load: NodeLoad | undefined): number | undefined {
