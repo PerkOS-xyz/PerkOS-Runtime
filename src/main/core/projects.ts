@@ -1,5 +1,5 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
-import { TaskJournal, type MergePath } from './task-journal'
+import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
@@ -82,6 +82,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  journalDecision: Decision
   commandAttempt: Task['commandAttempt']
   blockedProof: NonNullable<Task['blockedProof']> | null
   commandBlockId: string | null
@@ -1247,7 +1248,7 @@ export class Projects extends Service {
       if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
-    this.transition(current, this.task(id)!, by, merge)
+    this.transition(current, this.task(id)!, by, merge, record.journalDecision)
     return this.task(id) as Task
   }
 
@@ -1288,7 +1289,10 @@ export class Projects extends Service {
         ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
-    this.transition(current, this.task(id)!, by)
+    // An empty decision just cancels the review attempt before sendBack records the decision.
+    if (decision.status !== undefined || decision.feedback !== undefined || decision.approval || decision.stop) {
+      this.transition(current, this.task(id)!, by, undefined, decision.stop ? 'stopped' : decision.approval ? 'approved' : undefined)
+    }
     return this.task(id) as Task
   }
 
@@ -1386,7 +1390,7 @@ export class Projects extends Service {
   /** Approval without a pull request is a decision separate from closing. */
   recordApproval(task: Task, by?: Initiator): void {
     if (this.owns(task)) this.taskJournal.approved(task)
-    this.step(task, 'task.approved', by ?? { kind: 'person' })
+    this.step(task, 'task.approved', by)
   }
 
   /** Record GitHub's merge once, even for work already closed by hand. */
@@ -1419,14 +1423,19 @@ export class Projects extends Service {
     if (project) this.taskJournal.people(project, this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
   }
 
-  private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }): void {
-    const approved = after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
-    if (approved) this.recordApproval(after, by ?? { kind: after.approvalBy === 'reviewer' ? 'reviewer' : 'person' })
-    const sentBack = before.status === 'Review' && (after.status === 'Backlog' || (after.status === 'In progress' && after.feedbackBy === 'person'))
-    const decision = after.reviewClosed ? 'dismissed' : approved || after.status === 'Done' ? 'approved' : sentBack ? 'sent-back' : undefined
+  private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }, explicitDecision?: Decision): void {
+    const sentBack = explicitDecision !== 'stopped' && before.status === 'Review' && after.status === 'Backlog'
+    const approved = explicitDecision !== 'sent-back' && !sentBack
+      && after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
+    if (approved) {
+      if (after.approvalBy === 'reviewer') by ??= { kind: 'reviewer' }
+      this.recordApproval(after, by)
+    }
+    const decision = explicitDecision ?? (sentBack ? 'sent-back' : approved ? 'approved'
+      : before.status !== 'Done' && after.status === 'Done' ? (after.reviewClosed ? 'dismissed' : 'done') : undefined)
     this.recordPersonWait(after.projectId, { taskId: after.id, decision, by })
     if (before.status !== after.status) {
-      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
+      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : sentBack ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
       else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)
