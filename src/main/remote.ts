@@ -7,7 +7,7 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { networkInterfaces } from 'node:os'
@@ -22,6 +22,7 @@ import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
+import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LinkRequests } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
@@ -137,8 +138,6 @@ const MAX_PROOFS = 500
  */
 export const NEEDS_KEY = 'This link opens only for the computer that made it, which proves it with its key.'
 
-const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
-
 /**
  * A call's arguments as the IPC would deliver them: JSON has no `undefined`,
  * so an absent argument arrives as `null` and handlers expect `undefined`.
@@ -245,6 +244,7 @@ export class RemoteAccess {
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
+  private readonly linkEnds: LinkEndNotes
   private permissionTimer?: NodeJS.Timeout
   private permissionsReady = false
   private readonly doneByProject = new Map<string, Set<string>>()
@@ -278,6 +278,7 @@ export class RemoteAccess {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
+    this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
     this.replayFile = join(options.dataDir, 'remote-events.json')
     this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
     const saved = readJson(this.replayFile, undefined) as SavedReplay | undefined
@@ -365,7 +366,7 @@ export class RemoteAccess {
   /** Put out a computer that was let in by the account, and say why. */
   private close(device: Device, why: LinkClosed): void {
     this.cutOff(device.id)
-    this.revoke(device.id)
+    this.removeDevice(device.id)
     this.ctx.get('log')?.write('info', 'node.closed', { data: { ...(device.nodeId === undefined ? {} : { peerNodeId: device.nodeId }), why } })
     this.ctx.emit('nodes/closed', device.name, why)
   }
@@ -781,6 +782,16 @@ export class RemoteAccess {
 
   /** Unpair a device and close its connection. */
   revoke(deviceId: string): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    const nodes = this.ctx.get('nodes')
+    if (device?.nodeId !== undefined && nodes?.key !== undefined) {
+      const note = this.linkEnds.keep(nodes.key, { from: nodes.self().id, to: device.nodeId, grant: grantId(device.tokenHash) })
+      return this.removeDevice(deviceId, note.proof)
+    }
+    return this.removeDevice(deviceId)
+  }
+
+  private removeDevice(deviceId: string, ended?: string): RemoteStatus {
     this.keyMismatches.delete(deviceId)
     const devices = this.devices()
     const grant = devices.find(device => device.id === deviceId)?.permission
@@ -789,7 +800,8 @@ export class RemoteAccess {
     this.proofs.delete(deviceId)
     for (const client of this.sockets.clients) {
       if ((client as WebSocket & { deviceId?: string }).deviceId !== deviceId) continue
-      if (grant !== undefined) this.shares.get(client)?.({ ...grant, endedAt: Date.now() })
+      if (ended !== undefined && client.readyState === client.OPEN) client.send(JSON.stringify({ linkEnded: ended }))
+      else if (grant !== undefined) this.shares.get(client)?.({ ...grant, endedAt: Date.now() })
       client.close(4401, 'Unpaired')
     }
     const session = this.sessions.get(deviceId)
@@ -860,6 +872,12 @@ export class RemoteAccess {
 
   private async listen(): Promise<void> {
     if (this.server !== undefined) return
+    const ended = new Set(this.linkEnds.active().map(note => note.grant))
+    if (ended.size > 0) {
+      const devices = this.devices()
+      const remaining = devices.filter(device => !ended.has(grantId(device.tokenHash)))
+      if (remaining.length !== devices.length) writeJson(this.devicesFile, remaining)
+    }
     const hosts = this.reach() === 'local' ? ['127.0.0.1', '::1'] : ['0.0.0.0']
     try {
       for (const host of hosts) {
@@ -927,6 +945,7 @@ export class RemoteAccess {
   /** Tell every device the stream is alive, and end sockets that stopped answering pings. */
   private tick(): void {
     this.invitations.expire()
+    this.linkEnds.active()
     for (const client of this.sockets.clients) {
       const watched = client as WebSocket & { alive?: boolean }
       if (watched.alive === false) {
@@ -1047,8 +1066,12 @@ export class RemoteAccess {
   /** The device a request names with its token, whether or not it is served right now. */
   private named(request: IncomingMessage): Device | undefined {
     if (!this.allows(request.socket.remoteAddress)) return undefined
+    return this.deviceOf(this.bearer(request))
+  }
+
+  private bearer(request: IncomingMessage): string | undefined {
     const header = request.headers.authorization
-    return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)
+    return header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined
   }
 
   /** @returns a ticket that opens one connection for this device, soon. */
@@ -1353,11 +1376,18 @@ export class RemoteAccess {
       response.writeHead(device === undefined ? 401 : this.unconfirmed(device) ? 403 : 204, { 'cache-control': 'no-store' }).end()
       return
     }
+    if (request.method === 'POST' && url.pathname === LINK_END_PATH) {
+      this.receiveLinkEnd(request, response)
+      return
+    }
     if (request.method === 'POST' && url.pathname === '/ticket') {
       const device = this.named(request)
       const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
-      if (device === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
-      else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
+      if (device === undefined) {
+        const token = this.bearer(request)
+        const ended = token === undefined ? undefined : this.linkEnds.active().find(note => note.grant === grantId(hash(token)))
+        response.writeHead(401, { ...headers, ...(ended === undefined ? {} : { [LINK_ENDED]: ended.proof }) }).end(JSON.stringify({ error: 'This device is not paired.' }))
+      } else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
       else {
         const admitted = this.admitTicket(request, device)
         response.writeHead('error' in admitted ? 403 : 200, headers).end(JSON.stringify(admitted))
@@ -1381,6 +1411,33 @@ export class RemoteAccess {
       return
     }
     this.serveFile(url.pathname, response)
+  }
+
+  private receiveLinkEnd(request: IncomingMessage, response: ServerResponse): void {
+    const grant = request.headers[LINK_GRANT]
+    const proof = request.headers[LINK_ENDED]
+    if (typeof grant !== 'string' || !/^[0-9a-f]{64}$/.test(grant) || typeof proof !== 'string' || proof.length > 4096) {
+      response.writeHead(400).end()
+      return
+    }
+    const device = this.devices().find(each => each.nodeId !== undefined && grantId(each.tokenHash) === grant)
+    const from = device?.nodeId
+    const nodes = this.ctx.get('nodes')
+    const to = nodes?.self().id
+    if (device !== undefined && from !== undefined) {
+      if (to === undefined || !verifiesEnd(proof, device.key, { from, to, grant })) {
+        response.writeHead(403).end()
+        return
+      }
+      this.removeDevice(device.id)
+      heardLinkEnd(this.ctx, device.name, from, request.headers[LINK_END_DELIVERY] === 'told-now' ? 'told-now' : 'told-at-next-contact')
+    }
+    // Retrying after a lost response is harmless, even if a new invitation was approved meanwhile.
+    const key = nodes?.key
+    response.writeHead(204, {
+      'cache-control': 'no-store',
+      ...(key === undefined ? {} : { [LINK_END_ACK]: acknowledgeEnd(key, grant, proof) }),
+    }).end()
   }
 
   private async pairComputer(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
