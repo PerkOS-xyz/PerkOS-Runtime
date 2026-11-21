@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act, Profiler } from 'react'
+import { act, Profiler, useState } from 'react'
 import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
+import { WorkNotice } from '../src/renderer/src/work/WorkNotice'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
@@ -95,7 +96,7 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
     ['ready', 'Ready', { code: 'TASK-41' }],
     ['waiting', 'Waiting for TASK-41', { parents: ['ready'] }],
     ['working', 'Working', { status: 'In progress' }],
-    ['queued', 'Queued', { status: 'In progress', dispatchState: 'queued' }],
+    ['queued', 'Queued', { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 2, at: 1 }, waitNotice: 'The model service dropped the connection. Trying again at 15:12 (2 of 5)' }],
     ['reviewing', 'Reviewing', { status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing' }] }],
     ['merging', 'Merging', { status: 'Review', dispatchState: 'awaiting_merge' }],
     ['attention', 'Needs you', { status: 'Review' }],
@@ -106,6 +107,7 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
   const work = [{ taskId: 'working', projectId: project.id, agentId: 'a', state: 'working', text: '' }]
   await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={work} onEdit={() => {}} />))
   expect(host.querySelectorAll('.board-state-pill')).toHaveLength(cases.length)
+  expect(host.textContent).toContain('The model service dropped the connection. Trying again at 15:12 (2 of 5)')
   for (const [kind, label] of cases) {
     const pill = host.querySelector(`.board-card-heading > .board-state-pill[data-state="${kind}"]`)
     expect(pill.textContent).toBe(label)
@@ -539,19 +541,91 @@ it('matches the board header and notices on work that still needs a person', asy
   expect(host.querySelector('[role="dialog"]').textContent).toBe('Oldest task')
 })
 
-it('hides the header control at zero and opens a standalone coordinator question', async () => {
+it('shows an uncounted bell at zero and opens a standalone coordinator question', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   let event
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: listener => { event = listener; return () => {} } }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
-  expect(host.querySelector('.project-control-needsYou')).toBeNull()
+  expect(host.querySelector('.project-head .needs-you')).toBeNull()
+  expect(host.querySelector('.project-notifications-button').textContent).toBe('')
   await act(async () => event({
     type: 'coordination', projectId: project.id,
     messages: [{ id: 'q', from: 'local', fromName: 'Sparky', to: 'person', kind: 'question', text: 'Which release should go first?', ts: Date.now() }],
   }))
   await act(async () => host.querySelector('.project-head .needs-you').click())
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
+})
+
+it('moves notices into the header and restores focus on Escape, outside click and task open', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const message = { id: 'q', taskId: task.id, from: 'local', fromName: 'Sparky', to: 'person', kind: 'question', text: 'Ready for approval', ts: Date.now() }
+  window.perkos = { coordination: { get: async () => ({ messages: [message] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const props = { project, tasks: [task], crews, agents: [], work: [], onEdit: () => {}, desk: { sparky: null } }
+  function BoardWithNotice() {
+    const [open, setOpen] = useState()
+    return <>
+      <WorkNotice text="1 task waits for you in Board" onOpen={() => setOpen({ taskIds: [], notifications: true, version: 1 })} />
+      <ProjectBoard {...props} open={open} onOpened={() => setOpen(undefined)} />
+    </>
+  }
+  await act(async () => root.render(<BoardWithNotice />))
+  const bell = host.querySelector('.project-head .project-notifications-button')
+  const panel = host.querySelector('.project-notifications-panel')
+  const tabs = host.querySelector('.desk-center-tabs')
+  expect(tabs.nextElementSibling).toBe(host.querySelector('.board-columns'))
+  expect(host.querySelector('.board-area .sparky-notes')).toBeNull()
+  expect(bell.textContent).toBe('1')
+  expect(bell.getAttribute('aria-label')).toBe('1 item needs you')
+  expect(panel.hidden).toBe(true)
+
+  await act(async () => host.querySelector('.work-notice button').click())
+  expect(panel.hidden).toBe(false)
+  expect(document.activeElement).toBe(panel)
+  expect(panel.querySelector('.sparky-note-headline').textContent).toBe(message.text)
+  await act(async () => panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(bell)
+
+  await act(async () => bell.click())
+  await act(async () => tabs.querySelector('button').click())
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(bell)
+
+  await act(async () => bell.click())
+  await act(async () => [...panel.querySelectorAll('button')].find(button => button.textContent === 'Open').click())
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(bell)
+  expect(host.querySelector('.board [role="dialog"]').textContent).toBe(task.name)
+})
+
+it('briefly highlights the bell only when the count grows with the panel closed', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  try {
+    const message = { from: 'local', fromName: 'Sparky', to: 'person', kind: 'question', text: 'Which release?', ts: Date.now() }
+    let receive
+    window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: listener => { receive = listener; return () => {} } }
+    host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+    await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+    const bell = host.querySelector('.project-notifications-button')
+    const add = count => act(async () => receive({
+      type: 'coordination', projectId: project.id, messages: Array.from({ length: count }, (_, id) => ({ ...message, id: String(id) })),
+    }))
+    expect(bell.dataset.highlight).toBeUndefined()
+    await add(1)
+    expect(bell.dataset.highlight).toBe('true')
+    expect(bell.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('.needs-you').textContent).toContain('1 need you')
+    await act(async () => { vi.advanceTimersByTime(1500) })
+    expect(bell.dataset.highlight).toBeUndefined()
+    await act(async () => bell.click())
+    await add(2)
+    expect(bell.dataset.highlight).toBeUndefined()
+    expect(bell.getAttribute('aria-label')).toBe('2 items need you')
+    expect(host.querySelector('.needs-you').textContent).toContain('2 need you')
+  } finally { vi.useRealTimers() }
 })
 
 it('opens the question requested from Home after coordination loads', async () => {

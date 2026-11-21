@@ -90,7 +90,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   /** A clicked system notice: the project and tasks it is about. */
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
-  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; version: number } | undefined>()
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; notifications?: true; version: number } | undefined>()
   const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
   const navigate = useCallback((action: () => void): void => {
     if (leaveProjectSettings.current) leaveProjectSettings.current(action)
@@ -870,7 +870,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason} />)}
+        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason}
+          {...(view === 'project' && project?.id === id ? { onOpen: () => navigate(() => {
+            setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
+          }) } : {})} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}

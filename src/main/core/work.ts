@@ -1,4 +1,5 @@
 import type { UpdateRelaunch } from './auto-update'
+import { connectionDrop, connectionRetryNotice, CONNECTION_REST_MS, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
 import type { WorkRecord } from './projects'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
@@ -130,6 +131,7 @@ interface Run {
   manual?: boolean
   moved?: boolean
   retrySize?: true
+  connectionFailure?: string
   wait?: ReadyWait
 }
 
@@ -177,6 +179,12 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: `Notes from the person while you worked\n${note.author} (${new Date(note.at).toISOString()})\n${note.text}`,
   }))
+  if (task.connectionRetry !== undefined) notes.push({
+    name: 'Interrupted build',
+    priority: 1,
+    required: true,
+    text: 'The model connection dropped during this attempt. Inspect the existing changes and continue the work in this folder.',
+  })
   if (task.editedFiles?.length) notes.push({
     name: 'Files edited by the person',
     priority: 1,
@@ -305,6 +313,9 @@ export interface WorkConfig {
   mergeCheckMs?: number
   /** Override the builder start interval for tests. */
   builderSpacingMs?: number
+  /** Override connection retry delays for tests. */
+  connectionRetryMs?: readonly number[]
+  connectionRestMs?: number
   /** Override the pause between review passes for tests. */
   reviewSpacingMs?: number
   /** How often to take away what finished tasks left behind, in milliseconds; 0 only when asked (tests). */
@@ -369,6 +380,8 @@ export class Work extends Service {
   private reviewersSeen = ''
   private readonly started = Date.now()
   private readonly runtimeGraceMs: number
+  private readonly connectionRetryMs: readonly number[]
+  private readonly connectionRestMs: number
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
@@ -439,6 +452,8 @@ export class Work extends Service {
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
     this.runtimeGraceMs = config.runtimeGraceMs ?? 0
+    this.connectionRetryMs = config.connectionRetryMs ?? CONNECTION_RETRY_MS
+    this.connectionRestMs = config.connectionRestMs ?? CONNECTION_REST_MS
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global') reviewersChanged()
       const projectId = scopeProject(scope)
@@ -586,12 +601,13 @@ export class Work extends Service {
       const taskId = this.unfinished.shift()!
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
+      if (task.dispatchState === 'held' && task.connectionRetry?.at === null) continue
       if (task.dispatchState === 'queued' && this.movingBuild(task)) continue
       if (task.dispatchState === 'after_update') {
         this.deferred.add(taskId)
         continue
       }
-      if (task.dispatchState === 'queued') {
+      if (task.dispatchState === 'queued' || (task.connectionRetry?.at != null && task.dispatchState === 'working')) {
         try {
           this.startTask(taskId, undefined, true)
         } catch (error) {
@@ -1265,7 +1281,7 @@ export class Work extends Service {
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by) }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
     if (defer) {
       this.noteReady(task, 'updating')
       this.note()
@@ -3860,6 +3876,8 @@ export class Work extends Service {
     let working = slotHolders.length
     const builders: { run: Run; task: Task; behindReview: boolean }[] = []
     const reviews = new Map<string, Run>()
+    let nextConnectionTry = Infinity
+    let nextHeld: Run | undefined
     for (const [id, run] of this.runs) {
       if (run.state.state !== 'queued') continue
       const { agentId } = run.state
@@ -3895,6 +3913,12 @@ export class Work extends Service {
         this.queueCommandRetry(task, agent)
         continue
       }
+      if (run.resumedAfterUpdate) nextHeld ??= run
+      const retryAt = Math.max(task.connectionRetry?.at ?? 0, this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime) ?? 0)
+      if (retryAt > Date.now()) {
+        nextConnectionTry = Math.min(nextConnectionTry, retryAt)
+        continue
+      }
       builders.push({ run, task, behindReview: reviews.has(agentId) })
     }
 
@@ -3902,13 +3926,12 @@ export class Work extends Service {
     const nodeLoad = this.ctx.get('nodeLoad')
     const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, nodeLoad?.pressure)
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
-    const nextHeld = builders.find(({ run }) => run.resumedAfterUpdate)
-    builders.sort((a, b) => Number(b === nextHeld) - Number(a === nextHeld)
+    builders.sort((a, b) => Number(b.run === nextHeld) - Number(a.run === nextHeld)
       || Number(b.run.manual === true) - Number(a.run.manual === true)
       || PRIORITIES.indexOf(a.task.priority) - PRIORITIES.indexOf(b.task.priority)
       || a.task.createdAt - b.task.createdAt)
     const first = working < limit && delay <= 0
-      ? builders.find(entry => (!entry.run.resumedAfterUpdate || entry === nextHeld)
+      ? builders.find(entry => (!entry.run.resumedAfterUpdate || entry.run === nextHeld)
         && !active.has(entry.run.state.agentId) && !entry.behindReview)
       : undefined
     if (first !== undefined) {
@@ -3983,8 +4006,8 @@ export class Work extends Service {
     }
     if (logged) this.note()
     if (changed) this.push(true)
-    let retry = refreshWait ? 30_000 : Infinity
-    if (builders.some(entry => (!entry.run.resumedAfterUpdate || entry === nextHeld)
+    let retry = Math.min(refreshWait ? 30_000 : Infinity, Math.max(0, nextConnectionTry - Date.now()))
+    if (builders.some(entry => (!entry.run.resumedAfterUpdate || entry.run === nextHeld)
       && entry.run.state.state === 'queued' && !active.has(entry.run.state.agentId))) {
       const autoCanFreeSlot = this.builderLimit === 'auto' && working < builderCapacity('auto', cores, 0).limit
       retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : autoCanFreeSlot ? BUILDER_SPACING_MS : Infinity)
@@ -3998,10 +4021,11 @@ export class Work extends Service {
   private startRun(run: Run, review?: ReviewRecord): void {
     const { agentId } = run.state
     const task = this.ctx.projects.task(review?.taskId ?? run.state.taskId)
-    const runNumber = (task?.attempt?.runNumber ?? 0) + 1
+    const previous = task?.connectionRetry === undefined ? undefined : task.attempt
+    const runNumber = previous?.runNumber ?? (task?.attempt?.runNumber ?? 0) + 1
     const attempt = review === undefined && task !== undefined ? {
       runNumber,
-      attemptId: `${task.id}:${runNumber}`,
+      attemptId: previous?.attemptId ?? `${task.id}:${runNumber}`,
       runId: randomUUID(),
       agentId,
     } : review?.attempt
@@ -4027,8 +4051,10 @@ export class Work extends Service {
       // Linked computers that show this board see the task being worked here.
       if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) {
         this.ctx.projects.record(task.id, {
-          dispatchState: 'working', attempt, observedRuntime: null,
-          ...(run.moved ? { waitNotice: null } : {}),
+          dispatchState: 'working',
+          attempt,
+          observedRuntime: null,
+          ...(run.moved || task.connectionRetry !== undefined ? { waitNotice: null } : {}),
         })
       }
       if (review === undefined && this.updateRestarts.length > 0) {
@@ -4083,9 +4109,17 @@ export class Work extends Service {
           }
         }
       }
-      this.next()
-      if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
+      if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
+      if (run.connectionFailure !== undefined && !run.controller.signal.aborted) {
+        const retry = this.ctx.projects.task(run.state.taskId)
+        if (retry?.status === 'In progress' && retry.dispatchState === 'queued' && retry.connectionRetry !== undefined && this.ctx.projects.owns(retry)) {
+          try { this.startTask(retry.id, run.by, true) } catch (error) {
+            this.logStartRefused(retry.id, error, run.by)
+          }
+        }
+      }
+      this.next()
       const current = this.ctx.projects.task(run.state.taskId)
       if (review === undefined && current?.dispatchState === 'command_retry' && this.ctx.projects.owns(current)) {
         try { this.startTask(current.id, { kind: 'sparky' }) } catch (error) {
@@ -4141,7 +4175,7 @@ export class Work extends Service {
         await gitExclude(folder, '/.perkos/.perkos-*-tmp-*/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
-        if (task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
+        if (task.connectionRetry === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
           try {
             let current: MergeBaseResult | undefined
             try {
@@ -4214,7 +4248,12 @@ export class Work extends Service {
           else proofIssues.set(command, { command, reason })
         })
       } catch (error) {
-        if (!denied || ran) throw error
+        const reason = error instanceof Error ? error.message : String(error)
+        const drop = denied || run.controller.signal.aborted ? undefined : connectionDrop(reason)
+        if (!denied || ran) {
+          if (drop !== undefined) this.retryDroppedConnection(run, attempt, agent, picked, drop, reason)
+          throw error
+        }
         answer = ''
       } finally {
         if (!this.gone()) {
@@ -4253,6 +4292,10 @@ export class Work extends Service {
       }
       if (this.ctx.projects.task(taskId)?.status === 'Done') return
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
+      if (task.connectionRetry !== undefined) {
+        this.ctx.get('log')?.write('info', 'run.connection_recovered', { ...checkFields, ...attempt, data: { runtime: journalRun.runtime, tryNumber: task.connectionRetry.drops + 1 } })
+        this.ctx.projects.record(taskId, { connectionRetry: null })
+      }
       const proposal = readRethink(answer)
       const tree = worktree === undefined ? undefined : await reviewedTree(worktree)
       const early = proposal?.action === 'split' && (worktree === undefined || (before !== undefined && before === tree))
@@ -4344,6 +4387,7 @@ export class Work extends Service {
       if (this.disposed) return
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
+      if (run.connectionFailure !== undefined && !stopped) return
       if (stopped) {
         if (run.pausedForUpdate) return
         this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
@@ -4353,6 +4397,44 @@ export class Work extends Service {
       const failures = (now.failures ?? 0) + 1
       this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: failures >= RETRIES ? 'failed' : null, failures, error: error instanceof Error ? error.message : String(error) })
     }
+  }
+
+  private retryDroppedConnection(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, reasonKind: ConnectionDrop, reason: string): void {
+    if (this.gone()) return
+    const task = this.ctx.projects.task(run.state.taskId)
+    if (task?.status !== 'In progress' || task.attempt?.runId !== attempt.runId || task.agentId !== agent.id || !this.ctx.projects.owns(task)) return
+    const tryNumber = (task.connectionRetry?.drops ?? 0) + 1
+    const exhausted = tryNumber >= CONNECTION_TRIES
+    const now = Date.now()
+    const nextTryAt = exhausted ? null : now + (this.connectionRetryMs[tryNumber - 1] ?? CONNECTION_RETRY_MS[tryNumber - 1]!)
+    const runtime = 'error' in picked ? agent.runtime : picked.runtime.id
+    run.connectionFailure = reason
+    this.ctx.get('log')?.write('warn', 'run.connection_dropped', {
+      ...taskJournal(task), ...attempt, by: run.by, data: { runtime, reasonKind, tryNumber, nextTryAt },
+    })
+    if (nextTryAt !== null) {
+      this.ctx.projects.record(task.id, {
+        dispatchState: 'queued', connectionRetry: { drops: tryNumber, at: nextTryAt }, waitNotice: connectionRetryNotice(nextTryAt, tryNumber),
+      })
+      return
+    }
+
+    const restUntil = now + this.connectionRestMs
+    this.ctx.get('runtimes')?.restConnection(runtime, restUntil)
+    const notice = 'The model service dropped the connection five times. The provider is resting on this computer.'
+    this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice })
+    this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? task.name}: ${notice}`, `connection-rest:${attempt.attemptId}`)
+    const project = this.ctx.projects.project(task.projectId)
+    if (project === undefined || task.pin?.agentId !== undefined) return
+    const eligible = (bot: Bot) => bot.runtime !== runtime && bot.id !== agent.id && !this.busy(bot.id)
+      && this.ctx.get('runtimes')?.known().find(status => status.id === bot.runtime)?.state === 'ready'
+    const router = this.ctx.get('router')
+    const alternate = router === undefined
+      ? projectBuilders(this.ctx, project).candidates.find(eligible)
+      : router.pick(task, eligible)?.builder
+    if (alternate !== undefined) this.ctx.projects.record(task.id, {
+      agentId: alternate.id, agentName: alternate.name, dispatchState: 'queued', connectionRetry: { drops: 0, at: now }, waitNotice: null,
+    })
   }
 
   private queueCommandRetry(task: Task, agent: Bot): void {
@@ -4562,6 +4644,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
+        retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, effort) => observe({ model, modelSource: 'flag', effort, ...(agent.effort && !effort ? { effortUnavailable: true } : {}) }),
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
         onText: add,
