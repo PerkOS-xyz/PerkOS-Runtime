@@ -33,7 +33,7 @@ it.each([
   ['queued', 'configured-model', { model: 'previous-run' }, 'Builder · configured-model'],
   ['queued', '', undefined, 'Builder'],
   ['working', 'configured-model', undefined, 'Builder · configured-model'],
-  ['working', 'configured-model', { model: '' }, 'Builder · Unknown model'],
+  ['working', 'configured-model', { model: '' }, 'Builder · configured-model'],
   ['working', 'configured-model', { model: 'reported-model' }, 'Builder · reported-model'],
 ])('shows the model for a %s task with configuration %j and report %j', async (dispatchState, model, observedRuntime, label) => {
   const agent = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'codex', model }
@@ -115,7 +115,7 @@ it('updates the card and needs-you count as approval opens the pull request', as
 })
 
 it('shows the merge queue position in place of the review notice after approval', async () => {
-  const reviewNotice = 'Waiting for its merge turn: 2nd, behind TASK-1'
+  const reviewNotice = 'Waiting for the project merge turn for 12s (held by Studio).'
   await render({ result: 'Done', approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice })
   expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
   expect(host.querySelector('.board-card-review')).toBeNull()

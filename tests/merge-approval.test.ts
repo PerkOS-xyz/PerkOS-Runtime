@@ -12,7 +12,7 @@ function fixture() {
     if (args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [] })
     return JSON.stringify({ default_branch: 'main' })
   })
-  const work = Object.assign(Object.create(Work.prototype), { ctx: { emit: vi.fn(), get: () => undefined, bots: { get: () => ({ id: 'codex', runtime: 'builtin' }) }, projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
+  const work = Object.assign(Object.create(Work.prototype), { ctx: { emit: vi.fn(), get: () => undefined, bots: { get: () => ({ id: 'codex', runtime: 'builtin' }) }, projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), mergeCheckStops: new Map(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
   return { work, task, project, github, recordMerge }
 }
 it('Not now consumes the card and leaves the task waiting', async () => {
