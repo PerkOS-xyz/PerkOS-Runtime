@@ -1,8 +1,0 @@
-[
-  {"size":"1280x800","view":"devices"},
-  {"size":"1280x800","view":"nodes"},
-  {"size":"1280x800","view":"usage"},
-  {"size":"1280x800","view":"health"},
-  {"size":"1280x800","view":"logs"},
-  {"size":"1440x960","view":"nodes-map"}
-]

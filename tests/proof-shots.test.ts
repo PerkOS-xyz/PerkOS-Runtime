@@ -20,6 +20,18 @@ const png = Buffer.alloc(24)
 png.write('89504e470d0a1a0a', 'hex'); png.write('IHDR', 12); png.writeUInt32BE(1280, 16); png.writeUInt32BE(800, 20)
 const captureRun = { taskId: 'task', taskCode: 'TASK-1', attemptId: 'task:2', runNumber: 2, computer: 'studio' }
 
+it('keeps the six Devices and Nodes proof shots in their original order', async () => {
+  const manifest = await readFile(join(__dirname, '../.perkos/proof/shots.json'), 'utf8')
+  expect(JSON.parse(manifest)).toEqual([
+    { size: '1280x800', view: 'devices' },
+    { size: '1280x800', view: 'nodes' },
+    { size: '1280x800', view: 'usage' },
+    { size: '1280x800', view: 'health' },
+    { size: '1280x800', view: 'logs' },
+    { size: '1440x960', view: 'nodes-map' },
+  ])
+})
+
 async function captureFixture(alwaysFails: boolean) {
   const dir = await fixture()
   await mkdir(join(dir, 'out/renderer'), { recursive: true })
