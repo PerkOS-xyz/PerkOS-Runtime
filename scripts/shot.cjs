@@ -17,7 +17,7 @@ const settingsBottom = view === 'project-settings-bottom'
 const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -59,6 +59,7 @@ if (!size || !option('--out') || (!composer && !views.split('|').includes(view))
         : view === 'desk-wizard' ? '.desk-theme .theme-preview'
         : view === 'desk-picker' ? '.desk-picker [role="status"]'
         : view.startsWith('sparky-workload') ? '[data-shot-ready] .sparky-workload'
+        : view.endsWith('-sparky-recovery') ? '[data-shot-ready] .sparky-waiting'
         : view === 'sparky-search' ? '[data-shot-ready] .sparky-conversation .msg.user'
         : view === 'sparky-pinned-proposal' ? '[data-shot-ready] .sparky-pinned-proposal .sparky-proposal-buttons'
         : view.startsWith('sparky-chat-') ? '[data-shot-ready] .sparky-conversation .msg-reply'

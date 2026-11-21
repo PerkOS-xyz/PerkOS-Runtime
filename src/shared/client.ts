@@ -164,6 +164,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
+      retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
       send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),

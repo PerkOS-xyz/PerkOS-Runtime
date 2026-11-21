@@ -1,3 +1,4 @@
+import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import type { Bot, ChatMessage, HomeSummary, HomeWorkload, KnowledgeNoteView, PerkosApi, ProjectProgress } from '../../shared/contract'
 import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
@@ -89,7 +90,10 @@ const notes: KnowledgeNoteView[] = noteSamples.map(([category = '', title = ''],
   id: String(index), scopeId: 'project:runtime', category, title, path: `runtime/${index}.md`, updatedAt: 0, excerpt: title,
 }))
 
-if (new URLSearchParams(location.search).get('shot') === 'home') {
+const shot = new URLSearchParams(location.search).get('shot')
+const recovery = shot === 'home-sparky-recovery'
+
+if (shot === 'home' || recovery) {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
@@ -112,7 +116,9 @@ if (new URLSearchParams(location.search).get('shot') === 'home') {
 }
 
 export function ShotHome() {
-  const history: ChatMessage[] = new URLSearchParams(location.search).get('chat') === 'open' ? [
+  const params = new URLSearchParams(location.search)
+  const speaker = recovery ? { ...sparky, runtime: signedOutModel.id } : sparky
+  const history: ChatMessage[] = recovery ? recoveryHistory : params.get('chat') === 'open' ? [
     { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
     { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
       kind: 'proposal', available: true, intro: '',
@@ -122,9 +128,10 @@ export function ShotHome() {
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={3} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
-        profile={{ name: 'Ana', introduced: true }} sparky={sparky} firstDay={false}
+        profile={{ name: 'Ana', introduced: true }} sparky={speaker} firstDay={false}
         summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
-        bots={[sparky]} orgs={[]} runtimes={[]} history={history} live={undefined} notice={undefined}
+        bots={[speaker]} orgs={[]} runtimes={recovery ? [signedOutModel] : []} history={history}
+        modelProblem={recovery ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop }} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}
       />

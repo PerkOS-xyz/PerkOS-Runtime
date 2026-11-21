@@ -34,6 +34,8 @@ it.each<ShotCase>([
   { view: 'sparky-chat-dark', readySelector: '.sparky-conversation .msg-reply' },
   { view: 'sparky-chat-light', readySelector: '.sparky-conversation .msg-reply' },
   { view: 'sparky-task-stop', density: undefined, chat: 'open' },
+  { view: 'home-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
+  { view: 'project-sparky-recovery', density: undefined, chat: 'open', readySelector: '.sparky-waiting' },
   { view: 'sparky-search', chat: 'open', readySelector: '.sparky-conversation .msg.user' },
   { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 1440, height: 900 },
   { view: 'sparky-pinned-proposal', density: undefined, chat: 'open', width: 520, height: 760 },
