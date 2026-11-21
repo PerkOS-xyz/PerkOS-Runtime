@@ -7,7 +7,7 @@ import { RunJournal } from './run-journal'
  * answers and the context it answers with. In a shared conversation several
  * agents speak: the first one answers, then the ones it hands over to.
  */
-import { buildContext, contextBriefs, journalTrim, modelWindow } from './context-budget'
+import { buildContext, contextBriefs, type ContextPart, journalTrim, modelWindow } from './context-budget'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -74,7 +74,17 @@ export interface ChatThread {
   allow?: () => string[] | undefined
 }
 
-type ChatBrief = string | { text: string; required: string }
+type ChatBrief = string | { text: string; required: string; extra?: ContextPart[] }
+
+function briefParts(brief: ChatBrief): ContextPart[] {
+  return [
+    ...contextBriefs(typeof brief === 'string' ? brief : brief.text).map(text => ({
+      name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text,
+    })),
+    ...(typeof brief === 'string' ? [] : brief.extra ?? []),
+    { name: 'Open tasks', priority: 0, required: true, text: typeof brief === 'string' ? '' : brief.required },
+  ]
+}
 
 /** The most teammates who answer after the first speaker, per message. */
 const FOLLOWERS = 3
@@ -569,11 +579,8 @@ export class Chats extends Service {
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
       const context = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
-      const brief = typeof context === 'string' ? context : context.text
-      const required = typeof context === 'string' ? '' : context.required
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
-      let speaker = brief === '' && required === '' ? bot : { ...bot, instructions: [bot.instructions, brief, required].filter(Boolean).join('\n\n') }
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
       const stored = this.history(chatId)
       const requestId = thread.sparky?.resume ?? `request-${turnId}`
@@ -588,18 +595,18 @@ export class Chats extends Service {
       const messagesOf = (texts: string[]): ChatMessage[] => shared
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
-      const briefs = contextBriefs(brief)
-      const offset = 2 + briefs.length
+      const briefs = briefParts(context)
+      const offset = 1 + briefs.length
       const parts = [
         { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
-        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
-        { name: 'Open tasks', priority: 0, required: true, text: required },
+        ...briefs,
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
-      if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
+      const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
+      const speaker = instructions === bot.instructions ? bot : { ...bot, instructions }
       const messages = messagesOf(fitted.slice(offset))
       let identity = journalRun.identity
       if (thread.sparky?.choice === undefined && runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
@@ -742,22 +749,18 @@ export class Chats extends Service {
     let failure: string | undefined
     let stopped = false
     try {
-      const brief = typeof turn.brief === 'string' ? turn.brief : turn.brief.text
-      const required = typeof turn.brief === 'string' ? '' : turn.brief.required
-      const briefs = contextBriefs(brief)
-      const offset = 2 + briefs.length
+      const briefs = briefParts(turn.brief)
+      const offset = 1 + briefs.length
       const window = await modelWindow(turn.runtime, turn.model)
       if (this.disposed) return ''
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
-        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
-        { name: 'Open tasks', priority: 0, required: true, text: required },
+        ...briefs,
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
-      const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
-      persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, brief, required].filter(part => part.trim() !== '').join('\n\n')
+      persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
