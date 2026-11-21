@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge-turn'
+import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { Work } from '../src/main/core/work'
 
 it('reports builder capacity using executing builds while queued work waits', () => {
@@ -100,4 +101,59 @@ it('times out in the local merge queue and skips the expired job when its holder
   }
   await work.inMergeLine(task('TASK-345'), options => options.runAttempt!(async () => {}, () => {}))
   expect(run).not.toHaveBeenCalled()
+})
+
+it('reserves the earlier approval through a turn timeout and while it waits to retry', async () => {
+  const approved = (id: string, at: number) => ({
+    id, code: id, projectId: 'project', pushRepo: 'a/b', status: 'Review', dispatchState: 'awaiting_merge',
+    mergeApproval: { at }, approvalBy: 'person',
+  }) as Task
+  const earlier = approved('TASK-345', 1)
+  const later = approved('TASK-344', 2)
+  const board = [later, earlier]
+  let legacyHolding = true
+  const take = vi.fn(async (expiresAt: number) => legacyHolding ? undefined : { lease: { version: 'turn', expiresAt } })
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: 'legacy', name: 'Workshop' }] },
+      projects: { board: () => board, task: () => undefined, project: () => ({ merger: { nodeId: 'legacy' } }) },
+      get: () => undefined, emit: vi.fn(),
+    },
+    mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
+    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), mergeCheckTimes: new Map(), peerMergeJobs: new Map(),
+    mergeOptions: () => ({}), mergeCheckComputer: async () => ({ id: 'here', name: 'Studio', cpuBusy: 0 }),
+    mergeTurnStore: () => ({ take, release: vi.fn(async () => {}) }),
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+  const merged: string[] = []
+  const attempt = (task: Task, waiting = vi.fn()) => {
+    const cutoff = new AbortController()
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(cutoff.signal)
+    const result = work.inMergeLine(task, options => options.runAttempt!(async () => {
+      merged.push(task.id)
+      task.status = 'Done'
+    }, () => {}, waiting))
+    clock.mockRestore()
+    return { cutoff, result }
+  }
+  const timeout = async (task: Task, holder: string) => {
+    const waiting = vi.fn()
+    const { cutoff, result } = attempt(task, waiting)
+    const rejected = expect(result).rejects.toBeInstanceOf(MergeTurnWaitExpired)
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(expect.stringContaining('held by ' + holder)))
+    } finally {
+      cutoff.abort()
+      await rejected
+    }
+  }
+  await timeout(earlier, 'Workshop')
+  legacyHolding = false
+  earlier.mergeRequest = { state: 'retry', reason: MERGE_TURN_TIMED_OUT } as NonNullable<Task['mergeRequest']>
+  take.mockClear()
+  await timeout(later, 'TASK-345')
+  expect(take).not.toHaveBeenCalled()
+  expect(merged).toEqual([])
+  await attempt(earlier).result
+  await attempt(later).result
+  expect(merged).toEqual(['TASK-345', 'TASK-344'])
 })

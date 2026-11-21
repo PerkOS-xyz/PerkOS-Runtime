@@ -41,9 +41,9 @@ function elapsed(ms: number): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
-export function mergeTurnWaiting(startedAt: number, holder?: string | MergeTurnHolder): string {
+export function mergeTurnWaiting(startedAt: number, holder: string | MergeTurnHolder): string {
   const held = typeof holder === 'string' ? holder : holder && `${holder.code} for ${elapsed(Date.now() - holder.startedAt)}`
-  return `${MERGE_TURN_WAITING} for ${elapsed(performance.now() - startedAt)} (${held ? 'held by ' + held : 'holder unknown'}).`
+  return `${MERGE_TURN_WAITING} for ${elapsed(performance.now() - startedAt)} (held by ${held}).`
 }
 
 export interface MergeTurnLease {
@@ -69,13 +69,13 @@ export async function withMergeTurn<T>(
   store: MergeTurnStore | undefined, stop: AbortSignal, validate: () => void,
   waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
   run: (turn?: MergeTurn) => Promise<T>,
-  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, observed, probing, storeError }: {
+  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, waitingHolder, probing, storeError }: {
     pollMs?: number
     startedAt?: number
     canTake?: () => boolean
     prepare?: (signal: AbortSignal) => Promise<MergeTurnBudget | undefined>
     acquired?: (startedAt: number) => void
-    observed?: (holder: string | MergeTurnHolder | undefined) => void
+    waitingHolder?: () => string | MergeTurnHolder
     probing?: () => void
     storeError?: (operation: 'take' | 'release', error: unknown) => void
   } = {},
@@ -89,6 +89,10 @@ export async function withMergeTurn<T>(
     validate()
   }
   let holder: string | MergeTurnHolder | undefined
+  const showWaiting = () => {
+    const current = holder ?? waitingHolder?.()
+    if (current) waiting(mergeTurnWaiting(waitStarted, current))
+  }
   let failures = 0
   for (;;) {
     validateWait()
@@ -106,19 +110,17 @@ export async function withMergeTurn<T>(
     let taken: Awaited<ReturnType<MergeTurnStore['take']>>
     const reportHolder = (current: string | MergeTurnHolder | undefined) => {
       holder = current
-      observed?.(current)
     }
     if (canTake() && (!prepare || budget)) {
       if (store) {
         probing?.()
-        const ticker = setInterval(() => waiting(mergeTurnWaiting(waitStarted, holder)), pollMs)
+        const ticker = setInterval(showWaiting, pollMs)
         ticker.unref()
         try {
           taken = await store.take(expiresAt, waitSignal, reportHolder)
           failures = 0
         } catch (error) {
           validateWait()
-          reportHolder(undefined)
           storeError?.('take', error)
           failures += 1
         } finally {
@@ -132,11 +134,14 @@ export async function withMergeTurn<T>(
         taken = { lease: { version: '', expiresAt } }
       }
     } else if (store?.observe) {
+      const ticker = setInterval(showWaiting, pollMs)
+      ticker.unref()
       try {
         reportHolder(await store.observe(waitSignal))
       } catch {
         validateWait()
-        reportHolder(undefined)
+      } finally {
+        clearInterval(ticker)
       }
     }
     if (taken) {
@@ -188,7 +193,7 @@ export async function withMergeTurn<T>(
       }
     }
     validateWait()
-    waiting(mergeTurnWaiting(waitStarted, holder))
+    showWaiting()
     try {
       await delay(Math.min(pollMs, remainingWait()), undefined, { signal: waitSignal })
     } catch (error) {

@@ -1035,7 +1035,24 @@ export class Work extends Service {
     return false
   }
 
-  /** Run a merge after the ones already under way on this computer. */
+  private earlierMerge(task: Task, approvedAt: number): Task | undefined {
+    let first: Task | undefined
+    let firstAt = approvedAt
+    for (const other of this.ctx.projects.board(task.projectId)) {
+      if (other.id === task.id || other.status !== 'Review' || other.dispatchState !== 'awaiting_merge') continue
+      const card = other.mergeRequest
+      if (card?.state === 'merged' || card?.state === 'blocked' || card?.state === 'dismissed') continue
+      if (other.approvalBy === 'reviewer' && other.reviewNotice && mergeAgainAfter(other.reviewNotice, other.mergeAgain?.tries ?? 0) === undefined) continue
+      const at = other.mergeApproval?.at ?? other.reviewedAt
+      if (at !== undefined && (at < firstAt || (at === firstAt && other.id < (first?.id ?? task.id)))) {
+        first = other
+        firstAt = at
+      }
+    }
+    return first
+  }
+
+  /** Run a merge in approval order using the board shared by the computers. */
   private inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>, saveOutput?: (output: string) => void, fields = mergeJournal(task)): Promise<T> {
     const controller = new AbortController()
     // A task can have more than one merge under way: Stop and disposal reach every one of them.
@@ -1063,8 +1080,23 @@ export class Work extends Service {
     ): Promise<Result> => {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
-      const previous = this.mergeLine.get(task.projectId)
-      const queueStop = AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
+      const approvedAt = task.mergeApproval?.at ?? task.reviewedAt
+      const earlier = () => approvedAt === undefined ? undefined : this.earlierMerge(task, approvedAt)
+      const previous = approvedAt === undefined ? this.mergeLine.get(task.projectId) : undefined
+      const waitingHolder = () => {
+        const active = this.mergeLineHolder.get(task.projectId)
+        if (active) return active
+        const first = earlier()
+        if (first) return first.code ?? first.id
+        const project = this.ctx.projects.project(task.projectId)
+        const self = this.ctx.nodes.self()
+        const owner = task.approvalBy === 'reviewer' && task.mergeRequest?.state !== 'merging' ? task.ownerNode : undefined
+        const computerId = owner ?? project?.merger?.nodeId ?? self.id
+        return (computerId === self.id ? self.name : this.ctx.nodes.list().find(node => node.id === computerId)?.name)
+          ?? (owner ? task.ownerName : undefined) ?? computerId
+      }
+      const queueStop = approvedAt === undefined
+        ? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)]) : controller.signal
       let lastNotice: string | undefined
       const park = () => {
         if (!this.waitingForMergeTurn.has(controller)) {
@@ -1090,15 +1122,16 @@ export class Work extends Service {
           return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode, signal }, () => run(turn))
         }
         const store = task.pushRepo ? this.mergeTurnStore?.(task.pushRepo, task.projectId, taskCode) : undefined
+        let localHolder: MergeTurnHolder | undefined
         try {
           return await withMergeTurn(store, controller.signal, validate, showWaiting,
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
               startedAt, probing: park,
-              acquired: started => this.mergeLineHolder.set(task.projectId, { code: taskCode, startedAt: started }),
-              observed: holder => {
-                if (holder) this.mergeLineHolder.set(task.projectId, holder)
-                else this.mergeLineHolder.delete(task.projectId)
+              acquired: started => {
+                localHolder = { code: taskCode, startedAt: started }
+                this.mergeLineHolder.set(task.projectId, localHolder)
               },
+              waitingHolder,
               prepare: async signal => {
                 const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
                 const project = this.ctx.projects.project(task.projectId)
@@ -1112,20 +1145,22 @@ export class Work extends Service {
                 }
                 return budget
               },
-              canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying,
+              canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
+                && !this.mergeLineHolder.has(task.projectId) && !earlier(),
               storeError: (operation, error) => this.ctx.get('log')?.write('warn', 'merge.turn_store_failed', {
                 ...fields, data: { operation, error: error instanceof Error ? error.message : String(error) },
               }),
             })
         } finally {
-          this.mergeLineHolder.delete(task.projectId)
+          if (localHolder && this.mergeLineHolder.get(task.projectId) === localHolder) this.mergeLineHolder.delete(task.projectId)
         }
       }
+      if (approvedAt !== undefined) return start()
       let stopQueueWait = () => {}
       let result: Promise<never> | undefined
       if (previous) {
         park()
-        const showQueue = () => showWaiting(mergeTurnWaiting(startedAt, this.mergeLineHolder.get(task.projectId)))
+        const showQueue = () => showWaiting(mergeTurnWaiting(startedAt, waitingHolder()))
         showQueue()
         const ticker = setInterval(showQueue, MERGE_TURN_POLL_MS)
         ticker.unref()
