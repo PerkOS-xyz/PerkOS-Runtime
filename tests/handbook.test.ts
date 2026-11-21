@@ -207,7 +207,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Run setup again', 'src/renderer/src/settings/UserMenu.tsx'],
   ['Show other ways', 'src/renderer/src/welcome/ModelStep.tsx'],
   ['Use for Sparky', 'src/renderer/src/welcome/SetupWizard.tsx'],
-  ['Choose how I think', 'src/renderer/src/home/HomeView.tsx'],
+  ['Choose how I think', 'src/renderer/src/chat/SparkyRecovery.tsx'],
   ['Send test', 'src/renderer/src/settings/SettingsView.tsx', '>Send test</button>'],
   ['Keep this computer on the latest version', 'src/renderer/src/nodes/useComputer.tsx'],
   ['Update even when busy', 'src/renderer/src/nodes/useComputer.tsx'],
