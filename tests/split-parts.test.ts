@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { keepSplitRequirements, originalSplitRequirements, partBuilds } from '../src/shared/split-parts'
+import { keepSplitRequirements, originalSplitRequirements, partBuilds, restoreSplitRequirements } from '../src/shared/split-parts'
 
 it.each([
   ['src/new.ts', true],
@@ -51,4 +51,29 @@ it('accepts parts that together copy the original requirements', () => {
   const removals: string[] = []
   expect(parts.map(part => keepSplitRequirements(part, original, removals))).toEqual(parts)
   expect(removals).toEqual([])
+  const before = structuredClone(parts)
+  restoreSplitRequirements(parts, original, removals)
+  expect(parts).toEqual(before)
+  expect(removals).toEqual([])
+})
+
+it('restores each missing requirement verbatim to the last part', () => {
+  const original = originalSplitRequirements({
+    prompt: 'Update the parser. Update the caller.',
+    acceptance: '1. Run the proof tests. Keep their output.\n2. Check the result.',
+  })
+  const parts = [
+    { name: 'Parser', prompt: 'Update the parser.', acceptance: '' },
+    { name: 'Caller', prompt: 'Update the caller.', acceptance: '' },
+  ]
+  const changes: string[] = []
+  restoreSplitRequirements(parts, original, changes)
+  expect(parts.map(part => part.acceptance)).toEqual(['', '- Run the proof tests. Keep their output.\n- Check the result.'])
+  expect(changes).toEqual([
+    expect.stringContaining('added “Run the proof tests. Keep their output.” to “Caller”'),
+    expect.stringContaining('added “Check the result.” to “Caller”'),
+  ])
+  changes.length = 0
+  restoreSplitRequirements(parts, original, changes)
+  expect(changes).toEqual([])
 })

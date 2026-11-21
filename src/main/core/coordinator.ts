@@ -21,7 +21,7 @@ import { readTaskAttempt, taskJournal } from './attempt-journal'
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { keepSplitRequirements, originalSplitRequirements, partBuilds, SPLIT_REQUIREMENTS } from '../../shared/split-parts'
+import { keepSplitRequirements, originalSplitRequirements, partBuilds, restoreSplitRequirements, SPLIT_REQUIREMENTS } from '../../shared/split-parts'
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
@@ -689,18 +689,18 @@ export class Coordinator extends Service {
   private splitReview(project: Project, task: Task, decision: Extract<Rethink, { action: 'split' }>, note: string,
     reportRefusal: ((answer: string) => void) | undefined, sizeRepair: boolean, started: number): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
-    const removals: string[] = []
+    const changes: string[] = []
     const original = stripGitInstructions({ name: task.name, prompt: task.prompt, acceptance: task.acceptance ?? '' }, [])
     const requirements = originalSplitRequirements(original)
     const proposed = decision.tasks.map(each => ({
-      ...each, ...keepSplitRequirements(stripGitInstructions(each, removals), requirements, removals),
+      ...each, ...keepSplitRequirements(stripGitInstructions(each, changes), requirements, changes),
     }))
-    const reportRemovals = (answer: string): void => {
-      if (removals.length > 0) this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
+    const reportChanges = (answer: string): void => {
+      if (changes.length > 0) this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
     }
     const refuse = (reason: string): void => {
-      const answer = [`Sparky kept ${task.name} together because ${reason}.`, ...removals].join(' ')
-      const report = reportRefusal ?? reportRemovals
+      const answer = [`Sparky kept ${task.name} together because ${reason}.`, ...changes].join(' ')
+      const report = reportRefusal ?? reportChanges
       report(answer)
     }
     if (proposed.some(each => each.prompt === '')) {
@@ -720,7 +720,7 @@ export class Coordinator extends Service {
         folded.push(each.name)
         if (index === 0) { reason = 'the first part names no file to build'; break }
         const previous = kept.at(-1)!
-        previous.acceptance += `\n\nAlso check: ${each.prompt}`
+        previous.acceptance += `\n\nAlso check:\n${each.prompt}`
         positions.set(index + 1, kept.length)
       } else {
         each.needs = [...new Set((each.needs ?? []).map(position => positions.get(position)!).filter(Boolean))]
@@ -738,6 +738,7 @@ export class Coordinator extends Service {
       refuse(reason)
       return undefined
     }
+    restoreSplitRequirements(kept, requirements, changes)
     if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
     const first = kept[0]!
     const rest = kept.slice(1)
@@ -766,10 +767,10 @@ export class Coordinator extends Service {
     this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
     // A smaller task is a new start for the reviewer.
     this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
-    const splitNote = [decision.note, ...removals].join(' ')
+    const splitNote = [decision.note, ...changes].join(' ')
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
     this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { ...taskJournal(task), msg: splitNote, data: { into: codes, keeps: first.name, durationMs: Math.round(performance.now() - started) } })
-    if (sizeRepair) reportRemovals(answer)
+    if (sizeRepair) reportChanges(answer)
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
