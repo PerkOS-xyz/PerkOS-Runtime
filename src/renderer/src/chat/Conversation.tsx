@@ -107,12 +107,17 @@ export function AnswerText({ text }: { text: string }) {
   )
 }
 
+function ReplyText({ text, bubble }: { text: string; bubble: boolean }) {
+  const answer = <AnswerText text={text} />
+  return bubble ? <div className="msg-reply">{answer}</div> : answer
+}
+
 /**
  * A conversation: the messages, the answer as it streams, and the box to write
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, projectComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, projectComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -141,6 +146,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
   /** Where approvals are answered, when the agent runs on another computer. */
   onAnswer?: (approvalId: string, allow: boolean) => Promise<void>
   compact?: boolean
+  messageBubbles?: boolean
   projectComposer?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
@@ -234,14 +240,14 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
             <div className="msg assistant">
               <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
-              {card?.(message) ?? (message.content !== '' && <AnswerText text={message.content} />)}
+              {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
               {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
             </div>
           </div>
         </Fragment>
       )
     })
-  }, [history, speaker, team, compact, card, matches, selected])
+  }, [history, speaker, team, compact, card, messageBubbles, matches, selected])
 
   const searchInProgress = useRef(searching)
   searchInProgress.current = searching
@@ -317,6 +323,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
         ref={scroller}
         className="transcript"
         data-compact={compact}
+        data-message-bubbles={messageBubbles || undefined}
         aria-live="polite"
         onScroll={event => {
           const element = event.currentTarget
@@ -335,7 +342,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
               <span className="msg-author">{liveAuthor.name}<span className="msg-time" /></span>
               {live.tools !== undefined && <ToolTrail tools={live.tools} />}
               {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} {...(onAnswer === undefined ? {} : { onAnswer })} />)}
-              {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}
+              {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <ReplyText text={live.text} bubble={messageBubbles} />}
             </div>
           </div>
         )}

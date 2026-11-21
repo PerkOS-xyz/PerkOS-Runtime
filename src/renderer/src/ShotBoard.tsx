@@ -162,13 +162,15 @@ const statusMessage: ChatMessage = {
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
 const searchShot = shot === 'sparky-search'
-const sparkyShot = workloadShot || stopShot || searchShot
+const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
+const sparkyShot = workloadShot || stopShot || searchShot || chatToneShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
 const deskShot = notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
 if (shot === 'board' || deskShot) {
+  if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
   if (deskShot) localStorage.setItem('perkos.desk.demo', JSON.stringify({
     files: !sparkyShot && !window.matchMedia('(max-width: 1279px)').matches,
@@ -222,6 +224,10 @@ if (shot === 'board' || deskShot) {
       git: { status: async () => ({ repo: false, files: [] }) },
       sparky: {
         history: async (): Promise<ChatMessage[]> => {
+          if (chatToneShot) return [
+            { role: 'user', content: 'What should we check before the release?', at: now - 60_000 },
+            { role: 'assistant', content: 'The demo is ready. Please check the runtime notes and the board layout before we ship.', at: now },
+          ]
           if (stopShot) return [stopMessage]
           if (workloadShot) return [workloadMessage]
           if (searchShot) return [

@@ -243,6 +243,7 @@ export function SparkyPanel({ project, sparky, runtime, tasks, computers, live, 
             <Conversation
               key={project.id}
               compact
+              messageBubbles
               projectComposer
               searchable
               draftKey={'project:' + project.id}

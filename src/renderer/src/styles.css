@@ -4142,6 +4142,23 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .chat-search .ghost svg { width: 16px; height: 16px; }
 .transcript [data-search-match] { border-radius: 8px; box-shadow: 0 0 0 4px var(--warn-35); }
 .transcript [data-search-match='active'] { box-shadow: 0 0 0 4px var(--warn); }
+
+.transcript[data-message-bubbles] .msg.user {
+  background: var(--accent-fill, var(--ember));
+  color: var(--primary-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.transcript[data-message-bubbles] .msg.user > .msg-time { color: inherit; }
+.transcript[data-message-bubbles] .msg-reply {
+  width: fit-content;
+  background: var(--bg-raised);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px 16px 16px 16px;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
 .sparky-starters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .sparky-starters .room-starter { padding: 5px 10px; font-size: 12px; }
 .sparky-status-button { border-color: var(--warn-35); color: var(--warn); }
