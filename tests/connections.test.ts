@@ -123,6 +123,7 @@ describe('connections', () => {
 
     const chunks = await answer(ctx, 'kilo/good-model')
     expect(chunks[0]).toEqual({ type: 'status', text: 'Thinking…' })
+    expect(chunks[1]).toEqual({ type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } })
     expect(chunks.filter(chunk => chunk.type === 'text').map(chunk => chunk.type === 'text' ? chunk.delta : '').join('')).toBe('free answer ')
     await ctx.fiber.dispose()
   })

@@ -28,6 +28,24 @@ const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
 
+it('shows the assigned model on queued and starting cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const agent = { ...crews[0].agents[0], runtime: 'codex', model: '', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } }
+  const assigned = { ...task, agentId: agent.id, status: 'In progress' }
+  const renderCard = async (dispatchState, model = '', observedRuntime, saved = agent.observedRuntime) => {
+    const taskCrews = [{ ...crews[0], agents: [{ ...agent, model, observedRuntime: saved }] }]
+    await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...assigned, dispatchState, observedRuntime }]} crews={taskCrews} agents={[]} work={[]} onEdit={() => {}} />))
+    return host.querySelector('.board-card-agent').textContent
+  }
+  expect(await renderCard('queued')).toContain('Default: gpt-6.2-sol')
+  expect(await renderCard('queued', '', undefined, { model: 'catalog-model', modelSource: 'expected' })).toContain('Default: catalog-model')
+  expect(await renderCard('working', '', { model: '', modelSource: 'default' })).toContain('Default: gpt-6.2-sol')
+  expect(await renderCard('working', '', { model: 'gpt-6.2-astra', modelSource: 'reported' })).toBe('Codex Four · gpt-6.2-astra')
+  expect(await renderCard('queued', 'configured-model')).toBe('Codex Four · configured-model')
+})
+
 it('updates the local activity snapshot when a task enters or leaves checks', () => {
   const store = new WorkStore()
   const run = { taskId: 't', projectId: 'p', agentId: 'a', state: 'working', text: '', taskLabel: 'TASK-42' }

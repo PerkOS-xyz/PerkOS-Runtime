@@ -1,5 +1,6 @@
 import type { RuntimeChatRequest, RuntimeChunk } from './runtime'
 import { field, usageOf } from './json'
+import { concreteModel } from '../../shared/model'
 import { sse } from './sse'
 
 /** Shared text-only transport. No tool definitions, execution, workspace or local process. */
@@ -29,6 +30,7 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
   }
   if (!response.ok || response.body === null) throw await responseFailure(response)
   let thinking = false
+  let identity: Extract<RuntimeChunk, { type: 'identity' }>['identity'] | undefined
   let tokens: ReturnType<typeof usageOf> | undefined
   for await (const event of sse(response.body)) {
     tokens = usageOf(event) ?? tokens
@@ -37,15 +39,23 @@ failure: (message: string) => Error = message => new Error(message)): AsyncGener
     const choices = field(event, 'choices')
     const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
     const content = field(delta, 'content')
-    if (typeof content === 'string' && content !== '') {
-      yield { type: 'text', delta: content }
-    } else if (!thinking) {
+    const hasText = typeof content === 'string' && content !== ''
+    if (!hasText && !thinking) {
       const reasoning = field(delta, 'reasoning') ?? field(delta, 'reasoning_content')
       if (typeof reasoning === 'string' && reasoning !== '') {
         thinking = true
         yield { type: 'status', text: 'Thinking…' }
       }
     }
+    const value = field(event, 'model')
+    const reported = typeof value === 'string' ? concreteModel(value) : undefined
+    const model = reported ?? (identity === undefined ? concreteModel(request.model) : undefined)
+    const modelSource = reported ? 'reported' : 'flag'
+    if (model !== undefined && (model !== identity?.model || modelSource !== identity.modelSource)) {
+      identity = { model, modelSource }
+      yield { type: 'identity', identity }
+    }
+    if (hasText) yield { type: 'text', delta: content }
   }
   if (tokens !== undefined) yield { type: 'usage', ...tokens, route: endpoint.id }
 }

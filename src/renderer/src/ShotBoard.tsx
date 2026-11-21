@@ -39,6 +39,8 @@ if (shotOptions.has('cycles')) {
   for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
 }
 const notificationsShot = shotOptions.has('notifications')
+const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
+if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
@@ -80,6 +82,7 @@ if (density && !waitShot) {
     ...tasks[0]!, id: `dense-${i}`, code: `TASK-${100 + i}`, name: `Board task ${i + 1}: keep the queue visible`,
     parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',
     dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
+    ...(modelShot && i >= 30 && i < 35 ? { agentId: agents[1]!.id } : {}),
     ...(i >= 35 ? { ownerNode: 'away' } : {}),
     ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
   })))
