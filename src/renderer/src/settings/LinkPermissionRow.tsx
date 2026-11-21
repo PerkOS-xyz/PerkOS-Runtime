@@ -3,31 +3,43 @@ import { LINK_ACTIONS, type DeviceView, type LinkPermission, type LinkPermission
 
 type Choice = { id: string; name: string }
 
-export function permissionSummary(permission: LinkPermission, pending = false): string {
+export function permissionSummary(permission: LinkPermissionDraft & { completed?: number }, pending = false): string {
   const count = (ids: 'all' | string[], name: string) => ids === 'all' ? 'all ' + name + 's' : ids.length + ' ' + name + (ids.length === 1 ? '' : 's')
   const scope = count(permission.agents, 'agent') + ', ' + count(permission.projects, 'project')
-  const actions = !pending && permission.may.length === LINK_ACTIONS.length ? 'do everything' : permission.may.join(', ') || 'do nothing'
+  const actions = permission.may.length === LINK_ACTIONS.length ? 'do everything' : permission.may.join(', ') || 'do nothing'
   const end = [
     permission.until === undefined ? undefined : new Date(permission.until).toLocaleString(),
     permission.taskLimit === undefined ? undefined : permission.taskLimit + (permission.taskLimit === 1 ? ' task' : ' tasks')
-      + (pending ? '' : ' (' + permission.completed + ' done)'),
+      + (pending || permission.completed === undefined ? '' : ' (' + permission.completed + ' done)'),
   ].filter(Boolean)
   return scope[0]!.toUpperCase() + scope.slice(1) + ', may ' + actions
     + (end.length > 0 ? ', until ' + end.join(' or ') : pending ? ', no expiry' : '')
 }
 
-function Selection({ label, choices, value, onChange }: {
-  label: string; choices: Choice[]; value: 'all' | string[]; onChange(value: 'all' | string[]): void
+export function Selection({ label, choices, value, onChange, allowAll = true }: {
+  label: string; choices: Choice[]; value: 'all' | string[]; onChange(value: 'all' | string[]): void; allowAll?: boolean
 }) {
   return (
     <fieldset>
       <legend>{label}</legend>
-      <label><input type="checkbox" checked={value === 'all'} onChange={event => onChange(event.target.checked ? 'all' : [])} /> All {label.toLowerCase()}</label>
+      {allowAll && <label><input type="checkbox" checked={value === 'all'} onChange={event => onChange(event.target.checked ? 'all' : [])} /> All {label.toLowerCase()}</label>}
       {value !== 'all' && choices.map(({ id, name }) => (
         <label key={id}><input type="checkbox" checked={value.includes(id)} onChange={event => onChange(event.target.checked ? [...value, id] : value.filter(each => each !== id))} /> {name}</label>
       ))}
     </fieldset>
   )
+}
+
+export function LinkActions({ value, onChange }: {
+  value: LinkPermissionDraft['may']; onChange(value: LinkPermissionDraft['may']): void
+}) {
+  return <fieldset>
+    <legend>May</legend>
+    {LINK_ACTIONS.map(action => <label key={action}>
+      <input type="checkbox" checked={value.includes(action)} onChange={event =>
+        onChange(event.target.checked ? [...value, action] : value.filter(each => each !== action))} /> {action}
+    </label>)}
+  </fieldset>
 }
 
 function localTime(at: number): string {
@@ -63,14 +75,7 @@ function EditPermission({ name, permission, save, close }: {
         <Selection key={key} label={key === 'agents' ? 'Agents' : 'Projects'} value={draft[key]} choices={choices[key]}
           onChange={value => setDraft(before => ({ ...before, [key]: value }))} />
       ))}
-      <fieldset>
-        <legend>May</legend>
-        {LINK_ACTIONS.map(action => <label key={action}>
-          <input type="checkbox" checked={draft.may.includes(action)} onChange={event => setDraft({
-            ...draft, may: event.target.checked ? [...draft.may, action] : draft.may.filter(each => each !== action),
-          })} /> {action}
-        </label>)}
-      </fieldset>
+      <LinkActions value={draft.may} onChange={may => setDraft(before => ({ ...before, may }))} />
       <label>End date and time <input type="datetime-local" value={until} onChange={event => setUntil(event.target.value)} /></label>
       <label>Completed task limit <input type="number" min="1" step="1" value={limit} onChange={event => setLimit(event.target.value)} /></label>
       {permission.completed > 0 && <span>Saving starts a new permission with a fresh task count.</span>}
@@ -96,14 +101,14 @@ export function LinkPermissionRow({ device, permission, setStatus }: {
       <span>{permissionSummary(permission)}</span>
       {end !== undefined && <span role="status">This link’s permission ended on {new Date(end).toLocaleString()}.</span>}
       <div className="link-permission-actions">
-        <button type="button" className="ghost" disabled={editing || ending} onClick={() => setEditing(true)}>Change</button>
+        <button type="button" className="ghost" disabled={editing || ending} onClick={() => setEditing(true)}>Change permission</button>
         <button type="button" className="ghost" disabled={editing || ending || end !== undefined} onClick={() => {
           setEnding(true)
           setError(undefined)
           void window.perkos.remote.endLinkPermission(device.id).then(setStatus, failure => {
             setError(failure instanceof Error ? failure.message : String(failure))
           }).finally(() => setEnding(false))
-        }}>End now</button>
+        }}>End link</button>
       </div>
       {error !== undefined && <span role="alert">{error}</span>}
       {editing && <EditPermission name={device.name} permission={permission} close={() => setEditing(false)}

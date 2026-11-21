@@ -3072,13 +3072,15 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .computer-agent .agent-card-foot { align-items: center; }
 .computer-waiting { font-family: var(--font-mono); font-size: 11px; color: var(--warn); white-space: nowrap; }
 .computer-link { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(260px, 1fr); gap: 24px; padding: 20px; border-radius: 20px; border: 1px solid var(--ember-35); background: var(--flat-clear, linear-gradient(150deg, var(--ember-08), var(--transparent) 70%)); animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
+.computer-link-panel { padding: 20px; border: 1px solid var(--ember-35); border-radius: 20px; }
+.invite-guest { flex-direction: column; align-items: flex-start; }
+.link-permission-form > h3, .computer-invitation > h3 { margin: 0; }
+.computer-invitation { margin-top: 14px; }
+.computer-invitation code, .devices-list code { overflow-wrap: anywhere; }
 .computer-link-text h2 { margin: 0 0 8px; font-size: 20px; letter-spacing: -0.02em; }
 .computer-link-text p { margin: 0 0 12px; font-size: 13.5px; line-height: 1.55; color: var(--text-muted); max-width: 60ch; }
-.computer-link-text ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-muted); }
-.computer-link-text li::marker { color: var(--ember-soft); font-family: var(--font-mono); font-size: 12px; }
 /* The other way to link, set apart from the steps of the first one. */
 .computer-link-text .computer-link-account { margin: 14px 0 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--ember-soft); font-size: 13px; }
-.computer-link-account b { color: var(--text); font-weight: 600; }
 .computer-link-form { display: flex; flex-direction: column; }
 .computer-link-form .field input { font-family: var(--font-mono); font-size: 13px; }
 .computer-link-form .primary { align-self: flex-start; }
