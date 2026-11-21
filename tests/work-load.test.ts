@@ -103,20 +103,28 @@ it('times out in the local merge queue and skips the expired job when its holder
   expect(run).not.toHaveBeenCalled()
 })
 
-it('reserves the earlier approval through a turn timeout and while it waits to retry', async () => {
+it.each([
+  { state: 'online', minutesAgo: 6, approvalBy: 'person', bypass: false },
+  { state: 'offline', minutesAgo: 4, approvalBy: 'person', bypass: false },
+  { state: 'offline', minutesAgo: 6, approvalBy: 'person', bypass: true },
+  { state: 'offline', minutesAgo: 6, approvalBy: 'reviewer', bypass: true },
+] as const)('queues by approval after a turn timeout ($state, seen $minutesAgo minutes ago, $approvalBy approval)', async ({ state, minutesAgo, approvalBy, bypass }) => {
   const approved = (id: string, at: number) => ({
     id, code: id, projectId: 'project', pushRepo: 'a/b', status: 'Review', dispatchState: 'awaiting_merge',
     mergeApproval: { at }, approvalBy: 'person',
   }) as Task
   const earlier = approved('TASK-345', 1)
+  earlier.approvalBy = approvalBy
+  earlier.ownerNode = approvalBy === 'reviewer' ? 'legacy' : 'here'
   const later = approved('TASK-344', 2)
   const board = [later, earlier]
   let legacyHolding = true
   const take = vi.fn(async (expiresAt: number) => legacyHolding ? undefined : { lease: { version: 'turn', expiresAt } })
+  const lastSeenAt = Date.now() - minutesAgo * 60_000
   const work = Object.assign(Object.create(Work.prototype), {
     ctx: {
-      nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: 'legacy', name: 'Workshop' }] },
-      projects: { board: () => board, task: () => undefined, project: () => ({ merger: { nodeId: 'legacy' } }) },
+      nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: 'legacy', name: 'Workshop', state, lastSeenAt }] },
+      projects: { board: () => board, task: () => undefined, project: () => ({ merger: { nodeId: approvalBy === 'reviewer' ? 'here' : 'legacy' } }) },
       get: () => undefined, emit: vi.fn(),
     },
     mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
@@ -150,6 +158,19 @@ it('reserves the earlier approval through a turn timeout and while it waits to r
   legacyHolding = false
   earlier.mergeRequest = { state: 'retry', reason: MERGE_TURN_TIMED_OUT } as NonNullable<Task['mergeRequest']>
   take.mockClear()
+  if (bypass) {
+    const { cutoff, result } = attempt(later)
+    const timer = setTimeout(() => cutoff.abort(), 1_000)
+    try {
+      await result
+    } finally {
+      clearTimeout(timer)
+    }
+    expect(take).toHaveBeenCalled()
+    expect(merged).toEqual(['TASK-344'])
+    expect(earlier.status).toBe('Review')
+    return
+  }
   await timeout(later, 'TASK-345')
   expect(take).not.toHaveBeenCalled()
   expect(merged).toEqual([])

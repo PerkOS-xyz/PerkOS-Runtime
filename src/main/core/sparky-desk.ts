@@ -29,6 +29,7 @@ import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
+import { activeMergeStalls } from '../merge-stall'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
@@ -367,9 +368,23 @@ export class SparkyDesk extends Service {
     this.projectOf(projectId)
     const history = this.ctx.chats.history(sparkyChatId(projectId))
     const pending = this.projectProposals(projectId, history)
+    return this.withProposalAvailability(history, id => canConfirm && pending.has(id))
+  }
+
+  chatHistory(chatId: string, canConfirm: boolean): ChatMessage[] {
+    const history = this.ctx.chats.history(chatId)
+    if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
+
+    const pending = this.activeProposal('home:' + chatId, history)
+    const latest = history.findLast(message => message.role === 'assistant')
+    const resultExists = pending !== undefined && history.some(message => message.id === 'result-' + pending.id)
+    return this.withProposalAvailability(history, id => canConfirm && id === pending?.id && id === latest?.id && !resultExists)
+  }
+
+  private withProposalAvailability(history: ChatMessage[], canDecide: (id: string) => boolean): ChatMessage[] {
     return history.map(message => {
       if (message.card?.kind !== 'proposal') return message
-      const available = canConfirm && message.id !== undefined && pending.has(message.id)
+      const available = message.id !== undefined && canDecide(message.id)
       return { ...message, card: { ...message.card, available } }
     })
   }
@@ -1315,6 +1330,7 @@ export class SparkyDesk extends Service {
         : this.ctx.nodes.knownBots(nodeId)?.find(bot => bot.id === id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now,
+      mergeStall: activeMergeStalls(this.ctx).get(project.id),
       ...(details?.since === undefined ? {} : { since: details.since }),
       ...(details?.freeComputers === undefined ? {} : { freeComputers: details.freeComputers }),
       ...(details?.complete || groups === undefined ? {} : { groups }),

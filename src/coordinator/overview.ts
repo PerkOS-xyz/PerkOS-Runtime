@@ -3,7 +3,7 @@ import type { SparkyStatus } from '../shared/sparky-status'
 import type { Coordinator } from './client'
 import { readComputers } from './workload'
 
-export async function overview(client: Coordinator) {
+export async function overview(client: Pick<Coordinator, 'call'>) {
   const [{ readings }, projectResults] = await Promise.all([
     readComputers(client, false),
     client.call<Array<Pick<Project, 'id' | 'name'>>>('projects.list').then(projects =>
@@ -26,13 +26,17 @@ export async function overview(client: Coordinator) {
   const needsPerson = items.flatMap(({ personAction, activity, ...item }) => personAction === undefined ? [] : [{ ...item, action: personAction }])
   const stuck = items.flatMap(({ causeCode, personAction, activity, ...item }) => causeCode === undefined ? [] : [{ ...item, causeCode }])
   const running = [
-    ...statuses.flatMap(({ project, status }) => status.running.map(item => ({ project, ...item, phase: item.phase ?? 'build' }))),
+    ...statuses.flatMap(({ project, status }) => status.running.map(item => ({
+      project, ...item, ...(item.state === 'idle' ? {} : { phase: item.phase ?? 'build' }),
+    }))),
     ...items.flatMap(({ project, taskId, code, name, activity }) => activity === undefined ? [] : [{ project, taskId, code, name, ...activity }]),
   ]
   const lastMerges = statuses.flatMap(({ project, status }) => status.merged.map(item => ({ project, ...item })))
     .sort((a, b) => b.at - a.at).slice(0, 10)
   const offline = computers.filter(computer => !computer.online)
   const working = running.filter(run => run.state === 'working').length
+  const queued = running.filter(run => run.state === 'queued').length
+  const idle = running.filter(run => run.state === 'idle').length
   const fixing = stuck.filter(item => item.repairing).length
   const decisions = needsPerson.slice(0, 3).map(item => `${item.code ?? item.name} (${item.action.replace(/\.$/, '')})`).join(', ')
   const locations = [...new Set(running.filter(run => run.state === 'working').map(run => run.computer))]
@@ -40,7 +44,8 @@ export async function overview(client: Coordinator) {
   const summary = [
     unavailableProjects.length === 0 ? '' : `Status is unavailable for ${unavailableProjects.length} projects.`,
     needsPerson.length === 0 ? 'Nothing reported needs your decision.' : `${needsPerson.length} items need you, including ${decisions}${needsPerson.length > 3 ? ' and more listed below' : ''}.`,
-    `${working} tasks are running${where} and ${running.length - working} are queued.`,
+    `${working} tasks are running${where} and ${queued} are queued.`,
+    idle === 0 ? '' : idle === 1 ? '1 task is idle in In progress.' : `${idle} tasks are idle in In progress.`,
     `${stuck.length} items are stuck. The app is handling ${fixing} of them on its own.`,
     offline.length === 0 ? (computers.length === 0 ? 'There are no computers to report.' : 'All computers are online.') : `Offline computers include ${offline.slice(0, 3).map(({ name }) => name).join(', ')}${offline.length > 3 ? ` and ${offline.length - 3} more` : ''}.`,
     lastMerges.length === 0 ? 'There are no merges to report.' : `The latest merge was ${lastMerges[0]!.code ?? lastMerges[0]!.name}.`,

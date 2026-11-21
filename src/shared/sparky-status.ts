@@ -3,7 +3,7 @@
  * and what waits on the person, grouped by the kind of decision. Pure and deterministic, for the core (the snapshot
  * Sparky's answer reads) and the window (the cards and their buttons) alike.
  */
-import type { CoordinationAction, CoordinationMessage, Project, Task, TaskStatus, WorkState } from './contract'
+import type { CoordinationAction, CoordinationMessage, MergeStall, Project, Task, TaskStatus, WorkState } from './contract'
 import { isBuilderWait } from './activity'
 import { builderIdleText, type WaitingGroup } from './builder-idle'
 import type { ProjectTheme } from './themes'
@@ -73,7 +73,7 @@ export interface StatusGroup {
 }
 
 export interface MergedItem { taskId: string; code?: string; name: string; pr?: string; by?: string; at: number }
-export interface RunningItem { taskId: string; code?: string; name: string; agent: string; computer: string; state: 'working' | 'queued'; activity?: string; phase?: 'build' | 'checks' }
+export interface RunningItem { taskId: string; code?: string; name: string; agent: string; computer: string; state: 'working' | 'queued' | 'idle'; activity?: string; phase?: 'build' | 'checks' }
 
 export interface SparkyStatus {
   at: number
@@ -384,6 +384,7 @@ export interface StatusInput {
   /** This computer's name. */
   here: string
   now: number
+  mergeStall?: MergeStall
   since?: number
   freeComputers?: string[]
   /** The groups the project's desk shows; every group when absent. */
@@ -429,9 +430,10 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
     .map(task => {
       const run = workByTask.get(task.id)
       const agent = (task.agentId === undefined ? undefined : input.agentName(task.agentId, task.ownerNode)) ?? task.agentName ?? 'An agent'
-      const state: RunningItem['state'] = (run?.state ?? task.dispatchState) === 'queued' ? 'queued' : 'working'
+      const currentState = run?.state ?? task.dispatchState
+      const state: RunningItem['state'] = currentState === 'queued' || currentState === 'working' ? currentState : 'idle'
       const activity = builderWait(task) ?? (run?.activity === undefined ? undefined : cut(run.activity))
-      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(activity === undefined ? {} : { activity }), ...(details && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
+      return { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, agent, computer: shortNodeName(details?.computers.get(task.ownerNode ?? '') ?? task.ownerName ?? input.here), state, ...(activity === undefined ? {} : { activity }), ...(details && state !== 'idle' && { phase: run?.phase === 'checks' ? 'checks' as const : 'build' as const }) }
     })
   const runningIds = new Set(running.map(each => each.taskId))
 
@@ -498,6 +500,10 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
 
   const taskIds = new Set(tasks.map(task => task.id))
   const groupedItems = [...items.values()].filter(item => item.taskId === undefined || taskIds.has(item.taskId))
+  if (input.mergeStall !== undefined) groupedItems.push({
+    decision: 'decide', name: 'Merge turn stalled', reason: input.mergeStall.text,
+    since: input.mergeStall.since, personAction: 'Check the project merge turn.',
+  })
   const groups: StatusGroup[] = DECISIONS.flatMap(decision => {
     const all = groupedItems.filter(item => item.decision === decision)
       .map(({ decision: _decision, ...item }) => item).sort(byCode)

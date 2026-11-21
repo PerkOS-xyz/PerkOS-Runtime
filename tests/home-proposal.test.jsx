@@ -247,6 +247,37 @@ it('displays the latest exchange in the voice panel and omits proposal metadata'
   expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.home-sparky-glow, \.home-sparky-wave i \{ animation: none/)
 })
 
+it('shows the age of the answer under the headline', async () => {
+  const at = Date.now() - 86_400_000
+  const history = [
+    { role: 'user', content: 'What next?', at: at - 86_400_000 },
+    { role: 'assistant', content: 'The Cafe site is halfway done.', at },
+  ]
+  await home(history)
+  const headline = container.querySelector('.home-sparky-reply')
+  expect(headline.nextElementSibling.textContent).toBe('Answered 1 d ago')
+
+  await home(history, { chatId: 'sparky', turnId: 't', source: 'fake', text: 'Here is the latest.', tools: [], approvals: [] })
+  expect(headline.parentElement.textContent).not.toContain('Answered')
+})
+
+it.each(['closed card', 'result message'])('marks a proposal answer as already decided given a %s', async state => {
+  const proposal = {
+    id: 'proposal', role: 'assistant', content: "I've put this task on a card for you to confirm.", at: 3,
+    card: { kind: 'proposal', intro: '', rows: [], available: true },
+  }
+  await home([proposal])
+  const words = container.querySelector('.home-sparky-words')
+  expect(words.textContent).not.toContain('This card was already decided.')
+
+  await home(state === 'closed card'
+    ? [{ ...proposal, card: { ...proposal.card, available: false } }]
+    : [{ id: 'result-proposal', role: 'assistant', content: 'Task added.', at: 2 }, proposal])
+  expect(words.querySelector('.home-sparky-reply').textContent).toBe(proposal.content)
+  expect(words.textContent).toContain('This card was already decided.')
+  expect(container.querySelector('.sparky-proposal-buttons')).toBeNull()
+})
+
 it('offers the first day its own starts until there is a project', async () => {
   const empty = { ...summary, projects: [] }
   const question = () => container.querySelector('.home-sparky-reply').textContent

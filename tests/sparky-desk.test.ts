@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, parseProposal, splitProposal, proposalDecision } from '../src/shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -15,6 +15,8 @@ import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import type { WorkloadCharts } from '../src/shared/sparky-workload'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { activeMergeStalls } from '../src/main/merge-stall'
+import { overview } from '../src/coordinator/overview'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
@@ -1086,6 +1088,20 @@ describe('Sparky proposals', () => {
     expect(() => parseProposal(json)).toThrow(rule)
   })
 
+  it('includes the task name rule in both proposal briefs', () => {
+    expect(proposalBrief).toContain(taskNameRule)
+    expect(homeProposalBrief).toContain(taskNameRule)
+  })
+
+  it.each([
+    ['empty', '  ', 'The prompt is empty.'],
+    ['too long', 'x'.repeat(8001), 'The prompt is too long. Use at most 8000 characters.'],
+    ['not text', 42, 'The prompt must be text.'],
+  ])('explains why a prompt was refused when it is %s', (_description, prompt, reason) => {
+    const json = JSON.stringify([{ kind: 'create', name: 'Check checkout', prompt }])
+    expect(() => parseProposal(json)).toThrow(reason)
+  })
+
   it.each([false, true])('retries an invalid task name once and shows the corrected card (Home: %s)', async home => {
     const ctx = await core()
     try {
@@ -1906,6 +1922,11 @@ describe('Sparky proposals', () => {
       const { project } = stuck(ctx)
       const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bakery' })
       const proposal = await offerAtHome(ctx, [{ project: other.id, kind: 'create', name: 'Menu' }], 'Add Menu to Bakery.')
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const chatId = sparkyOf(ctx.bots.list())!.id
+      const history = () => api['chats.history']!(chatId) as ChatMessage[]
+      const card = () => history().find(message => message.id === proposal.reply?.id)?.card
+      expect(card()).toMatchObject({ kind: 'proposal', available: true })
       expect(requests.at(-1)?.bot.instructions).toContain(other.id)
       expect(proposal.reply?.card).toMatchObject({
         kind: 'proposal', available: true, rows: [{ label: expect.stringMatching(/^Create Menu in Bakery /) }],
@@ -1915,7 +1936,8 @@ describe('Sparky proposals', () => {
       await Promise.all([proposal.decide(true), expect(proposal.decide(true)).rejects.toThrow('no longer available')])
       expect(ctx.projects.board(other.id).map(task => task.name)).toEqual(['Menu'])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
-      expect(proposal.history().at(-1)?.content).toContain('Done: Create Menu in Bakery')
+      expect(history().at(-1)?.content).toContain('Done: Create Menu in Bakery')
+      expect(card()).toMatchObject({ kind: 'proposal', available: false })
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -2205,6 +2227,26 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('returns the active window merge stall to a connected coordinator', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const alert = { since: Date.now() - 31 * 60_000, at: Date.now(), text: 'The merge turn cannot be read.' }
+      activeMergeStalls(ctx).set(project.id, alert)
+      const host: ApiHost = { openExternal: async () => {}, pickFolder: async () => undefined, scope: 'coordinate', local: false }
+      const api = createApi(ctx, host).handlers
+      const readOverview = () => overview({
+        call: async <T>(method: string, args: unknown[] = []) => await api[method]!(...args) as T,
+      })
+      expect((await readOverview()).needsPerson).toContainEqual({
+        project: { id: project.id, name: project.name },
+        name: 'Merge turn stalled', reason: alert.text, since: alert.since, action: 'Check the project merge turn.',
+      })
+      activeMergeStalls(ctx).delete(project.id)
+      expect((await readOverview()).needsPerson.some(item => item.reason === alert.text)).toBe(false)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('settles a proposal at stream EOF and keeps it confirmable after reopening the runtime', async () => {
     const ctx = await core()
     let projectId: string
@@ -2363,6 +2405,7 @@ describe('Sparky proposals', () => {
         ['reviewRoundLimit', 4, '3', '4'],
         ['router', 'here', 'Nobody', name + ' (task moves off)'],
         ['routerMoves', true, name + ' (task moves off)', name + ' (task moves on)'],
+        ['excludedBuildAgents', [nodeId + ':' + agent.id], 'None', nodeId + ':' + agent.id],
         ['merger', { nodeId, agentId: agent.id }, 'You, on GitHub', agent.name + ' on ' + name.split(' · ')[0]],
         ['mergeAfterApproval', true, 'Ask me to merge', 'Merge on its own'],
         ['mergeMaxLines', 900, '700 lines', '900 lines'],
@@ -2384,6 +2427,7 @@ describe('Sparky proposals', () => {
         merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
         checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
         mergeSensitivePaths: ['private/**'],
+        excludedBuildAgents: [nodeId + ':' + agent.id],
       })
       expect(ctx.projects.project(project.id)?.access).toBe(before.access)
       const person = await offer(ctx, project.id, [
@@ -2673,7 +2717,7 @@ describe('Sparky proposals', () => {
     const acceptance = 'A'.repeat(4000)
     const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
     expect(parseProposal(proposal(' ' + acceptance + ' '))).toMatchObject([{ acceptance }])
-    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('Invalid acceptance')
+    expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('The acceptance is too long. Use at most 4000 characters.')
   })
 
   const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'

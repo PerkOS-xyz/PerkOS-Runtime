@@ -11,6 +11,7 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
   show = show
 } }))
 import { notifyLinkRequests, notifyWork, showNotice } from '../src/main/notify'
+import { activeMergeStalls } from '../src/main/merge-stall'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
@@ -223,7 +224,7 @@ function watchMerges(initial: Task[]) {
   const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send, on, removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   return {
-    events, stop,
+    events, stop, active: activeMergeStalls(ctx as unknown as Context),
     reload() {
       on.mock.calls.find(([event]) => event === 'did-finish-load')![1]()
     },
@@ -257,6 +258,7 @@ it('raises one alert for the project after 30 minutes, carries it across retries
         text: '2 approved tasks have been waiting for the merge turn since 2026-11-21 02:07 UTC. Last merge at 2026-11-21 02:00 UTC. TASK-343 holds the merge turn.',
       },
     }])
+    expect(watch.active.get('p')).toBe(watch.events[0]?.alert)
 
     vi.advanceTimersByTime(59 * minute)
     expect(watch.events).toHaveLength(1)
@@ -266,6 +268,7 @@ it('raises one alert for the project after 30 minutes, carries it across retries
 
     watch.change([first, second, previous, merged('new', Date.now())])
     expect(watch.events.at(-1)).toEqual({ type: 'merge/stall', projectId: 'p' })
+    expect(watch.active.has('p')).toBe(false)
     vi.advanceTimersByTime(29 * minute)
     expect(watch.events).toHaveLength(3)
   } finally { watch.stop() }

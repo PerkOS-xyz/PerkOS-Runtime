@@ -25,6 +25,11 @@ let projectRouter: typeof router | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
 const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
+const question = { id: 'question', taskId: task.id, text: 'Which color should we use?' }
+const ruleProposal = {
+  id: 'rule', taskId: task.id, text: 'Record test results.',
+  action: { kind: 'accept-rule', label: 'Accept', rule: 'Record test results.' },
+}
 const image = { id: 'a'.repeat(64), name: 'board.png', width: 1280, height: 800 }
 const pngData = 'iVBORw0KGgoAAAANSUhEUg=='
 const capturedTask = {
@@ -61,7 +66,11 @@ beforeEach(async () => {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
           merged: [{ taskId: 'merged', code: 'TASK-3', name: 'Shipped', at: 900 }],
-          running: [{ taskId: 'live', code: 'TASK-4', name: 'Building', agent: 'Builder', computer: 'Other computer', state: 'working' }],
+          running: [
+            { taskId: 'live', code: 'TASK-4', name: 'Building', agent: 'Builder', computer: 'Other computer', state: 'working' },
+            { taskId: 'queued', code: 'TASK-5', name: 'Waiting for a builder', agent: 'Builder', computer: 'This computer', state: 'queued' },
+            { taskId: 'idle', code: 'TASK-6', name: 'Moved by hand', agent: 'Builder', computer: 'This computer', state: 'idle' },
+          ],
           groups: [
             { decision: 'checks', items: [{ taskId: 'task-id', code: 'TASK-1', name: 'Build', reason: 'Checks failed.', causeCode: 'checks-failed', since: 500, repairing: false, personAction: 'Send back from the task card.' }] },
             { decision: 'running', items: [{ taskId: 'retry', reason: 'The merge runs again by itself.', causeCode: 'merge-check-timeout', since: 600, repairing: true }] },
@@ -71,6 +80,12 @@ beforeEach(async () => {
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
         'tasks.list': message.args[0] === 'project' ? [capturedTask, movedTask] : [],
+        'coordination.get': { messages: [
+          { ...question, to: 'person' },
+          { ...ruleProposal, to: 'person' },
+          { ...ruleProposal, id: 'settled-rule', to: 'person', ok: true },
+          { ...question, id: 'lead-question', to: 'lead' },
+        ] },
         'proof.image': pngData,
         'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
         'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240', state: 'offline', lastSeenAt: 700 }],
@@ -166,6 +181,17 @@ it('refuses an agent without its computer', async () => {
   await client.pair('123456')
   await expect(callTool(client, 'task_create', { ...draft, agent: 'agent' })).rejects.toThrow('Give the computer of that agent too.')
   expect(calls).toEqual([])
+})
+
+it('reads open questions by default and open rule proposals when requested', async () => {
+  await client.pair('123456')
+  const input = { project: 'project' }
+  const questions = [{ id: question.id, task: task.id, text: question.text }]
+  expect(await callTool(client, 'sparky_questions', input)).toEqual(questions)
+  expect(await callTool(client, 'sparky_questions', { ...input, rules: false })).toEqual(questions)
+  expect(await callTool(client, 'sparky_questions', { ...input, rules: true })).toEqual([
+    { id: ruleProposal.id, task: task.id, text: ruleProposal.text, action: ruleProposal.action },
+  ])
 })
 
 it('shows pins and move notices on the board when present', async () => {
@@ -279,10 +305,15 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   send(5, 'tools/call', { name: 'overview', arguments: {} })
   const overview = JSON.parse((await response(5)).result.content[0].text)
   expect(overview.summary).toContain('TASK-1 (Send back from the task card)')
+  expect(overview.summary).toContain('1 tasks are running on Other computer and 1 are queued. 1 task is idle in In progress.')
   expect(overview.summary).not.toContain('\n')
   expect(overview).toMatchObject({
     needsPerson: [{ code: 'TASK-1', action: 'Send back from the task card.' }],
-    running: [{ code: 'TASK-4', agent: 'Builder', computer: 'Other computer', phase: 'build' }],
+    running: [
+      { code: 'TASK-4', agent: 'Builder', computer: 'Other computer', state: 'working', phase: 'build' },
+      { code: 'TASK-5', state: 'queued', phase: 'build' },
+      { code: 'TASK-6', state: 'idle' },
+    ],
     stuck: [{ causeCode: 'checks-failed', since: 500, repairing: false }, { causeCode: 'merge-check-timeout', since: 600, repairing: true }],
     lastMerges: [{ code: 'TASK-3', at: 900 }],
     computers: [
@@ -291,11 +322,16 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     ],
     failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
+  expect(overview.running[2]).not.toHaveProperty('phase')
   expect(calls.map(call => call.method)).not.toContain('logs.query')
   send(6, 'tools/call', { name: 'task_capture', arguments: { project: 'project', task: 'TASK-1', image: image.id } })
   expect((await response(6)).result).toEqual({ content: [{ type: 'image', mimeType: 'image/png', data: pngData }] })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'proof.image', args: [task.id, image.id, task.projectId] }))
   expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
+  expect(listed.find(t => t.name === 'project_set_setting')).toMatchObject({
+    description: expect.stringContaining('excludedBuildAgents takes a list of computerId:agentId strings'),
+    inputSchema: { properties: { value: { type: expect.arrayContaining(['array']), items: { type: 'string' } } } },
+  })
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
   const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }

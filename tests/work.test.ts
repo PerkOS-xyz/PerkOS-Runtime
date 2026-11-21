@@ -931,7 +931,17 @@ it('asks for focused builder tests when the app runs Tests', async () => {
       expect(text).not.toContain('If you find that out while working')
       expect(text).not.toContain('To propose a split')
     }
-    expect(size(workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } }))).toBeUndefined()
+    const unlimited = workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } })
+    expect(size(unlimited)).toBeUndefined()
+    for (const parts of [configured, unlimited]) {
+      expect(parts.find(part => part.name === 'Task scope')).toMatchObject({
+        required: true,
+        text: expect.stringContaining('editing only the named files and their tests when the task names files'),
+      })
+      expect(parts.find(part => part.name === 'Task scope')?.text).toContain(
+        'If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+      )
+    }
     expect(size(configured)?.text).toContain('If you find that out while working')
     expect(size(configured)?.text).toContain('Never leave out tests or required work to fit')
 
@@ -953,6 +963,25 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     expect(workContext({ ...folder, checkLabels: ['Typecheck'] })).toEqual(original)
     expect(workContext({ ...input, checkLabels: ['Tests'] })).toEqual(workContext(input))
     expect(workContext({ ...folder, checkLabels: ['Lint', 'Tests'] }).at(-1)!.text).toContain('the app runs Lint and Tests on this folder')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('lets a builder choose the files when the task names none', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Fix the release')
+    const parts = workContext({
+      project: ctx.projects.project(item.projectId)!,
+      business: 'Test',
+      task: { ...item, prompt: 'Fix the release checks.' },
+      agent: ctx.bots.list().find(bot => bot.id === scout)!,
+    })
+    expect(parts.find(part => part.name === 'Task scope')?.text.split('. ')[0]).toContain(
+      'choosing the smallest set of files that completes the task when it names none',
+    )
   } finally {
     await ctx.fiber.dispose()
   }
@@ -1402,6 +1431,33 @@ describe('agents working their tasks', () => {
       ctx.nodes.updater = { updating: true, holdingStarts: true, beforeWork: async () => true } as AutoUpdate
       expect(await ctx.work.checkMerges()).toBe(1)
       expect(ctx.projects.task(parent.id)?.status).toBe('Done')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([true, false])('checks a Review branch with no recorded PR (merged match: %s)', async found => {
+    const pr = { state: 'MERGED', number: 1, title: 'Feature', url: 'https://github.com/test/repo/pull/1' }
+    const find = vi.fn(async () => found ? pr : undefined)
+    const view = vi.fn(async () => pr)
+    const ctx = await core({ find, view, open: async () => { throw new Error('Unexpected PR opening') } })
+    try {
+      const item = setup(ctx).task('Feature')
+      ctx.projects.setReview(item.projectId, 'person')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { status: 'Review', branch: 'feature', pushRepo: 'test/repo' })
+      const before = ctx.projects.task(item.id)
+      expect(await ctx.work.checkMerges()).toBe(found ? 1 : 0)
+      expect(find).toHaveBeenCalledWith(dataDir, { github: 'test/repo', branch: 'feature' }, 'merged')
+      if (found) {
+        expect(view).toHaveBeenCalledWith(dataDir, pr.url)
+        expect(ctx.projects.task(item.id)).toMatchObject({
+          status: 'Done', pr: pr.url, proof: [expect.objectContaining({ label: 'Merged', note: pr.url })],
+        })
+      } else {
+        expect(await ctx.work.checkMerges()).toBe(0)
+        expect(find).toHaveBeenCalledTimes(1)
+        expect(view).not.toHaveBeenCalled()
+        expect(ctx.projects.task(item.id)).toEqual(before)
+      }
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -2001,6 +2057,44 @@ describe('agents working their tasks', () => {
     const loose = ctx.projects.createTask({ projectId: project?.id ?? '', name: 'Nobody yet' })
     expect(() => ctx.work.start(loose.id)).toThrow('Give the task to an agent first.')
     await ctx.fiber.dispose()
+  })
+
+  it('returns an In progress task without a run to Backlog and logs who stopped it', async () => {
+    const ctx = await core(undefined, undefined, undefined, true)
+    try {
+      const item = setup(ctx).task('Write the menu')
+      ctx.projects.record(item.id, { status: 'In progress', waitNotice: 'Waiting for the builder.' })
+      expect(ctx.work.states()).toEqual([])
+      const changed = vi.fn()
+      ctx.on('work/changed', changed)
+
+      ctx.work.stop(item.id, { kind: 'computer', nodeId: 'studio', for: { kind: 'coordinator', name: 'Helper' } })
+
+      const stopped = ctx.projects.task(item.id)
+      expect(stopped).toMatchObject({ status: 'Backlog', dispatchState: 'held', reviewNotice: 'Stopped by the person.' })
+      expect(stopped?.waitNotice).toBeUndefined()
+      expect(changed).toHaveBeenCalled()
+      expect((await ctx.log.query({ eventPrefix: 'task.stopped' })).entries).toMatchObject([
+        { taskId: item.id, projectId: item.projectId, by: 'computer:studio/coordinator:Helper' },
+      ])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('leaves a task in another column unchanged when there is no run', async () => {
+    const ctx = await core(undefined, undefined, undefined, true)
+    try {
+      const item = setup(ctx).task('Write the menu')
+      const before = ctx.projects.record(item.id, { status: 'Review', reviewNotice: 'Ready for review.' })
+
+      ctx.work.stop(item.id)
+
+      expect(ctx.projects.task(item.id)).toEqual(before)
+      expect((await ctx.log.query({ eventPrefix: 'task.stopped' })).entries).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 
   it('asks Sparky for a plan for the project\'s team and adds nothing until the person accepts', async () => {

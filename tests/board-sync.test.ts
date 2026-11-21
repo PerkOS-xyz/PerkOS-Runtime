@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Brakes, PAUSED } from '../src/main/core/brakes'
@@ -74,6 +75,79 @@ afterEach(async () => {
 })
 
 describe('one board across linked computers', () => {
+  it('lowers a linked computer’s builder limit from the window and reads back the setting', async () => {
+    const source = await machine(false)
+    const target = await machine(true)
+    target.ctx.work.setBuilderLimit(3)
+    const node = await linkComputers(source.ctx.nodes, target.remote!)
+    const api = createApi(source.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      await until(() => source.ctx.nodes.list().some(each => each.id === node.id && each.state === 'online' && each.builderLimitEditable === true))
+      const call = api.handlers['nodes.call']!
+      expect(await call(node.id, 'nodes.builderStatus', [])).toMatchObject({ setting: 3 })
+      expect(await call(node.id, 'nodes.setBuilderLimit', [2])).toBe(2)
+      expect(await call(node.id, 'nodes.builderStatus', [])).toMatchObject({ setting: 2 })
+    } finally {
+      api.dispose()
+    }
+  }, 20_000)
+
+  it('refuses a paired coordinator’s request to change a linked computer’s builder limit', async () => {
+    const source = await machine(true)
+    const target = await machine(true)
+    target.ctx.work.setBuilderLimit(3)
+    const node = await linkComputers(source.ctx.nodes, target.remote!)
+    await until(() => source.ctx.nodes.list().some(each => each.id === node.id && each.state === 'online' && each.builderLimitEditable === true))
+    const base = `127.0.0.1:${source.port}`
+    const paired = await fetch(`http://${base}/pair`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: source.remote!.pair().pairing?.code, name: 'Coordinator', scope: 'coordinate' }),
+    })
+    expect(paired.status).toBe(200)
+    const { token } = await paired.json() as { token: string }
+    expect(source.remote!.status().devices).toContainEqual(expect.objectContaining({ name: 'Coordinator', scope: 'coordinate' }))
+
+    const socket = new WebSocket(`ws://${base}/ws`, { headers: { authorization: `Bearer ${token}` } })
+    try {
+      const reply = await new Promise<{ error?: string }>((resolve, reject) => {
+        socket.once('error', reject)
+        socket.once('open', () => {
+          socket.send(JSON.stringify({ id: 1, method: 'nodes.call', args: [node.id, 'nodes.setBuilderLimit', [2]] }))
+        })
+        socket.on('message', raw => {
+          const message = JSON.parse(String(raw))
+          if (message.id === 1) resolve(message)
+        })
+      })
+      expect(reply.error).toContain('Do this in PerkOS Runtime on the computer itself')
+      expect(target.ctx.work.getBuilderLimit()).toBe(3)
+    } finally {
+      socket.close()
+    }
+  }, 20_000)
+
+  it('reports the linked builder limit as read-only and refuses edits without settings permission', async () => {
+    const source = await machine(false)
+    const target = await machine(true)
+    target.ctx.work.setBuilderLimit(3)
+    const node = await linkComputers(source.ctx.nodes, target.remote!)
+    const api = createApi(source.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      const list = () => source.ctx.nodes.list().find(each => each.id === node.id)
+      await until(() => list()?.state === 'online' && list()?.builderLimitEditable === true)
+      const device = target.remote!.status().devices[0]!
+      target.remote!.setLinkPermission(device.id, { agents: 'all', projects: 'all', may: ['see state'] })
+      await until(() => list()?.state === 'online' && list()?.builderLimitEditable === false)
+      expect(await api.handlers['nodes.list']!()).toContainEqual(expect.objectContaining({ id: node.id, builderLimitEditable: false }))
+      const call = api.handlers['nodes.call']!
+      await expect(call(node.id, 'nodes.setBuilderLimit', [2])).rejects.toThrow('This computer is not allowed to change folders and settings here.')
+      expect(await call(node.id, 'nodes.builderStatus', [])).toMatchObject({ setting: 3 })
+    } finally {
+      api.dispose()
+    }
+  }, 20_000)
+
   it.each(['free', 'updating', 'paused', 'full'] as const)('hands off a queued build to a %s computer', async destination => {
     let release!: () => void
     const blocked = new Promise<void>(resolve => { release = resolve })

@@ -79,6 +79,8 @@ export interface ApiHost {
   scope?: DeviceScope
   /** With `scope` coordinate: the person let this device create and edit agents (Settings, Devices). */
   manageAgents?: boolean
+  /** With `scope` coordinate: the person let this paired device delete projects here. */
+  removeProjects?: boolean
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -143,6 +145,9 @@ export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'da
 
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
+
+const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
+const COORDINATOR_NO_LINKED_PROJECT_REMOVAL = 'A coordinator can only delete projects on the computer it is paired with.'
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -263,6 +268,7 @@ function projectSettings(project: Project) {
     reviewRoundLimit: project.reviewRoundLimit ?? REVIEW_ROUND_CAP,
     router: router === undefined ? null : { nodeId: router.nodeId, name: router.name },
     routerMoves: router?.moves === true,
+    excludedBuildAgents: project.excludedBuildAgents ?? [],
     merger: project.merger ?? null,
     mergeAfterApproval: project.mergeAfterApproval === true,
     autoRun: project.autoRun === true,
@@ -466,7 +472,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
   }, projectId, includeOpenTasks)
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
-  const projectActions: Record<SettingCall[0] | 'projects.closeCycle', (...args: unknown[]) => Project> = {
+  const updateProject = (id: unknown, patch: unknown) => ctx.projects.update(text(id, 'project'), projectPatch(patch))
+  const projectActions: Record<Exclude<SettingCall[0], 'projects.update'> | 'projects.closeCycle', (...args: unknown[]) => Project> = {
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
@@ -604,8 +611,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       name: text(field(value, 'name'), 'name'),
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
     }),
-    'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
+    'projects.update': updateProject,
     'projects.remove': id => {
+      if (coordinate) {
+        if (!paired) throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
+        if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_PROJECT_REMOVAL)
+      }
       for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
       ctx.projectChat.remove(text(id, 'project'))
       ctx.projects.remove(text(id, 'project'))
@@ -664,7 +675,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const project = projectForAction(id)
       const computers = action.field === 'merger' || action.field === 'router' ? assignments(ctx, project) : []
       const [method, ...args] = checkSetting({ ...project }, computers, action).call
-      const updated = projectActions[method](...args)
+      const updated = method === 'projects.update' ? updateProject(args[0], args[1]) : projectActions[method](...args)
       ctx.get('log')?.write('info', 'project.setting_changed', {
         projectId: project.id, by, data: { field: action.field, value: action.value },
       })
@@ -819,13 +830,18 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.sendBack': (id, note) => {
       const taskId = text(id, 'task')
       const feedback = text(note, 'note')
+      const cancelReview = (task: Task | undefined) => {
+        if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
+          ctx.projects.decide(task.id, {}, by)
+        }
+      }
       const task = ctx.projects.task(taskId)
       // Cancel any review on this computer immediately when the builder is elsewhere.
-      if (task && !ctx.projects.owns(task)) ctx.projects.decide(taskId, {})
+      if (task && !ctx.projects.owns(task)) cancelReview(task)
       return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
         const editing = ctx.work.finishTaskEditing(taskId)
         if (editing) await editing
-        ctx.projects.decide(taskId, {})
+        cancelReview(ctx.projects.task(taskId))
         ctx.work.sendBack(taskId, feedback, 'person', by)
       })
     },
@@ -1019,7 +1035,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.connections.disconnect(text(providerId, 'provider'))
     },
-    'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
+    'chats.history': botId => {
+      const id = text(botId, 'agent')
+      return ctx.sparkyDesk?.chatHistory(id, host.local) ?? ctx.chats.history(id)
+    },
     'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
@@ -1309,6 +1328,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
+      if (coordinate && method === 'projects.remove') throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer
       // checks the fields and its lists, and both journals keep it.
       if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
@@ -1375,6 +1395,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // Only the person at this computer's window lets a device manage agents: never a device, not even for itself.
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
+    },
+    'remote.setRemoveProjects': (deviceId, on) => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setRemoveProjects(text(deviceId, 'device'), on === true)
     },
     'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
     'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),

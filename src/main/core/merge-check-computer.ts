@@ -42,24 +42,24 @@ export function fastestCheckComputer(computers: MergeCheckComputer[]): MergeChec
   return computers.sort((a, b) => score(a) - score(b) || a.id.localeCompare(b.id))[0]
 }
 
-/** Use recent successful merge checks recorded on this computer, including those it ran for peers. */
+/** Use recent successful merge suites that ran in full on this computer, including those it ran for peers. */
 export async function typicalCheckTime(log: Log | undefined, projectId: string): Promise<number | undefined> {
   const page = await log?.query({
     projectId, eventPrefix: 'check.finished', limit: 200,
     from: new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString(),
   }).catch(() => undefined) // Silent: the default estimate still bounds the turn when journal history is unavailable.
-  const suites = new Map<string, { ms: number; failed: boolean }>()
+  const suites = new Map<string, { ms: number; excluded: boolean }>()
   for (const entry of page?.entries ?? []) {
     const tree = field(entry.data, 'tree')
-    if (field(entry.data, 'kind') !== 'merge' || typeof tree !== 'string' || field(entry.data, 'reused') === true) continue
+    if (field(entry.data, 'kind') !== 'merge' || typeof tree !== 'string') continue
     const key = JSON.stringify([entry.taskId, tree])
-    const suite = suites.get(key) ?? { ms: 0, failed: false }
+    const suite = suites.get(key) ?? { ms: 0, excluded: false }
     const ms = field(entry.data, 'durationMs')
     if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) suite.ms += ms
-    if (field(entry.data, 'status') !== 'passed') suite.failed = true
+    if (field(entry.data, 'status') !== 'passed' || field(entry.data, 'reused') === true) suite.excluded = true
     suites.set(key, suite)
   }
-  const recent = [...suites.values()].filter(suite => !suite.failed && suite.ms > 0).slice(0, 9)
+  const recent = [...suites.values()].filter(suite => !suite.excluded && suite.ms > 0).slice(0, 9)
     .map(suite => suite.ms).sort((a, b) => a - b)
   return recent[Math.floor(recent.length / 2)]
 }

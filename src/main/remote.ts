@@ -122,6 +122,8 @@ interface Device {
   scope?: DeviceScope
   /** For a device that coordinates: the person let it create and edit agents. Off unless they turned it on. */
   manageAgents?: boolean
+  /** For a device that coordinates: the person let it delete projects on this computer. */
+  removeProjects?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   proofRequired?: true
@@ -459,6 +461,7 @@ export class RemoteAccess {
           scope: paired?.scope ?? 'act',
           ...(paired === undefined ? {} : { device: paired.name }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
+          ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
         } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
@@ -684,6 +687,7 @@ export class RemoteAccess {
           encrypted: device.encrypted ?? (device.tlsRequired === true || device.lastSeenAt === undefined ? undefined : false),
         }),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.removeProjects === true ? { removeProjects: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -849,12 +853,12 @@ export class RemoteAccess {
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
     if (device.mcp === true && scope === 'act') throw new Error('An MCP agent can look or coordinate.')
-    // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
-    // the person turns it on again.
+    // A device that stops coordinating loses its coordinator permissions.
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
-      const { manageAgents: _manageAgents, ...rest } = each
-      return scope === 'coordinate' && each.manageAgents === true ? { ...rest, scope, manageAgents: true } : { ...rest, scope }
+      if (scope === 'coordinate') return { ...each, scope }
+      const { manageAgents: _manageAgents, removeProjects: _removeProjects, ...rest } = each
+      return { ...rest, scope }
     }))
     return this.restart(deviceId)
   }
@@ -874,6 +878,20 @@ export class RemoteAccess {
       if (each.id !== deviceId) return each
       const { manageAgents: _manageAgents, ...rest } = each
       return on ? { ...rest, manageAgents: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /** Change whether a coordinating device may delete projects on this computer. */
+  setRemoveProjects(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let delete projects.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { removeProjects: _removeProjects, ...rest } = each
+      return on ? { ...rest, removeProjects: true } : rest
     }))
     return this.restart(deviceId)
   }

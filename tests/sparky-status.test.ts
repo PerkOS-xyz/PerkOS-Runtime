@@ -47,6 +47,20 @@ const group = (status: SparkyStatus, decision: string) => status.groups.find(eac
 const codes = (status: SparkyStatus, decision: string) => group(status, decision)?.items.map(item => item.code ?? item.name)
 
 describe("a project's status for its Sparky chat", () => {
+  it('lists an active merge stall among what needs the person with the window text', () => {
+    const mergeStall = {
+      since: NOW - HOUR, at: NOW,
+      text: '6 approved tasks have been waiting for the merge turn since 2027-01-15 07:00 UTC. No merge recorded. The merge turn cannot be read.',
+    }
+    const input = { tasks: [], messages: [], work: [], mergeStall }
+    const status = snapshot(input)
+    expect(status.summary?.needsYou).toEqual([mergeStall.text])
+    expect(group(status, 'decide')?.items).toMatchObject([{
+      name: 'Merge turn stalled', reason: mergeStall.text, since: mergeStall.since, personAction: expect.any(String),
+    }])
+    expect(snapshot({ ...input, mergeStall: undefined }).summary?.needsYou).toEqual([])
+  })
+
   it('uses the same task scope and open questions in the headline and decision groups', () => {
     const input = {
       project: { ...project, currentCycleId: 'p:cycle:2' },
@@ -149,6 +163,15 @@ describe("a project's status for its Sparky chat", () => {
     expect(text).toContain('Merged in the last 24 hours: 1. Latest: TASK-1 Task 1 (PR #12)')
     expect(text).toContain('TASK-10 Task 10 · Running npm test · Builder · Mac mini')
     expect(text).toContain('Needs you: TASK-3')
+  })
+
+  it('reports tasks moved to In progress by hand as idle', () => {
+    const status = snapshot({
+      tasks: [task(14, { status: 'In progress', result: undefined })],
+      details: { complete: true, changedAt: () => undefined, offline: new Map(), computers: new Map() },
+    })
+    expect(status.running).toMatchObject([{ taskId: 't14', state: 'idle' }])
+    expect(status.running[0]).not.toHaveProperty('phase')
   })
 
   it.each(['person', undefined] as const)('keeps a person-approved open PR in the merging group (approvalBy=%s)', approvalBy => {
