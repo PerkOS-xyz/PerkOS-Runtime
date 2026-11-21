@@ -150,7 +150,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         { names: ['Microphone', 'Test the microphone'], content: <MicrophoneTest shot={voiceShot} /> },
         { names: ['Hear the voice', 'English voice', 'Spanish voice'], content: <VoiceSample shot={voiceShot} /> },
       ],
-      devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'Unpair'], content: <DevicesSection /> }],
+      devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'May delete projects', 'Unpair'], content: <DevicesSection /> }],
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
     }} />
