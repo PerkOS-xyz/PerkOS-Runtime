@@ -535,16 +535,20 @@ describe("a project's own chat with Sparky", () => {
         projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
       })
       const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
-      const active = Array.from({ length: 70 }, (_, index) => {
+      // Supply a large board without timing the shared store's task creation.
+      const active = Array.from({ length: 70 }, (_, index): Task => {
         const status = index % 3 === 0 ? 'In progress' : 'Review'
-        const dispatch = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
-        const task = ctx.projects.createTask({ projectId: project.id, name: 'Board task ' + index, agentId: agent, ownerNode: computer })
-        ctx.projects.record(task.id, { status, dispatchState: dispatch })
-        return { task: task.code, name: task.name, status, agent, computer, dispatch }
+        const dispatchState = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
+        return {
+          ...open, id: 'board-task-' + index, code: 'BOARD-' + index, name: 'Board task ' + index,
+          status, dispatchState, agentId: agent, ownerNode: computer,
+        }
       })
       ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
       const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
       ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
+      const board = ctx.projects.board.bind(ctx.projects)
+      vi.spyOn(ctx.projects, 'board').mockImplementation(id => id === project.id ? [...board(id), ...active] : board(id))
       ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
@@ -557,7 +561,9 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).toContain(JSON.stringify({
         task: open.code, name: open.name, status: 'Backlog', agent: null, computer: null,
       }))
-      for (const row of active) expect(instructions).toContain(JSON.stringify(row))
+      for (const row of active) expect(instructions).toContain(JSON.stringify({
+        task: row.code, name: row.name, status: row.status, agent, computer, dispatch: row.dispatchState,
+      }))
       expect(instructions).not.toContain('Additional tasks omitted')
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
@@ -779,6 +785,7 @@ describe("a project's own chat with Sparky", () => {
     const second = ctx.projects.createTask({ projectId: project.id, name: 'Price list', priority: 'Low' })
     const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bakery' })
     const bread = ctx.projects.createTask({ projectId: other.id, name: 'Bread menu' })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const at = Date.now()
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'needs-you', at })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: second.id, code: second.code, name: second.name, milestone: 'merged', at })
@@ -789,7 +796,9 @@ describe("a project's own chat with Sparky", () => {
     // Something a turn starting does not count as news.
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'started', at })
 
-    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1 && cards(ctx.sparkyDesk.history(other.id), 'news').length === 1)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
+    expect(cards(ctx.sparkyDesk.history(other.id), 'news')).toHaveLength(1)
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
     expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['needs-you', task.id], ['merged', second.id]])
@@ -800,9 +809,10 @@ describe("a project's own chat with Sparky", () => {
 
     // Within the minute, the next news waits for it to pass, then comes as one message.
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: project.id, taskId: task.id, code: task.code, name: task.name, milestone: 'approved', at: at + 1, by: 'reviewer' })
-    await wait(80)
+    await vi.advanceTimersByTimeAsync(249)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
-    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')[1]?.content).toBe(`${task.code} Checkout page: Approved by its reviewer.`)
     await ctx.fiber.dispose()
   })
