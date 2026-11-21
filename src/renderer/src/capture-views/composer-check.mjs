@@ -3,8 +3,8 @@
  * @param context - the capture context.
  * @param box - where the box is: `home` for Home, else the desk room; the panel width and the state to leave it in.
  */
-export async function checkComposer({ contents }, { home = false, room, width, state }) {
-  await contents.executeJavaScript(`(async () => {
+export async function checkComposer({ contents, view }, { home = false, room, width, state }) {
+  const onlineModelGap = await contents.executeJavaScript(`(async () => {
     const home = ${home}
     const panel = document.querySelector(home ? '.home-sparky' : '.desk-right[data-open="true"]')
     const box = panel.querySelector('.composer-box')
@@ -56,12 +56,17 @@ export async function checkComposer({ contents }, { home = false, room, width, s
       const words = panel.querySelector('.home-sparky-words')
       const chips = panel.querySelector('.home-starts')
       const model = box.querySelector('select')
+      const onlineStatus = box.querySelector('.model-switch[data-place="Online"] .model-switch-place')
       const checkHomeClearance = () => {
         check(rect(words).bottom <= rect(voice).top && rect(box).bottom <= rect(chips).top,
           'The greeting and chips must clear the composer')
         check(rect(model).right < rect(send).left && rect(model).top >= rect(field).bottom,
           'The model picker must fit below the field, to the left of Send')
+        check(onlineStatus, 'The Home model picker must show ONLINE')
+        const gap = rect(model).left - rect(onlineStatus).right
+        check(gap >= 14, 'ONLINE must have at least 14px of space before the model picker, measured ' + gap + 'px')
         check(panel.scrollWidth <= panel.clientWidth + 1, 'Home must fit the column width')
+        return gap
       }
       checkHomeClearance()
       const emptyGreeting = rect(words).top
@@ -72,7 +77,7 @@ export async function checkComposer({ contents }, { home = false, room, width, s
       check(lines(8) && field.scrollHeight > field.clientHeight && getComputedStyle(field).overflowY === 'auto', 'The field must scroll after eight lines')
       checkHomeClearance()
       await write(${state === 'empty' ? "''" : 'draft(5)'})
-      return
+      return checkHomeClearance()
     }
     const messages = document.createElement('div')
     for (let i = 0; i < 30; i++) {
@@ -129,4 +134,5 @@ export async function checkComposer({ contents }, { home = false, room, width, s
     await write(${state === 'draft' ? 'draft(5)' : "''"})
     checkClearance()
   })()`)
+  if (home && typeof onlineModelGap === 'number') console.log(`${view} ONLINE to model picker gap: ${onlineModelGap}px`)
 }

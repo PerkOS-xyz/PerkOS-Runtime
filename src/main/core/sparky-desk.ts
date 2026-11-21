@@ -31,7 +31,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { buildAvailability, isMergingComputer, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
@@ -86,6 +86,12 @@ const RECOVERY_RETRY_MS = 60_000
 
 type SparkyRetry = { requestId: string; choice?: SparkyModelChoice }
 const generalStatus = /^(?:status(?: update)?(?: please)?|(?:(?:what(?:'s| is)|(?:show|give) me) (?:the |our |a )?(?:project )?status(?: update)?)|(?:how (?:are we|is the project) doing)|where (?:do we stand|does the project stand))[?.!]*$/i
+const statusInWords = [
+  generalStatus,
+  /^(?:(?:can|could) you (?:show|give) me (?:the |our |a )?(?:project )?status(?: update)?|project status(?: update)?|where are we (?:with|on) (?:this|the) project)(?:,? please)?[?.!]*$/i,
+  /^what needs (?:me|my attention)(?: today)?[?.!]*$/i,
+  /^¿?(?:qu[eé] me necesita(?: hoy)?|c[oó]mo va (?:el|este) proyecto|cu[aá]l es el estado del proyecto)[?.!]*$/i,
+]
 
 const aboutRuntime = /\b(?:build(?:er)?s?|merg(?:e[sd]?|ing)|pull[ -]requests?|PRs?|computers?|machines?|nodes?|Mac(?:s| Studio| mini)?)\b/i
 
@@ -530,7 +536,7 @@ export class SparkyDesk extends Service {
   }
 
   /**
-   * Ask Sparky. Its answer can show workload, or include the project status when it changed.
+   * Ask Sparky. Its answer can show workload or a requested project status.
    * @returns the answer's turn id.
    */
   send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry): { turnId: string } {
@@ -548,7 +554,9 @@ export class SparkyDesk extends Service {
     }
     const wantsBuilders = builderQuestion.test(text)
     const wantsDashboard = dashboardRequested.test(text)
-    const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || generalStatus.test(text.trim())
+    const wantsGeneralStatus = generalStatus.test(text.trim())
+    const wantsStatus = statusInWords.some(pattern => pattern.test(text.trim()))
+    const readsRouting = wantsBuilders || readWorkload !== undefined || canPropose || wantsStatus
     let snapshot: SparkyStatus | undefined
     let peers = new Map<string, PeerStatus>()
     let pullRequest: { task: Task; diagnosis: PullRequestDiagnosis } | undefined
@@ -581,17 +589,17 @@ export class SparkyDesk extends Service {
         }
         message = { ...message, content }
         if (builders) return answered(withLocalUpdate({ ...message, id }, update))
-        if (message.content.trim() === STATUS_REPLY && !generalStatus.test(text.trim())) {
+        if (message.content.trim() === STATUS_REPLY && !wantsStatus) {
           throw new Error(snapshot === undefined ? STATUS_REPLY : STATUS_REPLY + '\n' + statusText(snapshot))
         }
-        if (snapshot !== undefined) this.postChanged(projectId, snapshot, 'status-refresh-' + id)
-        if (snapshot !== undefined && message.partial !== true
-          && (message.content.trim() === STATUS_REPLY || generalStatus.test(text.trim()))) {
+        if (snapshot !== undefined && message.partial !== true && wantsStatus) {
           this.post(projectId, snapshot, 'status-refresh-' + id)
-          return answered({ ...message, content: statusText(snapshot) })
+          if (wantsGeneralStatus || message.content.trim() === STATUS_REPLY) {
+            return answered({ ...message, content: statusText(snapshot) })
+          }
         }
         const result = pullRequest === undefined || message.partial === true
-          ? await this.propose(projectId, message, id, canPropose, peers, text, signal)
+          ? await this.propose(projectId, message, id, canPropose, peers, text, signal, false, asking)
           : this.offerPullRequestRetry(projectId, message, id, pullRequest, canPropose)
         return answered(withLocalUpdate(result, update))
       },
@@ -689,7 +697,7 @@ export class SparkyDesk extends Service {
       readOnly: true,
       sparky: this.sparkyTurn(sparky, canPropose, retry),
       finish: async (message, id, signal) => {
-        const result = await this.propose(scope, message, id, canPropose, peers, text, signal, true)
+        const result = await this.propose(scope, message, id, canPropose, peers, text, signal, true, canPropose ? AT_THE_WINDOW : null)
         this.closeAnsweredProposal(scope, previous)
         return withLocalUpdate(
           result,
@@ -801,13 +809,6 @@ export class SparkyDesk extends Service {
     ])].join('\n')
   }
 
-  private postChanged(projectId: string, status: SparkyStatus, id: string): void {
-    const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
-    const board = ({ at, failures, merged, summary, ...snapshot }: SparkyStatus) =>
-      JSON.stringify({ ...snapshot, summary: summary && { ...summary, since: undefined, mergedCount: undefined } })
-    if (previous?.card?.kind !== 'status' || status.summary?.mergedCount || board(previous.card.status) !== board(status)) this.post(projectId, status, id)
-  }
-
   private statusPeriod(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
     const card = this.ctx.chats.history(sparkyChatId(project.id)).findLast(message => message.card?.kind === 'status')?.card
     const since = card?.kind === 'status' ? card.status.at : undefined
@@ -914,10 +915,29 @@ export class SparkyDesk extends Service {
     return checked
   }
 
-  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, peers: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, home = false): Promise<ChatMessage> {
+  /**
+   * A turn on a slow model can outlast a status read at its start, and a computer may not have answered yet.
+   * Ask again for those and use the new status as soon as it arrives.
+   */
+  private async currentPeers(peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<ReadonlyMap<string, PeerStatus>> {
+    if (asking === null) return peers
+    const now = Date.now()
+    const needed = this.ctx.nodes.list().some(node => {
+      if (node.state !== 'online') return false
+      const routing = peers.get(node.id)?.routing
+      return routing === undefined || now - routing.at > ROUTER_STATUS_MAX_AGE_MS
+    })
+    if (!needed) return peers
+    const fresh = await this.peerStatus(asking, { routing: true })
+    return new Map([...peers, ...[...fresh].filter(([id, peer]) => peer.routing !== undefined || !peers.has(id))
+      .map(([id, peer]) => [id, { ...peers.get(id), ...peer, routing: peer.routing ?? peers.get(id)?.routing }] as const)])
+  }
+
+  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, home = false, asking: Asking | null = null): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     try {
+      const peers = await this.currentPeers(held, asking)
       const homeActions = home ? parseHomeProposal(json) : undefined
       const actions = homeActions?.map(each => each.action) ?? parseProposal(json)
       const [action] = actions
