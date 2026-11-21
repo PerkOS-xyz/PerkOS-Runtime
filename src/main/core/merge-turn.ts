@@ -35,7 +35,8 @@ export async function withMergeTurn<T>(
     validate()
     const expiresAt = Date.now() + LEASE_MS
     const deadline = performance.now() + LEASE_MS - STOP_MARGIN_MS
-    // An ambiguous write may have succeeded. Its turn will expire if we did not get the reply.
+    // Silent: An unreadable turn waits for the next poll. An ambiguous write may have acquired
+    // a turn, which will expire even if we did not receive the reply.
     const taken = canTake() ? await store.take(expiresAt, stop).catch(() => undefined) : undefined
     if (taken) {
       const { lease, expired } = taken
