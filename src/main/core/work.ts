@@ -233,7 +233,7 @@ export function workContext(input: { project: Project; business: string; task: T
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.rules ?? '',
     input.knowledge ?? '',
-    input.shots ? 'For layout proof, add .perkos/proof/shots/01-<task-code>.json with up to 8 shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The app reads files in name order and captures only the first 8 entries. Use a unique task code and the 90-inherited- prefix for retained proof groups. The app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
+    input.shots ? 'For layout proof, add .perkos/proof/shots/01-<task-code>.json with up to 8 shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The app captures only the first 8 entries in filename order. Use a unique task code and the 90-inherited- prefix for retained proof groups. Keep registry proof in 90-inherited-00-capture-registry.json. The old name 01-capture-registry.json is reserved and sorts at the same inherited position, after task proof. The app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
     APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
