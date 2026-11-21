@@ -68,7 +68,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs'>, log = false): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -92,6 +92,103 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('continues the same build after two drops without sending it to Backlog', async () => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [50, 100] }, true)
+  try {
+    const draft = setup(ctx).task('Recover this')
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
+    ctx.projects.setFolder(draft.projectId, folder)
+    ctx.projects.setAccess(draft.projectId, 'full')
+    const states: Task[] = []
+    ctx.on('tasks/changed', (_projectId, tasks) => {
+      const current = tasks.find(task => task.id === draft.id)
+      if (current !== undefined) states.push(current)
+    })
+    const folders: string[] = []
+    reply = async function* (request) {
+      const workspace = request.workspace!.folder
+      folders.push(workspace)
+      if (folders.length === 1) {
+        writeFileSync(join(workspace, 'kept.txt'), 'unfinished work')
+        throw new Error('Reconnecting... 2/5 (unexpected status 503 Service Unavailable)')
+      }
+      expect(readFileSync(join(workspace, 'kept.txt'), 'utf8')).toBe('unfinished work')
+      if (folders.length === 2) throw new Error('stream disconnected before completion')
+      yield 'Finished the work.'
+    }
+    ctx.work.start(draft.id, { kind: 'person' })
+    await until(() => ctx.projects.task(draft.id)?.status === 'Review' && ctx.work.states().length === 0)
+    expect(folders).toHaveLength(3)
+    expect(new Set(folders).size).toBe(1)
+    expect(states.every(task => task.status === 'In progress' || task.status === 'Review')).toBe(true)
+    expect(states.some(task => /Trying again at \d{2}:\d{2} \(2 of 5\)/.test(task.waitNotice ?? ''))).toBe(true)
+    expect(new Set(states.flatMap(task => task.attempt?.attemptId ?? [])).size).toBe(1)
+    expect(new Set(states.flatMap(task => task.attempt?.runId ?? [])).size).toBe(3)
+    expect(ctx.projects.task(draft.id)?.connectionRetry).toBeUndefined()
+    expect(ctx.projects.task(draft.id)?.waitNotice).toBeUndefined()
+    const finished = await ctx.log.query({ eventPrefix: 'task.run_finished' })
+    expect(finished.entries).toContainEqual(expect.objectContaining({
+      data: expect.objectContaining({ reason: 'stream disconnected before completion' }),
+    }))
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_' })
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: 'run.connection_dropped', data: expect.objectContaining({ reasonKind: 'server-error', tryNumber: 1, nextTryAt: expect.any(Number) }) }),
+      expect.objectContaining({ event: 'run.connection_dropped', data: expect.objectContaining({ reasonKind: 'stream-disconnected', tryNumber: 2, nextTryAt: expect.any(Number) }) }),
+      expect.objectContaining({ event: 'run.connection_recovered', data: expect.objectContaining({ tryNumber: 3 }) }),
+    ]))
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each([false, true])('rests the provider after five drops and tells the person once (alternate: %s)', async alternate => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5], connectionRestMs: 2_000 }, true)
+  try {
+    await ctx.plugin(ProjectChat)
+    const note = vi.spyOn(ctx.projectChat, 'note')
+    const { task, scout } = setup(ctx)
+    const draft = task('Wait for the service')
+    const spare = alternate ? ctx.bots.create({ name: 'Spare', role: 'builder', runtime: 'spare', model: '', instructions: '' }) : undefined
+    if (spare !== undefined) {
+      ctx.effect(() => ctx.runtimes.add({
+        ...fake, id: 'spare',
+        status: async () => ({ ...await fake.status(), id: 'spare', label: 'Spare' }),
+        async *chat() { yield { type: 'text', delta: 'Finished on the other provider.' } },
+      }))
+    }
+    let starts = 0
+    reply = async function* () {
+      starts++
+      if (starts <= 5) throw new Error('Connection reset without closing handshake')
+      yield 'Finished after the provider rested.'
+    }
+    ctx.work.start(draft.id, { kind: 'person' })
+    await until(() => alternate
+      ? ctx.projects.task(draft.id)?.status === 'Review'
+      : ctx.projects.task(draft.id)?.connectionRetry?.drops === 0)
+    expect(starts).toBe(5)
+    expect(ctx.projects.task(draft.id)).toMatchObject(alternate
+      ? { status: 'Review', agentId: spare?.id, result: 'Finished on the other provider.' }
+      : { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 0, at: expect.any(Number) } })
+    expect(await ctx.chats.pick(ctx.bots.get(scout)!)).toHaveProperty('status.state', 'busy')
+    expect(note).toHaveBeenCalledTimes(1)
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_dropped' })
+    expect(entries).toHaveLength(5)
+    expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ tryNumber: 5, nextTryAt: null }) }))
+    if (!alternate) {
+      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+      expect(ctx.projects.task(draft.id)).toMatchObject({ agentId: scout, result: 'Finished after the provider rested.' })
+      expect(starts).toBe(6)
+      expect(note).toHaveBeenCalledTimes(1)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
 
 it('journals the builder limit loaded at startup and each saved change', async () => {
   writeFileSync(join(dataDir, 'builder-settings.json'), JSON.stringify({ limit: 2 }))
@@ -1477,6 +1574,8 @@ describe('agents working their tasks', () => {
       expect(existsSync(a.worktree!)).toBe(true)
       const firstAttempt = ctx.projects.task(a.id)!.attempt!
       expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
+      // Persist the first context's buffered events before reading the journal from another context.
+      ctx.log.flush()
       const reloaded = await core()
       await reloaded.plugin(Log, { dataDir })
       try {
@@ -1510,12 +1609,17 @@ describe('agents working their tasks', () => {
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
         expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
         for (const attempt of [firstAttempt, secondAttempt]) {
-          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
-          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+          const expected = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
             ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
-          ]))
+          ]
+          // Log lines are written after the work they describe, so under load wait for them.
+          await expect.poll(async () => {
+            const found = (await reloaded.log.query({ attemptId: attempt.attemptId })).entries.map(line => line.event)
+            return expected.filter(event => !found.includes(event))
+          }, { timeout: workTimeout }).toEqual([])
+          const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
           for (const line of entries) {
             const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
             expect(line).toMatchObject({

@@ -37,6 +37,18 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+it('reports a terminal reconnect message from CLI stdout', async () => {
+  const message = 'Reconnecting... 2/5 (unexpected status 503 Service Unavailable)'
+  for (const line of [message, JSON.stringify({ type: 'error', message })]) {
+    const read = async () => {
+      for await (const _ of cliLines(process.execPath, ['-e', `console.log(${JSON.stringify(line)}); process.exitCode = 1`], {
+        cwd: dir, signal: new AbortController().signal,
+      })) { /* Drain the subprocess. */ }
+    }
+    await expect(read()).rejects.toThrow(message)
+  }
+})
+
 describe.skipIf(process.platform === 'win32')('CLI Node precedence', () => {
   function nvmNode(version: string): string {
     const bin = join(dir, '.nvm', 'versions', 'node', version, 'bin')
