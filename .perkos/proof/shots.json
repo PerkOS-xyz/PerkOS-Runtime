@@ -1,4 +1,5 @@
 [
+  {"chat":"open","density":"full","size":"1280x800","view":"board"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
@@ -21,7 +22,6 @@
   {"size":"1280x800","view":"themes"},
   {"size":"1280x800","view":"account"},
   {"chat":"open","size":"1280x800","view":"board"},
-  {"chat":"open","density":"full","size":"1280x800","view":"board"},
   {"size":"1280x1000","view":"settings-updates-waiting"},
   {"size":"1280x1000","view":"settings-updates-current"},
   {"size":"1440x960","view":"settings-models"},
