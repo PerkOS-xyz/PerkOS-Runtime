@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { MAX_CHECK_MINUTES } from '../../shared/review'
-import { MERGE_TURN_OVERRUN, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
+import { MERGE_TURN_OVERRUN, MERGE_TURN_STOP, MERGE_TURN_STOP_ACTION, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
 import { untilStopped } from './merge-check-computer'
 
 export const MERGE_TURN_WAIT_MS = MERGE_TURN_WAIT_MINUTES * 60_000
@@ -15,6 +15,16 @@ export class MergeTurnWaitExpired extends Error {
   constructor(notice = MERGE_TURN_TIMED_OUT) { super(notice) }
 }
 
+export class MergeTurnOverrun extends MergeTurnWaitExpired {
+  constructor(private readonly computer: string, private readonly durationMs: number) {
+    super(`${MERGE_TURN_OVERRUN}${computer} exceeded the project merge turn limit after ${elapsed(durationMs)}. The merge will try again.`)
+  }
+
+  stoppedNotice(): string {
+    return `${MERGE_TURN_STOP}${this.computer}. The last try ran for ${elapsed(this.durationMs)}. ${MERGE_TURN_STOP_ACTION}`
+  }
+}
+
 export interface MergeTurnHolder {
   code: string
   startedAt: number
@@ -23,6 +33,7 @@ export interface MergeTurnHolder {
 export interface MergeTurnBudget {
   computer: string
   limitMs: number
+  fullTime?: boolean
 }
 
 function elapsed(ms: number): string {
@@ -88,8 +99,9 @@ export async function withMergeTurn<T>(
     const started = Date.now()
     // A fraction of a millisecond here once made the release throw and left a turn no computer could read.
     const limitMs = budget && Math.max(1, Math.ceil(budget.limitMs))
-    const expiresAt = started + (limitMs ?? MERGE_TURN_LEASE_MS)
     const margin = limitMs ? Math.min(5_000, Math.floor(limitMs / 10)) : STOP_MARGIN_MS
+    // Give a full-time retry its full check budget before the lease enters its release margin.
+    const expiresAt = started + (limitMs ?? MERGE_TURN_LEASE_MS) + (budget?.fullTime ? margin : 0)
     const deadline = performance.now() + expiresAt - started - margin
     let taken: Awaited<ReturnType<MergeTurnStore['take']>>
     const reportHolder = (current: string | MergeTurnHolder | undefined) => {
@@ -143,6 +155,7 @@ export async function withMergeTurn<T>(
         if (lease.version) journal('merge.turn_taken', lease)
         validateWait()
         if (canTake()) {
+          const runStarted = performance.now()
           try {
             acquired?.(started)
             assertHeld()
@@ -151,9 +164,9 @@ export async function withMergeTurn<T>(
           } catch (error) {
             if (!cutoff.signal.aborted || stop.aborted) throw error
             if (budget) {
-              const notice = `${MERGE_TURN_OVERRUN}${budget.computer} exceeded the project merge turn limit after ${elapsed(Date.now() - started)}. The merge will try again.`
-              waiting(notice)
-              throw new MergeTurnWaitExpired(notice)
+              const overrun = new MergeTurnOverrun(budget.computer, Math.round(performance.now() - runStarted))
+              waiting(overrun.message)
+              throw overrun
             }
             waitStarted = performance.now()
             cutoffWait = AbortSignal.timeout(MERGE_TURN_WAIT_MS)

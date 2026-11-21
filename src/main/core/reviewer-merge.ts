@@ -1,9 +1,9 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
-import { MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
+import { MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import type { MergeCheckInput } from './merge-check-computer'
-import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
+import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, isMergeTurnOverrun, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_OVERRUN_LIMIT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -13,7 +13,7 @@ import { promisify } from 'node:util'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
-import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
+import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
@@ -173,7 +173,9 @@ export interface MergeOptions {
   /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
   idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
-  runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void) => Promise<T>
+  runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void, fullTime?: boolean) => Promise<T>
+  turnOverruns?: (overruns: MergeTurnOverruns | undefined) => void
+  observedBase?: (base: string) => void
   waitingToRetry?: (notice: string) => void
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
@@ -273,8 +275,20 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const changed = MERGE_SETTINGS.filter(key => JSON.stringify(current[key]) !== JSON.stringify(project[key]))
     if (changed.length) throw new MergeSettingsChanged(current, changed)
   }
+  const previousNotice = acceptedHead ? task.mergeRequest?.reason : task.reviewNotice
+  let overruns = acceptedHead ? task.mergeRequest?.mergeTurnOverruns : task.mergeTurnOverruns
+  const checkMinutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
+  if (overruns && (overruns.head !== (acceptedHead ?? task.approvedHead) || overruns.count >= MERGE_TURN_OVERRUN_LIMIT
+    || overruns.checkMinutes !== checkMinutes)) overruns = undefined
+  let fullTime = overruns !== undefined || isMergeTurnOverrun(previousNotice)
+  const saveOverruns = (value: MergeTurnOverruns | undefined) => {
+    overruns = value
+    fullTime = value !== undefined
+    options.turnOverruns?.(value)
+  }
   let attempt = 1
   for (;;) {
+    let base: string | undefined
     let startedAt = performance.now()
     let head = acceptedHead ?? task.approvedHead ?? null
     const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
@@ -291,6 +305,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         const attemptOptions = {
           ...options,
           mergeTurn: turn,
+          observedBase: (sha: string) => { base = sha },
           checkTurn: options.checkTurn || turn ? {
             code: task.code ?? task.id, ...options.checkTurn,
             signal: turn?.signal ?? signal,
@@ -309,17 +324,30 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           branch ??= { head: localHead, diff }
         })
       }
-      result = await (options.runAttempt ? options.runAttempt(run, validate, options.waitingToRetry) : run())
+      result = await (options.runAttempt ? options.runAttempt(run, validate, options.waitingToRetry, fullTime) : run())
+      saveOverruns(undefined)
     } catch (error) {
       if (signal?.aborted) {
         finished('stopped', 'Merge stopped by the person.')
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof MergeTurnOverrun && head) {
+        const previous = overruns?.head === head && (!base || !overruns.base || overruns.base === base) ? overruns : undefined
+        const count = (previous?.count ?? 0) + 1
+        saveOverruns({ nodeId, head, base: base ?? previous?.base, count, checkMinutes: project.checkMinutes ?? DEFAULT_CHECK_MINUTES })
+        if (count >= MERGE_TURN_OVERRUN_LIMIT) {
+          const notice = error.stoppedNotice()
+          finished('blocked', notice)
+          return notice
+        }
+      }
       if (error instanceof MergeTurnWaitExpired) {
+        options.turnOverruns?.(overruns)
         finished('stopped', reason, MERGE_TURN_RETRY_MS)
         return reason
       }
+      saveOverruns(undefined)
       if (error instanceof MergeBaseMoved) {
         consecutiveBaseMoves += 1
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
@@ -446,6 +474,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const baseName = await defaultBranch(repo, github)
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
     const base = await command(['rev-parse', remoteBranch(baseName)])
+    options.observedBase?.(base)
     const checkBranch = async () => {
       // A tracked edit can be staged before the commit changes HEAD.
       const diffArgs = ['--no-color', '--binary', 'HEAD']
