@@ -46,6 +46,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import { buildAgentExclusion } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
@@ -2801,6 +2802,11 @@ export class Work extends Service {
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const exclusion = buildAgentExclusion(project, task.ownerNode, task.agentId)
+    if (exclusion !== undefined) {
+      if (freeOnly && commandRetry === undefined) return task
+      throw new Error(exclusion)
+    }
     const eligible = (bot: Bot): boolean => !cannotRunCommands(bot)
       && (commandRetry === undefined || (bot.id !== task.agentId && bot.commandOutcome === 'ran'))
     const retry = commandRetry === undefined ? {} : {
@@ -2854,6 +2860,11 @@ export class Work extends Service {
         || !this.ctx.projects.owns(current)) throw new Error(NO_BUILDER)
     } else if (current === undefined || !this.ctx.projects.owns(current) || this.assignedAgent(current) !== undefined) {
       return current ?? task
+    }
+    const currentExclusion = settings && buildAgentExclusion(settings, current.ownerNode, current.agentId)
+    if (currentExclusion !== undefined) {
+      if (freeOnly && commandRetry === undefined) return current
+      throw new Error(currentExclusion)
     }
     if (settings === undefined || agent === undefined || agent.runtime !== chosen.runtime || !eligible(agent)
       || !projectBuilders(this.ctx, settings).candidates.some(bot => bot.id === agent.id)) {
@@ -4784,7 +4795,7 @@ export class Work extends Service {
     this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice })
     this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? task.name}: ${notice}`, `connection-rest:${attempt.attemptId}`)
     const project = this.ctx.projects.project(task.projectId)
-    if (project === undefined || task.pin?.agentId !== undefined) return
+    if (project === undefined || task.pin?.agentId !== undefined || buildAgentExclusion(project, task.ownerNode, task.agentId) !== undefined) return
     const eligible = (bot: Bot) => bot.runtime !== runtime && bot.id !== agent.id && !this.busy(bot.id)
       && this.ctx.get('runtimes')?.known().find(status => status.id === bot.runtime)?.state === 'ready'
     const router = this.ctx.get('router')

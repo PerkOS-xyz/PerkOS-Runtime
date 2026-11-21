@@ -1151,6 +1151,20 @@ it('starts immediately after the person drops an unfinished wait', async () => {
   }
 })
 
+it('lets a person start a task with its existing excluded assignee', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Start with Scout')
+    ctx.projects.update(item.projectId, { excludedBuildAgents: [ctx.nodes.self().id + ':' + scout] })
+
+    await ctx.work.assignAndStart(item.id, { kind: 'person' })
+
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(ctx.projects.task(item.id)).toMatchObject({ agentId: scout, startedBy: 'person:window' })
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('automatic agent selection', () => {
   it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'incompatible builder', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
     const ctx = await core()
