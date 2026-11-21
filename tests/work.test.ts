@@ -1405,6 +1405,33 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it.each([true, false])('checks a Review branch with no recorded PR (merged match: %s)', async found => {
+    const pr = { state: 'MERGED', number: 1, title: 'Feature', url: 'https://github.com/test/repo/pull/1' }
+    const find = vi.fn(async () => found ? pr : undefined)
+    const view = vi.fn(async () => pr)
+    const ctx = await core({ find, view, open: async () => { throw new Error('Unexpected PR opening') } })
+    try {
+      const item = setup(ctx).task('Feature')
+      ctx.projects.setReview(item.projectId, 'person')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { status: 'Review', branch: 'feature', pushRepo: 'test/repo' })
+      const before = ctx.projects.task(item.id)
+      expect(await ctx.work.checkMerges()).toBe(found ? 1 : 0)
+      expect(find).toHaveBeenCalledWith(dataDir, { github: 'test/repo', branch: 'feature' }, 'merged')
+      if (found) {
+        expect(view).toHaveBeenCalledWith(dataDir, pr.url)
+        expect(ctx.projects.task(item.id)).toMatchObject({
+          status: 'Done', pr: pr.url, proof: [expect.objectContaining({ label: 'Merged', note: pr.url })],
+        })
+      } else {
+        expect(await ctx.work.checkMerges()).toBe(0)
+        expect(find).toHaveBeenCalledTimes(1)
+        expect(view).not.toHaveBeenCalled()
+        expect(ctx.projects.task(item.id)).toEqual(before)
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['app-merger', 'by-hand'] as const)('journals Done once for a merge via %s', async mergedVia => {
     const pr = { state: 'MERGED', number: 1, title: 'Change', url: 'https://github.com/test/repo/pull/1' }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)

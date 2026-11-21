@@ -2687,12 +2687,31 @@ export class Work extends Service {
   /** Read a PR and finish merged work before any repair or merge preparation. */
   async reconcilePullRequest(task: Task): Promise<PullRequestState> {
     if (this.gone()) return undefined
-    if (task.pr === undefined) return 'OPEN'
+    let url = task.pr
+    if (url === undefined) {
+      const current = this.ctx.projects.task(task.id)
+      if (current?.status !== 'Review' || current.pr !== undefined || !this.ctx.projects.owns(current)
+        || current.branch === undefined || current.pushRepo === undefined) return 'OPEN'
+      const folder = this.pullRequestFolder(current)
+      if (folder === undefined) return 'OPEN'
+      const last = this.mergeLookedAt.get(task.id)
+      if (last !== undefined && Date.now() - last < MERGE_MS) return 'OPEN'
+      this.mergeLookedAt.set(task.id, Date.now())
+      const pr = await this.pullRequests.find(folder, { github: current.pushRepo, branch: current.branch }, 'merged')
+        .catch(this.caught('work.pull_request', 'work.ts reconcilePullRequest find', undefined, { taskId: task.id }))
+      if (this.gone() || this.ctx.nodes.updater?.applying) return undefined
+      if (pr?.state !== 'MERGED') return 'OPEN'
+      const latest = this.ctx.projects.task(task.id)
+      if (latest?.status !== 'Review' || latest.pr !== undefined || !this.ctx.projects.owns(latest)
+        || latest.branch !== current.branch || latest.pushRepo !== current.pushRepo) return undefined
+      url = pr.url
+      task = this.ctx.projects.record(task.id, { pr: url })
+    }
     if (!this.ctx.projects.owns(task)) return undefined
-    const key = JSON.stringify([task.id, task.pr])
+    const key = JSON.stringify([task.id, url])
     const pending = this.reconciling.get(key)
     if (pending !== undefined) return pending
-    const check = this.readPullRequest(task, task.pr).finally(() => { this.reconciling.delete(key) })
+    const check = this.readPullRequest(task, url).finally(() => { this.reconciling.delete(key) })
     this.reconciling.set(key, check)
     return check
   }
@@ -2799,7 +2818,12 @@ export class Work extends Service {
           if (current === undefined) continue
           task = current
         }
-        if (task.status === 'Done' || task.pr === undefined) continue
+        if (task.status === 'Done') continue
+        if (task.pr === undefined) {
+          if (task.status === 'Review' && await this.reconcilePullRequest(task) === 'MERGED') merged += 1
+          if (this.gone() || updater?.applying) return merged
+          continue
+        }
         if (task.dispatchState !== 'awaiting_merge') {
           // Extra reconciliation never prepares a merge or changes unmerged work.
           // Keep approved work's existing polling cadence, including explicit checks.
