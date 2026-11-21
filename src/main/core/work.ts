@@ -213,7 +213,10 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: 'The last attempt could not run commands, so nothing in the folder was ever run. Run the checks before trusting it.',
   })
-  return notes.concat(buildLimits(project).lines === 0 ? [] : [
+  return notes.concat({
+    name: 'Task scope', priority: 1, required: true,
+    text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+  }, buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
       text: [limitSummary(buildLimits(project, input.reviewBudget)),
