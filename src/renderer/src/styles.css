@@ -3914,6 +3914,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .model-switch[data-place='Local'] { border-color: var(--ok-32); }
 .model-switch[data-place='Local'] svg, .model-switch[data-place='Local'] .model-switch-place { color: var(--ok); }
 .model-switch[data-place='Online'] svg, .model-switch[data-place='Online'] .model-switch-place { color: var(--ember-soft); }
+.home .home-sparky .composer-foot .model-switch[data-place='Online'] {
+  --home-model-status-spacing: 8px;
+}
+.home .home-sparky .composer-foot .model-switch[data-place='Online'] > select { margin-inline-start: var(--home-model-status-spacing); }
 .model-switch[data-place='Not available'] { border-color: var(--warn-45); color: var(--warn); }
 .model-switch select { min-width: 0; max-width: 260px; padding: 3px 4px; border: 0; border-radius: 999px; background: var(--transparent); color: var(--text); font: inherit; outline: none; text-overflow: ellipsis; cursor: pointer; }
 .model-switch select:hover:not(:disabled), .model-switch select:focus-visible { background: var(--white-05); }

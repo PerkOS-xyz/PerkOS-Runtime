@@ -181,11 +181,14 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
             const words = panel.querySelector('.home-sparky-words')
             const chips = panel.querySelector('.home-starts')
             const model = box.querySelector('select')
+            const onlineStatus = box.querySelector('.model-switch[data-place="Online"] .model-switch-place')
             const checkHomeClearance = () => {
               check(rect(words).bottom <= rect(voice).top && rect(box).bottom <= rect(chips).top,
                 'The greeting and chips must clear the composer')
               check(rect(model).right < rect(send).left && rect(model).top >= rect(field).bottom,
                 'The model picker must fit below the field, to the left of Send')
+              check(onlineStatus && rect(model).left - rect(onlineStatus).right >= 14,
+                'ONLINE must have at least 14px of space before the model picker')
               check(panel.scrollWidth <= panel.clientWidth + 1, 'Home must fit the column width')
             }
             checkHomeClearance()

@@ -1,4 +1,6 @@
 [
+  {"chat":"open","size":"1440x950","view":"home-composer-900-empty"},
+  {"chat":"open","size":"960x950","view":"home-composer-420-empty"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
@@ -26,9 +28,7 @@
   {"size":"1280x1000","view":"settings-updates-current"},
   {"size":"1440x960","view":"settings-models"},
   {"size":"520x1600","view":"settings-models"},
-  {"chat":"open","size":"960x950","view":"home-composer-420-empty"},
   {"chat":"open","size":"960x950","view":"home-composer-420-draft"},
-  {"chat":"open","size":"1440x950","view":"home-composer-900-empty"},
   {"chat":"open","size":"1440x950","view":"home-composer-900-draft"},
   {"chat":"closed","size":"1120x950","view":"home-composer-560-knowledge"},
   {"size":"1280x800","view":"desk-picker"},

@@ -157,6 +157,7 @@ it.each<ShotCase>([
     const checks = executeJavaScript.mock.calls[1]?.[0]
     expect(checks).toContain('const home = true')
     expect(checks).toContain('const width = ' + homeComposer[1])
+    expect(checks).toContain('rect(model).left - rect(onlineStatus).right >= 14')
     expect(checks).toContain(homeComposer[2] === 'empty' ? "await write('')\n            return" : 'await write(draft(5))\n            return')
   }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
