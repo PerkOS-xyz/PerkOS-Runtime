@@ -107,16 +107,6 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
   const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
   try {
     await ctx.work.reviewTasks()
-    if (change === 'unreadable turn') {
-      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
-      expect(ctx.projects.task(task.id)?.status).toBe('Review')
-      expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
-        taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
-      }))
-      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
-      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.blocked', expect.anything())
-      readable = true
-    }
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe('Waiting for checks on OTHER')
     mutate = () => {
       if (change === 'update') {
@@ -143,6 +133,20 @@ it.each([{ change: 'update', phase: 'queued' }, { change: 'unreadable turn', pha
     if (phase === 'queued') mutate()
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
     release(); await busy
+    if (change === 'unreadable turn' || change === 'update') {
+      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
+      expect(existsSync(checking)).toBe(true)
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
+      if (change === 'unreadable turn') {
+        expect(journal).toHaveBeenCalledWith('warn', 'merge.turn_store_failed', expect.objectContaining({
+          taskId: task.id, data: { operation: 'take', error: 'Unreadable merge turn lease.' },
+        }))
+        readable = true
+      } else {
+        ctx.nodes.updater = undefined
+      }
+    }
     if (phase === 'running') {
       await expect.poll(() => existsSync(checking), mergeWait).toBe(true)
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')

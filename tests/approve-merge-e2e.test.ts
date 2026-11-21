@@ -296,11 +296,13 @@ console.log(JSON.stringify(value));
   if (waitsForTurn) {
     const current = () => ctx!.projects.task(task.id)
     const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)
-    await expect.poll(current).toMatchObject({ status: 'Review', mergeRequest: {
+    await expect.poll(current, { timeout: 30_000 }).toMatchObject({ status: 'Review', mergeRequest: {
       state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343 for (?:\d+m )?\d+s\)\.$/),
     } })
     expect(ctx.work.computerBusy()).toBe(false)
     expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
+    expect((await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries)
+      .toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
 
     const now = performance.now.bind(performance)
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + MERGE_TURN_WAIT_MS)
@@ -342,6 +344,7 @@ console.log(JSON.stringify(value));
       .toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
   }
   const card = ctx.projects.task(task.id)!.mergeRequest!
+  if (scenario === 'automatic retries twice') expect(card.mergeCheckReuse).toContain('Merge checks ran again because main moved.')
   if (failedChecks) {
     expect(card.state).toBe('blocked')
     expect(card.reason).toMatch(/^checks:/)
@@ -461,8 +464,8 @@ console.log(JSON.stringify(value));
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
     const via = mergedElsewhere ? 'github' : automatic || savedBaseMove ? 'automatic' : 'manual'
-    const reran = isolatedRetry || scenario === 'automatic disabled during merge'
-    const tries = scenario === 'automatic retries twice' ? 3 : reran ? 2 : mergedElsewhere ? 0 : 1
+    const reran = isolatedRetry || scenario === 'automatic disabled during merge' || scenario === 'automatic retries twice'
+    const tries = reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
       expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),

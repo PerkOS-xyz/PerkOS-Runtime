@@ -1000,25 +1000,22 @@ export class Work extends Service {
     return job.result
   }
 
-  private async runPeerMergeCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, turn: MergeTurn): Promise<boolean> {
+  private async runPeerMergeCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, expiresAt: number, signal: AbortSignal): Promise<boolean> {
     const token = randomUUID()
     const call = (expiresAt: number, request?: MergeCheckInput) => this.ctx.nodes.call(
       computer.id, 'tasks.peerMergeCheck', [task.id, token, expiresAt, request], BY_ITSELF)
     try {
-      let result = await untilStopped(call(turn.expiresAt!, input), turn.signal)
+      let result = await untilStopped(call(expiresAt, input), signal)
       while (result === 'running') {
-        await delay(1_000, undefined, { signal: turn.signal })
-        result = await untilStopped(call(turn.expiresAt!), turn.signal)
+        await delay(1_000, undefined, { signal })
+        result = await untilStopped(call(expiresAt), signal)
       }
-      turn.assertHeld()
       if (result === 'passed') return true
     } catch {
-      // A peer connection failure falls back to local checks while the turn is still held.
-      turn.assertHeld()
+      // Silent: a failed peer check falls back to the local runner if the merge is still active.
     } finally {
-      void call(0).catch(() => undefined) // Silent: if cancellation cannot reach the peer, its check expires at the turn deadline.
+      void call(0).catch(() => undefined) // Silent: if cancellation cannot reach the peer, its check has its own deadline.
     }
-    // Use local checks for failure diagnosis and retries within the same turn.
     return false
   }
 
@@ -1031,6 +1028,20 @@ export class Work extends Service {
     this.mergeCheckStops.set(task.id, controllers)
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
+    const clearBaseFailure = () => {
+      const current = this.ctx.projects.task(task.id)
+      if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
+    }
+    const chooseComputer = async (signal: AbortSignal) => {
+      const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
+      const self = this.ctx.nodes.self()
+      const current = this.ctx.projects.task(task.id) ?? task
+      const project = this.ctx.projects.project(task.projectId)
+      const peers = peerMayCheck(current, self.id, project?.merger?.nodeId)
+        ? this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id) : []
+      return findCheckComputer(untilStopped(this.mergeCheckComputer(task.projectId, false), probe), peers, id =>
+        untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
+    }
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
       run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void,
     ): Promise<Result> => {
@@ -1059,8 +1070,6 @@ export class Work extends Service {
         if (this.gone()) throw new Error('Work stopped.')
         const runChecks = (turn?: MergeTurn) => {
           this.waitingForMergeTurn.delete(controller)
-          const current = this.ctx.projects.task(task.id)
-          if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
           const signal = turn?.signal ?? controller.signal
           return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode, signal }, () => run(turn))
         }
@@ -1076,16 +1085,11 @@ export class Work extends Service {
               },
               prepare: async signal => {
                 const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
-                const self = this.ctx.nodes.self()
-                const current = this.ctx.projects.task(task.id) ?? task
                 const project = this.ctx.projects.project(task.projectId)
-                const peers = peerMayCheck(current, self.id, project?.merger?.nodeId)
-                  ? this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id) : []
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
-                computer = await findCheckComputer(untilStopped(this.mergeCheckComputer(task.projectId, false), probe), peers, id =>
-                  untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
-                budget = { computer: computer?.name ?? self.name, limitMs: checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes) }
+                computer = await chooseComputer(probe)
+                budget = { computer: computer?.name ?? this.ctx.nodes.self().name, limitMs: checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes) }
                 return budget
               },
               canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying,
@@ -1129,13 +1133,19 @@ export class Work extends Service {
     const start = async (): Promise<T> => {
       if (this.gone()) throw new Error('Work stopped.')
       return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
-        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt,
+        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure,
           peerChecks: async (input, turn, ready) => {
             const self = this.ctx.nodes.self()
-            if (!computer || computer.id === self.id) return false
+            const selected = turn ? computer : await chooseComputer(controller.signal)
+            controller.signal.throwIfAborted()
+            if (!selected || selected.id === self.id) return false
             ready?.()
-            const passed = await this.runPeerMergeCheck(computer, task, input, turn)
-            if (!passed && budget) budget.computer = self.name
+            const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
+            const signal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
+            const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal)
+            controller.signal.throwIfAborted()
+            turn?.assertHeld()
+            if (!passed && turn && budget) budget.computer = self.name
             return passed
           },
         }))
@@ -2138,7 +2148,7 @@ export class Work extends Service {
     const mergeChecks = checksPassed !== undefined && shipped.pr !== undefined ? { pr: shipped.pr, passed: checksPassed } : null
     if (current.status === 'Done') {
       // The PR poll can finish the card while the merge response is still in flight.
-      if (mergeChecks && !current.reviewClosed) this.ctx.projects.record(taskId, { mergeChecks })
+      if (mergeChecks && !current.reviewClosed) this.ctx.projects.record(taskId, { mergeChecks, mergeCheckReuse: mergeCheckReuse || null })
       return undefined
     }
     const recorded = this.ctx.projects.record(taskId, { reviewNotice: notice, mergeCheckReuse: mergeCheckReuse || null, ...(merged ? { mergeChecks, mergeCheckOutput: null, checksWithout: null, catchUps: null, catchUp: null, mergeAgain: null } : {}) })
@@ -2658,6 +2668,8 @@ export class Work extends Service {
 
   private async lookAtMerges(): Promise<number> {
     let merged = 0
+    // Keep scanning for other approved cards while each one prepares its checked tree.
+    const automaticMerges: Promise<void>[] = []
     for (const project of this.ctx.projects.list()) {
       if (this.gone()) return merged
       const board = this.ctx.projects.board(project.id)
@@ -2714,15 +2726,16 @@ export class Work extends Service {
         if (ready && project.merger?.nodeId === this.ctx.nodes.self().id
           && (mergeTurnCardNotice(ready) !== undefined || (ready.state === 'retry' && ready.reason === MERGE_BASE_MOVED)
             || (ready.state === 'ready' && this.ctx.projects.project(project.id)?.mergeAfterApproval))) {
-          const mergedHere = await this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
+          automaticMerges.push(this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
             .then(async () => !this.gone() && await this.reconcilePullRequest(task) === 'MERGED')
             .catch(this.caught('work.merge_check', 'work.ts acceptMerge', false, { taskId: task.id })))
-          if (mergedHere) merged += 1
+            .then(mergedHere => { if (mergedHere) merged += 1 }))
           continue
         }
         if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
       }
     }
+    await Promise.all(automaticMerges)
     return merged
   }
 
