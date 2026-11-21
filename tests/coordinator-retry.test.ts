@@ -12,11 +12,27 @@ vi.mock('ws', () => ({ WebSocket: class extends EventEmitter {
     if (event === 'close') this.readyState = 3
     return super.emit(event, ...args)
   }
+  send(): void {}
   terminate(): void { this.emit('error', new Error('closed')); this.emit('close') }
 } }))
 import { Coordinator } from '../src/coordinator/client'
 
 afterEach(() => { peers.length = 0; vi.useRealTimers() })
+
+it('warns that a timed-out request may still have been applied', async () => {
+  vi.useFakeTimers()
+  const client = new Coordinator()
+  const call = client.call('tasks.stop', ['TASK-1'])
+  const rejection = expect(call).rejects.toHaveProperty(
+    'message',
+    'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.'
+  )
+  await vi.advanceTimersByTimeAsync(0)
+  peers[0].emit('open')
+  await vi.advanceTimersByTimeAsync(30000)
+  await rejection
+  client.close()
+})
 
 it('ends a pending wait when a linked computer cannot replay its history', async () => {
   vi.useFakeTimers()

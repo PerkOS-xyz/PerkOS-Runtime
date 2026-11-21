@@ -121,7 +121,9 @@ export class Coordinator {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(computer === undefined ? 'PerkOS did not answer. Read the board before retrying.' : linkedTimeout(computer)))
+        reject(new Error(computer === undefined
+          ? 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.'
+          : linkedTimeout(computer)))
       }, 30000)
       this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value as T) }, reject: error => { clearTimeout(timer); reject(error) } })
       this.socket!.send(JSON.stringify({ id, method, args }))
