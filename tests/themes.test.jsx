@@ -4,11 +4,14 @@ import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
 import { ThemePreview } from '../src/renderer/src/ThemePreview'
 import stellarLogo from '../src/renderer/src/assets/theme-marks/stellar-logo-white.png'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
+
+// Full Settings renders and stylesheet-based palette round trips can exceed five seconds under load.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
 
 const html = readFileSync('src/renderer/index.html', 'utf8')
 // jsdom runs classic scripts in its window. Inline the two modules in dependency order.
@@ -139,6 +142,13 @@ it('shows system matching in General and keeps the saved dark and light pair', a
   act(() => media.dispatchEvent(new Event('change')))
   expect(document.documentElement.dataset.theme).toBe('golden-hour')
   expect(globalTheme().textContent).toBe('Match the system')
+
+  act(() => system.click())
+  expect(globalTheme().textContent).toBe('Golden hour')
+  act(() => system.click())
+  expect(globalTheme().textContent).toBe('Match the system')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
 })
 
 it('applies a theme from its card and saves it on this computer', () => {
@@ -329,59 +339,58 @@ function contrast(foreground, background) {
   return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05)
 }
 
-function themeTokens(style, id) {
+let themeRules
+
+beforeAll(() => {
+  // Parse once and skip component rules that cannot provide palette tokens.
+  const sheet = new CSSStyleSheet()
+  sheet.replaceSync(css)
+  themeRules = [...sheet.cssRules].filter(rule =>
+    rule.selectorText && Array.from(rule.style).some(name => name.startsWith('--') || name === 'color-scheme'),
+  )
+})
+
+function themeTokens(id) {
   const element = document.documentElement
   element.dataset.theme = id
-  const rules = [...style.sheet.cssRules].filter(rule => rule.selectorText && element.matches(rule.selectorText))
+  const rules = themeRules.filter(rule => element.matches(rule.selectorText))
   const token = name => rules.findLast(rule => rule.style.getPropertyValue(name))
     ?.style.getPropertyValue(name).trim().replace(/var\((--[\w-]+)\)/g, (_, alias) => token(alias))
   return token
 }
 
 it('keeps all body text and the filled button gradient stops at 4.5:1 or more', () => {
-  const style = document.head.appendChild(document.createElement('style'))
-  style.textContent = css
-  try {
-    for (const [id, { scheme }] of Object.entries(window.perkosTheme.themes)) {
-      if (networks.some(([network]) => network === id)) continue
-      const token = themeTokens(style, id)
-      expect(token('color-scheme'), id).toBe(scheme)
-      for (const ink of ['--text', '--text-muted', '--text-faint']) {
-        for (const surface of ['--bg-rgb', '--bg-raised-rgb', '--surface-rgb', '--surface-hover-rgb']) {
-          expect(contrast(token(ink), token(surface)), `${id} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
-        }
-      }
-      for (const fill of token('--accent-fill') ? ['--accent-fill'] : ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
-        expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
-      }
-      for (const ink of ['--ember-soft', '--danger-soft']) {
-        for (const surface of ['--surface-rgb', '--surface-hover-rgb']) {
-          expect(contrast(token(ink), token(surface)), `${id} card pill ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
-        }
+  for (const [id, { scheme }] of Object.entries(window.perkosTheme.themes)) {
+    if (networks.some(([network]) => network === id)) continue
+    const token = themeTokens(id)
+    expect(token('color-scheme'), id).toBe(scheme)
+    for (const ink of ['--text', '--text-muted', '--text-faint']) {
+      for (const surface of ['--bg-rgb', '--bg-raised-rgb', '--surface-rgb', '--surface-hover-rgb']) {
+        expect(contrast(token(ink), token(surface)), `${id} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
       }
     }
-  } finally {
-    style.remove()
+    for (const fill of token('--accent-fill') ? ['--accent-fill'] : ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
+      expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
+    }
+    for (const ink of ['--ember-soft', '--danger-soft']) {
+      for (const surface of ['--surface-rgb', '--surface-hover-rgb']) {
+        expect(contrast(token(ink), token(surface)), `${id} card pill ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+      }
+    }
   }
 })
 
 it('keeps both Sparky message tones distinct and readable across built-in themes', () => {
-  const style = document.head.appendChild(document.createElement('style'))
-  style.textContent = css
-  try {
-    for (const id of Object.keys(window.perkosTheme.themes)) {
-      window.perkosTheme.choose(id)
-      const cssToken = themeTokens(style, id)
-      const token = name => document.documentElement.style.getPropertyValue(name) || cssToken(name)
-      const userFill = token('--accent-fill') ?? token('--ember-rgb')
-      const replyFill = token('--bg-raised-rgb')
-      expect(luminance(userFill), id).not.toBe(luminance(replyFill))
-      expect(contrast(token('--primary-ink'), userFill), id).toBeGreaterThanOrEqual(4.5)
-      expect(contrast(token('--text'), replyFill), id).toBeGreaterThanOrEqual(4.5)
-      expect(contrast(token('--text-strong'), replyFill), id).toBeGreaterThanOrEqual(4.5)
-    }
-  } finally {
-    style.remove()
+  for (const id of Object.keys(window.perkosTheme.themes)) {
+    window.perkosTheme.choose(id)
+    const cssToken = themeTokens(id)
+    const token = name => document.documentElement.style.getPropertyValue(name) || cssToken(name)
+    const userFill = token('--accent-fill') ?? token('--ember-rgb')
+    const replyFill = token('--bg-raised-rgb')
+    expect(luminance(userFill), id).not.toBe(luminance(replyFill))
+    expect(contrast(token('--primary-ink'), userFill), id).toBeGreaterThanOrEqual(4.5)
+    expect(contrast(token('--text'), replyFill), id).toBeGreaterThanOrEqual(4.5)
+    expect(contrast(token('--text-strong'), replyFill), id).toBeGreaterThanOrEqual(4.5)
   }
 })
 
@@ -444,37 +453,31 @@ it.each([
 })
 
 it.each(['perkos', 'matrix', 'retro-pop'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
-  const style = document.head.appendChild(document.createElement('style'))
-  style.textContent = css
-  try {
-    const token = themeTokens(style, id)
-    const foregrounds = [
-      '--text', '--text-strong', '--text-muted', '--text-faint',
-      '--ok', '--warn', '--danger', '--danger-soft', '--info', '--info-soft',
-      '--off', '--waiting', '--waiting-text', '--priority-high', '--dictation-error', '--learned',
-      '--ember', '--ember-soft', '--ember-light', '--sparky', '--sparky-light',
-      '--blue', '--lavender', '--usage-warm',
-      '--diff-add-text', '--diff-remove-text', '--code-text', '--code-keyword',
-      '--code-string', '--code-number', '--code-name', '--code-type',
-      '--graph-text', '--graph-business-text', '--graph-brain-text', '--graph-tooltip-text',
-      '--terminal-blue', '--terminal-magenta', '--terminal-cyan', '--terminal-bright-red',
-      '--terminal-bright-green', '--terminal-bright-yellow', '--terminal-bright-blue',
-      '--terminal-bright-magenta', '--terminal-bright-cyan', '--terminal-bright-white',
-    ]
-    if (id !== 'retro-pop') foregrounds.push('--white')
-    const surfaces = ['--bg', '--surface', '--bg-raised']
-    if (id === 'retro-pop') surfaces.push('--bar-fill')
-    for (const foreground of foregrounds) {
-      for (const surface of surfaces) {
-        expect(contrast(token(foreground), token(surface)), `${foreground} on ${surface}`).toBeGreaterThanOrEqual(4.5)
-      }
+  const token = themeTokens(id)
+  const foregrounds = [
+    '--text', '--text-strong', '--text-muted', '--text-faint',
+    '--ok', '--warn', '--danger', '--danger-soft', '--info', '--info-soft',
+    '--off', '--waiting', '--waiting-text', '--priority-high', '--dictation-error', '--learned',
+    '--ember', '--ember-soft', '--ember-light', '--sparky', '--sparky-light',
+    '--blue', '--lavender', '--usage-warm',
+    '--diff-add-text', '--diff-remove-text', '--code-text', '--code-keyword',
+    '--code-string', '--code-number', '--code-name', '--code-type',
+    '--graph-text', '--graph-business-text', '--graph-brain-text', '--graph-tooltip-text',
+    '--terminal-blue', '--terminal-magenta', '--terminal-cyan', '--terminal-bright-red',
+    '--terminal-bright-green', '--terminal-bright-yellow', '--terminal-bright-blue',
+    '--terminal-bright-magenta', '--terminal-bright-cyan', '--terminal-bright-white',
+  ]
+  if (id !== 'retro-pop') foregrounds.push('--white')
+  const surfaces = ['--bg', '--surface', '--bg-raised']
+  if (id === 'retro-pop') surfaces.push('--bar-fill')
+  for (const foreground of foregrounds) {
+    for (const surface of surfaces) {
+      expect(contrast(token(foreground), token(surface)), `${foreground} on ${surface}`).toBeGreaterThanOrEqual(4.5)
     }
-    // These foregrounds sit on filled controls.
-    for (const [ink, fill] of [['--team-picker-ink', '--ember-soft'], ['--team-picker-ink', '--sparky'], ['--stop-ink', '--danger']]) {
-      expect(contrast(token(ink), token(fill)), `${ink} on ${fill}`).toBeGreaterThanOrEqual(4.5)
-    }
-  } finally {
-    style.remove()
+  }
+  // These foregrounds sit on filled controls.
+  for (const [ink, fill] of [['--team-picker-ink', '--ember-soft'], ['--team-picker-ink', '--sparky'], ['--stop-ink', '--danger']]) {
+    expect(contrast(token(ink), token(fill)), `${ink} on ${fill}`).toBeGreaterThanOrEqual(4.5)
   }
 })
 

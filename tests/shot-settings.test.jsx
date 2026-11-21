@@ -23,12 +23,19 @@ it.each([
   const root = createRoot(host)
   try {
     vi.resetModules()
+    if (view === 'general') {
+      vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }))
+      await import('../src/renderer/public/theme-start.js')
+    }
     const { ShotSettings, shotSettingsTab } = await import('../src/renderer/src/ShotSettings')
     expect(shotSettingsTab).toBe(view.startsWith('updates-') ? 'general' : view.startsWith('voice-') ? 'voice' : view === 'computer-held' ? 'computer' : view)
     await act(async () => { root.render(<ShotSettings tab={shotSettingsTab} />) })
     expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
     const field = host.querySelector(`[data-shot-ready] ${selector}`)
     expect(field instanceof HTMLInputElement ? field.value : field.textContent).toBe(sample)
+    if (view === 'general') {
+      expect(host.querySelector('[data-shot-ready] button[aria-label="Global theme"]').textContent).toBe('PerkOS')
+    }
     if (view === 'voice-listening') expect(field.querySelector('meter').value).toBe(0.58)
     if (view === 'models') {
       const [local, online] = host.querySelector('.models-layout').children
@@ -46,6 +53,12 @@ it.each([
     act(() => root.unmount())
     host.remove()
     history.replaceState({}, '', '/')
+    if (view === 'general') {
+      delete window.perkosTheme
+      delete document.documentElement.dataset.theme
+      delete document.documentElement.dataset.themeScheme
+      document.documentElement.removeAttribute('style')
+    }
     vi.unstubAllGlobals()
   }
 })

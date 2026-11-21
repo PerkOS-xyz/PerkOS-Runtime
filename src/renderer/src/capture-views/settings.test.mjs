@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { runShot } from '../../../../tests/shot-fixture'
 
 it.each([
-  ['settings', '[data-shot-ready]'],
+  ['settings', '[data-shot-ready] button[aria-label="Global theme"]'],
   ['themes', '[data-shot-ready]'],
   ['voice', '.speech-models'],
   ['account', '#profile-name'],
