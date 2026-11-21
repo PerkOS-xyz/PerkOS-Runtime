@@ -132,7 +132,9 @@ it('pins each public key at pairing and learns each missing key on a legacy link
   const home = await computer({ serve: true })
   const laptop = await computer()
   const journal = vi.spyOn(home.ctx.log, 'write')
+  const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   await linkTo(laptop, home)
+  expect(learned()).toEqual([])
 
   expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
   expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
@@ -149,7 +151,6 @@ it('pins each public key at pairing and learns each missing key on a legacy link
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
-  const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   const expected = ['info', 'node.key_learned', { data: { fingerprint: laptop.ctx.nodes.self().fingerprint } }]
   expect(learned()).toEqual([expected])
 
