@@ -41,6 +41,7 @@ export const builtInThemes = {
   perkos: { label: 'PerkOS', scheme: 'dark' },
   'ember-night': { label: 'Ember', scheme: 'dark' },
   matrix: { label: 'Matrix', scheme: 'dark' },
+  'retro-pop': { label: 'Retro Pop', scheme: 'light' },
   'ember-day': { label: 'Ember day', scheme: 'light' },
   'high-contrast': { label: 'High contrast', scheme: 'dark' },
   copper: { label: 'Copper', scheme: 'dark' },
@@ -98,8 +99,9 @@ export const colorTokens = `
   --terminal-bright-yellow --terminal-bright-blue --terminal-bright-magenta --terminal-bright-cyan
   --code-keyword --code-string --code-number --code-name --code-type --code-search-match --line --line-strong
 `.trim().split(/\s+/)
-export const optionalColorTokens = ['--text-muted-surface-2', '--accent-fill', '--accent-fill-ink']
-const allowedTokens = new Set([...colorTokens, ...optionalColorTokens, '--radius', '--font-display', '--font-mono'])
+export const optionalColorTokens = ['--text-muted-surface-2', '--accent-fill', '--accent-fill-ink', '--bar-fill', '--bar-button-line', '--canvas-overlay']
+export const styleTokens = ['--radius', '--font-display', '--font-mono', '--outline-weight', '--shadow-style']
+const allowedTokens = new Set([...colorTokens, ...optionalColorTokens, ...styleTokens])
 export function parseColor(value) {
   if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value)) {
     const digits = value.slice(1)
@@ -114,13 +116,20 @@ export function parseColor(value) {
 }
 
 export function cssTokens(theme) {
-  return Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
+  const tokens = Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
     token, token.endsWith('-rgb') ? parseColor(value).channels.join(', ') : value,
   ]))
+  // Legacy radius values applied only where a component used --radius directly.
+  if (tokens['--radius'] !== undefined && (tokens['--outline-weight'] !== undefined || tokens['--shadow-style'] !== undefined)) {
+    tokens['--control-radius'] = 'var(--radius)'
+  }
+  return tokens
 }
 
 function validValue(token, value) {
   if (typeof value !== 'string' || value.length > 160 || value !== value.trim()) return false
+  if (token === '--outline-weight') return /^(?:0|[0-8]px)$/.test(value)
+  if (token === '--shadow-style') return /^(?:none|[0-8]px [0-8]px #[\da-f]{6})$/i.test(value)
   if (token === '--radius') return /^(?:0|\d{1,3}(?:\.\d{1,3})?(?:px|rem|em))$/.test(value)
   if (token.startsWith('--font-')) {
     const family = /^[a-zA-Z][a-zA-Z0-9-]*(?: [a-zA-Z0-9-]+)*$/

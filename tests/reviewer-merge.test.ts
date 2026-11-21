@@ -4,6 +4,8 @@ import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { CheckCache } from '../src/main/core/check-cache'
+import { checkJournal, runChecks } from '../src/main/core/proof'
 import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
 import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
@@ -228,32 +230,88 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
   if (!recovers) expect(reviewExit(notice).kind).toBe('person')
   expect(merged).toBe(recovers)
 })
-it.each([false, true])('reuses matching proof only if the base is contained in the checked head (base moved: %s)', async moved => {
+it.each(['unchanged', 'same content', 'different content'])('compares the actual merge tree when main is %s', async moved => {
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
+  const cache = new CheckCache(dir, 'owner')
+  const [built] = await runChecks({ folder: repo, full: true, cache })
   task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
-  if (moved) advance('base-change', 'new on main')
+  if (moved === 'same content') advance('feature', 'new\n')
+  if (moved === 'different content') advance('base-change', 'new on main')
   const write = vi.fn()
-  const install = vi.spyOn(setup, 'runWorktreeSetup')
+  const shellRun = vi.spyOn(shell, 'runShell')
+  const reusedChecks = vi.fn()
   task.reviewTree = tree
   task.attempt = { attemptId: 't:2', runId: 'new-run', runNumber: 2, agentId: 'author' }
   task.mergeApproval = { at: 100, attempt: { ...task.attempt, attemptId: 't:1', runNumber: 1, runId: 'approved-run' } }
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
-    checkTurn: { code: 'T', log: { write } as never },
+    checkCache: new CheckCache(dir, 'owner'), reusedChecks, checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
   const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
   const data = finished[0]![2].data
   expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
-  if (moved) {
-    expect(install).toHaveBeenCalledOnce()
+  if (moved === 'different content') {
+    expect(shellRun).toHaveBeenCalledOnce()
     expect(data.tree).not.toBe(tree)
     expect(data.reused).toBeUndefined()
   } else {
-    expect(install).not.toHaveBeenCalled()
-    expect(data).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
+    expect(shellRun).not.toHaveBeenCalled()
+    expect(data).toMatchObject({ tree, reused: true, proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
+      note: expect.stringMatching(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/) })
+    expect(reusedChecks).toHaveBeenLastCalledWith(`${command} · ${data.note}`)
   }
+})
+
+it('runs locally despite matching task proof and reuses that local pass after an unchanged merge block', async () => {
+  const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const command = 'node -e "process.exit(0)"'
+  task.reviewTree = tree
+  task.proof = [{ status: 'passed', label: command, command, tree, at: Date.now() }]
+  const cache = new CheckCache(dir, 'owner')
+  const shellRun = vi.spyOn(shell, 'runShell')
+  const write = vi.fn()
+  const mergeOptions = { ...options, checkCache: cache, checkTurn: { code: 'T', log: { write } as never } }
+  const refuses = (args: string[]) => args.includes('PUT') ? Promise.resolve('{"merged":false}') : github(args)
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', refuses, approved, undefined, mergeOptions))
+    .toContain('GitHub refused the merge')
+  expect(shellRun).toHaveBeenCalledOnce()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
+    .toContain('Merged by PerkOS Runtime')
+  expect(shellRun).toHaveBeenCalledOnce()
+  expect(write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data.reused))
+    .toEqual([undefined, true])
+})
+
+it('measures build to merge reuse across five tasks on this computer', async () => {
+  const commands = ['Typecheck', 'Tests'].map(label => ({ label, command: 'node -e "setTimeout(() => {}, 100)" ' + label }))
+  advance('perkos.json', JSON.stringify({ checks: commands }))
+  // Start each task from the same base and give it its own tree.
+  const cache = new CheckCache(dir, 'owner')
+  const write = vi.fn()
+  const log = { write } as never
+  for (let index = 1; index <= 5; index++) {
+    sh(repo, 'reset', '--hard', base)
+    writeFileSync(join(repo, 'task.txt'), String(index))
+    commit()
+    merged = false
+    const current = { ...task, id: `fixture-${index}`, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
+    const fields = { taskId: current.id }
+    const built = await runChecks({ folder: repo, full: true, cache, onFinished: checkJournal(log, fields) })
+    expect(built.every(check => check.status === 'passed' && check.reusedFrom === undefined)).toBe(true)
+    expect(await mergeReviewedTask(repo, project, current, review, 'owner', github, approved, undefined, {
+      checkCache: cache, checkTurn: { code: current.id, fields, log },
+    })).toContain('Merged by PerkOS Runtime')
+  }
+  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
+  const reused = finished.filter(data => data.reused === true)
+  expect(finished).toHaveLength(20)
+  expect(reused).toHaveLength(10)
+  expect(reused.every(data => data.phase === 'merge' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
+  const savedMs = reused.reduce((total, data) => total + Number(data.savedMs), 0)
+  expect(savedMs).toBeGreaterThan(0)
+  console.info(`Five fixture tasks: ${reused.length} of ${finished.length} checks reused, ${(savedMs / 60_000).toFixed(3)} minutes of check time saved`)
 })
 
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
