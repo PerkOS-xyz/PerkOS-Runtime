@@ -154,8 +154,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     if (view === 'sparky-task-stop') {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       expect(panel.querySelector('.msg-reply')).toBeNull()
-      expect(panel.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
-      expect(panel.querySelector('.sparky-proposal-buttons .primary').textContent).toBe('Do it')
+      expect(panel.querySelector('.project-composer .sparky-pinned-proposal')).toBeNull()
+      const notifications = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
+      expect(notifications).toBeTruthy()
+      expect(notifications.querySelector('.sparky-proposal-text').textContent).toContain('Bash was denied')
+      expect([...notifications.querySelectorAll('.sparky-proposal-buttons button')].map(button => button.textContent))
+        .toEqual(['Do it', 'Dismiss'])
       return
     }
     if (view.startsWith('sparky-workload')) {
