@@ -1,4 +1,5 @@
 [
+  {"size":"1280x800","view":"settings"},
   {"chat":"open","size":"1280x800","view":"board"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge"},
   {"chat":"closed","size":"1440x1050","view":"home-knowledge-maximized"},
@@ -47,7 +48,6 @@
   {"size":"1440x1050","view":"home"},
   {"density":"full","size":"1280x800","team":"minimized","view":"board"},
   {"density":"compact","size":"1280x800","team":"minimized","view":"board"},
-  {"size":"1280x800","view":"settings"},
   {"size":"1280x800","view":"settings-computer"},
   {"size":"1280x800","view":"settings-computer-held"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-sparky-300-empty"},
