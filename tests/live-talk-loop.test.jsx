@@ -623,7 +623,7 @@ it.each([
   ['Go ahead!', true],
   ['¡Sí!', true],
   ['No', false],
-  ['Yes, but change the priority', false],
+  ['Yes, but change the priority', 'model'],
   ['', undefined],
   ['Yes', undefined, true],
 ])('handles the board proposal reply %j (decision %j, failed playback %j)', async (reply, accept, playbackFailed) => {
@@ -658,22 +658,25 @@ it.each([
     })
     expect(voice.said).toEqual([reply === '¡Sí!' ? '¿Confirmas los cambios de la tarjeta?' : 'Should I close Cycle 2?'])
     await hear('yes')
+    expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
     expect(decideProposal).not.toHaveBeenCalled()
     await act(async () => {
       if (playbackFailed) voice.step('speak-error', { code: 'audio-hardware' })
       voice.end()
     })
     await hear(reply)
-    expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
     if (accept === undefined) {
+      expect(sent).toHaveBeenCalledExactlyOnceWith('p', 'Close this cycle')
       expect(decideProposal).not.toHaveBeenCalled()
       const doIt = container.querySelector('.sparky-proposal-buttons .primary')
       expect(doIt.disabled).toBe(false)
       await press(doIt)
       expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', true, 'button')
     } else {
-      await hear('yes')
-      expect(decideProposal).toHaveBeenCalledExactlyOnceWith('p', 'proposal', accept, 'voice')
+      expect(decideProposal).not.toHaveBeenCalled()
+      expect(sent).toHaveBeenCalledTimes(2)
+      if (accept === 'model') expect(sent).toHaveBeenLastCalledWith('p', reply)
+      else expect(sent).toHaveBeenLastCalledWith('p', reply, 'proposal')
     }
   } finally {
     delete window.perkos

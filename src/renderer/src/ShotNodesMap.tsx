@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
@@ -96,9 +97,16 @@ export function installNodesMapShotApi() {
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
 
 export function ShotNodesMap() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
+  const [computerCount, setComputerCount] = useState(nodes.length + 1)
+  useEffect(() => {
+    const changeCount = (event: Event) => setComputerCount((event as CustomEvent<number>).detail)
+    window.addEventListener('shot:map-computers', changeCount)
+    return () => window.removeEventListener('shot:map-computers', changeCount)
+  }, [])
+  const linked = nodes.slice(0, computerCount - 1)
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={linked.length} onlineNodeCount={linked.filter(node => node.state === 'online').length} shotReady>
     <NodesView
-      nodes={nodes}
+      nodes={linked}
       teams={{
         studio: { bots: [bot('s1', 'Codex 1', 'builder'), bot('s2', 'Codex 2', 'builder'), bot('s3', 'Codex 3', 'builder'), bot('s4', 'Judge', 'reviewer')], runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M2 Ultra', 64)] },
         mini: { bots: [bot('m1', 'Scout', 'researcher'), bot('m2', 'Writer', 'writer')], runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M4', 16)] },

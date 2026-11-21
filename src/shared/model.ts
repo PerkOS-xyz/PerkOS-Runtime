@@ -7,13 +7,37 @@ export function readRuntimeIdentity(value: unknown): RuntimeIdentity | undefined
   return { model: '', ...(identity.cliVersion ? { cliVersion: identity.cliVersion } : {}) }
 }
 
+export function concreteModel(model: string | undefined, runtime?: string): string | undefined {
+  const name = model?.trim()
+  if (!name || /^(unknown|default model|default)$/i.test(name)) return undefined
+  if (runtime === 'claude-code' && /^(sonnet|opus|haiku)(?:\[1m\])?$/.test(name)) return undefined
+  return name
+}
+
+export function lastRunModel(bot?: Pick<Bot, 'runtime' | 'observedRuntime'>): string | undefined {
+  const identity = bot?.observedRuntime
+  if (identity?.modelSource === 'expected' || identity?.modelSource === 'default') return undefined
+  return concreteModel(identity?.model, bot?.runtime)
+}
+
+export function taskModelLabel(agent: Bot | undefined, identity?: RuntimeIdentity): string | undefined {
+  const model = concreteModel(identity?.model, agent?.runtime)
+  if (model && identity?.modelSource !== 'expected' && identity?.modelSource !== 'default') return identityLabel(identity)
+  if (agent?.model) return agent.model
+  const expected = model ?? concreteModel(agent?.observedRuntime?.model, agent?.runtime)
+  return expected ? `Default: ${expected}` : undefined
+}
+
 /** Group explicitly listed variants for statistics. */
 export function modelFamily(name: string): string {
   return name === 'grok-4.7-build' ? 'grok-4.7' : name
 }
 
 export function identityLabel(identity?: RuntimeIdentity): string {
-  return `${readRuntimeIdentity(identity)?.model || 'Unknown model'}${identity?.effort ? ` · ${identity.effort} effort` : identity?.effortUnavailable ? ' · Effort unavailable on this computer' : ''}${identity?.cliVersion ? ` · ${identity.cliVersion}` : ''}`
+  const model = concreteModel(readRuntimeIdentity(identity)?.model)
+  const name = identity?.modelSource === 'expected' && model ? `Default: ${model}`
+    : model ?? (identity?.modelSource === 'default' ? 'Default model' : 'Unknown model')
+  return `${name}${identity?.effort ? ` · ${identity.effort} effort` : identity?.effortUnavailable ? ' · Effort unavailable on this computer' : ''}${identity?.cliVersion ? ` · ${identity.cliVersion}` : ''}`
 }
 export function agentModel(bot?: Bot): string { return identityLabel(bot?.observedRuntime) }
 

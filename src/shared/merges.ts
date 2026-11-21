@@ -1,12 +1,6 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_TURN_WAITING } from './review-exits'
-
-export function mergeTurnWaiting(task: Pick<Task, 'dispatchState' | 'reviewNotice' | 'mergeRequest'>): string | undefined {
-  if (task.dispatchState !== 'awaiting_merge') return undefined
-  const notice = task.mergeRequest?.state === 'merging' ? task.mergeRequest.reason : task.reviewNotice
-  return notice?.startsWith(MERGE_TURN_WAITING) ? notice : undefined
-}
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, MERGE_TURN_TIMED_OUT } from './review-exits'
 
 export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
   return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)
@@ -29,9 +23,9 @@ export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask)
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
     || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')) return undefined
   if (task.reviewNotice === MERGE_BASE_MOVED || isMergeBaseMoved(task.reviewNotice)) return MERGE_BASE_MOVED
+  if (isMergeTurnWaiting(task.reviewNotice) || task.reviewNotice === MERGE_TURN_TIMED_OUT) return task.reviewNotice
   if (/^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
   if (task.reviewNotice === 'Merge stopped by the person.' || task.reviewNotice?.startsWith(CHECKS_OUTSIDE_TEST)) return task.reviewNotice
-  if (task.reviewNotice?.startsWith(MERGE_TURN_WAITING)) return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`
 }
 
@@ -57,4 +51,20 @@ export function pendingMerges<T extends Pick<Task, 'mergeRequest'> & OwnerMergeT
 export function mergeFailureOutput(task: Pick<Task, 'status' | 'mergeRequest' | 'mergeCheckOutput'>): string | undefined {
   if (task.status !== 'Review' || task.mergeRequest?.state === 'merged') return undefined
   return task.mergeCheckOutput || task.mergeRequest?.mergeCheckOutput || undefined
+}
+
+/** A selected merger can resume either of these waits using the existing approval. */
+export function mergeTurnCardNotice(card: Task['mergeRequest']): string | undefined {
+  if (card?.state === 'merging' && isMergeTurnWaiting(card.reason)) return card.reason
+  if (card?.state === 'retry' && card.reason === MERGE_TURN_TIMED_OUT) return card.reason
+  return undefined
+}
+
+/** The turn notice on either the selected merger's card or the reviewing owner's task. */
+export function mergeTurnLine(task: Pick<Task, 'dispatchState' | 'mergeRequest' | 'reviewNotice'>): string | undefined {
+  if (task.dispatchState !== 'awaiting_merge') return undefined
+  const card = mergeTurnCardNotice(task.mergeRequest)
+  if (card !== undefined) return card
+  if (isMergeTurnWaiting(task.reviewNotice) || task.reviewNotice === MERGE_TURN_TIMED_OUT) return task.reviewNotice
+  return undefined
 }
