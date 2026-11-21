@@ -62,5 +62,8 @@
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"},
   {"size":"1280x800","view":"desk-picker"},
   {"size":"420x900","view":"desk-picker"},
-  {"chat":"closed","size":"1280x800","view":"board"}
+  {"chat":"closed","size":"1280x800","view":"board"},
+  {"density":"compact","size":"1280x800","view":"board"},
+  {"chat":"open","density":"full","size":"1280x800","view":"board"},
+  {"size":"520x1600","view":"settings-models"}
 ]

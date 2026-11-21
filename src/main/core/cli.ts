@@ -3,6 +3,8 @@
  * they installed and signed in to them. The app only starts the vendor's
  * binary; it never reads or copies the vendor's login.
  */
+import { connectionDrop } from '../../shared/runtime-exits'
+import { field } from './json'
 import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
 import { launchCli } from './perf'
@@ -220,20 +222,33 @@ export async function* cliLines(binary: string, args: readonly string[], options
       let stderr = ''
       errors.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000) })
       let buffer = ''
+      let lastOutput: unknown
       for await (const chunk of stdout) {
         buffer += (chunk as Buffer).toString('utf8')
         let newline = buffer.indexOf('\n')
         while (newline >= 0) {
           const line = buffer.slice(0, newline).trim()
           buffer = buffer.slice(newline + 1)
-          if (line !== '') yield parse(line)
+          if (line !== '') {
+            lastOutput = parse(line)
+            yield lastOutput
+          }
           newline = buffer.indexOf('\n')
         }
       }
-      if (buffer.trim() !== '') yield parse(buffer.trim())
+      if (buffer.trim() !== '') {
+        lastOutput = parse(buffer.trim())
+        yield lastOutput
+      }
       const code = await exited
       if (options.signal.aborted) return
-      if (code !== 0) throw new Error(lastLine(stderr) ?? launchError?.message ?? `The command stopped with code ${code ?? 'unknown'}.`)
+      if (code !== 0) {
+        const lastError = lastLine(stderr)
+        const message = typeof lastOutput === 'string' ? lastOutput : field(lastOutput, 'type') === 'error' ? field(lastOutput, 'message') : undefined
+        const dropped = code !== null && lastError === undefined && typeof message === 'string'
+          && connectionDrop(message) !== undefined ? message : undefined
+        throw new Error(lastError ?? launchError?.message ?? dropped ?? `The command stopped with code ${code ?? 'unknown'}.`)
+      }
     } finally {
       if (!closed) child.kill('SIGKILL')
       await exited
