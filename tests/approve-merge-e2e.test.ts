@@ -56,11 +56,12 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const sentBack = scenario === 'automatic send-back during checks'
   const overrunsTurn = scenario === 'automatic turn overruns'
   const waitsForTurn = scenario.endsWith('waiting for turn')
   let releaseTurn: (() => Promise<void>) | undefined
@@ -91,7 +92,14 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
     : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
     : overrunsTurn ? 'node -e "setTimeout(() => {}, 30_000)"'
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
+  const heldCheck = 'node held-check.cjs'
+  if (sentBack) writeFileSync(join(repo, 'held-check.cjs'), `
+    const fs = require('node:fs')
+    fs.writeFileSync(${JSON.stringify(checking)}, '')
+    const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(proceed)})) clearInterval(timer) }, 20)
+  `)
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [sentBack ? heldCheck : check] }))
   if (baseFailure) writeFileSync(join(repo, 'typecheck.cjs'), `console.error(${JSON.stringify(error)}); process.exitCode = 1;`)
   if (outsideTest) {
     const diagnostic = [
@@ -319,6 +327,35 @@ console.log(JSON.stringify(value));
     ctx.projects.setMergePolicy(project.id, [], project.mergeMaxLines!, project.mergeMaxDiff, 5)
     ctx.log.write('info', 'check.finished', { projectId: project.id, taskId: 'previous-merge',
       data: { kind: 'merge', status: 'passed', tree: 'previous-tree', durationMs: 10_000 } })
+  }
+  if (sentBack) {
+    // The merger sees the task update from its owner through the shared log.
+    ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
+    const merge = ctx.work.checkMerges()
+    const current = () => ctx!.projects.task(task.id)
+    const turn = gitMergeTurnStore('a/b', project.id, 'NEXT')
+    try {
+      await expect.poll(() => existsSync(checking), { timeout: 15_000 }).toBe(true)
+      const card = current()!.mergeRequest!
+      expect(card.state).toBe('merging')
+      ctx.oplog.write(projectScope(project.id), TASK, task.id, {
+        status: 'In progress', dispatchState: 'queued', approvedHead: null, approvalBy: null, mergeApproval: null,
+      })
+      await expect.poll(() => turn.observe!(AbortSignal.timeout(3_000)), { timeout: 10_000 }).toBeUndefined()
+      await merge
+      expect(current()?.mergeRequest).toEqual(card)
+      expect(current()?.reviewNotice ?? '').not.toMatch(/merge/i)
+      // A retry written by an older merger can still arrive after the send-back.
+      const retry = { ...card, state: 'retry' as const, reason: MERGE_TURN_TIMED_OUT, blockedAt: Date.now() - MERGE_TURN_RETRY_MS }
+      ctx.projects.recordMerge(current()!, retry)
+      await ctx.work.checkMerges()
+      expect(current()?.mergeRequest).toEqual(retry)
+      expect(existsSync(merged)).toBe(false)
+    } finally {
+      writeFileSync(proceed, '')
+      await merge
+    }
+    return
   }
   // checkMerges invokes the real private prepareMerge and summary policy.
   if (baseFailure && automatic) {
