@@ -47,7 +47,8 @@ it.each<ShotCase>([
   { view: 'board-notifications-open', density: undefined, chat: 'open' },
   { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'nodes', density: undefined, chat: 'open' },
-  { view: 'nodes-map', density: undefined, chat: 'open' },
+  { view: 'nodes-map', density: undefined, chat: 'open', width: 1440, height: 960 },
+  { view: 'nodes-map', density: undefined, chat: 'closed', width: 2000, height: 960 },
   { view: 'project-settings', density: undefined, chat: 'closed' },
   { view: 'project-settings-bottom', density: undefined, chat: 'closed' },
   { view: 'project-settings-limits', density: undefined, chat: 'closed' },
@@ -155,7 +156,14 @@ it.each<ShotCase>([
   if (settings) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('main[aria-label="Project settings"]')
   if (view === 'editor') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.cm-scroller')
   if (view === 'devices') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.devices-mcp')
-  if (view === 'nodes-map') expect(executeJavaScript.mock.calls[1]?.[0]).toContain('Cannot run commands')
+  if (view === 'nodes-map') {
+    const layoutCheck = executeJavaScript.mock.calls[1]?.[0]
+    expect(layoutCheck).toContain('Cannot run commands')
+    expect(layoutCheck).toContain('Math.abs(left - expectedGap)')
+    expect(layoutCheck).toContain(`const panelOpen = ${chat !== 'closed'}`)
+    expect(layoutCheck).toContain(`innerWidth !== ${width}`)
+    expect(layoutCheck).toContain('of [4, 1, 3, 4]')
+  }
   if (painted) {
     expect(once).toHaveBeenCalledWith('paint', expect.any(Function))
     expect(invalidate).toHaveBeenCalledOnce()
