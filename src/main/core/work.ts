@@ -213,7 +213,10 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: 'The last attempt could not run commands, so nothing in the folder was ever run. Run the checks before trusting it.',
   })
-  return notes.concat(buildLimits(project).lines === 0 ? [] : [
+  return notes.concat({
+    name: 'Task scope', priority: 1, required: true,
+    text: 'Change only the files the task names and their tests. If the task needs another file or grows beyond what it asks for, stop and report what is missing in your result instead of widening the change.',
+  }, buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
       text: [limitSummary(buildLimits(project, input.reviewBudget)),

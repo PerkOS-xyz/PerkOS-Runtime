@@ -931,7 +931,14 @@ it('asks for focused builder tests when the app runs Tests', async () => {
       expect(text).not.toContain('If you find that out while working')
       expect(text).not.toContain('To propose a split')
     }
-    expect(size(workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } }))).toBeUndefined()
+    const unlimited = workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } })
+    expect(size(unlimited)).toBeUndefined()
+    for (const parts of [configured, unlimited]) {
+      expect(parts.find(part => part.name === 'Task scope')).toMatchObject({
+        required: true,
+        text: 'Change only the files the task names and their tests. If the task needs another file or grows beyond what it asks for, stop and report what is missing in your result instead of widening the change.',
+      })
+    }
     expect(size(configured)?.text).toContain('If you find that out while working')
     expect(size(configured)?.text).toContain('Never leave out tests or required work to fit')
 
