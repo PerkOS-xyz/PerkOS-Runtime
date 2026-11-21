@@ -227,6 +227,26 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
   }
 })
 
+it('keeps both Sparky message tones distinct and readable across built-in themes', () => {
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    for (const id of Object.keys(window.perkosTheme.themes)) {
+      window.perkosTheme.choose(id)
+      const cssToken = themeTokens(style, id)
+      const token = name => document.documentElement.style.getPropertyValue(name) || cssToken(name)
+      const userFill = token('--accent-fill') ?? token('--ember-rgb')
+      const replyFill = token('--bg-raised-rgb')
+      expect(luminance(userFill), id).not.toBe(luminance(replyFill))
+      expect(contrast(token('--primary-ink'), userFill), id).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(token('--text'), replyFill), id).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(token('--text-strong'), replyFill), id).toBeGreaterThanOrEqual(4.5)
+    }
+  } finally {
+    style.remove()
+  }
+})
+
 it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
