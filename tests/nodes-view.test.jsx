@@ -47,6 +47,18 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimer
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each(['list', 'map'])('shows link encryption and an identity mismatch in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  await act(async () => root.render(<NodesView nodes={[
+    { ...nodes[0], encrypted: true },
+    { ...nodes[1], encrypted: false },
+    { ...nodes[1], id: 'wrong', name: 'Desk', problem: 'This is not the computer you linked' },
+  ]} teams={teams} onChat={() => {}} />))
+  expect(container.textContent).toContain('Encrypted connection')
+  expect(container.textContent).toContain('Not encrypted yet: update Laptop')
+  expect(container.textContent).toContain('This is not the computer you linked')
+})
+
 it.each(['list', 'map'])('shows the confirmed linked builder limit in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }

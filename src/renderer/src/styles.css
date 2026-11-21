@@ -3164,6 +3164,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-frame[data-phone='true'] .netmap-stage { left: 50%; translate: -50% 0; transform-origin: top center; }
 .netmap-frame[data-phone='true'] .netmap-pair, .netmap-frame[data-phone='true'] .netmap-reach { display: none; }
 .netmap-sub { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.netmap-encryption { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .netmap-statebar { display: flex; flex-direction: column; gap: 5px; margin-top: auto; }
 .netmap-bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .netmap-bar i { display: block; flex-basis: 0; }

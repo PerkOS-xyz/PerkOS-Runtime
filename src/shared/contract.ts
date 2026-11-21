@@ -1275,6 +1275,7 @@ export interface LinkPermission extends LinkPermissionDraft {
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
+  encrypted?: boolean
   fingerprint?: string
   problem?: string
   id: string
@@ -1354,6 +1355,7 @@ export interface ComputerVersion {
 }
 
 export interface NodeView extends ComputerVersion {
+  encrypted?: boolean
   id: string
   name: string
   /** Its address, such as http://100.64.0.2:3170. */

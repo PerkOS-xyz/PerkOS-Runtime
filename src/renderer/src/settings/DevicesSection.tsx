@@ -1,4 +1,5 @@
 import { NodeFingerprint } from '../nodes/NodeFingerprint'
+import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
@@ -149,6 +150,7 @@ export function DevicesSection() {
                 <b>{device.name}</b>
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
                 {device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
+                {device.computer && <span>{encryptionLine(device)}</span>}
                 {device.problem !== undefined && <span role="alert">{device.problem}</span>}
                 {device.permission !== undefined && <LinkPermissionRow device={device} permission={device.permission} setStatus={setStatus} />}
               </div>
