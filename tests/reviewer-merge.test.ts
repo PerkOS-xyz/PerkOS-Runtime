@@ -8,12 +8,17 @@ import { CheckCache } from '../src/main/core/check-cache'
 import { checkJournal, runChecks } from '../src/main/core/proof'
 import { checkLine } from '../src/main/core/check-line'
 import { hostGithub, withGitTiming } from '../src/main/core/git'
+import { openDatabase, transactor } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
+import { projectScope } from '../src/main/core/board'
+import { oplogMergeTurnStore, serveMergeTurn, voteMergeTurn, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { scratchPush } from './scratch-push'
 // Real Git and check subprocesses can take longer when other checks are running.
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
 
@@ -64,7 +69,7 @@ beforeEach(() => {
   task = { id: 't', projectId: 'p', name: 'T', prompt: '', agentId: 'author', ownerNode: 'owner', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 1 }
   review = { id: 'r', projectId: 'p', taskId: 't', round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: 'other', nodeName: 'Other', state: 'approved', note: '', createdAt: 1, finishedAt: 2, source: '', prompt: '' }
 })
-afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
 
 it.each([false, true])('keeps the merge pending through three TLS retries (recovers: %s)', async recovers => {
@@ -225,6 +230,307 @@ it('secret', async () => { write('credentials', 'api_key = "' + 'sk-' + 'a'.repe
 it('person project never merges', async () => { project.review = 'person'; expect(await run()).toContain('Waiting for you: person review required'); expect(merged).toBe(false) })
 it('two computers do not both merge', async () => { const results = await Promise.all([run('other'), run()]); expect(results[0]).toContain('only the owner computer'); expect(results[1]).toContain('Merged by PerkOS Runtime'); expect(merged).toBe(true) })
 
+function turnPeers(id: string, ...nodeIds: string[]) {
+  const authority = nodeIds[0]!
+  const scope = projectScope(id)
+  const databases = nodeIds.map(() => openDatabase(':memory:'))
+  const logs = databases.map((db, index) => new OpLog(db, nodeIds[index]!, transactor(db)))
+  const primary = logs[0]!
+  primary.write(scope, 'project', id, { mergeTurnAuthority: authority })
+  const offline = new Set<string>()
+  const sync = () => {
+    for (const sender of logs) for (const peer of logs) {
+      if (sender !== peer) peer.apply(scope, sender.since(scope, peer.vector(scope)))
+    }
+  }
+  sync()
+  const onError = vi.fn()
+  const contexts = nodeIds.map(node => ({
+    oplog: logs[nodeIds.indexOf(node)]!,
+    nodes: {
+      self: () => ({ id: node } as ReturnType<import('../src/main/core/nodes').Nodes['self']>),
+      list: () => nodeIds.filter(id => id !== node).map(id => ({ id } as import('../src/shared/contract').NodeView)),
+      call: async (destination: string, method: string, [projectId, request, releaseReason]: unknown[]): Promise<unknown> => {
+        if (offline.has(destination) || offline.has(node)) throw new Error('Peer offline')
+        if (method === 'projects.overview') return [{ projectId: id }]
+        expect(projectId).toBe(id)
+        const remote = contexts[nodeIds.indexOf(destination)]!
+        if (method === 'oplog.mergeTurnVote') return voteMergeTurn(remote, project, node, request)
+        expect(method).toBe('oplog.mergeTurn')
+        return serveMergeTurn(remote, project, node, request, releaseReason as string | undefined)
+      },
+    },
+  }))
+  const stores = contexts.map(ctx => oplogMergeTurnStore(ctx, project, onError))
+  return {
+    primary, scope, logs, sync, offline, onError, close: () => databases.forEach(db => db.close()),
+    store: (node: string) => stores[nodeIds.indexOf(node)]!,
+  }
+}
+
+it('two owner computers take turns and the second checks the first merge on main', async () => {
+  const origin = join(dir, 'origin'), other = join(dir, 'second'), main = join(dir, 'main')
+  vi.stubEnv('TMPDIR', dir)
+  scratchPush(dir, origin)
+  sh(repo, 'push', 'origin', 'task')
+  sh(dir, 'clone', '-q', 'origin', 'second')
+  sh(dir, 'clone', '-q', 'origin', 'main')
+  for (const folder of [other, main]) {
+    sh(folder, 'config', 'user.name', 'Test')
+    sh(folder, 'config', 'user.email', 'test@example.com')
+  }
+  sh(other, 'switch', '-qc', 'second')
+  writeFileSync(join(other, 'second'), 'second change')
+  sh(other, 'add', 'second'); sh(other, 'commit', '-qm', 'Second change'); sh(other, 'push', 'origin', 'second')
+  const second = { ...task, id: 'second', code: 'TASK-2', ownerNode: 'second-node', branch: 'second', pr: 'https://github.com/a/b/pull/2', mergeApproval: { at: 2 }, reviewTree: sh(other, 'rev-parse', 'HEAD^{tree}') }
+  const first = { ...task, code: 'TASK-1', mergeApproval: { at: 1 }, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
+  const heads = [head, sh(other, 'rev-parse', 'HEAD')]
+  const api = async (args: string[]) => {
+    if (args.includes('PUT')) {
+      const branch = args.some(arg => arg.endsWith('/pulls/1/merge')) ? 'task' : 'second'
+      sh(main, 'fetch', 'origin', branch)
+      sh(main, 'merge', '--no-ff', '-m', 'Merge approved task', 'FETCH_HEAD')
+      sh(main, 'push', 'origin', 'main')
+      return JSON.stringify({ merged: true })
+    }
+    const route = args[1]!
+    if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: sh(origin, 'rev-parse', 'main') } })
+    if (route === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
+    const number = Number(route.split('/').pop())
+    return JSON.stringify({ number, state: 'open', head: { ref: number === 1 ? 'task' : 'second', sha: heads[number - 1], repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+  }
+  const checked: string[] = []
+  let finishFirst!: () => void
+  const holdFirst = new Promise<void>(resolve => { finishFirst = resolve })
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    checked.push(sh(cwd, 'rev-parse', 'HEAD'))
+    if (checked.length === 1) await holdFirst
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  const events = vi.fn(), attemptFinished = vi.fn()
+  const peers = turnPeers(project.id, first.ownerNode!, second.ownerNode!)
+  const stop = new AbortController()
+  const start = (folder: string, item: Task) => mergeReviewedTask(folder, project, item, review, item.ownerNode!, api, undefined, undefined, {
+    checkTurn: { code: item.code!, signal: stop.signal },
+    attemptFinished,
+    runAttempt: (_current, run) => withMergeTurn(peers.store(item.ownerNode!), item, stop.signal, events, run, peers.onError, 10),
+  })
+  const pending = [start(repo, first)]
+  const checkSlots = checkLine.setting
+  checkLine.setting = 2
+  try {
+    await expect.poll(() => checked, { timeout: 10_000 }).toEqual([base])
+    pending.push(start(other, second))
+    await expect.poll(() => events.mock.calls.flat().filter(event => event.event === 'merge.turn_waiting'), { timeout: 10_000 })
+      .toContainEqual(expect.objectContaining({ position: 2, ahead: 'TASK-1', notice: 'Waiting for its merge turn: 2nd, behind TASK-1' }))
+    expect(checked).toEqual([base])
+    peers.sync()
+    expect(peers.logs[1]!.get(peers.scope, 'merge-turn', project.id)?.queue).toMatchObject({
+      holder: { nodeId: first.ownerNode }, waiting: [{ nodeId: second.ownerNode }],
+    })
+    finishFirst()
+    expect(await Promise.all(pending)).toEqual([expect.stringMatching(/^Merged by/), expect.stringMatching(/^Merged by/)])
+    expect(checked).toEqual([base, sh(origin, 'rev-parse', 'main^1')])
+    expect(attemptFinished.mock.calls.map(([attempt]) => attempt.outcome)).toEqual(['merged', 'merged'])
+    expect(peers.onError).not.toHaveBeenCalled()
+    const turns = events.mock.calls.flat().filter(event => event.event !== 'merge.turn_waiting')
+    expect(turns.map(event => [event.event, event.entry.taskCode])).toEqual([
+      ['merge.turn_taken', 'TASK-1'], ['merge.turn_freed', 'TASK-1'],
+      ['merge.turn_taken', 'TASK-2'], ['merge.turn_freed', 'TASK-2'],
+    ])
+  } finally {
+    stop.abort()
+    finishFirst()
+    await Promise.allSettled(pending)
+    checkLine.setting = checkSlots
+    peers.close()
+  }
+})
+
+it('orders registered waiters by approval time rather than arrival time', async () => {
+  const peers = turnPeers(project.id, 'TASK-1', 'TASK-2', 'TASK-3')
+  const controller = new AbortController()
+  const events = vi.fn()
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const start = (code: string, at: number, work = async () => 'Merged by test') =>
+    withMergeTurn(peers.store(code), { ...task, id: code, code, mergeApproval: { at } }, controller.signal, events, work, peers.onError, 10)
+  const pending = [start('TASK-1', 1, async () => { await hold; return 'Merged by test' })]
+  try {
+    await expect.poll(() => events.mock.calls.flat()).toContainEqual(expect.objectContaining({ event: 'merge.turn_taken' }))
+    pending.push(start('TASK-3', 3))
+    await expect.poll(() => events.mock.calls.flat()).toContainEqual(expect.objectContaining({ event: 'merge.turn_waiting', ahead: 'TASK-1' }))
+    pending.push(start('TASK-2', 2))
+    await expect.poll(() => events.mock.calls.flat()).toContainEqual(expect.objectContaining({
+      event: 'merge.turn_waiting', position: 3, ahead: 'TASK-2', notice: 'Waiting for its merge turn: 3rd, behind TASK-2',
+    }))
+    release()
+    await Promise.all(pending)
+    expect(events.mock.calls.flat().filter(event => event.event === 'merge.turn_taken').map(event => event.entry.taskCode))
+      .toEqual(['TASK-1', 'TASK-2', 'TASK-3'])
+  } finally {
+    controller.abort()
+    release()
+    await Promise.allSettled(pending)
+    peers.close()
+  }
+})
+
+it('reaps an offline holder from the oplog after its lease expires', async () => {
+  const peers = turnPeers(project.id, 'authority', 'gone', 'here')
+  const events = vi.fn()
+  const request = { token: 'offline', taskId: 'older', taskCode: 'TASK-1', approvedAt: 1 }
+  const clock = vi.spyOn(performance, 'now')
+  const now = performance.now()
+  try {
+    const grant = await peers.store('gone')(request)
+    expect(grant.leaseMs).toBeGreaterThan(0)
+    const waiting = await peers.store('here')({ ...request, token: 'second' })
+    expect(waiting.leaseMs).toBeUndefined()
+    clock.mockReturnValue(now + grant.leaseMs! + 1_000)
+    const run = async () => { throw new Error('checks failed') }
+    await expect(withMergeTurn(peers.store('here'), task, new AbortController().signal, events, run, peers.onError, 1))
+      .rejects.toThrow('checks failed')
+    expect(events.mock.calls.flat()).toEqual([
+      expect.objectContaining({ event: 'merge.turn_freed', entry: expect.objectContaining({ nodeId: 'gone' }), reason: 'lease expired' }),
+      expect.objectContaining({ event: 'merge.turn_taken' }),
+      expect.objectContaining({ event: 'merge.turn_freed', reason: 'checks failed' }),
+    ])
+    expect(peers.primary.get(peers.scope, 'merge-turn', project.id)?.queue).toEqual({ waiting: [] })
+  } finally {
+    clock.mockRestore()
+    peers.close()
+  }
+})
+
+it('serializes simultaneous acquisitions and fences a late release', async () => {
+  const peers = turnPeers(project.id, 'authority', 'other')
+  const first = { token: 'first', taskId: 'one', taskCode: 'TASK-1', approvedAt: 1 }
+  const second = { token: 'second', taskId: 'two', taskCode: 'TASK-2', approvedAt: 2 }
+  try {
+    const [a, b] = await Promise.all([peers.store('authority')(first), peers.store('other')(second)])
+    expect(a.leaseMs).toBeGreaterThan(0)
+    expect(b.leaseMs).toBeUndefined()
+    await peers.store('authority')(first, 'merged')
+    expect((await peers.store('other')(second)).leaseMs).toBeGreaterThan(0)
+    expect((await peers.store('authority')(first, 'merged')).events).toEqual([])
+    expect(peers.primary.get(peers.scope, 'merge-turn', project.id)?.queue).toMatchObject({ holder: { token: 'second' } })
+  } finally {
+    peers.close()
+  }
+})
+
+it('elects a replacement after the original authority goes offline and fences the returning authority', async () => {
+  const peers = turnPeers(project.id, 'original', 'backup', 'third', 'fourth')
+  const first = { token: 'first', taskId: 'one', taskCode: 'TASK-1', approvedAt: 1 }
+  const second = { token: 'second', taskId: 'two', taskCode: 'TASK-2', approvedAt: 2 }
+  const third = { token: 'third', taskId: 'three', taskCode: 'TASK-3', approvedAt: 3 }
+  const clock = vi.spyOn(performance, 'now')
+  const start = performance.now()
+  try {
+    const old = await peers.store('original')(first)
+    expect(old.leaseMs).toBeGreaterThan(0)
+    peers.sync()
+    // Create a late delivery from the original term with a Lamport clock ahead of the backup's.
+    for (let i = 0; i < 20; i++) peers.primary.write('global', 'clock', 'test', { step: i })
+    await peers.store('original')(first, 'merged')
+    peers.offline.add('original')
+    expect((await peers.store('backup')(second)).leaseMs).toBeUndefined()
+    clock.mockReturnValue(start + old.leaseMs! + 20_000)
+    const [a, b] = await Promise.all([peers.store('backup')(second), peers.store('third')(third)])
+    expect(a.leaseMs).toBeGreaterThan(0)
+    expect(a.events).toContainEqual(expect.objectContaining({ event: 'merge.turn_freed', reason: 'lease expired' }))
+    expect(b.leaseMs).toBeUndefined()
+    peers.sync()
+    expect(peers.logs[1]!.get(peers.scope, 'merge-turn', project.id)?.queue).toEqual({ waiting: [] })
+    expect((await peers.store('third')(third)).leaseMs).toBeUndefined()
+    await peers.store('backup')(second, 'merged')
+    expect((await peers.store('third')(third)).leaseMs).toBeGreaterThan(0)
+    peers.offline.delete('original')
+    expect((await peers.store('original')(first)).leaseMs).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+    peers.close()
+  }
+})
+
+it('keeps a waiter in line through a transient poll failure', async () => {
+  const peers = turnPeers(project.id, 'owner', 'waiter')
+  const holder = { token: 'first', taskId: 'one', taskCode: 'TASK-1', approvedAt: 1 }
+  const events = vi.fn()
+  const poll = peers.store('waiter')
+  let polls = 0
+  try {
+    await peers.store('owner')(holder)
+    const run = vi.fn(async () => 'Merged by test')
+    await expect(withMergeTurn(async (request, releaseReason) => {
+      if (releaseReason === undefined && ++polls === 2) {
+        await peers.store('owner')(holder, 'merged')
+        throw new Error('temporary peer error')
+      }
+      return poll(request, releaseReason)
+    }, task, new AbortController().signal, events, run, peers.onError, 1)).resolves.toBe('Merged by test')
+    const [waiting, taken] = events.mock.calls.flat()
+    expect(waiting).toMatchObject({ event: 'merge.turn_waiting', position: 2 })
+    expect(taken).toMatchObject({ event: 'merge.turn_taken', entry: { token: waiting.entry.token } })
+    expect(run).toHaveBeenCalledOnce()
+  } finally {
+    peers.close()
+  }
+})
+
+it.each(['missing', 'throwing'] as const)('merges normally after a %s standalone oplog write', async failure => {
+  const peers = turnPeers(project.id, task.ownerNode!)
+  const error = new Error('storage unavailable')
+  vi.spyOn(peers.primary, 'write').mockImplementation(() => {
+    if (failure === 'throwing') throw error
+    return []
+  })
+  try {
+    task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+    const stop = new AbortController()
+    const result = await mergeReviewedTask(repo, project, task, review, task.ownerNode!, github, approved, undefined, {
+      ...options, checkTurn: { code: task.id, signal: stop.signal },
+      runAttempt: (_current, run) => withMergeTurn(peers.store(task.ownerNode!), task, stop.signal, vi.fn(), run, peers.onError),
+    })
+    expect(result).toMatch(/^Merged by/)
+    expect(merged).toBe(true)
+    expect(peers.onError).toHaveBeenCalledWith(expect.any(Error))
+  } finally {
+    peers.close()
+  }
+})
+
+it('does not start shared checks when the authority cannot write the grant', async () => {
+  const peers = turnPeers(project.id, 'authority', 'other')
+  const onReleaseError = vi.fn()
+  const run = vi.fn()
+  try {
+    vi.spyOn(peers.primary, 'write').mockReturnValue([])
+    await expect(withMergeTurn(peers.store('other'), task, new AbortController().signal, vi.fn(), run, onReleaseError))
+      .rejects.toThrow('merge turn expired or is unavailable')
+    expect(run).not.toHaveBeenCalled()
+    expect(peers.primary.get(peers.scope, 'merge-turn', project.id)).toBeUndefined()
+  } finally {
+    peers.close()
+  }
+})
+
+it('reports a failed turn release and preserves the landed result', async () => {
+  const peers = turnPeers(project.id, 'owner', 'linked')
+  const error = new Error('storage unavailable')
+  const onReleaseError = vi.fn()
+  try {
+    await expect(withMergeTurn(peers.store('owner'), task, new AbortController().signal, vi.fn(), async () => {
+      vi.spyOn(peers.primary, 'write').mockImplementation(() => { throw error })
+      return 'Merged by test'
+    }, onReleaseError)).resolves.toBe('Merged by test')
+    expect(onReleaseError).toHaveBeenCalledExactlyOnceWith(error)
+  } finally {
+    peers.close()
+  }
+})
+
 it('rejects content changed after review', async () => {
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   write('late', 'late'); commit()
@@ -365,9 +671,22 @@ it.each([
     return { code: 0, stdout: await github(command), stderr: '' }
   })
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
-  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
-    ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
-  })
+  const peers = turnPeers(project.id, 'owner')
+  const events = vi.fn()
+  const stop = new AbortController()
+  let notice: string
+  try {
+    notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+      ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
+      runAttempt: (_current, run) => withMergeTurn(peers.store('owner'), task, stop.signal, events, run, peers.onError),
+    })
+    expect(events.mock.calls.map(([event]) => event.event)).toEqual([
+      'merge.turn_taken', 'merge.turn_freed', 'merge.turn_taken', 'merge.turn_freed',
+    ])
+    expect(events.mock.calls[1]?.[0]).toMatchObject({ reason: MERGE_BASE_MOVED })
+  } finally {
+    peers.close()
+  }
   expect(notice).toContain('Merged by PerkOS Runtime')
   expect(puts).toBe(2)
   expect(checkedMain).toEqual([seedBase, base])

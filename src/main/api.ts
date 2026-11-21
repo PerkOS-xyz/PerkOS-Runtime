@@ -40,6 +40,7 @@ import type {} from './core/plan'
 import type {} from './core/sparky-desk'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
+import { serveMergeTurn, voteMergeTurn } from './core/merge-turn'
 import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
@@ -1154,6 +1155,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
+    'oplog.mergeTurn': (id, request, releaseReason) => {
+      if (host.peer === undefined || device) throw new Error('Only linked computers request merge turns.')
+      const projectId = text(id, 'project')
+      const project = ctx.projects.project(projectId)
+      if (!project) throw new Error('This computer does not share that project.')
+      return serveMergeTurn(ctx, project, host.peer, request,
+        releaseReason === undefined ? undefined : text(releaseReason, 'release reason').slice(0, 512))
+    },
+    'oplog.mergeTurnVote': (id, vote) => {
+      if (host.peer === undefined || device) throw new Error('Only linked computers vote on merge turns.')
+      const project = ctx.projects.project(text(id, 'project'))
+      if (!project) throw new Error('This computer does not share that project.')
+      return voteMergeTurn(ctx, project, host.peer, vote)
+    },
     'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
     'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
     'oplog.apply': (scope, ops) => {

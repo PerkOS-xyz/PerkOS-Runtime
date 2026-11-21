@@ -34,7 +34,8 @@ const render = view => act(async () => root.render(<BuiltinModels view={view} on
 const text = () => container.textContent
 const rows = () => [...container.querySelectorAll('.bm-row')]
 const row = label => rows().find(each => each.querySelector('strong').textContent === label)
-const buttons = within => [...within.querySelectorAll('button')]
+const buttons = within => [...within.querySelectorAll('button')].filter(button => !button.closest('details:not([open])'))
+const state = within => within.querySelector('.model-state').textContent
 const press = button => act(async () => button.click())
 const said = () => container.querySelector('[role="status"]').textContent
 
@@ -57,15 +58,16 @@ it('says what the computer has and why these models, then lists them largest fir
   expect(best.querySelector('.bm-note')).toBeNull()
 
   const inUse = row('Qwen3.5 4B')
-  expect(inUse.querySelector('.option-tag').textContent).toBe('In use')
+  expect(state(inUse)).toBe('In use')
   expect(inUse.dataset.inUse).toBe('true')
   expect(inUse.querySelector('.option-where').textContent).toBe('2.7 GB on disk · uses about 5.3 GB of memory')
   expect(inUse.querySelector('.bm-status').textContent).toBe('In use. It loads when an agent talks.')
-  // The one in use has nothing to press: it cannot be deleted.
-  expect(buttons(inUse)).toEqual([])
+  expect(buttons(inUse).map(button => [button.textContent, button.disabled])).toEqual([['Free memory', true]])
 
   // With a model in use the app offers and does not push: no highlighted button anywhere.
   expect(container.querySelectorAll('button.primary')).toHaveLength(0)
+  expect(state(best)).toBe('Not downloaded')
+  expect(buttons(best)).toHaveLength(1)
   const download = buttons(best)[0]
   expect(download.textContent).toBe('Download')
   expect(download.getAttribute('aria-label')).toBe('Download Qwen3-Coder 30B A3B, 18.6 GB')
@@ -88,6 +90,7 @@ it('shows a download in its own row, and makes the others wait in words', async 
     models: [large({ recommended: true, haveGb: 7.8, download: { state: 'running', percent: 42 } }), middle(), small({ inUse: true, ...onDisk(2.7) })],
   })
   const downloading = row('Qwen3-Coder 30B A3B')
+  expect(state(downloading)).toBe('Downloading')
   expect(downloading.querySelector('.bm-status').textContent).toBe('Downloading. Qwen3.5 4B stays in use until this one is ready.')
   expect(downloading.querySelector('.progress-label').textContent).toBe('42% · 7.8 GB of 18.6 GB')
   const bar = downloading.querySelector('[role="progressbar"]')
@@ -95,8 +98,8 @@ it('shows a download in its own row, and makes the others wait in words', async 
   expect(bar.getAttribute('aria-valuetext')).toBe('42 percent, 7.8 GB of 18.6 GB')
   expect(buttons(downloading).map(each => each.textContent)).toEqual(['Cancel'])
 
-  // One at a time: the other row says so instead of offering a button that would do nothing.
-  expect(buttons(row('GPT-OSS 20B'))).toEqual([])
+  expect(state(row('GPT-OSS 20B'))).toBe('Waiting')
+  expect(buttons(row('GPT-OSS 20B')).map(button => [button.textContent, button.disabled])).toEqual([['Download', true]])
   expect(row('GPT-OSS 20B').querySelector('.bm-status').textContent).toBe('Waiting. Only one download runs at a time.')
 
   await press(buttons(downloading)[0])
@@ -114,12 +117,14 @@ it('offers to resume a download that was stopped, and to try again one that fail
     ],
   })
   const paused = row('Qwen3-Coder 30B A3B')
+  expect(state(paused)).toBe('Paused')
   expect(paused.dataset.paused).toBe('true')
   expect(paused.querySelector('.bm-status').textContent).toBe('Paused at 7.8 GB of 18.6 GB. Resume to continue where it stopped.')
   expect(paused.querySelector('.progress-label').textContent).toBe('42% · 7.8 GB of 18.6 GB · paused')
   expect(buttons(paused).map(each => [each.textContent, each.getAttribute('aria-label')])).toEqual([['Resume', 'Resume download of Qwen3-Coder 30B A3B']])
 
   const failed = row('GPT-OSS 20B')
+  expect(state(failed)).toBe('Download failed')
   expect(failed.querySelector('[role="alert"]').textContent).toBe('Download stopped. The connection was lost.')
   expect(failed.querySelector('[role="progressbar"]')).toBeNull()
   expect(buttons(failed).map(each => each.textContent)).toEqual(['Try again'])
@@ -140,6 +145,9 @@ it('switches to a model that is here with one press, and deletes one only on the
 
   const other = row('Qwen3.5 4B')
   expect(other.querySelector('.bm-status').textContent).toBe('On this computer. Ready to use.')
+  expect(state(other)).toBe('Ready')
+  expect(buttons(other).map(button => button.textContent)).toEqual(['Use'])
+  other.querySelector('details').open = true
   expect(buttons(other).map(each => [each.textContent, each.getAttribute('aria-label')])).toEqual([['Use', 'Use Qwen3.5 4B'], ['Delete', 'Delete Qwen3.5 4B, frees 2.7 GB']])
 
   // Delete asks first.
@@ -205,13 +213,14 @@ it('says how much room to free when the disk is full, and offers no button that 
   })
   expect(text()).toContain('Not enough free disk. Free up at least 3.5 GB to download Qwen3.5 4B. Then press Check this computer.')
   expect(row('GPT-OSS 20B').querySelector('.bm-status').textContent).toBe('Not enough free disk. Needs 13.6 GB free, you have 1.2 GB.')
-  expect(container.querySelectorAll('.bm-row button')).toHaveLength(0)
+  expect(state(row('GPT-OSS 20B'))).toBe('Not enough disk space')
+  expect(buttons(row('GPT-OSS 20B')).map(button => [button.textContent, button.disabled])).toEqual([['Download', true]])
 })
 
 it('says why no model runs here, and still shows what the computer has', async () => {
   await render({ computer: computer({ chip: 'Apple M1', memoryGb: 4, budgetGb: 2.4, blocked: 'A local model needs at least 8 GB of memory. This computer has 4 GB.' }), busy: false, models: [] })
   expect([...container.querySelectorAll('.bm-facts dd')].map(each => each.textContent)).toEqual(['Apple M1', '4 GB', '412.0 GB'])
-  expect(text()).toContain('A local model needs at least 8 GB of memory. This computer has 4 GB. The free online models and your subscriptions below still work.')
+  expect(text()).toContain('A local model needs at least 8 GB of memory. This computer has 4 GB. Free online models and subscriptions are still available.')
   expect(container.querySelector('.bm-list')).toBeNull()
   expect(text()).not.toContain('Models for this computer')
 })
