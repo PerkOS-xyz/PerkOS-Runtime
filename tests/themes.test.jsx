@@ -5,6 +5,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 
 const html = readFileSync('src/renderer/index.html', 'utf8')
 // jsdom runs classic scripts in its window. Inline the two modules in dependency order.
@@ -59,6 +60,83 @@ function openThemes() {
   root = createRoot(document.body.appendChild(document.createElement('div')))
   act(() => root.render(<ThemesSection />))
 }
+
+async function openGeneralAndThemes() {
+  vi.stubGlobal('perkos', {
+    nodes: { self: async () => ({}) },
+    onEvent: () => () => {},
+  })
+  const noop = () => {}
+  const props = {
+    runtimes: [], connections: [], profile: { name: 'Ana', introduced: true },
+    onTab: noop, onProfile: noop, onRunSetup: noop,
+  }
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () => root.render(<>
+    <SettingsView {...props} tab="general" />
+    <SettingsView {...props} tab="themes" />
+  </>))
+}
+
+const globalTheme = () => document.querySelector('button[aria-label="Global theme"]')
+function chooseGlobalTheme(label) {
+  act(() => globalTheme().click())
+  const options = [...document.querySelectorAll('[role="listbox"][aria-label="Global theme"] [role="option"]')]
+  act(() => options.find(option => option.textContent === label).click())
+}
+
+it('shares one live global preference between General and Themes and restores it on restart', async () => {
+  window.perkosTheme.saveTheme(themeData())
+  const custom = window.perkosTheme.getPreference()
+  await openGeneralAndThemes()
+  expect(globalTheme().textContent).toBe('Shared theme')
+
+  const card = label => [...document.querySelectorAll('.theme-card')].find(button => button.textContent === label)
+  // Change selection while the project keeps the same visible palette.
+  act(() => window.perkosTheme.setProjectTheme('copper', false))
+  chooseGlobalTheme('Ember day')
+  expect(card('Ember day').getAttribute('aria-pressed')).toBe('true')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+  expect(localStorage.getItem('perkos.theme')).toBe('ember-day')
+
+  act(() => card('Matrix').click())
+  expect(globalTheme().textContent).toBe('Matrix')
+  chooseGlobalTheme('Shared theme')
+  expect(card('Shared theme').getAttribute('aria-pressed')).toBe('true')
+  expect(localStorage.getItem('perkos.theme')).toBe(custom)
+  const storedKeys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+  expect(storedKeys.sort()).toEqual(['perkos.theme', 'perkos.theme.custom'])
+
+  act(() => root.unmount())
+  window.eval(boot)
+  await openGeneralAndThemes()
+  expect(document.documentElement.dataset.theme).toBe(custom)
+  expect(globalTheme().textContent).toBe('Shared theme')
+  expect(card('Shared theme').getAttribute('aria-pressed')).toBe('true')
+  chooseGlobalTheme('PerkOS')
+})
+
+it('shows system matching in General and keeps the saved dark and light pair', async () => {
+  const appearance = window.perkosTheme
+  appearance.chooseSystemTheme('dark', 'copper')
+  appearance.chooseSystemTheme('light', 'golden-hour')
+  appearance.choose('system')
+  await openGeneralAndThemes()
+  expect(globalTheme().textContent).toBe('Match the system')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+
+  chooseGlobalTheme('Matrix')
+  const system = document.querySelector('button[aria-label="Match the system"]')
+  expect(system.getAttribute('aria-checked')).toBe('false')
+  chooseGlobalTheme('Match the system')
+  expect(system.getAttribute('aria-checked')).toBe('true')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
+  media.matches = false
+  act(() => media.dispatchEvent(new Event('change')))
+  expect(document.documentElement.dataset.theme).toBe('golden-hour')
+  expect(globalTheme().textContent).toBe('Match the system')
+})
 
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
