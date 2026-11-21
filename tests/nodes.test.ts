@@ -797,17 +797,18 @@ describe('linked computers', () => {
     expect(events.map(event => event.type).filter(type => type.startsWith('terminal/'))).toEqual([])
   })
 
-  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('keeps what is written while the other computer is away, and delivers it once when it is back', { retry: 2 }, async () => {
+  it('keeps what is written while the other computer is away, and delivers it once when it is back', { timeout: 60_000 }, async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
     const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
     const nodeId = await linkTo(laptop, home)
+    // Read the bot explicitly so disconnecting cannot cut short the background cache refresh.
+    await laptop.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW)
     await laptop.ctx.nodes.call(nodeId, 'chats.history', [builder.id], AT_THE_WINDOW)
 
     // The trip starts: the other computer drops off.
     await home.remote?.stop()
-    await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+    await expect.poll(() => laptop.ctx.nodes.list()[0]?.state, { timeout: 15_000 }).toBe('offline')
     // What was read before still shows.
     const bots = await laptop.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW) as Array<{ name: string }>
     expect(bots.map(bot => bot.name)).toContain('Builder')
@@ -821,8 +822,8 @@ describe('linked computers', () => {
 
     // Back on the network.
     await home.remote?.enable()
-    await until(() => laptop.ctx.nodes.list()[0]?.queued.length === 0)
-    await until(() => home.ctx.chats.history(builder.id).length === 2)
+    await expect.poll(() => laptop.ctx.nodes.list()[0]?.queued, { timeout: 15_000 }).toEqual([])
+    await expect.poll(() => home.ctx.chats.history(builder.id), { timeout: 15_000 }).toHaveLength(2)
     const history = home.ctx.chats.history(builder.id)
     expect(history.filter(message => message.role === 'user').map(message => message.content)).toEqual(['written on the plane'])
     expect(history[0]?.id).toBe(queued.id)
