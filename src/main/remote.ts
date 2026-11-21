@@ -7,7 +7,7 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
-import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { networkInterfaces } from 'node:os'
@@ -15,12 +15,14 @@ import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION } from '../shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkPermission, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import type { AgentPairing } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
+import { LinkRequests } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
@@ -112,6 +114,7 @@ interface Device {
   manageAgents?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
+  proofRequired?: true
   /**
    * The public key of a linked computer. The link's token alone no longer opens a
    * connection for it: each time it asks for one it signs the asking with this key, which stays in its keychain.
@@ -217,9 +220,12 @@ export class RemoteAccess {
   private readonly online = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
   private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
+  private readonly invitations = new LinkRequests((step, id, fingerprint) => {
+    this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint } })
+  })
   private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
-  private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number }>()
+  private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number; exchange?: ReturnType<typeof answerExchange> }>()
   /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
   private linkAsks: number[] = []
   /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
@@ -280,7 +286,7 @@ export class RemoteAccess {
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('tasks/changed', (projectId, tasks) => this.countDone(projectId, tasks)),
-      ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
+      ctx.on('account/list-wanted', want => { if (this.invitations.hasAccountRequests() || this.devices().some(device => device.account !== undefined)) want() }),
       // The computers that linked themselves to this one, for whoever must not take one of their names.
       ctx.on('nodes/names-wanted', add => { for (const device of this.devices()) if (device.nodeId !== undefined) add(device.name) }),
       // A linked computer was given another name: its row here follows.
@@ -293,6 +299,8 @@ export class RemoteAccess {
       ctx.on('account/listed', (listed, asked) => this.accountListed(listed, asked)),
       ctx.on('account/changed', account => {
         if (account !== undefined) return
+        this.linking.clear()
+        this.invitations.denyAccounts(() => true)
         for (const device of this.devices()) if (device.account !== undefined) this.close(device, 'signed-out')
       }),
     ]
@@ -314,6 +322,7 @@ export class RemoteAccess {
    * @param asked - when the reading was asked for: a computer let in or confirmed after that is not judged by it.
    */
   private accountListed(listed: readonly string[] | undefined, asked: number): void {
+    if (listed !== undefined) this.invitations.denyAccounts((id, requestedAt) => requestedAt <= asked && !listed.includes(id))
     const now = Date.now()
     for (const device of this.devices()) {
       const account = device.account
@@ -702,10 +711,37 @@ export class RemoteAccess {
   }
 
   private openPairing(agentId?: string): { code: string; expiresAt: number } {
-    const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+    const code = this.invitations.deviceCode()
     const expiresAt = Date.now() + PAIR_TTL_MS
     this.pairing = { code, expiresAt, tries: 0, ...(agentId === undefined ? {} : { agentId }) }
     return { code, expiresAt }
+  }
+
+  invite(address: string, draft?: unknown): LinkInvitation {
+    const key = this.ctx.get('nodes')?.key
+    if (this.server === undefined || key === undefined) throw new Error('Turn on Devices and unlock this computer’s key first.')
+    const target = new URL(address)
+    if (!['http:', 'https:'].includes(target.protocol) || target.origin !== address) throw new Error('Use the computer’s HTTP or HTTPS address.')
+    const permission = { ...this.fullPermission(), ...(draft === undefined ? {} : permissionDraft(draft)) }
+    return this.invitations.invite(key, address, permission, this.pairing?.code)
+  }
+
+  linkRequests(): LinkRequest[] {
+    return this.invitations.list()
+  }
+
+  approveLink(id: string, check: string): boolean {
+    const approved = this.invitations.decide(id, check, (request, accountId) => {
+      if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) return undefined
+      const admitted = this.letIn(request.name, { id: request.nodeId, key: request.key, permission: request.permission, accountId })
+      return 'error' in admitted ? undefined : admitted
+    })
+    if (approved) this.changed()
+    return approved
+  }
+
+  denyLink(id: string): boolean {
+    return this.invitations.decide(id)
   }
 
   pairAgent(): AgentPairing {
@@ -869,6 +905,7 @@ export class RemoteAccess {
 
   /** Tell every device the stream is alive, and end sockets that stopped answering pings. */
   private tick(): void {
+    this.invitations.expire()
     for (const client of this.sockets.clients) {
       const watched = client as WebSocket & { alive?: boolean }
       if (watched.alive === false) {
@@ -968,12 +1005,13 @@ export class RemoteAccess {
   }
 
   private needsProof(device: Device): boolean {
-    return device.account !== undefined && device.key !== undefined
+    return device.proofRequired === true || (device.account !== undefined && device.key !== undefined)
   }
 
   private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
     const shown = device.nodeId === undefined ? undefined : proofKey(request.headers['dpop'])
     const expected = device.key
+    if (device.proofRequired === true && expected === undefined) return { error: NEEDS_KEY, proof: true }
     const candidate = shown ?? expected
     const proved = candidate !== undefined && this.proves(request, { ...device, key: candidate }, '/ticket') ? candidate : undefined
     if (proved !== undefined && this.refusesKey(device, proved)) return { error: KEY_CHANGED, proof: true }
@@ -1024,7 +1062,7 @@ export class RemoteAccess {
       if (found.key === undefined ? this.needsProof(device) : this.refusesKey(device, found.key)) return undefined
       return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: found.key }) }
     }
-    // Account links that require a proof come in with a ticket only.
+    // Links that require a proof come in with a ticket only.
     const sent = this.named(request)
     if (sent !== undefined) return this.unconfirmed(sent) || this.needsProof(sent) ? undefined : { deviceId: sent.id, reload: false }
     // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
@@ -1290,6 +1328,10 @@ export class RemoteAccess {
       }
       return
     }
+    if (request.method === 'POST' && ['/pair/computer', '/pair/computer/finish', '/pair/computer/status'].includes(url.pathname)) {
+      await this.pairComputer(request, response, url.pathname)
+      return
+    }
     if (request.method === 'POST' && url.pathname === '/pair') {
       await this.pairDevice(request, response)
       return
@@ -1303,6 +1345,25 @@ export class RemoteAccess {
       return
     }
     this.serveFile(url.pathname, response)
+  }
+
+  private async pairComputer(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+    const json = (status: number, body: unknown): void => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
+    }
+    try {
+      let raw = ''
+      for await (const chunk of request) {
+        raw += String(chunk)
+        if (raw.length > MAX_BODY) return json(413, { error: 'Too long.' })
+      }
+      const nodes = this.ctx.get('nodes')
+      const [status, body] = this.invitations.exchange(path, objectOf(JSON.parse(raw)), nodes?.key,
+        nodes?.self().id, request.socket.remoteAddress ?? '', id => this.devices().some(device => device.id === id))
+      json(status, body)
+    } catch {
+      json(400, { error: 'That computer could not accept the link exchange.' })
+    }
   }
 
   private async pairDevice(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -1320,19 +1381,15 @@ export class RemoteAccess {
     let coordinate = false
     let code = ''
     let name = ''
-    let node: { id: string; name: string } | undefined
-    let key: PublicJwk | undefined
     try {
-      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown; scope?: unknown }
+      const parsed = objectOf(JSON.parse(body))
+      if (parsed.node !== undefined) {
+        json(403, { error: 'Use a computer invitation to link a computer.' })
+        return
+      }
       coordinate = parsed.scope === 'coordinate'
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
-      // Another computer with PerkOS Runtime says which node it is.
-      const nodeId = typeof parsed.node === 'object' && parsed.node !== null ? (parsed.node as Record<string, unknown>)['id'] : undefined
-      if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) {
-        node = { id: nodeId, name: name === '' ? 'A computer' : name }
-        key = publicJwk((parsed.node as Record<string, unknown>)['key'])
-      }
     } catch {
       json(400, { error: 'Send the code as JSON.' })
       return
@@ -1342,11 +1399,11 @@ export class RemoteAccess {
       json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
       return
     }
-    if (pairing.agentId !== undefined && (!coordinate || node !== undefined || !loopback(request.socket.remoteAddress))) {
+    if (pairing.agentId !== undefined && (!coordinate || !loopback(request.socket.remoteAddress))) {
       json(403, { error: 'Use this code from an MCP client on the computer itself.' })
       return
     }
-    if (code !== pairing.code) {
+    if (!sameSecret(pairing.code, code)) {
       pairing.tries += 1
       if (pairing.tries >= PAIR_TRIES) this.pairing = undefined
       this.changed()
@@ -1354,45 +1411,46 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
-    const admitted = this.letIn(node, name, undefined, key, coordinate, pairing.agentId !== undefined)
-    if ('error' in admitted) {
-      json(403, admitted)
-      return
-    }
+    const admitted = this.letIn(name, undefined, coordinate, pairing.agentId !== undefined)
+    if ('error' in admitted) return json(403, admitted)
     if (pairing.agentId !== undefined) this.agentReceipt = { id: pairing.agentId, deviceId: admitted.deviceId }
+    this.changed()
     json(200, admitted)
   }
 
   /**
    * Let a device in: give it its own token and write it down.
-   * @param node - the computer it is, when it is another PerkOS Runtime.
-   * @param name - what it called itself.
-   * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false, mcp = false): { deviceId: string; token: string; node?: unknown; key?: PublicJwk } | { error: string } {
-    const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
-    if (replaced.some(each => this.refusesKey(each, key))) return { error: KEY_CHANGED }
+  private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string },
+    coordinate = false, mcp = false): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
+    const devices = this.devices()
+    const replaced = node === undefined ? [] : devices.filter(each => each.nodeId === node.id)
+    if (replaced.some(each => this.refusesKey(each, node?.key))) return { error: KEY_CHANGED }
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(coordinate && node === undefined ? { scope: 'coordinate' as const } : {}), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
+    const device: Device = { id: randomUUID(), name: name || 'A device', tokenHash: hash(token), pairedAt: Date.now() }
+    if (node !== undefined) {
+      device.nodeId = node.id
+      device.key = node.key
+      device.permission = node.permission
+      device.proofRequired = true
+      if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
+    } else if (coordinate) device.scope = 'coordinate'
     if (mcp) device.mcp = true
-    if (node !== undefined) device.permission = replaced[0]?.permission ?? this.fullPermission()
     const gone = new Set(replaced.map(each => each.id))
-    writeJson(this.devicesFile, [...this.devices().filter(each => !gone.has(each.id)), device])
+    writeJson(this.devicesFile, [...devices.filter(each => !gone.has(each.id)), device])
     for (const old of replaced) {
       this.keyMismatches.delete(old.id)
       for (const client of this.sockets.clients) {
         if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')
       }
     }
-    this.changed()
     const own = this.ctx.get('nodes')
-    // A computer linking again keeps the scope of its existing grant.
     const self = own?.self()
-    const grant = node === undefined ? undefined : this.grantTo(node.id)
+    const grant = node?.permission
     const identity = self === undefined || grant === undefined || fullShare(grant)
       ? self : { id: self.id, name: self.name, ...versionForLink(self) }
-    return { token, deviceId: device.id, ...(identity === undefined ? {} : { node: identity }),
+    return { token, deviceId: device.id, permission: device.permission, ...(identity === undefined ? {} : { node: identity }),
       ...(node === undefined || own?.key === undefined ? {} : { key: own.key.jwk }) }
   }
 
@@ -1406,7 +1464,7 @@ export class RemoteAccess {
    *
    * It takes two requests. The first shows the other computer's statement and its number; this computer
    * answers with its own statement, its signature over that number, and a number of its own. The second brings
-   * the other computer's signature over that; only then is it let in, with the same token a code gives.
+   * the other computer's signature over that and its committed share, then waits for local approval.
    *
    * @param finish - true for the second request.
    */
@@ -1463,12 +1521,18 @@ export class RemoteAccess {
         json(401, { error: 'This computer could not prove it holds its key. Nothing was linked.' })
         return
       }
-      // The computer the account knows it as: its name and node id are the ones it signed in with.
-      // Its key is kept, and asked for with every connection, when it says in what it signed that it will prove
-      // it each time. A computer on a version from before that says nothing of it, and is let in by its token as
-      // it expects: with the key kept, it would be left with a link that never opens.
-      const admitted = this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, said['proves'] === true ? waiting.peer.jwk : undefined)
-      json('error' in admitted ? 403 : 200, admitted)
+      try {
+        if (waiting.exchange === undefined || said.proves !== true) throw new Error()
+        const { channel, payload } = waiting.exchange.finish(objectOf(sent.exchange))
+        const info = { ...payload, nodeId: waiting.peer.nodeId, name: waiting.peer.name }
+        const permission = this.grantTo(waiting.peer.nodeId ?? '') ?? this.fullPermission()
+        const pending = this.invitations.queue(id, channel, waiting.peer.jwk, info, request.socket.remoteAddress ?? '',
+          permission, this.ctx.get('nodes')?.self().id, own.key, waiting.peer.deviceId)
+        if (pending === undefined) return json(429, { error: 'That computer has too many link requests.' })
+        json(202, pending)
+      } catch {
+        json(400, { error: 'That computer could not accept the link exchange.' })
+      }
       return
     }
 
@@ -1492,9 +1556,19 @@ export class RemoteAccess {
     }
     const challenge = randomBytes(16).toString('base64url')
     const mine = randomBytes(32).toString('base64url')
-    this.linking.set(challenge, { peer, nonce: mine, expiresAt: now + LINK_TTL_MS })
+    let exchange: ReturnType<typeof answerExchange> | undefined
+    if (sent.exchange !== undefined) {
+      try {
+        exchange = answerExchange(own.key, challenge, objectOf(sent.exchange))
+        if (thumbprintOf(exchange.peer) !== thumbprintOf(peer.jwk)) throw new Error()
+      } catch {
+        return json(400, { error: 'This computer could not verify the link exchange.' })
+      }
+    }
+    this.linking.set(challenge, { peer, nonce: mine, expiresAt: now + LINK_TTL_MS, exchange })
     json(200, {
       challenge,
+      exchange: exchange?.answer,
       certificate: own.certificate,
       jwk: own.key.jwk,
       nonce: mine,

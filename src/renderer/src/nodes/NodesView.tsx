@@ -3,7 +3,7 @@ import { LocalUpdate } from './LocalUpdate'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
 import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -141,6 +141,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const statsFor = useActivityStats(nodes)
   const localUpdate = <LocalUpdate computer={computer} />
   const [adding, setAdding] = useState(false)
+  const finishAdding = useCallback(() => setAdding(false), [])
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
@@ -234,7 +235,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       {mode === 'map' ? (
         <div className="overview-scroll">
           {overview !== undefined && <RouterSummary overview={overview} />}
-          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
               onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
@@ -285,7 +286,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
-        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
@@ -399,14 +400,40 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>()
+  const [waiting, setWaiting] = useState<{ id: string; check: string }>()
+  useEffect(() => {
+    if (waiting === undefined) return
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const poll = (): void => {
+      void window.perkos.nodes.finishLink(waiting.id).then(node => {
+        if (!active) return
+        if (node === undefined) {
+          timer = setTimeout(poll, 1500)
+          return
+        }
+        setWaiting(undefined)
+        setBusy(false)
+        setAddress('')
+        setCode('')
+        onLinked()
+      }, (failure: unknown) => {
+        if (!active) return
+        setWaiting(undefined)
+        setBusy(false)
+        setError(reason(failure))
+      })
+    }
+    timer = setTimeout(poll, 1500)
+    return () => { active = false; clearTimeout(timer) }
+  }, [waiting, onLinked])
   const submit = (): void => {
     setBusy(true)
     setError(undefined)
-    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(() => {
-      setAddress('')
-      setCode('')
-      onLinked()
-    }, (failure: unknown) => setError(reason(failure))).finally(() => setBusy(false))
+    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(setWaiting, (failure: unknown) => {
+      setError(reason(failure))
+      setBusy(false)
+    })
   }
   return (
     <section className="computer-link" aria-labelledby="link-title">
@@ -415,7 +442,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
         <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
         <ol>
           <li>On the other computer, open PerkOS Runtime, then Settings, Devices.</li>
-          <li>Choose <b>Turn on</b>, then <b>Pair a device</b>.</li>
+          <li>Choose <b>Turn on</b>, then <b>Invite a computer</b>.</li>
           <li>Type the address and the code it shows here.</li>
         </ol>
         <p className="computer-link-account"><b>Same PerkOS account on both?</b> Turn Devices on there, type its address here and leave the code empty. The two computers know each other by the account.</p>
@@ -430,7 +457,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
           <input id="link-code" value={code} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
         </div>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {/* Six digits, or none at all: with no code the two computers link by the account they share. */}
+        {waiting !== undefined && <p role="status">Waiting for approval. Read this check number at the sharing computer <strong>{waiting.check}</strong>.</p>}
         <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
       </form>
     </section>

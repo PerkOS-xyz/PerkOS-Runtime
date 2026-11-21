@@ -1,3 +1,4 @@
+import { approvePending, linkComputers } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/ma
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
 import { KEY_CHANGED, NodeKey, type PublicJwk } from '../src/main/core/node-key'
+import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -83,8 +85,7 @@ async function until(check: () => boolean, ms = 4000): Promise<void> {
 }
 
 async function linkTo(laptop: Computer, home: Computer): Promise<string> {
-  const code = home.remote?.pair().pairing?.code ?? ''
-  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   return node.id
 }
@@ -99,12 +100,12 @@ afterEach(async () => {
   }
 })
 
-function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk }[] {
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown }[] {
   return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
 }
 
 function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
-  const legacy = records(machine, file).map(({ key: _key, ...rest }) => rest)
+  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, ...rest }) => rest)
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
@@ -126,6 +127,111 @@ it('creates one persistent key on the first run and journals only its fingerprin
   expect(readFileSync(secretsFile, 'utf8')).toBe(stored)
   const { entries } = await second.ctx.log.query({ eventPrefix: 'node.key_created' })
   expect(entries.map(entry => entry.data)).toEqual([{ fingerprint }])
+})
+
+it('exchanges an invitation without sending its code, waits without access, then saves the approved grant', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const draft = { agents: [], projects: [], may: ['see state'], until: Date.now() + 60_000, taskLimit: 2 }
+  const invite = remote.invite(url, draft)
+  const journal = vi.spyOn(home.ctx.log, 'write')
+  const send = vi.spyOn(globalThis, 'fetch')
+  laptop.ctx.nodes.version = { version: 'test-version' }
+
+  const pending = await laptop.ctx.nodes.link(invite.text, '')
+  expect(pending.check).toMatch(/^\d{6}$/)
+  expect(send.mock.calls.map(([address]) => address)).toEqual([url + '/pair/computer', url + '/pair/computer/finish'])
+  for (const [, options] of send.mock.calls) expect(JSON.parse(String(options?.body))).not.toHaveProperty('code')
+  expect(remote.linkRequests()).toMatchObject([{ ...pending, expiresAt: expect.any(Number),
+    address: expect.stringContaining('127.0.0.1'), requestedAt: expect.any(Number), version: 'test-version', system: process.platform,
+    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, key: laptop.ctx.nodes.key!.jwk }])
+  expect(journal.mock.calls.find(([, event]) => event === 'link.requested')?.[2]).toEqual({
+    data: { id: pending.id, fingerprint: laptop.ctx.nodes.self().fingerprint },
+  })
+  expect(remote.status().devices).toEqual([])
+  expect(laptop.ctx.nodes.list()).toEqual([])
+  expect(await laptop.ctx.secrets.get('node/' + home.ctx.nodes.self().id)).toBeUndefined()
+  expect(await laptop.ctx.nodes.finishLink(pending.id)).toBeUndefined()
+  await expect(laptop.ctx.nodes.call(home.ctx.nodes.self().id, 'bots.list', [], AT_THE_WINDOW)).rejects.toThrow()
+  expect((await fetch(url + '/ticket', { method: 'POST', headers: { authorization: 'Bearer ' + pending.id } })).status).toBe(401)
+  await expect(laptop.ctx.nodes.link(url, invite.code)).rejects.toThrow('There is no open computer invitation.')
+
+  const linked = await approvePending(laptop.ctx.nodes, remote, pending)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(linked.id).toBe(home.ctx.nodes.self().id)
+  expect(records(laptop, 'nodes.json')[0]).toMatchObject({ key: home.ctx.nodes.key!.jwk, permission: invite.permission })
+  expect(records(home, 'devices.json')[0]).toMatchObject({ key: laptop.ctx.nodes.key!.jwk, permission: invite.permission })
+  await expect(laptop.ctx.nodes.call(linked.id, 'bots.create', [], AT_THE_WINDOW)).rejects.toThrow(/not allowed/)
+})
+
+it('refuses a fingerprint mismatch before revealing the code', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const invite = home.remote!.invite('http://127.0.0.1:' + home.port)
+  const text = new URL(invite.text)
+  text.searchParams.set('fingerprint', laptop.ctx.nodes.self().fingerprint!)
+  const send = vi.spyOn(globalThis, 'fetch')
+  await expect(laptop.ctx.nodes.link(text.toString(), '')).rejects.toThrow(KEY_CHANGED)
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(home.remote!.linkRequests()).toEqual([])
+  await approvePending(laptop.ctx.nodes, home.remote!, await laptop.ctx.nodes.link(invite.text, ''))
+})
+
+it('keeps the five-try limit across replacement invitations and expires waiting requests', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const clock = Date.now
+  let ahead = 0
+  vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead)
+  for (let i = 0; i < 5; i++) {
+    const invite = remote.invite(url)
+    await expect(laptop.ctx.nodes.link(url, invite.code === '000000' ? '999999' : '000000')).rejects.toThrow('That code does not match.')
+    if (i === 4) await expect(laptop.ctx.nodes.link(url, invite.code)).rejects.toThrow('There is no open computer invitation.')
+  }
+  expect(() => remote.invite(url)).toThrow('Too many wrong codes.')
+  ahead = 600_001
+  const pending = []
+  for (let i = 0; i < 3; i++) pending.push(await laptop.ctx.nodes.link(remote.invite(url).text, ''))
+  await expect(laptop.ctx.nodes.link(remote.invite(url).text, '')).rejects.toThrow('That computer has too many link requests.')
+  expect(remote.linkRequests()).toHaveLength(3)
+  ahead += 600_001
+  expect(remote.linkRequests()).toEqual([])
+  expect(remote.approveLink(pending[0]!.id, pending[0]!.check)).toBe(false)
+  expect(remote.status().devices).toEqual([])
+})
+
+it('denies approval when the joiner reads the check from a substituted key exchange', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const remote = home.remote!
+  const invite = remote.invite('http://127.0.0.1:' + home.port)
+  const substitute = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const send = async (path: string, body: unknown) => {
+    const response = await fetch('http://127.0.0.1:' + home.port + path, { method: 'POST', body: JSON.stringify(body) })
+    return { status: response.status, body: await response.json() as Record<string, unknown> }
+  }
+  const exchanged = startExchange(substitute)
+  const answer = await send('/pair/computer', exchanged.hello)
+  const sharing = exchanged.finish(answer.body, { code: invite.code, nodeId: laptop.ctx.nodes.self().id })
+  const request = await send('/pair/computer/finish', sharing.reveal)
+  expect(request.status).toBe(202)
+  expect(remote.linkRequests()[0]?.check).toBe(sharing.channel.check)
+
+  // The joiner saw a different responder key and ephemeral share. Its number comes from that separate channel.
+  const joiner = startExchange(laptop.ctx.nodes.key!)
+  let check: string
+  do {
+    const substituted = answerExchange(substitute, sharing.reveal.id, joiner.hello)
+    check = joiner.finish(substituted.answer, { code: invite.code }).channel.check
+  } while (check === sharing.channel.check)
+  expect(remote.approveLink(sharing.reveal.id, check)).toBe(false)
+  expect(remote.linkRequests()).toEqual([])
+  expect(remote.status().devices).toEqual([])
+  expect(await send('/pair/computer/status', { id: sharing.reveal.id, poll: sharing.channel.poll })).toMatchObject({ status: 403 })
 })
 
 it('pins each public key at pairing and learns each missing key on a legacy link after reconnecting', async () => {
