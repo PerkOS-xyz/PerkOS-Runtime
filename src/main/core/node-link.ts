@@ -13,6 +13,7 @@ import type { Asking } from '../../shared/initiator'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
+import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -178,7 +179,7 @@ export class NodeLink {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(Object.assign(new Error('That computer took too long to answer.'), { name: 'TimeoutError' }))
-      }, CALL_MS)
+      }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
       try {
