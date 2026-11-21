@@ -421,11 +421,15 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   await a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a refused edit from a %s', async kind => {
+it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line script', 'unlisted single-line command'])('handles a refused edit from a %s', async kind => {
   const ctx = await machine()
   const { task: t, project, author } = task(ctx)
   await ctx.plugin(Coordinator)
-  const command = "cd worktree && git diff origin/main -- src/main/core/sparky-desk.ts | head\npython3 - <<'PY'\nfrom pathlib import Path\nPath('src/main/core/sparky-desk.ts').write_text('changed')\nPY"
+  const diff = 'git diff origin/main -- src/main/core/sparky-desk.ts'
+  const script = "ruby -e 'File.write(\"src/main/core/sparky-desk.ts\", \"changed\")'"
+  const command = kind === 'unlisted single-line command' ? script : `cd worktree && ${diff} | head\n${kind === 'multi-line script'
+    ? script : "python3 - <<'PY'\nfrom pathlib import Path\nPath('src/main/core/sparky-desk.ts').write_text('changed')\nPY"}`
+  if (kind === 'multi-line script') ctx.projects.updateTask(t.id, { acceptance: 'Run ' + command })
   const refusal: RuntimeChunk = kind === 'sandbox tool result'
     ? { type: 'tool', tool: { id: 'edit', name: 'bash', title: '$ cd worktree', command, state: 'failed', output: '[sandbox: command denied]' } }
     : { type: 'command', outcome: 'denied', input: { command } }
@@ -455,10 +459,13 @@ it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a ref
     expect(questions()).toEqual([])
   }
   expect(asked[1]?.messages[0]?.content).toContain('use your editing tool to make the change')
-  expect(JSON.stringify([asked[1]?.messages[0]?.content, cards, questions()])).not.toContain('git diff origin/main')
+  const cardHistory = JSON.stringify([cards, questions()])
+  expect(cardHistory).not.toContain('The builder could not run')
+  expect(cardHistory).not.toContain(kind === 'unlisted single-line command' ? 'File.write' : diff)
+  if (kind !== 'multi-line script') expect(asked[1]?.messages[0]?.content).not.toContain(diff)
 })
 
-it.each(['configured check', 'denied check', 'failed launch'])('routes blocked proof from a %s', async kind => {
+it.each(['configured check', 'denied check', 'check named in the prompt', 'check named in acceptance', 'failed launch'])('routes blocked proof from a %s', async kind => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
   reviewer(ctx)
@@ -468,13 +475,15 @@ it.each(['configured check', 'denied check', 'failed launch'])('routes blocked p
   mkdirSync(folder)
   ctx.projects.setFolder(project.id, folder)
   const configured = kind === 'configured check'
-  const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
+  const named = kind === 'check named in the prompt' || kind === 'check named in acceptance'
+  const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : named ? 'npm test -- reviewer.test.ts' : 'npm run desktop-proof'
   writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { verify: 'echo repeated-proof-output' } }))
-  writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: kind === 'failed launch' ? [] : [{ command, label: 'Repeat test' }] }))
+  writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: named || kind === 'failed launch' ? [] : [{ command, label: 'Repeat test' }] }))
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
   execFileSync('git', ['add', 'package.json', 'perkos.json'], { cwd: folder })
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Proof fixture'], { cwd: folder })
-  ctx.projects.updateTask(t.id, { acceptance: 'Provide the output of ' + command })
+  if (kind === 'check named in the prompt') ctx.projects.updateTask(t.id, { prompt: 'Run `' + command + '`' })
+  if (kind === 'check named in acceptance' || kind === 'failed launch') ctx.projects.updateTask(t.id, { acceptance: 'Provide the output of ' + command })
   buildResult = kind === 'failed launch' ? 'The Electron launcher aborted before the script started.' : 'The builder could not run ' + command
   buildReports = kind === 'failed launch'
     ? [{ type: 'tool', tool: { id: 'launch', name: 'bash', title: '$ ' + command, state: 'failed', output: 'Electron terminated by SIGABRT; capture did not complete.' } }]

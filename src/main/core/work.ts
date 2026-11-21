@@ -4672,6 +4672,7 @@ export class Work extends Service {
       const canSplit = task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
       const context = workContext({ canSplit, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
+      const taskNamesCommand = (command: string) => [promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command))
       let ran = false
       let denied = false
       const proofIssues = new Map<string, ProofIssue>()
@@ -4693,7 +4694,8 @@ export class Work extends Service {
           if (outcome === 'ran') ran = true
           else denied = true
         }, (command, reason, refused) => {
-          if (refused && editsFiles(command)) {
+          if (refused && (/[\r\n]/.test(command) || editsFiles(command) ||
+            (!checks.some(check => check.command === command) && !taskNamesCommand(command)))) {
             refusedEdit = true
             run.state.text = ''
             proofIssues.delete(command)
@@ -4747,7 +4749,7 @@ export class Work extends Service {
           (oneLine.length > 72 && answer.includes('Bash(' + oneLine.slice(0, 72) + '...')) ||
           (proofIssues.size === 1 && launchFailure(reason) !== undefined &&
             /\b(?:launcher|launch|startup|process|Electron)\b[^.\n]{0,80}\b(?:aborted|failed|crashed|did not start)\b/i.test(answer)) ||
-          ([promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command)) &&
+          (taskNamesCommand(command) &&
             /denied|refused|blocked|abort|could not (?:run|start|launch)/i.test(answer))
       })
       const noted = this.ctx.projects.task(taskId)
