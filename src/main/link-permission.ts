@@ -19,7 +19,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
     projects.git.openPullRequest projects.setAccess projects.setAllowed projects.closeCycle projects.closeCurrentCycle
     projects.setRebalanceWaiting projects.setAutoRun projects.setReviewLimit projects.setReviewRoundLimit
     projects.setSelfRepair projects.changeSetting checks.setSlots profile.update connections.connect
-    connections.disconnect knowledge.write knowledge.remove knowledge.open nodes.setBuilderLimit brakes.stop brakes.resume`],
+    connections.disconnect knowledge.write knowledge.remove knowledge.open nodes.setBuilderLimit nodes.requestUpdate brakes.stop brakes.resume`],
 ]
 const byMethod = new Map(groups.flatMap(([action, names]) => names.split(/\s+/).map(name => [name, action] as const)))
 const approvalSettings = new Set(['projects.setReview', 'projects.setMergePolicy', 'projects.setMergeAfterApproval', 'projects.setMerger'])
@@ -141,8 +141,8 @@ export function sharesLog(permission: LinkPermission, scope: unknown): boolean {
   return permission.agents === 'all' && sharesScope(permission, scope)
 }
 
-export function versionForLink(computer: { version?: string; versionCommit?: string }) {
-  return { version: computer.version, versionCommit: computer.versionCommit }
+export function versionForLink(computer: { version?: string; versionCommit?: string; updateRequestsSupported?: true }) {
+  return { version: computer.version, versionCommit: computer.versionCommit, updateRequestsSupported: computer.updateRequestsSupported }
 }
 
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
@@ -185,6 +185,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   const may = (each: LinkAction) => permission.may.includes(each)
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
   if (ended !== undefined || !may(action)) return allow(false)
+  if (method === 'nodes.requestUpdate') return allow(allResources)
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
     const { id, name } = result as { id: string; name: string }

@@ -236,6 +236,50 @@ describe('nodeAddress', () => {
 })
 
 describe('linked computers', () => {
+  it('requests updates over the link and reports older and offline computers independently', async () => {
+    const laptop = await computer()
+    const current = await computer({ serve: true })
+    const legacy = await computer({ serve: true })
+    const offline = await computer({ serve: true })
+    current.ctx.nodes.rename('Studio')
+    legacy.ctx.nodes.rename('Older Mac')
+    offline.ctx.nodes.rename('Offline Mac')
+    const currentUpdate = vi.spyOn(current.ctx.nodes, 'requestUpdate').mockResolvedValue('after-runs')
+    const legacyUpdate = vi.spyOn(legacy.ctx.nodes, 'requestUpdate')
+    const { updateRequestsSupported: _missing, ...oldIdentity } = legacy.ctx.nodes.self()
+    vi.spyOn(legacy.ctx.nodes, 'self').mockReturnValue(oldIdentity)
+    const localUpdate = vi.spyOn(laptop.ctx.nodes, 'requestUpdate').mockResolvedValue('updating')
+    const currentId = await linkTo(laptop, current)
+    const legacyId = await linkTo(laptop, legacy)
+    const offlineId = await linkTo(laptop, offline)
+    await until(() => laptop.ctx.nodes.onlineIds().length === 3)
+    await offline.remote?.dispose()
+    await until(() => !laptop.ctx.nodes.onlineIds().includes(offlineId))
+
+    const host: ApiHost = { local: true, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const api = createApi(laptop.ctx, host)
+    expect(await api.handlers['nodes.updateAll']!()).toEqual([
+      { id: laptop.ctx.nodes.self().id, name: 'Test Mac', answer: 'updating' },
+      { id: currentId, name: 'Studio', answer: 'after-runs' },
+      { id: legacyId, name: 'Older Mac', answer: 'unsupported' },
+      { id: offlineId, name: 'Offline Mac', answer: 'no-answer' },
+    ])
+    expect(currentUpdate).toHaveBeenCalledOnce()
+    expect(legacyUpdate).not.toHaveBeenCalled()
+    expect(localUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('keeps fleet updates at the desktop and only accepts a peer request from its window', async () => {
+    const home = await computer()
+    const host: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const phone = createApi(home.ctx, host)
+    const peer = createApi(home.ctx, { ...host, peer: 'linked' })
+    expect(() => phone.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => peer.handlers['nodes.updateAll']!()).toThrow()
+    expect(() => phone.handlers['nodes.requestUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.requestUpdate']!()).toThrow()
+  })
+
   it('shares the running version and clears update status after a failure or restart', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()

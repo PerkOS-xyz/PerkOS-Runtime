@@ -8,10 +8,13 @@ import type { Bot, NodeLoad, NodeLoadSample, NodeView, PerkosApi } from '../../s
 import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../shared/routing'
 
 const noop = () => {}
+const shot = new URLSearchParams(location.search)
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
+const older: NodeView = { id: 'older', name: 'Office Mac', version: '0.1.1180', state: 'online', url: 'http://office:3170', queued: [], linkedAt: 0 }
 const nodes: NodeView[] = [
   { id: 'studio', name: 'Linux workstation', fingerprint: '56E9-D81A-390B-05D2', version: '0.1.1236', state: 'online', url: 'http://studio:3170', queued: [], linkedAt: 0 },
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000 },
+  ...(shot.has('updateReport') ? [older] : []),
 ]
 const now = Date.now()
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
@@ -61,7 +64,7 @@ function routerOverview(): RouterOverview {
   }
 }
 
-if (new URLSearchParams(location.search).get('shot') === 'nodes') {
+if (shot.get('shot') === 'nodes') {
   // This fixture proves the list and its load panels.
   try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
   window.perkos = {
@@ -74,6 +77,12 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
       }),
       updateNow: async () => {},
+      updateAll: async () => [
+        { id: 'here', name: 'MacBook Pro', answer: 'updating' },
+        { id: 'studio', name: 'Linux workstation', answer: 'after-runs' },
+        { id: 'mini', name: 'Mac mini', answer: 'no-answer' },
+        ...(shot.has('updateReport') ? [{ id: older.id, name: older.name, answer: 'unsupported' }] : []),
+      ],
       call: async () => shotActivity(13, true),
     },
     onEvent: () => noop,
@@ -81,7 +90,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={nodes.length} onlineNodeCount={nodes.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={nodes}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
       onEditLocal={noop}

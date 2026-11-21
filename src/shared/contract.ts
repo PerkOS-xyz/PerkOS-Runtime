@@ -1284,6 +1284,14 @@ export interface CheckSlots {
   workers: number
 }
 
+export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
+
+export interface ComputerUpdateAnswer {
+  id: string
+  name: string
+  answer: UpdateAnswer
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1297,6 +1305,7 @@ export interface ComputerVersion {
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
   updatesSupported?: boolean
+  updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
   keepLatest?: boolean
   updateDraining?: boolean
@@ -1893,6 +1902,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateAll(): Promise<ComputerUpdateAnswer[]>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>
