@@ -59,5 +59,7 @@
   {"size":"420x900","view":"desk-picker"},
   {"size":"520x1600","view":"settings-models"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
-  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"}
+  {"size":"1024x700","team":"minimized","view":"desk-composer-project-360-draft"},
+  {"density":"compact","size":"1280x800","view":"board"},
+  {"chat":"open","density":"full","size":"1280x800","view":"board"}
 ]
