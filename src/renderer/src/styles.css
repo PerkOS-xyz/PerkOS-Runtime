@@ -1336,6 +1336,9 @@ button { cursor: pointer; }
   .settings-body:has(.models-layout) { padding-inline: 16px; }
 }
 .voice-test-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.voice-listening meter { width: 90px; vertical-align: middle; }
+.voice-listening meter::-webkit-meter-bar { background: var(--surface); border-color: var(--line); }
+.voice-listening meter::-webkit-meter-optimum-value { background: var(--ok); }
 .voice-test-row .ghost { display: inline-flex; align-items: center; gap: 6px; }
 .voice-heard { font-size: 15px; }
 .local-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
