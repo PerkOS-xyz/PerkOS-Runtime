@@ -753,6 +753,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
+    'tasks.mergeCheckComputer': projectId => {
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
+      }
+    },
+    'tasks.peerMergeCheck': (id, token, expiresAt, request) => {
+      if (host.peer === undefined || behind?.for.kind !== 'sparky' || typeof token !== 'string'
+        || !/^[a-f0-9-]{36}$/.test(token) || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)) return
+      const taskId = text(id, 'task')
+      if (request == null) return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt)
+      const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
+      const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+      if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full })
+      }
+    },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.buildWaits': id => {
       const project = ctx.projects.project(text(id, 'project'))

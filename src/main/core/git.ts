@@ -21,7 +21,7 @@ import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
 import { journalNetworkRetry, timed } from './perf'
 import { readRevision, withRefMutation } from './git-revisions'
-import { MERGE_TURN_LEASE_MS, type MergeTurnLease, type MergeTurnStore } from './merge-turn'
+import { MERGE_TURN_LEASE_MS, type MergeTurnHolder, type MergeTurnLease, type MergeTurnStore } from './merge-turn'
 import { SHOT_MANIFEST, unionShotManifests } from './proof-manifest'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
@@ -1850,14 +1850,14 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
     } finally { await removeRunTemp(dir) }
   }
   const push = (expected: string, next: string) => ['push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + expected, url, next + ':' + ref]
-  return {
-    take: (expiresAt, signal, heldBy) => isolated(async (command, dir) => {
+  const tryTurn = (expiresAt: number | undefined, signal: AbortSignal, heldBy?: Parameters<MergeTurnStore['take']>[2]) =>
+    isolated(async (command, dir) => {
       const listing = await command(['ls-remote', '--refs', url, ref], true)
       let expired: MergeTurnLease | undefined
       if (listing) {
         const [version, name, ...rest] = listing.split(/\s+/)
         if (!version || !/^[a-f0-9]{40}$/.test(version) || name !== ref || rest.length) throw new Error('Unreadable merge turn ref.')
-        if (pending?.lease.version === version && pending.lease.expiresAt > Date.now()) {
+        if (expiresAt !== undefined && pending?.lease.version === version && pending.lease.expiresAt > Date.now()) {
           const acquired = pending
           pending = undefined
           return acquired
@@ -1865,10 +1865,12 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
         await command(['fetch', '--depth=1', '--no-tags', url, ref], true)
         if (await command(['rev-parse', 'FETCH_HEAD']) !== version) return undefined
         const kind = await command(['cat-file', '-t', version])
-        const commit = kind === 'commit' ? await command(['show', '-s', '--format=%an%n%B', version]) : ''
+        const commit = kind === 'commit' ? await command(['show', '-s', '--format=%an%n%ct%n%B', version]) : ''
         const newline = commit.indexOf('\n')
         const author = newline < 0 ? '' : commit.slice(0, newline)
-        const message = newline < 0 ? '' : commit.slice(newline + 1)
+        const metadataEnd = commit.indexOf('\n', newline + 1)
+        const started = Number(commit.slice(newline + 1, metadataEnd)) * 1_000
+        const message = metadataEnd < 0 ? '' : commit.slice(metadataEnd + 1)
         const match = /^PerkOS merge turn v1 (\d{13}) [a-f0-9-]{36}$/.exec(message)
         let until: number
         if (match) {
@@ -1878,11 +1880,13 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
           until = unreadable.expiresAt
         }
         if (until > Date.now()) {
-          heldBy?.(match && author.startsWith(holderPrefix) ? author.slice(holderPrefix.length) : undefined)
+          const code = match && author.startsWith(holderPrefix) ? author.slice(holderPrefix.length) : undefined
+          heldBy?.(code && started > 0 && started < until ? { code, startedAt: started } : code)
           return undefined
         }
         expired = { version, expiresAt: until }
       }
+      if (expiresAt === undefined) return undefined
       const empty = join(dir, 'empty')
       await writeFile(empty, '')
       const tree = await command(['hash-object', '-w', '-t', 'tree', empty])
@@ -1899,11 +1903,18 @@ export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: st
       }
       pending = undefined
       return acquired
-    }, signal),
-    release: lease => isolated(async command => {
+    }, signal)
+  return {
+    take: tryTurn,
+    observe: async signal => {
+      let holder: string | MergeTurnHolder | undefined
+      await tryTurn(undefined, signal, current => { holder = current })
+      return holder
+    },
+    release: (lease, signal) => isolated(async command => {
       if (!/^[a-f0-9]{40}$/.test(lease.version)) throw new Error('Invalid merge turn lease.')
       await command(push(lease.version, ''), true)
-    }),
+    }, signal),
   }
 }
 

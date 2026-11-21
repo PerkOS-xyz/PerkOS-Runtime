@@ -1,6 +1,7 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
+import type { MergeCheckInput } from './merge-check-computer'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
 import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
@@ -111,6 +112,44 @@ async function removeCheckWorktree(folder: string, path: string, fields: LogFiel
   await removeRunTemp(path, fields)
 }
 
+/** Recreate the coordinator's checked tree from this project's own origin and configuration. */
+export async function checkPeerMerge(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn): Promise<boolean> {
+  const folder = project.folder!
+  const signal = turn.signal!
+  const { base, head, tree, full } = input
+  return checkLine.run(turn, async ({ workers }) => {
+    if (await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal) !== base) return false
+    const temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-peer-'))
+    const run = (args: string[], cwd = temporary) => git(cwd, args, undefined, signal)
+    try {
+      if ((await run(['worktree', 'add', '--detach', temporary, base], folder)).code !== 0) return false
+      const checks = await readChecks(temporary, undefined, async name => {
+        const result = await run(['show', base + ':' + name])
+        return result.code === 0 ? result.stdout : undefined
+      })
+      if (!checks.length || (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0) return false
+      const matches = async () => {
+        const indexed = await run(['write-tree'])
+        return indexed.code === 0 && indexed.stdout.trim() === tree && (await run(['diff', '--quiet'])).code === 0
+      }
+      if (!await matches()) return false
+      const journal = (phase: 'setup' | 'merge') => checkJournal(turn.log, turn.fields ?? {}, { kind: 'merge', phase, tree })
+      const setup = await runWorktreeSetup({
+        projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
+      })
+      if (setup === 'skipped') return false
+      const results = await runChecks({
+        folder: temporary, base, checks, full, workers, signal, expectedTree: tree, retryUntouchedInPlace: false,
+        checkMinutes: project.checkMinutes, onFinished: journal('merge'),
+      })
+      signal.throwIfAborted()
+      return results.length === checks.length && results.every(check => check.status === 'passed') && await matches()
+    } finally {
+      await removeCheckWorktree(folder, temporary, turn.fields)
+    }
+  })
+}
+
 export interface MergeAttempt {
   attempt: number
   head: string | null
@@ -122,6 +161,8 @@ export interface MergeAttempt {
 }
 
 export interface MergeOptions {
+  peerChecks?: (input: MergeCheckInput, turn: MergeTurn, ready?: () => void) => Promise<boolean>
+  mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
   currentProject?: () => Project | undefined
@@ -247,6 +288,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         startedAt = performance.now()
         const attemptOptions = {
           ...options,
+          mergeTurn: turn,
           checkTurn: options.checkTurn || turn ? {
             code: task.code ?? task.id, ...options.checkTurn,
             signal: turn?.signal ?? signal,
@@ -470,7 +512,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
     const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
     options.reusedChecks?.('')
-    const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
+    await validateChecks()
+    const peerPassed = options.mergeTurn && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
+    const blocked = peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
       const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
       await validateChecks()

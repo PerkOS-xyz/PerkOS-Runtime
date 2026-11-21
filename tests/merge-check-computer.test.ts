@@ -1,0 +1,95 @@
+import { expect, it, vi } from 'vitest'
+import { checkBudget, checkLoad, findCheckComputer, typicalCheckTime } from '../src/main/core/merge-check-computer'
+import type { Log } from '../src/main/core/log'
+import { MergeTurnWaitExpired, withMergeTurn, type MergeTurnHolder, type MergeTurnStore } from '../src/main/core/merge-turn'
+import type { NodeLoad, Task } from '../src/shared/contract'
+import { mergeTurnLine } from '../src/shared/merges'
+import { mergeAgainAfter, MERGE_TURN_RETRY_MS } from '../src/shared/review-exits'
+
+function load(cpuBusy: number, agents = 0): NodeLoad {
+  return { series: [], latest: {
+    at: Date.now(), cpuBusy, loadAverage: [1, 1, 1], cores: 8, memoryUsedBytes: 0, memoryFreePercent: 50,
+    work: { agents, checks: 0, reviews: 0, merges: 0, queued: 0 },
+  } }
+}
+
+it('picks the fastest free computer and ignores busy, overloaded and older peers', async () => {
+  const reports = new Map([
+    ['busy', { load: load(10, 2), typicalMs: 10_000 }],
+    ['overloaded', { load: load(99), typicalMs: 5_000 }],
+    ['slower', { load: load(30), typicalMs: 80_000 }],
+    ['fast', { load: load(15), typicalMs: 40_000 }],
+  ])
+  const local = { id: 'local', name: 'Local', cpuBusy: 20, typicalMs: 100_000 }
+  const probe = async (id: string) => {
+    const report = reports.get(id)
+    if (!report) throw new Error('Unknown call')
+    const cpuBusy = checkLoad(report.load)
+    return cpuBusy === undefined ? undefined : { name: id, cpuBusy, typicalMs: report.typicalMs }
+  }
+  expect((await findCheckComputer(Promise.resolve(local), [...reports.keys(), 'old'], probe))?.id).toBe('fast')
+  expect(await findCheckComputer(Promise.resolve(local), ['old'], probe)).toEqual(local)
+})
+
+it('gives recent suites a margin inside the project cap', async () => {
+  const entry = (taskId: string, durationMs: number, data = {}) => ({
+    taskId, data: { tree: 'tree', kind: 'merge', status: 'passed', durationMs, ...data },
+  })
+  const query = vi.fn(async () => ({ entries: [
+    entry('recent', 20_000), entry('recent', 60_000),
+    entry('previous', 90_000), entry('old', 70_000),
+    entry('failed', 800_000, { status: 'failed' }), entry('reused', 1, { reused: true }),
+  ] }))
+  const typical = await typicalCheckTime({ query } as unknown as Log, 'project')
+  expect(query).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'project', eventPrefix: 'check.finished' }))
+  expect(typical).toBe(80_000)
+  expect(checkBudget(typical, 5)).toBe(120_000)
+  expect(checkBudget(500_000, 5)).toBe(300_000)
+  expect(checkBudget(3_600_000, 60)).toBeLessThan(3_600_000)
+})
+
+it('releases an overlong turn and preserves the holder and waiting card notices', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] })
+  try {
+    const started = Date.now()
+    const lease = { version: 'first', expiresAt: started + 2_000 }
+    let held = false
+    const holder: MergeTurnHolder = { code: 'TASK-403', startedAt: started }
+    const store: MergeTurnStore = {
+      take: vi.fn(async (expiresAt, _signal, observed) => {
+        if (held) { observed?.(holder); return undefined }
+        held = true
+        return { lease: expiresAt === lease.expiresAt ? lease : { version: 'next', expiresAt } }
+      }),
+      release: vi.fn(async () => { held = false }),
+    }
+    const task = { dispatchState: 'awaiting_merge', approvedHead: 'approved' } as Task
+    const setHolding = (reviewNotice: string) => { task.reviewNotice = reviewNotice }
+    const abort = new AbortController()
+    const first = withMergeTurn(store, abort.signal, () => {}, setHolding, vi.fn(),
+      () => new Promise(() => {}), { prepare: async () => ({ computer: 'Omarchy', limitMs: 2_000 }) })
+    const rejected = expect(first).rejects.toBeInstanceOf(MergeTurnWaitExpired)
+    await vi.advanceTimersByTimeAsync(1_100)
+    expect(held).toBe(true)
+    const waiting = { ...task, mergeRequest: { state: 'merging' } } as Task
+    const stopWaiting = new AbortController()
+    const queued = withMergeTurn(store, stopWaiting.signal, () => {}, reason => { waiting.mergeRequest!.reason = reason },
+      vi.fn(), async () => 'queued', { prepare: async () => ({ computer: 'Studio', limitMs: 2_000 }) })
+    const cancelled = expect(queued).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mergeTurnLine(waiting)).toBe('Waiting for the project merge turn for 0s (held by TASK-403 for 1s).')
+    stopWaiting.abort()
+    await cancelled
+    await vi.advanceTimersByTimeAsync(750)
+    await rejected
+    expect(store.release).toHaveBeenCalledWith(lease, expect.any(AbortSignal))
+    expect(held).toBe(false)
+    expect(mergeTurnLine(task)).toMatch(/Omarchy exceeded the project merge turn limit after 1s/)
+    expect(mergeAgainAfter(task.reviewNotice, 0)).toBe(MERGE_TURN_RETRY_MS)
+    expect(task.approvedHead).toBe('approved')
+    const next = withMergeTurn(store, abort.signal, () => {}, vi.fn(), vi.fn(), async () => 'next')
+    await expect(next).resolves.toBe('next')
+  } finally {
+    vi.useRealTimers()
+  }
+})
