@@ -366,6 +366,8 @@ export interface TaskNote {
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
+  /** Automatic retries after a refused shell edit in the current build. */
+  editRetries?: number
   /** The most recent build's command reports, keyed by its attempt run ID. */
   commandAttempt?: { id: string; denied: boolean; ran: boolean }
   attempt?: TaskAttempt
@@ -843,6 +845,7 @@ export interface HomeWorkload {
   tasks: WorkloadResult['tasks']
   idleReason?: string
   waitingGroups?: import('./builder-idle').WaitingGroup[]
+  idleNotice?: string
 }
 
 export interface ProjectHome {
@@ -1391,6 +1394,9 @@ export interface ChatMessage {
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
   card?: import('./sparky-status').SparkyCard
+  /** Full actions on a project proposal card, and per-action outcomes on its result. */
+  sparkyProposal?: import('./sparky-proposal').RememberedAction[]
+  sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
 }
 
 /** Events the core pushes to clients. */
