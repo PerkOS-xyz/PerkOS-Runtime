@@ -79,6 +79,8 @@ export interface ApiHost {
   scope?: DeviceScope
   /** With `scope` coordinate: the person let this device create and edit agents (Settings, Devices). */
   manageAgents?: boolean
+  /** With `scope` coordinate: the person let this paired device delete projects here. */
+  removeProjects?: boolean
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -143,6 +145,9 @@ export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'da
 
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
+
+const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
+const COORDINATOR_NO_LINKED_PROJECT_REMOVAL = 'A coordinator can only delete projects on the computer it is paired with.'
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -606,6 +611,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }),
     'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
     'projects.remove': id => {
+      if (coordinate) {
+        if (!paired) throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
+        if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_PROJECT_REMOVAL)
+      }
       for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
       ctx.projectChat.remove(text(id, 'project'))
       ctx.projects.remove(text(id, 'project'))
@@ -1317,6 +1326,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
+      if (coordinate && method === 'projects.remove') throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer
       // checks the fields and its lists, and both journals keep it.
       if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
@@ -1383,6 +1393,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // Only the person at this computer's window lets a device manage agents: never a device, not even for itself.
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
+    },
+    'remote.setRemoveProjects': (deviceId, on) => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setRemoveProjects(text(deviceId, 'device'), on === true)
     },
     'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
     'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),

@@ -1298,6 +1298,8 @@ export interface DeviceView {
   scope?: DeviceScope
   /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
   manageAgents?: boolean
+  /** For a device that coordinates: the person let it delete projects on this computer. */
+  removeProjects?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -1961,6 +1963,7 @@ export interface PerkosApi {
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
     /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setRemoveProjects(deviceId: string, on: boolean): Promise<RemoteStatus>
     setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
     endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
