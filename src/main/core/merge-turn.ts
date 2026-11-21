@@ -59,7 +59,7 @@ type TurnOplog = Pick<Oplog, 'get' | 'write' | 'mergePolicySeedWriter'>
 const standaloneQueues = new WeakMap<TurnOplog, Map<string, Queue>>()
 
 type TurnProject = Pick<Project, 'id' | 'checkMinutes'>
-type TurnContext = { oplog: TurnOplog; nodes: Pick<Context['nodes'], 'self' | 'list' | 'call'> }
+type TurnContext = { oplog: TurnOplog; nodes: Pick<Context['nodes'], 'self' | 'list' | 'call'>; get?: Context['get'] }
 const nowMs = () => performance.timeOrigin + performance.now()
 const turnDuration = (project: TurnProject) => (project.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000 + MARGIN_MS
 
@@ -201,7 +201,7 @@ export function voteMergeTurn(ctx: TurnContext, project: TurnProject, caller: st
 }
 
 /** Ignore slow minority responses once enough voters have answered. */
-function majorityLease(members: string[], minMs: number, ask: (node: string) => Promise<unknown>): Promise<number> {
+function majorityLease(members: string[], minMs: number, ask: (node: string) => Promise<unknown>, onError: (error: unknown) => void): Promise<number> {
   return new Promise((resolve, reject) => {
     const required = Math.floor(members.length / 2) + 1
     const deadlines: number[] = []
@@ -216,8 +216,7 @@ function majorityLease(members: string[], minMs: number, ask: (node: string) => 
           if (until >= nowMs() + minMs) deadlines.push(until)
           if (deadlines.length === required) resolve(Math.min(...deadlines))
         }
-      // Silent: an unreachable voter counts as a missing response, and a missing majority rejects below.
-      }, () => undefined).finally(() => {
+      }, onError).finally(() => {
         settled++
         if (settled === members.length) {
           if (received < required) reject(new Error('A majority of merge turn voters is unreachable.'))
@@ -233,6 +232,10 @@ export async function serveMergeTurn(
   releaseReason?: string, onStandaloneWriteFailure?: (error: unknown) => void,
 ): Promise<Reply> {
   const { oplog, nodes } = ctx
+  const caught = (where: string) => (error: unknown): undefined => {
+    ctx.get?.('log')?.error('work.merge_check', where, error, { projectId: project.id, expected: true })
+    return undefined
+  }
   const self = nodes.self().id
   let members = voters(oplog, project.id)
   const scope = projectScope(project.id)
@@ -253,8 +256,7 @@ export async function serveMergeTurn(
     }
     state.pending ??= (async () => {
       const sharing = await Promise.all(links.map(async ({ id }) => {
-        // Silent: keep peers with unavailable overviews in the voter list so an outage cannot shrink the quorum.
-        const projects = await nodes.call(id, 'projects.overview', [], BY_ITSELF).catch(() => undefined) as ProjectOverview[] | undefined
+        const projects = await nodes.call(id, 'projects.overview', [], BY_ITSELF).catch(caught('merge-turn.ts voter overview')) as ProjectOverview[] | undefined
         // A missing cached overview can mean an offline member whose project was never listed here.
         return !Array.isArray(projects) || projects.some(item => item.projectId === project.id) ? id : undefined
       }))
@@ -279,7 +281,7 @@ export async function serveMergeTurn(
       // Start the clock before sending any votes. Transit can only shorten this authority's term.
       const until = await majorityLease(members, turnDuration(project), async id => id === self
         ? voteMergeTurn(ctx, project, self, vote)
-        : nodes.call(id, 'oplog.mergeTurnVote', [project.id, vote], BY_ITSELF))
+        : nodes.call(id, 'oplog.mergeTurnVote', [project.id, vote], BY_ITSELF), caught('merge-turn.ts request vote'))
       if (until > state.until) {
         if (state.until <= nowMs()) state.queue = undefined
         state.until = until

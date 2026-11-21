@@ -2384,7 +2384,7 @@ export class Work extends Service {
       const board = this.ctx.projects.board(project.id)
       // Approved work whose merge stopped for a cause that passes, or was cut short, is merged again by its owner.
       const noticeAt = project.review === 'reviewer' && board.some(task => task.status === 'Review') ? this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice') : new Map<string, string>()
-      for (const task of [...board].sort((a, b) => mergeApprovalTime(a) - mergeApprovalTime(b) || a.id.localeCompare(b.id))) {
+      for (let task of [...board].sort((a, b) => mergeApprovalTime(a) - mergeApprovalTime(b) || a.id.localeCompare(b.id))) {
         if (this.gone()) return merged
         this.checkingMergeTask = task.id
         const since = this.mergeAgainSince(project, task, noticeAt)
@@ -2393,7 +2393,14 @@ export class Work extends Service {
           if (task.dispatchState === 'awaiting_merge' || since !== undefined) updater.holdMergeCheck(task.id)
           continue
         }
-        if (since !== undefined && await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
+        if (since !== undefined) {
+          if (await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
+          // The retry may have yielded while a review or builder changed the task.
+          if (this.gone()) return merged
+          const current = this.ctx.projects.task(task.id)
+          if (current === undefined) continue
+          task = current
+        }
         if (task.status === 'Done' || task.pr === undefined) continue
         if (task.dispatchState !== 'awaiting_merge') {
           // Extra reconciliation never prepares a merge or changes unmerged work.

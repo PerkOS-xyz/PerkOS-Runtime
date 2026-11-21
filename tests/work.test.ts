@@ -1269,6 +1269,28 @@ describe('agents working their tasks', () => {
     }
   })
 
+  it('uses the current task when a merge retry declines to run', async () => {
+    const view = vi.fn()
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const item = setup(ctx).task('Approval withdrawn during retry')
+      ctx.projects.setReview(item.projectId, 'reviewer')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, {
+        status: 'Review', approvalBy: 'reviewer', reviewedBy: 'Reviewer', reviewedAt: Date.now() - 180_000,
+        pr: 'https://github.com/test/repo/pull/1',
+      })
+      const retry = vi.spyOn(ctx.work as unknown as { mergeAgain(taskId: string): Promise<boolean> }, 'mergeAgain')
+        .mockImplementation(async taskId => {
+          ctx.projects.record(taskId, { status: 'Backlog', approvalBy: null, pr: null })
+          return false
+        })
+      expect(await ctx.work.checkMerges()).toBe(0)
+      expect(retry).toHaveBeenCalledWith(item.id, expect.any(Number))
+      expect(view).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('reconciles merged work while an update waits', async () => {
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
@@ -1620,6 +1642,8 @@ describe('agents working their tasks', () => {
             return expected.filter(event => !found.includes(event))
           }, { timeout: workTimeout }).toEqual([])
           const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
+          const sequence = ['review.verdict', 'review.queued', 'task.started']
+          expect(entries.map(line => line.event).filter(event => sequence.includes(event))).toEqual(sequence)
           for (const line of entries) {
             const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
             expect(line).toMatchObject({
