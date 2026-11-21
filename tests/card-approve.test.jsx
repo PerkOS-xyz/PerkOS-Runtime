@@ -113,3 +113,11 @@ it('updates the card and needs-you count as approval opens the pull request', as
   expect(host.textContent).not.toContain('The person stopped it')
   expect(host.querySelector('.needs-you')).toBeNull()
 })
+
+it('shows the merge queue position in place of the review notice after approval', async () => {
+  const reviewNotice = 'Waiting for its merge turn: 2nd, behind TASK-1'
+  await render({ result: 'Done', approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice })
+  expect(host.querySelector('.board-card-live')?.textContent).toBe(reviewNotice)
+  expect(host.querySelector('.board-card-review')).toBeNull()
+  expect(host.querySelector('.needs-you')).toBeNull()
+})
