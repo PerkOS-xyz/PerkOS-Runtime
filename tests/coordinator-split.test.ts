@@ -88,6 +88,28 @@ it.each([false, true])('creates split parts with only original requirements (pro
   }
 })
 
+it.each([false, true])('inherits the builder only when eligible (excluded: %s)', async excluded => {
+  const ctx = await machine()
+  const { project, task, author } = board(ctx, 'Update the parser. Update the caller. Update the exporter.', 'Tests pass.')
+  if (excluded) ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + author.id] })
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'Parser', prompt: 'Update the parser.', acceptance: 'Tests pass.', files: ['package.json'] },
+    { name: 'Caller', prompt: 'Update the caller.', acceptance: 'Tests pass.', files: ['package.json'] },
+    { name: 'Exporter', prompt: 'Update the exporter.', acceptance: 'Tests pass.', files: ['package.json'] },
+  ], note: 'Three changes.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
+
+  const parts = ctx.projects.board(project.id).filter(each => each.id !== task.id)
+  expect(parts).toHaveLength(2)
+  for (const part of parts) {
+    expect(part.agentId).toBe(excluded ? undefined : author.id)
+    expect(part.ownerNode).toBe(task.ownerNode)
+  }
+  expect(ctx.projects.task(task.id)?.agentId).toBe(author.id)
+})
+
 it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part without code files (%j)', async ({ files }) => {
   const ctx = await machine(); const { project, task } = board(ctx, 'First change. Second change. Run tests and check the layout', 'Works. Checked')
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
