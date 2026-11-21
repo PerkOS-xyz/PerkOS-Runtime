@@ -920,6 +920,12 @@ it.each([
   expect(host.querySelector('.merge-approval [role="status"]').textContent).toBe(status)
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task [role="status"]').textContent).toBe(status)
+  // The old merge card may still be present until all send-back fields sync.
+  const returned = { ...waiting, status: 'In progress', dispatchState: 'queued', approvalBy: undefined }
+  await act(async () => root.render(<ProjectBoard project={merging} tasks={[returned]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.textContent).not.toContain(reason)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.textContent).not.toContain(reason)
 })
 
 it('shows one project merge-stall item in Needs you and removes it when it clears', async () => {

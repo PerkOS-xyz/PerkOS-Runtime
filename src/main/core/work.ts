@@ -480,7 +480,17 @@ export class Work extends Service {
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global') reviewersChanged()
       const projectId = scopeProject(scope)
-      if (projectId === undefined || touched === undefined) return
+      if (projectId === undefined) return
+      // The builder and merger can be on different computers. Stop when the task's approval is withdrawn.
+      for (const [id, merges] of this.mergeCheckStops) {
+        if (touched && !touched.some(change => change.entity === TASK && change.entityId === id
+          && (change.field === 'approvedHead' || change.field === 'dispatchState'))) continue
+        const task = this.ctx.projects.task(id, projectId)
+        if (task && (task.dispatchState !== 'awaiting_merge' || task.approvedHead === undefined)) {
+          for (const merge of merges) merge.abort(new Error('Merge approval was withdrawn.'))
+        }
+      }
+      if (touched === undefined) return
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
         const move = this.buildMove(projectId, id)
@@ -1193,7 +1203,9 @@ export class Work extends Service {
 
   /** What a merge reports while waiting, running checks, or retrying. */
   private mergeOptions(task: Task, controller: AbortController, about = mergeJournal(task), saveOutput?: (output: string) => void): MergeOptions {
-    const showNotice = (reviewNotice: string): void => { this.noteMerge(task.id, reviewNotice) }
+    const showNotice = (reviewNotice: string): void => {
+      if (!controller.signal.aborted) this.noteMerge(task.id, reviewNotice)
+    }
     return {
       checkCache: this.checkCache,
       checkTurn: {
@@ -1892,7 +1904,7 @@ export class Work extends Service {
     if (!task || this.mergeBusy.has(taskId)) return
     const project = this.ctx.projects.project(task.projectId)!
     const request = task.mergeRequest
-    if (!request || request.id !== requestId || this.ownerHandlesMerge(project, task)) return
+    if (task.dispatchState !== 'awaiting_merge' || !request || request.id !== requestId || this.ownerHandlesMerge(project, task)) return
     // Older versions saved this only after an authorized merge had reached the host.
     const resumeBaseMove = automatic && request.state === 'retry' && request.reason === MERGE_BASE_MOVED
       && (task.approvalBy === 'person' || task.approvalBy === 'reviewer')
@@ -1916,6 +1928,13 @@ export class Work extends Service {
       if (this.ctx.projects.task(taskId)?.mergeRequest?.state === 'ready') await this.acceptMerge(taskId, requestId, true, false, by)
       return
     }
+    const activeApproval = () => {
+      if (this.gone()) return undefined
+      const fresh = this.ctx.projects.task(taskId)
+      if (fresh?.dispatchState === 'awaiting_merge' && fresh.approvedHead === request.head
+        && fresh.pr === request.pr && fresh.mergeApproval?.at === task.mergeApproval?.at
+        && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging') return fresh
+    }
     this.mergeBusy.add(taskId)
     const fields = { ...mergeJournal(task), by }
     const automaticMerge = automatic && (!resumeTurnWait || project.mergeAfterApproval === true)
@@ -1937,26 +1956,23 @@ export class Work extends Service {
       const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
       if (added.code !== 0) throw new Error('Could not prepare the merge folder')
       try {
-        if (this.gone()) return
+        if (!activeApproval()) return
         const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as TaskReview
         let checksWithout: Task['checksWithout']
         let checksPassed: number | undefined
-        const stillApproved = () => {
-          if (this.gone()) return false
-          const fresh = this.ctx.projects.task(taskId)
+        const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
+          const fresh = activeApproval()
           return fresh?.name === task.name && fresh.prompt === task.prompt && fresh.acceptance === task.acceptance
-            && fresh.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr
-            && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
-        }
-        const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, stillApproved, request.head, {
+        }, request.head, {
           ...options,
           reusedChecks: note => { mergeCheckReuse = note },
           turnOverruns: value => { mergeTurnOverruns = value },
           checkTurn: options.checkTurn && {
             ...options.checkTurn,
             ready: () => {
-              const card = !this.gone() && this.ctx.projects.task(taskId)?.mergeRequest
-              if (card && card.id === requestId && card.state === 'merging' && isMergeTurnWaiting(card.reason)) {
+              const card = activeApproval()?.mergeRequest
+              if (!card) return
+              if (isMergeTurnWaiting(card.reason)) {
                 this.ctx.projects.recordMerge(task, { ...card, reason: '' }, by)
               }
               options.checkTurn?.ready?.()
@@ -1971,16 +1987,15 @@ export class Work extends Service {
           attemptFinished: history.attemptFinished,
           checksMerged: passed => { checksPassed = passed },
           waitingToRetry: reason => {
-            if (this.gone() || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) return
-            const card = this.ctx.projects.task(taskId)?.mergeRequest
-            if (card?.id !== requestId || card.state !== 'merging') return
+            const card = activeApproval()?.mergeRequest
+            if (!card || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) return
             this.ctx.projects.recordMerge(task, { ...card, reason, mergeCheckReuse, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by)
             options.waitingToRetry?.(reason)
           },
         }), output => { mergeCheckOutput = output }, fields)
-        if (this.gone()) return
+        if (!activeApproval()) return
         if (isMergeTurnRetry(notice)) {
-          if (stillApproved() && this.ctx.projects.merger(task.projectId)?.nodeId === this.ctx.nodes.self().id) {
+          if (this.ctx.projects.merger(task.projectId)?.nodeId === this.ctx.nodes.self().id) {
             this.ctx.projects.recordMerge(task, { ...request, state: 'retry', reason: notice, blockedAt: Date.now(), mergeCheckOutput, mergeCheckReuse, mergeTurnOverruns }, by)
           }
           return
@@ -1996,7 +2011,7 @@ export class Work extends Service {
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
-      if (this.gone()) return
+      if (!activeApproval()) return
       const reason = error instanceof Error ? error.message : String(error)
       history.blockedBeforeChecks(request.head, reason)
       this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', mergeTurnOverruns: undefined, blockedAt: Date.now(), ...(mergeCheckOutput ? { mergeCheckOutput } : {}), reason, mergeCheckReuse }, by)
@@ -2148,6 +2163,7 @@ export class Work extends Service {
       if (this.gone()) return false
       const current = this.ctx.projects.task(taskId)
       return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current)
+        && current.dispatchState === 'awaiting_merge' && current.mergeApproval?.at === shipped.mergeApproval?.at
         && reviewSource(current) === source && current.reviewedAt === record.finishedAt
         && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
         && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
@@ -2158,12 +2174,14 @@ export class Work extends Service {
       attemptFinished: history.attemptFinished, checksMerged: passed => { checksPassed = passed }, ...(idle ? { idle } : {}),
     }), undefined, fields)
     if (this.gone()) return undefined
+    const current = this.ctx.projects.task(taskId)
+    if (current === undefined || (current.status !== 'Done'
+      && (current.dispatchState !== 'awaiting_merge' || current.mergeApproval?.at !== shipped.mergeApproval?.at))) return undefined
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
     const log = this.ctx.get('log')
     if (merged) log?.write('info', 'merge.merged', { ...fields, msg: notice, data: history.merged(notice === 'Already merged' ? 'github' : undefined) })
     else if (!isMergeTurnRetry(notice) && !notice.startsWith(CHECKS_OUTSIDE_TEST)) log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
-    const current = this.ctx.projects.task(taskId)
-    if (current === undefined || (merged && current.pr !== shipped.pr)) return undefined
+    if (merged && current.pr !== shipped.pr) return undefined
     const mergeChecks = checksPassed !== undefined && shipped.pr !== undefined ? { pr: shipped.pr, passed: checksPassed } : null
     if (current.status === 'Done') {
       // The PR poll can finish the card while the merge response is still in flight.
@@ -2763,8 +2781,9 @@ export class Work extends Service {
         }
         await this.prepareMerge(project, this.ctx.projects.task(task.id) ?? task).catch(this.caught('merge.prepare', 'work.ts prepareMerge', undefined, { taskId: task.id }))
         if (this.gone()) return merged
-        const ready = this.ctx.projects.task(task.id)?.mergeRequest
-        if (ready && project.merger?.nodeId === this.ctx.nodes.self().id
+        const current = this.ctx.projects.task(task.id)
+        const ready = current?.mergeRequest
+        if (current?.dispatchState === 'awaiting_merge' && ready && project.merger?.nodeId === this.ctx.nodes.self().id
           && (mergeTurnCardNotice(ready) !== undefined || (ready.state === 'retry' && ready.reason === MERGE_BASE_MOVED)
             || (ready.state === 'ready' && this.ctx.projects.project(project.id)?.mergeAfterApproval))) {
           const mergedHere = await this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
@@ -4145,9 +4164,15 @@ export class Work extends Service {
       throw error
     }
     // A person sending work back or a conflict on a person-approved card gives the reviewer fresh rounds.
-    this.ctx.projects.record(taskId, { journalDecision: 'sent-back', mergeAgain: null, ...(conflictFiles === undefined ? {} : { conflictFiles, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null }),
-      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && this.ctx.projects.task(taskId)?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }, from)
+    const previous = this.ctx.projects.task(taskId)
+    this.ctx.projects.record(taskId, { journalDecision: 'sent-back', mergeAgain: null, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null,
+      ...(conflictFiles === undefined ? {} : { conflictFiles }),
+      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }, from)
     const task = this.ctx.projects.task(taskId)!
+    // Retire the old request so a later approval can prepare a fresh card, even for the same head.
+    if (previous?.mergeRequest && previous.mergeRequest.state !== 'merged') {
+      this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', taskId, { id: null })
+    }
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 300) } })
     const agent = this.ctx.bots.get(task.agentId ?? '')
     if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
