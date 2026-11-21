@@ -367,9 +367,23 @@ export class SparkyDesk extends Service {
     this.projectOf(projectId)
     const history = this.ctx.chats.history(sparkyChatId(projectId))
     const pending = this.projectProposals(projectId, history)
+    return this.withProposalAvailability(history, id => canConfirm && pending.has(id))
+  }
+
+  chatHistory(chatId: string, canConfirm: boolean): ChatMessage[] {
+    const history = this.ctx.chats.history(chatId)
+    if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
+
+    const pending = this.activeProposal('home:' + chatId, history)
+    const latest = history.findLast(message => message.role === 'assistant')
+    const resultExists = pending !== undefined && history.some(message => message.id === 'result-' + pending.id)
+    return this.withProposalAvailability(history, id => canConfirm && id === pending?.id && id === latest?.id && !resultExists)
+  }
+
+  private withProposalAvailability(history: ChatMessage[], canDecide: (id: string) => boolean): ChatMessage[] {
     return history.map(message => {
       if (message.card?.kind !== 'proposal') return message
-      const available = canConfirm && message.id !== undefined && pending.has(message.id)
+      const available = message.id !== undefined && canDecide(message.id)
       return { ...message, card: { ...message.card, available } }
     })
   }

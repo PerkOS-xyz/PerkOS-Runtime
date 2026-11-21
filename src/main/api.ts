@@ -1019,7 +1019,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.connections.disconnect(text(providerId, 'provider'))
     },
-    'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
+    'chats.history': botId => {
+      const id = text(botId, 'agent')
+      return ctx.sparkyDesk?.chatHistory(id, host.local) ?? ctx.chats.history(id)
+    },
     'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),

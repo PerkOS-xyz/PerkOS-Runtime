@@ -1906,6 +1906,11 @@ describe('Sparky proposals', () => {
       const { project } = stuck(ctx)
       const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bakery' })
       const proposal = await offerAtHome(ctx, [{ project: other.id, kind: 'create', name: 'Menu' }], 'Add Menu to Bakery.')
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const chatId = sparkyOf(ctx.bots.list())!.id
+      const history = () => api['chats.history']!(chatId) as ChatMessage[]
+      const card = () => history().find(message => message.id === proposal.reply?.id)?.card
+      expect(card()).toMatchObject({ kind: 'proposal', available: true })
       expect(requests.at(-1)?.bot.instructions).toContain(other.id)
       expect(proposal.reply?.card).toMatchObject({
         kind: 'proposal', available: true, rows: [{ label: expect.stringMatching(/^Create Menu in Bakery /) }],
@@ -1915,7 +1920,8 @@ describe('Sparky proposals', () => {
       await Promise.all([proposal.decide(true), expect(proposal.decide(true)).rejects.toThrow('no longer available')])
       expect(ctx.projects.board(other.id).map(task => task.name)).toEqual(['Menu'])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
-      expect(proposal.history().at(-1)?.content).toContain('Done: Create Menu in Bakery')
+      expect(history().at(-1)?.content).toContain('Done: Create Menu in Bakery')
+      expect(card()).toMatchObject({ kind: 'proposal', available: false })
     } finally { await ctx.fiber.dispose() }
   })
 
