@@ -770,10 +770,7 @@ export class Nodes extends Service {
   private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
     if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
     if (this.problems.get(nodeId) !== KEY_CHANGED) {
-      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
-        expectedFingerprint: nodeFingerprint(expected),
-        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
-      } })
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? expected) } })
     }
     return false
   }

@@ -961,10 +961,7 @@ export class RemoteAccess {
     if (device.key === undefined || (shown !== undefined && thumbprintOf(device.key) === thumbprintOf(shown))) return false
     if (!this.keyMismatches.has(device.id)) {
       this.keyMismatches.add(device.id)
-      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
-        expectedFingerprint: nodeFingerprint(device.key),
-        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
-      } })
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? device.key) } })
       this.changed()
     }
     return true
