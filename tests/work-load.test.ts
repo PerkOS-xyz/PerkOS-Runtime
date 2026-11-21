@@ -39,7 +39,7 @@ it('holds queued reviews for the gap while builder reservations and active merge
   const waitingForMergeTurn = new Set<AbortController>()
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: { nodes: { updater } }, runs, merging, mergeCheckStops, waitingForMergeTurn, reviewing: new Set(), mergeBusy: new Set(),
-    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(), peerMergeJobs: new Map(),
   })
 
   expect(work.canTakeUpdateGap()).toBe(true)
@@ -66,10 +66,10 @@ it('holds queued reviews for the gap while builder reservations and active merge
 
 it('times out in the local merge queue and skips the expired job when its holder finishes', async () => {
   const work = Object.assign(Object.create(Work.prototype), {
-    ctx: { nodes: {}, projects: { task: () => undefined }, get: () => undefined, emit: vi.fn() },
+    ctx: { nodes: { self: () => ({ id: 'here' }) }, projects: { task: () => undefined, project: () => undefined }, get: () => undefined, emit: vi.fn() },
     mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
-    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
-    mergeOptions: () => ({}),
+    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), mergeCheckTimes: new Map(), peerMergeJobs: new Map(),
+    mergeOptions: () => ({}), mergeCheckComputer: async () => ({ id: 'here', name: 'Here', cpuBusy: 0 }),
   }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
   const task = (code: string) => ({ id: code, code, projectId: 'project' }) as Task
   let markReady!: () => void
@@ -89,7 +89,7 @@ it('times out in the local merge queue and skips the expired job when its holder
   try {
     const second = work.inMergeLine(task('TASK-344'), options => options.runAttempt!(run, () => {}, waiting))
     expect(clock).toHaveBeenCalledWith(MERGE_TURN_WAIT_MS)
-    expect(waiting).toHaveBeenCalledWith('Waiting for the project merge turn for 0s (held by TASK-343).')
+    expect(waiting).toHaveBeenCalledWith('Waiting for the project merge turn for 0s (held by TASK-343 for 0s).')
     const rejected = expect(second).rejects.toBeInstanceOf(MergeTurnWaitExpired)
     timeout.abort()
     await rejected

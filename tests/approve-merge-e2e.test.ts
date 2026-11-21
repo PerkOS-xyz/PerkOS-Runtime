@@ -14,6 +14,8 @@ import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import { checkPeerMerge } from '../src/main/core/reviewer-merge'
+import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { checkLine } from '../src/main/core/check-line'
 import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
@@ -53,7 +55,9 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic waiting for turn', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+  const linkedChecks = scenario === 'automatic linked check computer'
+  const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
   const waitsForTurn = scenario.endsWith('waiting for turn')
@@ -213,6 +217,50 @@ console.log(JSON.stringify(value));
       return hostGithub(args)
     } })
   }
+  if (linkedChecks || legacyChecks) {
+    // The check worker has its own clone and the old computer does not recognize the probe.
+    const peer = join(dir, 'peer')
+    git(dir, 'clone', '-q', origin, peer)
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+      { id: 'old-computer', name: 'Old computer', state: 'online' },
+      ...(linkedChecks ? [{ id: 'check-computer', name: 'Fast computer', state: 'online' }] : []),
+    ] as ReturnType<Context['nodes']['list']>)
+    if (linkedChecks) vi.spyOn(ctx.work, 'mergeCheckComputer').mockResolvedValue(undefined)
+    const calls = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method, args) => {
+      if (id === 'old-computer') throw new Error('Unknown call')
+      if (method === 'tasks.mergeCheckComputer') return { name: 'Fast computer', typicalMs: 10_000, cpuBusy: 12 }
+      const input = args[3] as MergeCheckInput | undefined
+      if (method !== 'tasks.peerMergeCheck' || !input) return undefined
+      expect(input).toMatchObject({ base, head: approvedHead, full: true })
+      return await checkPeerMerge({ ...project, folder: peer }, ctx!.projects.task(task.id)!, input,
+        { code: 'peer-check', signal: AbortSignal.timeout(20_000) }) ? 'passed' : 'failed'
+    })
+    try {
+      await ctx.work.checkMerges()
+      await expect.poll(() => ctx!.projects.task(task.id)?.mergeRequest?.state, { timeout: 30_000 }).toBe('merged')
+      expect(calls).toHaveBeenCalledWith('old-computer', 'tasks.mergeCheckComputer', [project.id], expect.anything())
+      const checks = (await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries
+      if (linkedChecks) {
+        expect(calls).toHaveBeenCalledWith('check-computer', 'tasks.peerMergeCheck',
+          [task.id, expect.any(String), expect.any(Number), expect.objectContaining({ head: approvedHead })], expect.anything())
+        expect(checks).toEqual([])
+      } else {
+        expect(checks).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
+      }
+    } finally {
+      calls.mockRestore()
+      vi.mocked(ctx.nodes.list).mockRestore()
+      if (linkedChecks) vi.mocked(ctx.work.mergeCheckComputer).mockRestore()
+    }
+  }
+  if (scenario === 'automatic busy local computer') {
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([])
+    const load = ctx.work.load.bind(ctx.work)
+    vi.spyOn(ctx.work, 'load').mockImplementation(() => ({ ...load(), agents: 1 }))
+    ctx.projects.setMergePolicy(project.id, [], project.mergeMaxLines!, project.mergeMaxDiff, 5)
+    ctx.log.write('info', 'check.finished', { projectId: project.id, taskId: 'previous-merge',
+      data: { kind: 'merge', status: 'passed', tree: 'previous-tree', durationMs: 10_000 } })
+  }
   // checkMerges invokes the real private prepareMerge and summary policy.
   if (baseFailure && automatic) {
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
@@ -249,7 +297,7 @@ console.log(JSON.stringify(value));
     const current = () => ctx!.projects.task(task.id)
     const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)
     await expect.poll(current).toMatchObject({ status: 'Review', mergeRequest: {
-      state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343\)\.$/),
+      state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343 for (?:\d+m )?\d+s\)\.$/),
     } })
     expect(ctx.work.computerBusy()).toBe(false)
     expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
@@ -281,6 +329,17 @@ console.log(JSON.stringify(value));
   }
   if (baseFailure && !automatic) {
     await window['tasks.mergeDecision']!(task.id, ctx.projects.task(task.id)!.mergeRequest!.id, true)
+  }
+  if (scenario === 'automatic busy local computer') {
+    const { entries } = await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })
+    const taken = entries.find(entry => entry.event === 'merge.turn_taken')!
+    const released = entries.find(entry => entry.event === 'merge.turn_released')!
+    const { expiresAt } = taken.data as { expiresAt: number }
+    expect(expiresAt - Date.parse(taken.ts)).toBeGreaterThan(35_000)
+    expect(expiresAt - Date.parse(taken.ts)).toBeLessThanOrEqual(40_000)
+    expect(Date.parse(released.ts)).toBeLessThan(expiresAt)
+    expect((await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries)
+      .toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
   }
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {

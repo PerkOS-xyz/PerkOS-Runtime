@@ -304,6 +304,7 @@ it('journals the running check and review task codes once for an update target',
     runs: new Map([['review-record', { review: true, state: { taskId: 'review-record', projectId: 'project', state: 'working' } }]]),
     reviewing: new Set(),
     mergeCheckStops: new Map(),
+    peerMergeJobs: new Map(),
     mergeBusy: new Set(),
     merging: new Set(),
     shipping: new Map(),
@@ -1115,7 +1116,7 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     gone: () => false, braked: () => false,
     caught: () => (error: unknown) => { throw error },
     updatedRepositories: new Set(), runs: new Map(), reviewing: new Set(), shipping: new Map(),
-    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(),
+    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(), peerMergeJobs: new Map(),
     editOperations: new Set(), retryingPullRequests: new Set(),
     reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
   })
@@ -1164,7 +1165,7 @@ it('installs a pending update while the merge scan is waiting on a project turn'
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: { nodes: {} }, runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(['task']),
     checking: new Promise(() => {}), checkingMergeTask: 'task',
-    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn,
+    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn, peerMergeJobs: new Map(),
     baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
   })
   const { updater, relaunch } = await setup(false, () => work.computerBusy(), { settleMs: 0 })
