@@ -2,7 +2,7 @@ import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
 import { canRetryMergeCard, mergeCardState, mergeFailureOutput } from '../../../shared/merges'
-import { isMergeBaseMoved, MERGE_BASE_MOVED } from '../../../shared/review-exits'
+import { isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_TURN_WAITING } from '../../../shared/review-exits'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
@@ -19,10 +19,11 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     finally { setBusy(false) }
   }
   const movingBase = request.reason === MERGE_BASE_MOVED || isMergeBaseMoved(request.reason)
-  const reason = movingBase ? '' : request.reason.includes('Unsupported host GitHub operation')
+  const waitingForTurn = request.state === 'merging' && request.reason === MERGE_TURN_WAITING
+  const reason = movingBase || waitingForTurn ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
-  const state = movingBase ? MERGE_BASE_MOVED : request.state === 'merged' ? (request.mergedBy || 'Already merged')
+  const state = waitingForTurn ? MERGE_TURN_WAITING : movingBase ? MERGE_BASE_MOVED : request.state === 'merged' ? (request.mergedBy || 'Already merged')
     : request.state === 'ready' ? `Ready to merge ${pr}`
     : request.state === 'blocked' ? 'Merge blocked'
     : request.state === 'merging' ? `Merging ${pr}`

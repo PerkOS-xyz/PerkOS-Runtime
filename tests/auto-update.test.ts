@@ -1078,7 +1078,7 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     gone: () => false, braked: () => false,
     caught: () => (error: unknown) => { throw error },
     updatedRepositories: new Set(), runs: new Map(), reviewing: new Set(), shipping: new Map(),
-    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(),
+    mergeBusy: new Set(), merging: new Set(), baseChecking: new Set(), mergeCheckStops: new Map(), mergeWaitNotifications: new Map(),
     editOperations: new Set(), retryingPullRequests: new Set(),
     reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
   })

@@ -101,7 +101,8 @@ export function isMergeBaseMoved(reason: string | undefined): boolean {
   return /^(?:Waiting for you: )?(?:GitHub could not merge pull request: )?(?:gh: )?(?:the )?(?:base branch was modified|head branch (?:is|was) out of date|head branch (?:is|was) not up[ -]to[ -]date)(?=$|[.!\s])/i.test(reason ?? '')
 }
 
-export const MERGE_RUNNING = /^(Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
+export const MERGE_TURN_WAITING = 'Waiting for the project merge turn'
+export const MERGE_RUNNING = /^(Waiting for the project merge turn$|Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -113,7 +114,7 @@ const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
-  if (isMergeBaseMoved(notice)) return 0
+  if (notice === MERGE_TURN_WAITING || isMergeBaseMoved(notice)) return 0
   if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
   if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
@@ -248,6 +249,7 @@ export const BLOCKED_PROOF_NOTICE = 'The builder could not run: '
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
   if (isMergeBaseMoved(notice)) return { kind: 'none', reason: 'main moved while merging' }
+  if (notice === MERGE_TURN_WAITING) return { kind: 'none', reason: 'waiting for the project merge turn' }
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))

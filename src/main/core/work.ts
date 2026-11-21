@@ -14,6 +14,7 @@ import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextT
 import { postReviewEscalation, readRethink } from './coordinator'
 import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
+import { withMergeTurn, type MergeTurn, type MergeTurnStore } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
@@ -46,10 +47,10 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, MERGE_TURN_WAITING, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, scopeProject, TASK, type BuildMove } from './board'
 import { PAUSED } from './brakes'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -308,6 +309,8 @@ export interface WorkConfig {
   dataDir: string
   /** Host GitHub API; injectable so tests never use the person's login. */
   github?: typeof hostGithub
+  /** Supply the remote turn transport alongside a test GitHub API. */
+  mergeTurnStore?: (repo: string, projectId: string) => MergeTurnStore
   /** Where pull requests open; the GitHub CLI on this computer when absent. */
   pullRequests?: PullRequests
   /** How often approved work's pull requests are looked at. */
@@ -369,8 +372,9 @@ export class Work extends Service {
   private readonly baseProbes = new Map<string, number>()
   private readonly baseCheckStop = new AbortController()
   private disposed = false
-  /** Merges on this computer, one after another: two at once move the default branch under each other. */
-  private mergeLine: Promise<unknown> = Promise.resolve()
+  /** One local merge attempt per project, including attempts waiting for the remote lease. */
+  private readonly mergeLine = new Map<string, Promise<unknown>>()
+  private readonly mergeTurnStore?: WorkConfig['mergeTurnStore']
   readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   private readonly sizeRetryStop = new AbortController()
@@ -491,6 +495,7 @@ export class Work extends Service {
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart
     this.github = config.github ?? hostGithub
+    this.mergeTurnStore = config.mergeTurnStore
     this.pullRequests = config.pullRequests ?? githubPullRequests
     const noted = readJson(this.journal, [])
     const restarts = field(noted, 'updateRestarts')
@@ -812,8 +817,12 @@ export class Work extends Service {
   }
 
   private mergeOrReviewBusy(ignoreQueuedReviews = false): boolean {
+    const activeMerge = (id: string) => {
+      const attempts = this.mergeCheckStops.get(id)
+      return !attempts || [...attempts].some(attempt => !this.waitingForMergeTurn.has(attempt))
+    }
     return [...this.runs.values()].some(run => run.review && (!ignoreQueuedReviews || run.state.state !== 'queued'))
-      || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+      || this.reviewing.size > 0 || [...this.mergeBusy, ...this.merging].some(activeMerge) || this.checking !== undefined
       || this.baseChecking.size > 0
   }
 
@@ -902,17 +911,40 @@ export class Work extends Service {
     const controllers = this.mergeCheckStops.get(task.id) ?? new Set<AbortController>()
     controllers.add(controller)
     this.mergeCheckStops.set(task.id, controllers)
-    const runAttempt = <Result>(run: () => Promise<Result>): Promise<Result> => {
+    const runAttempt: NonNullable<MergeOptions['runAttempt']> = (run, validate, waiting) => {
       // An attempt still parked in the line never starts once Work is gone.
-      const start = (): Promise<Result> => {
+      const start = () => {
         if (this.gone()) throw new Error('Work stopped.')
-        const current = this.ctx.projects.task(task.id)
-        if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
-        return run()
+        const runChecks = (turn?: MergeTurn) => {
+          this.waitingForMergeTurn.delete(controller)
+          const current = this.ctx.projects.task(task.id)
+          if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
+          const signal = turn?.signal ?? controller.signal
+          return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal }, () => run(turn))
+        }
+        const storeFor = this.mergeTurnStore ?? (this.github === hostGithub ? gitMergeTurnStore : undefined)
+        if (!task.pushRepo || !storeFor) return runChecks()
+        const store = storeFor(task.pushRepo, task.projectId)
+        return withMergeTurn(store, controller.signal, validate, notice => {
+          this.waitingForMergeTurn.add(controller)
+          waiting?.(notice)
+          this.mergeWaitNotifications.get(task.id)?.()
+        },
+          (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
+            canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying,
+          })
       }
-      const attempt = this.mergeLine.then(start, start)
-      // Silent: only the line's order is kept here; the caller of `attempt` gets the error and says it.
-      this.mergeLine = attempt.catch(() => undefined)
+      const previous = this.mergeLine.get(task.projectId)
+      if (previous) {
+        this.waitingForMergeTurn.add(controller)
+        this.mergeWaitNotifications.get(task.id)?.()
+      }
+      const attempt = (previous ?? Promise.resolve()).then(start)
+      const complete = () => {
+        if (this.mergeLine.get(task.projectId) === tail) this.mergeLine.delete(task.projectId)
+      }
+      const tail = attempt.then(complete, complete)
+      this.mergeLine.set(task.projectId, tail)
       return attempt
     }
     const start = async (): Promise<T> => {
@@ -921,12 +953,27 @@ export class Work extends Service {
         () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt }))
     }
     return start().finally(() => {
+      this.waitingForMergeTurn.delete(controller)
       controllers.delete(controller)
       if (controllers.size === 0 && this.mergeCheckStops.get(task.id) === controllers) this.mergeCheckStops.delete(task.id)
     })
   }
 
   private readonly mergeCheckStops = new Map<string, Set<AbortController>>()
+  private readonly waitingForMergeTurn = new Set<AbortController>()
+  private readonly mergeWaitNotifications = new Map<string, () => void>()
+
+  /** A project waiting on its lease must not park the pull request scan for every project. */
+  private async scanMerge<T>(taskId: string, merge: () => Promise<T>): Promise<T | undefined> {
+    const waiting = new Promise<undefined>(resolve => {
+      this.mergeWaitNotifications.set(taskId, () => resolve(undefined))
+    })
+    try {
+      return await Promise.race([merge(), waiting])
+    } finally {
+      this.mergeWaitNotifications.delete(taskId)
+    }
+  }
 
   private mergeHistory(task: Task, via: MergeSummary['via'], fields = mergeJournal(task)) {
     const startedAt = performance.now()
@@ -1686,6 +1733,16 @@ export class Work extends Service {
             && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
         }, request.head, {
           ...options,
+          checkTurn: options.checkTurn && {
+            ...options.checkTurn,
+            ready: () => {
+              const card = !this.gone() && this.ctx.projects.task(taskId)?.mergeRequest
+              if (card && card.id === requestId && card.state === 'merging' && card.reason === MERGE_TURN_WAITING) {
+                this.ctx.projects.recordMerge(task, { ...card, reason: '' }, by)
+              }
+              options.checkTurn?.ready?.()
+            },
+          },
           currentProject: () => this.ctx.projects.project(project.id),
           failedWithout: failure => {
             checksWithout = { ...failure, at: Date.now() }
@@ -1775,7 +1832,9 @@ export class Work extends Service {
         || old.reason.startsWith(CHECKS_WITHOUT_CHANGE) || old.reason.startsWith(CHECKS_OUTSIDE_TEST) || old.reason === MERGE_BASE_MOVED_STOP
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       )
-      if (sameHead && !retrying && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
+      // With no local job, a merging card was left behind by a stopped computer.
+      if (sameHead && !retrying && old.state !== 'retry' && old.state !== 'merging'
+        && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
         return
@@ -2381,7 +2440,9 @@ export class Work extends Service {
           continue
         }
         if (since !== undefined) {
-          if (await this.mergeAgain(task.id, since).catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id }))) continue
+          const tried = await this.scanMerge(task.id, () => this.mergeAgain(task.id, since)
+            .catch(this.caught('work.merge_check', 'work.ts mergeAgain', false, { taskId: task.id })))
+          if (tried !== false) continue
         }
         if (task.status === 'Done' || task.pr === undefined) continue
         if (task.dispatchState !== 'awaiting_merge') {
@@ -2413,7 +2474,11 @@ export class Work extends Service {
         if (ready && project.merger?.nodeId === this.ctx.nodes.self().id
           && ((ready.state === 'retry' && ready.reason === MERGE_BASE_MOVED)
             || (ready.state === 'ready' && this.ctx.projects.project(project.id)?.mergeAfterApproval))) {
-          await this.acceptMerge(task.id, ready.id, true, true)
+          const mergedHere = await this.scanMerge(task.id, () => this.acceptMerge(task.id, ready.id, true, true)
+            .then(async () => !this.gone() && await this.reconcilePullRequest(task) === 'MERGED')
+            .catch(this.caught('work.merge_check', 'work.ts acceptMerge', false, { taskId: task.id })))
+          if (mergedHere) merged += 1
+          continue
         }
         if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
       }
