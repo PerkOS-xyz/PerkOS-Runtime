@@ -275,6 +275,13 @@ export class Chats extends Service {
     return Array.isArray(stored) ? stored.filter(isMessage) : []
   }
 
+  /** Keep a person's message in the transcript even when it does not start a model turn. */
+  recordUserMessage(chatId: string, text: string, messageId?: string): void {
+    this.saveHistory(chatId, [...this.history(chatId), {
+      ...(messageId === undefined ? {} : { id: messageId }), role: 'user', content: text.trim(), at: Date.now(),
+    }])
+  }
+
   /** Append a notice from an agent without starting a model turn. */
   post(chatId: string, botId: string, content: string): void {
     const message: ChatMessage = { role: 'assistant', botId, content, at: Date.now() }
@@ -390,7 +397,7 @@ export class Chats extends Service {
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    this.saveHistory(thread.id, [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
+    this.recordUserMessage(thread.id, content, messageId)
     const controller = new AbortController()
     this.running.set(thread.id, controller)
     this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })

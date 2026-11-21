@@ -62,6 +62,10 @@ tasks[3]!.statusAt = now
 if (density && !waitShot) {
   tasks[0]!.parents = [tasks[1]!.id]
   tasks[1]!.dispatchState = 'working'
+  if (shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('team') === 'minimized') {
+    Object.assign(shotCrews[0]!, { updateForcedUntil: Date.now() + 7 * 60_000 })
+    tasks[1]!.dispatchState = 'after_update'
+  }
   tasks.push(...Array.from({ length: 39 }, (_, i): Task => ({
     ...tasks[0]!, id: `dense-${i}`, code: `TASK-${100 + i}`, name: `Board task ${i + 1}: keep the queue visible`,
     parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',

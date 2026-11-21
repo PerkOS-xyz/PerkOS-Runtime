@@ -2,10 +2,24 @@ import { readFile } from 'node:fs/promises'
 import { Script, runInNewContext } from 'node:vm'
 import { expect, it, vi } from 'vitest'
 
-it.each([
+const boardThemes = ['ethereum', 'base', 'solana', 'robinhood-chain', 'stellar', 'stacks']
+
+type ShotCase = {
+  view: string
+  density?: string
+  chat?: string
+  width?: number
+  height?: number
+  staleFiles?: boolean
+  readySelector?: string
+  disposed?: boolean
+}
+
+it.each<ShotCase>([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: undefined, chat: 'closed', disposed: true },
   { view: 'board', density: 'full', chat: 'closed' },
+  ...boardThemes.map(theme => ({ view: 'board-' + theme, density: 'full', chat: 'closed' })),
   { view: 'board', density: 'compact', chat: 'closed' },
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900 },
   { view: 'desk-sparky', density: undefined, chat: undefined, width: 1440, height: 900, staleFiles: true },
@@ -48,6 +62,7 @@ it.each([
   { view: 'knowledge', density: undefined, chat: 'open', width: 1440, height: 960, readySelector: '.brain canvas' },
   { view: 'home-knowledge', density: undefined, chat: 'closed' },
   { view: 'home-knowledge-maximized', density: undefined, chat: 'closed' },
+  { view: 'desk-picker', chat: 'closed', readySelector: '.desk-picker [role="status"]' },
   { view: 'welcome', density: undefined, chat: 'closed' },
 ])('checks the $view fixture with density $density', async ({ view, density, chat, width = 1280, height = 800, staleFiles, readySelector, disposed }) => {
   const loadFile = vi.fn()
@@ -96,24 +111,30 @@ it.each([
   await ready[0]!()
   expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 75000)
   const query = loadFile.mock.calls[0]![1].query
+  const themedBoard = boardThemes.find(theme => view === 'board-' + theme)
   const maximized = view === 'board-maximized'
   const settings = view.startsWith('project-settings')
   const homeKnowledge = view.startsWith('home-knowledge')
   const notifications = view.startsWith('board-notifications-')
   const composer = /^desk-composer-(sparky|project)-(\d+)-(empty|draft)$/.exec(view)
-  const painted = settings || view === 'nodes-map'
+  const painted = themedBoard || settings || view === 'nodes-map'
   const composerShot = composer?.[1] === 'sparky' ? 'desk-sparky' : 'desk-project-chat'
-  expect(query).toEqual({ shot: maximized || settings || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
+  expect(query).toEqual({ shot: maximized || settings || themedBoard || notifications ? 'board' : homeKnowledge ? 'home' : composer ? composerShot : view, chat: chat ?? 'open', team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}), ...(notifications ? { notifications: 'true' } : {}), ...(composer ? { composerWidth: composer[2] } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   const deskLayout = view === 'desk-sparky' || view === 'knowledge' || (view === 'editor' && chat === 'open')
   expect(executeJavaScript).toHaveBeenCalledTimes((painted ? 3 : view === 'editor' || view === 'devices' ? 2 : 1) + Number(deskLayout) + Number(homeKnowledge) + Number(Boolean(composer)) + Number(notifications))
+  if (themedBoard) {
+    expect(executeJavaScript.mock.calls[1]?.[0]).toContain('window.perkosTheme.choose(' + JSON.stringify(themedBoard) + ')')
+    expect(executeJavaScript.mock.calls[2]?.[0]).toContain('requestAnimationFrame(() => requestAnimationFrame(resolve))')
+    expect(executeJavaScript.mock.invocationCallOrder[2]).toBeLessThan(invalidate.mock.invocationCallOrder[0]!)
+  }
   if (composer) expect(executeJavaScript.mock.calls[1]?.[0]).toContain(composer[3] === 'draft' ? 'await write(draft(5))\n          checkClearance()' : "await write('')\n          checkClearance()")
   if (notifications) {
     expect(executeJavaScript.mock.calls[0]?.[0]).toContain('37 items need you')
     expect(executeJavaScript.mock.calls[1]?.[0]).toContain(`if (${view.endsWith('-open')}) button.click()`)
   }
   if (deskLayout) expect(executeJavaScript.mock.calls.at(-1)?.[0]).toContain('getBoundingClientRect')
-  if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(readySelector)
+  if (readySelector) expect(executeJavaScript.mock.calls[0]?.[0]).toContain(JSON.stringify(readySelector).slice(1, -1))
   if (view === 'sparky-task-stop') expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-proposal-buttons')
   if (view.startsWith('sparky-workload')) expect(executeJavaScript.mock.calls[0]?.[0]).toContain('.sparky-workload')
   if (homeKnowledge) expect(executeJavaScript.mock.calls[1]?.[0]).toContain('.home-card .home-knowledge .brain canvas')
