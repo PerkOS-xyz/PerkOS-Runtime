@@ -184,7 +184,7 @@ export class Scheduler extends Service {
     const chosen = candidates[0]
     const current = this.ctx.projects.task(task.id)
     const currentProject = this.ctx.projects.project(project.id)
-    if (currentProject === undefined || commandRetrySignal?.aborted || this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.updating
+    if (currentProject === undefined || commandRetrySignal?.aborted || this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.holdingStarts
       || (currentProject.access ?? 'ask') !== access || (!commandRetry && currentProject.autoRun !== true)) return false
     if (!chosen || !current || current.ownerNode !== self.id || current.agentId !== task.agentId
       || !this.ctx.work.canRebalance(current, commandRetry)
@@ -273,7 +273,7 @@ export class Scheduler extends Service {
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
       for (const task of eligible) {
-        const heldBy = (waiting.get(task.id)?.length ?? 0) > 0 ? 'parents' : updating ? 'updating' : hold.held ? 'review-limit' : undefined
+        const heldBy = (waiting.get(task.id)?.length ?? 0) > 0 ? 'parents' : hold.held ? 'review-limit' : updating ? 'updating' : undefined
         this.ctx.work.noteReady(task, heldBy, board)
       }
       if (hold.held && !this.holding.has(project.id)) {
@@ -298,7 +298,7 @@ export class Scheduler extends Service {
       }
       const taken = new Set<string>()
       for (const task of ready) {
-        if (this.disposed || this.ctx.nodes.updater?.updating) break
+        if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
         try {
           const current = this.ctx.projects.task(task.id)
           if (current?.ownerNode !== self) continue
@@ -312,7 +312,7 @@ export class Scheduler extends Service {
           if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
           const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true) : current
           const agentId = assigned ?? picked.agentId
-          if (this.disposed || this.ctx.nodes.updater?.updating) break
+          if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
           // One task at a time per agent: the next one starts when it is free.
           const agent = this.ctx.bots.get(agentId ?? '')
           if (cannotRunCommands(agent)) continue
