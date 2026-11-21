@@ -1,5 +1,5 @@
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
-import { TaskJournal, type MergePath } from './task-journal'
+import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
@@ -30,7 +30,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { BUILD_MOVE, fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -82,6 +82,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  journalDecision: Decision
   commandAttempt: Task['commandAttempt']
   blockedProof: NonNullable<Task['blockedProof']> | null
   commandBlockId: string | null
@@ -95,6 +96,7 @@ export type WorkRecord = Partial<{
   healthCause: string | null
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
+  mergeTurnOverruns: Task['mergeTurnOverruns'] | null
   reviewRounds: number | null
   catchUps: number | null
   reviewRoundLimit: number | null
@@ -269,7 +271,7 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.excludedBuildNodes, project?.theme])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -367,7 +369,9 @@ export class Projects extends Service {
     const theme = this.projectTheme(project.id)
     const excluded = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildNodes']
     const excludedBuildNodes = Array.isArray(excluded) ? excluded.filter((id): id is string => typeof id === 'string') : []
-    return { ...project, ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    const excludedAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildAgents']
+    const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
+    return { ...project, ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
   private projectTheme(id: string): Project['theme'] {
@@ -513,8 +517,9 @@ export class Projects extends Service {
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
     const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, ...card } = value
-    return { ...card, ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
+    const overruns = readMergeTurnOverruns(mergeTurnOverruns)
+    return { ...card, ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
       ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
@@ -525,7 +530,7 @@ export class Projects extends Service {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
-      ...value, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
+      ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
@@ -685,7 +690,7 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown }): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown }): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
@@ -697,6 +702,13 @@ export class Projects extends Service {
         throw new Error('Choose computers by their IDs.')
       }
       shared.excludedBuildNodes = [...new Set(ids)]
+    }
+    if (patch.excludedBuildAgents !== undefined) {
+      const ids = patch.excludedBuildAgents
+      if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[^:\s]+:[^:\s]+$/.test(id))) {
+        throw new Error('Choose agents by their computer and agent IDs.')
+      }
+      shared.excludedBuildAgents = [...new Set(ids)]
     }
     if (patch.key !== undefined) {
       const key = patch.key.trim().toUpperCase()
@@ -1236,7 +1248,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'mergeTurnOverruns', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1247,7 +1259,7 @@ export class Projects extends Service {
       if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
-    this.transition(current, this.task(id)!, by, merge)
+    this.transition(current, this.task(id)!, by, merge, record.journalDecision)
     return this.task(id) as Task
   }
 
@@ -1288,7 +1300,10 @@ export class Projects extends Service {
         ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
-    this.transition(current, this.task(id)!, by)
+    // An empty decision just cancels the review attempt before sendBack records the decision.
+    if (decision.status !== undefined || decision.feedback !== undefined || decision.approval || decision.stop) {
+      this.transition(current, this.task(id)!, by, undefined, decision.stop ? 'stopped' : decision.approval ? 'approved' : undefined)
+    }
     return this.task(id) as Task
   }
 
@@ -1386,7 +1401,7 @@ export class Projects extends Service {
   /** Approval without a pull request is a decision separate from closing. */
   recordApproval(task: Task, by?: Initiator): void {
     if (this.owns(task)) this.taskJournal.approved(task)
-    this.step(task, 'task.approved', by ?? { kind: 'person' })
+    this.step(task, 'task.approved', by)
   }
 
   /** Record GitHub's merge once, even for work already closed by hand. */
@@ -1419,14 +1434,19 @@ export class Projects extends Service {
     if (project) this.taskJournal.people(project, this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
   }
 
-  private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }): void {
-    const approved = after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
-    if (approved) this.recordApproval(after, by ?? { kind: after.approvalBy === 'reviewer' ? 'reviewer' : 'person' })
-    const sentBack = before.status === 'Review' && (after.status === 'Backlog' || (after.status === 'In progress' && after.feedbackBy === 'person'))
-    const decision = after.reviewClosed ? 'dismissed' : approved || after.status === 'Done' ? 'approved' : sentBack ? 'sent-back' : undefined
+  private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }, explicitDecision?: Decision): void {
+    const sentBack = explicitDecision !== 'stopped' && before.status === 'Review' && after.status === 'Backlog'
+    const approved = explicitDecision !== 'sent-back' && !sentBack
+      && after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge'
+    if (approved) {
+      if (after.approvalBy === 'reviewer') by ??= { kind: 'reviewer' }
+      this.recordApproval(after, by)
+    }
+    const decision = explicitDecision ?? (sentBack ? 'sent-back' : approved ? 'approved'
+      : before.status !== 'Done' && after.status === 'Done' ? (after.reviewClosed ? 'dismissed' : 'done') : undefined)
     this.recordPersonWait(after.projectId, { taskId: after.id, decision, by })
     if (before.status !== after.status) {
-      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
+      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : sentBack ? 'task.sent_back' : undefined
       if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 300) ?? null }, undefined, after.agentId, by)
       else if (event === 'task.done') this.taskJournal.done(after, by, merge)
       else if (event && after.observedRuntime) this.event(after, event, journalIdentity(after.observedRuntime), undefined, after.agentId, by)

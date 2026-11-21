@@ -9,7 +9,7 @@ import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { cannotRunCommands } from '../../shared/command-status'
-import { buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
+import { buildAgentExclusion, buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
@@ -150,7 +150,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
     if (Object.hasOwn(statuses, node.id)) return node
     return {
       ...node,
-      candidates: node.candidates.map(bot => {
+      candidates: node.candidates.filter(bot => buildAgentExclusion(project, node.id, bot.id) === undefined).map(bot => {
         const tasks = occupied.get(agentKey(node.id, bot.id))
         return tasks === undefined ? bot : { ...bot, busyOn: new Set(tasks.keys()) }
       }),
@@ -407,7 +407,7 @@ export function checkActions(
               group = 'with the router'
               details.push('Assignment: router (' + router.name + ')')
             }
-            const exclusion = buildNodeExclusion(project, chosen.id)
+            const exclusion = buildNodeExclusion(project, chosen.id) ?? buildAgentExclusion(project, chosen.id, bot?.id)
             const reason = exclusion !== undefined ? chosen.name + ': ' + exclusion
               : merging ? chosen.name + ' is reserved for merges and merge checks'
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
@@ -490,6 +490,8 @@ export function checkActions(
         }
         case 'start': {
           if (task!.status === 'Done' || task!.dispatchState === 'awaiting_merge') throw new Error(label + ' has already finished its work.')
+          const exclusion = buildAgentExclusion(project, task!.ownerNode ?? computers[0]?.id, task!.agentId)
+          if (exclusion !== undefined) throw new Error(label + ' · ' + exclusion + '. Open the task card to start it with its current assignee.')
           const pressured = computers.find(node => node.id === task!.ownerNode && node.pressure)
           if (pressured) throw new Error(`${label} is on a computer that is ${pressureReason(pressured)}.`)
           if (!task!.agentId && !task!.ownerNode) throw new Error('Choose a computer or agent for ' + label + ' first.')

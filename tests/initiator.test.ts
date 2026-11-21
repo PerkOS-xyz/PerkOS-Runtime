@@ -59,6 +59,9 @@ const steps = async (task: Task, includePersonWait = false): Promise<string[]> =
     .filter(entry => includePersonWait || (entry.event !== 'task.needs_person' && entry.event !== 'task.person_decided'))
     .map(entry => `${entry.event} ${String(entry.by)}`)
 
+const decisions = async (task: Task) =>
+  (await ctx.log.query({ taskId: task.id, eventPrefix: 'task.person_decided' })).entries
+
 const inReview = async (task: Task): Promise<void> => {
   await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
   await expect.poll(() => ctx.work.states().length).toBe(0)
@@ -210,6 +213,9 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await inReview(task)
   ctx.work.sendBack(task.id, 'Add the prices.', 'reviewer')
   await inReview(task)
+  expect(await decisions(task)).toEqual([expect.objectContaining({
+    by: 'reviewer', data: { decision: 'sent-back', waitedMs: expect.any(Number), by: 'reviewer' },
+  })])
   expect((await steps(task)).slice(4)).toEqual([
     'task.started null',
     `task.finished agent:${cook.id}`,
@@ -290,6 +296,9 @@ it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but n
   await call(windowHost, 'tasks.update', manual.id, { status: 'Done' })
   expect((await steps(manual)).slice(-1)).toEqual(['task.done person:window'])
   expect((await steps(manual)).some(line => line.startsWith('task.approved'))).toBe(false)
+  expect(await decisions(manual)).toEqual([expect.objectContaining({
+    by: 'person:window', data: { decision: 'done', waitedMs: expect.any(Number), by: 'person:window' },
+  })])
   expect((await ctx.health.report()).day?.approved).toBe(0)
 
   if (kind === 'person') await call(windowHost, 'tasks.approve', approved.id)
@@ -300,7 +309,31 @@ it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but n
     `task.approved ${actor}`, `task.person_decided ${actor}`, `task.done ${actor}`,
   ])
   expect((await steps(approved)).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
+  expect(await decisions(approved)).toEqual([expect.objectContaining({
+    by: actor, data: { decision: 'approved', waitedMs: expect.any(Number), by: actor },
+  })])
   expect((await ctx.health.report()).day?.approved).toBe(1)
+})
+
+it.each([
+  { host: windowHost, actor: 'person:window' },
+  { host: { ...tablet, scope: 'coordinate' as const, device: 'Helper' }, actor: 'coordinator:Helper' },
+  { host: { ...studio, asking: { for: { kind: 'coordinator' as const, name: 'Helper' }, scope: 'coordinate' as const } }, actor: 'computer:node-studio/coordinator:Helper' },
+])('journals a send-back from $actor while the card is awaiting merge', async ({ host, actor }) => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Menu', agentId: cook.id }) as Task
+  ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: 'Stopped by the person.' })
+  expect(await decisions(task)).toEqual([])
+
+  await call(host, 'tasks.sendBack', task.id, 'Add the prices.')
+  expect(await decisions(task)).toEqual([expect.objectContaining({
+    by: actor, data: { decision: 'sent-back', waitedMs: expect.any(Number), by: actor },
+  })])
+  expect((await ctx.log.query({ taskId: task.id, eventPrefix: 'task.sent_back' })).entries).toEqual([
+    expect.objectContaining({ by: actor, data: { note: 'Add the prices.' } }),
+  ])
+  await inReview(task)
 })
 
 it('leaves a folder-less task open when a reviewer approves it', async () => {

@@ -1,3 +1,4 @@
+import { buildAgentExclusion } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
@@ -376,7 +377,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   const askedTasks = new Set(questions.map(question => question.taskId))
-  const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
+  const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
   // What the lead decided lately, shown for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
@@ -884,7 +885,7 @@ const TaskCard = memo(function TaskCard({
 }: {
   task: Task
   index: number
-  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit'>
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit' | 'excludedBuildAgents'>
   crews: Crew[]
   compact: boolean
   readOnly: boolean
@@ -925,6 +926,8 @@ const TaskCard = memo(function TaskCard({
   const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
   const agent = agentOf(crews, task)
   const agentName = agent?.name ?? task.agentName
+  const excludedAgent = buildAgentExclusion(project, task.ownerNode ?? crewOf(crews, task)?.nodeId, task.agentId)
+  const excludedAgentLine = excludedAgent && <span className="board-card-waits">{agentName ?? 'Assigned agent'} · {excludedAgent}</span>
   const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
   const working = (run?.state ?? task.dispatchState) === 'working'
   const model = taskModelLabel(agent, working ? task.observedRuntime : undefined)
@@ -1014,7 +1017,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{reuseStatus}{captureStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{proofHandoff && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1033,6 +1036,7 @@ const TaskCard = memo(function TaskCard({
           <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
           <TaskStatePill state={{ kind: stateKind, label: stateLabel }} />
         </div>
+        {excludedAgentLine}
         {task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}
         {slowStatus}
         {buildWaitLine}

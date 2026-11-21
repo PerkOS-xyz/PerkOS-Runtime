@@ -45,6 +45,19 @@ it('shows the person-approved conflict and builder handoff on full and compact c
   expect(host.querySelector('.board-compact-task .board-card-review').textContent).toBe(line)
 })
 
+it('shows the assigned agent exclusion on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const settings = { ...project, excludedBuildAgents: ['local:a'] }
+  const assigned = { ...task, ownerNode: 'local', agentId: 'a' }
+  await act(async () => root.render(<ProjectBoard project={settings} tasks={[assigned]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = 'Codex Four · Kept out of building in Project settings'
+  expect(host.querySelector('.board-card-waits')?.textContent).toBe(line)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-waits')?.textContent).toBe(line)
+})
+
 it('shows the assigned model on queued and starting cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -893,6 +906,7 @@ it.each([
   ['merging', 'Waiting for the project merge turn for 45s (held by TASK-343 for 2m 8s).'],
   ['retry', 'The project merge turn did not open within 5 minutes, so the merge will try again after 2 minutes.'],
   ['retry', 'Merge checks on Omarchy exceeded the project merge turn limit after 3m 10s. The merge will try again.'],
+  ['blocked', 'Merge checks take longer than the project allows on Mac mini. The last try ran for 15m 0s. Raise the check time in Project settings or move the task to another computer.'],
 ])('shows the %s turn notice on full and compact cards', async (state, reason) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -901,9 +915,10 @@ it.each([
   const waiting = { ...task, status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person',
     mergeRequest: { id: 'turn', pr: 'https://github.com/a/b/pull/1', state, reason, summary: '' } }
   await act(async () => root.render(<ProjectBoard project={merging} tasks={[waiting]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
-  expect(host.querySelector('.merge-approval [role="status"]').textContent).toBe(reason)
+  const status = state === 'blocked' ? 'Merge blocked:' + reason : reason
+  expect(host.querySelector('.merge-approval [role="status"]').textContent).toBe(status)
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
-  expect(host.querySelector('.board-compact-task [role="status"]').textContent).toBe(reason)
+  expect(host.querySelector('.board-compact-task [role="status"]').textContent).toBe(status)
   // The old merge card may still be present until all send-back fields sync.
   const returned = { ...waiting, status: 'In progress', dispatchState: 'queued', approvalBy: undefined }
   await act(async () => root.render(<ProjectBoard project={merging} tasks={[returned]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))

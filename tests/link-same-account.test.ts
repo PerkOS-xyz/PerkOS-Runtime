@@ -18,6 +18,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
 import { NodeKey, nodeKey } from '../src/main/core/node-key'
+import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress } from '../src/main/core/link-tls'
 import { type LinkClosed, Nodes, UNCHECKED_MS, closedNotice } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -196,7 +197,8 @@ it('links two computers of the same account with no code, and they connect', asy
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
 
-  const waiting = await laptop.ctx.nodes.link(home.address, '')
+  await expect(laptop.ctx.nodes.link(home.address, '', 'another-account-computer')).rejects.toThrow('That address belongs to a different computer')
+  const waiting = await laptop.ctx.nodes.link(home.address, '', home.ctx.account.device()!.deviceId)
   expect(letIn(home)).toEqual([])
   expect(await laptop.ctx.nodes.finishLink(waiting.id)).toBeUndefined()
   expect(home.remote?.linkRequests()).toMatchObject([{ id: waiting.id, nodeId: laptop.ctx.nodes.self().id }])
@@ -259,7 +261,7 @@ it('says what to do when one of the two is not signed in, or does not know this 
 
   const home = await computer({ wallet: JULIA, serve: true })
   const nobody = await computer()
-  await expect(nobody.ctx.nodes.link(home.address, '')).rejects.toThrow('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
+  await expect(nobody.ctx.nodes.link(home.address, '')).rejects.toThrow('Use an invitation, or sign in to PerkOS on both computers.')
   // A computer in no account vouches for nobody, whatever it is shown.
   const shown = (await laptop.ctx.account.linking())!
   expect(await nobody.ctx.account.peer(shown.certificate, shown.key.jwk)).toEqual({ refused: 'signed-out' })
@@ -269,7 +271,7 @@ it('says what to do when one of the two is not signed in, or does not know this 
   const old = createServer((_request, response) => { response.writeHead(404).end() })
   await new Promise<void>(resolve => old.listen(0, '127.0.0.1', () => resolve()))
   try {
-    await expect(laptop.ctx.nodes.link(`127.0.0.1:${(old.address() as AddressInfo).port}`, '')).rejects.toThrow('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
+    await expect(laptop.ctx.nodes.link(`127.0.0.1:${(old.address() as AddressInfo).port}`, '')).rejects.toThrow('That computer runs an older PerkOS Runtime. Update it before joining.')
   } finally {
     await new Promise(resolve => old.close(resolve))
   }
@@ -412,7 +414,7 @@ it('renews a statement that ran out before showing it, and says so when it canno
   // Eight days with the apps closed: both statements ran out.
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 8 * 24 * 3600_000 })
   up = false
-  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer could not show its PerkOS account right now. Check the connection, or use an invitation.')
   expect(letIn(home)).toEqual([])
 
   up = true
@@ -440,7 +442,7 @@ it('answers a few links at a time, and only so many asks a minute', async () => 
 
   // Anyone on the network can ask, so the asks themselves are counted, whatever they carry.
   for (let n = 0; n < 60 - 18; n += 1) await post(home, '/pair/account', { nonsense: true })
-  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer was asked to link too many times. Try again in a minute, or type the code it shows.' } })
+  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer was asked to link too many times. Try again in a minute, or ask for an invitation.' } })
   expect(await post(home, '/pair/account/finish', { challenge: waiting[0] })).toMatchObject({ status: 429 })
 
   // A minute later it answers again, and the links that waited are gone.
@@ -508,10 +510,13 @@ const closedOn = (machine: Computer): Array<[string, LinkClosed]> => {
 const linkWithCode = async (from: Computer, to: Computer): Promise<void> => {
   await linkComputers(from.ctx.nodes, to.remote!)
 }
-/** Whether `home` still takes the token it gave `machine` for their link. */
+/** Whether `home` still grants a connection to `machine`. */
 const served = async (machine: Computer, home: Computer): Promise<boolean> => {
-  const token = await machine.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
-  return (await fetch(`http://${home.address}/auth`, { headers: { authorization: `Bearer ${token}` } })).status === 204
+  const id = home.ctx.nodes.self().id
+  const token = await machine.ctx.secrets.get(`node/${id}`)
+  const { page, agent } = await ticketEndpoint(home)
+  const dpop = machine.ctx.nodes.key!.proof({ method: 'POST', url: page.href, for: id })
+  return (await pinnedPost(page, agent, { authorization: `Bearer ${token}`, dpop })).status === 200
 }
 /** Make a link look last confirmed by the account this long ago, on the side that wrote it down. */
 const aged = (file: string, ms: number): void => {
@@ -730,16 +735,25 @@ it('resumes a paused link by itself whichever computer reads the list first: the
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
 })
 
+async function ticketEndpoint(home: Computer) {
+  const key = home.ctx.nodes.key!.jwk
+  const base = `http://${home.address}`
+  const port = await discoverTls(base, key)
+  if (port === undefined) throw new Error('Missing encrypted port')
+  return { page: new URL('/ticket', tlsAddress(base, port)), agent: new PinnedLinkAgent(key) }
+}
+
 it('ends a connection a computer taken out already has open, without waiting for it to agree', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   await linkComputers(laptop.ctx.nodes, home.remote!, true)
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   // As the laptop asks: with its token, and its key's proof that it is the one asking.
-  const dpop = await laptop.ctx.account.proof({ method: 'POST', url: `http://${home.address}/ticket`, for: home.ctx.nodes.self().id }) ?? ''
-  const { ticket } = await (await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}`, dpop } })).json() as { ticket: string }
-  const socket = new WebSocket(`ws://${home.address}/ws?ticket=${ticket}`)
-  await new Promise(resolve => socket.once('open', resolve))
+  const { page, agent } = await ticketEndpoint(home)
+  const dpop = await laptop.ctx.account.proof({ method: 'POST', url: page.href, for: home.ctx.nodes.self().id }) ?? ''
+  const { ticket } = await (await pinnedPost(page, agent, { authorization: `Bearer ${token}`, dpop })).json() as { ticket: string }
+  const socket = new WebSocket(`wss://${page.host}/ws?ticket=${ticket}`, { agent })
+  await new Promise((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
   const closed = new Promise<number>(resolve => socket.once('close', code => resolve(code)))
   takeOut(laptop)
   await home.ctx.account.checkLinks()
@@ -835,8 +849,8 @@ it('does nothing more with the account\'s list once the computer stopped serving
 })
 
 /** Whether a connection opens when asked for this way. */
-const opens = async (url: string, headers?: Record<string, string>): Promise<boolean> => new Promise(resolve => {
-  const socket = new WebSocket(url, headers === undefined ? {} : { headers })
+const opens = async (url: string, headers?: Record<string, string>, agent?: PinnedLinkAgent): Promise<boolean> => new Promise(resolve => {
+  const socket = new WebSocket(url, { headers, agent })
   socket.once('open', () => { socket.terminate(); resolve(true) })
   socket.once('error', () => resolve(false))
   socket.once('unexpected-response', () => { socket.terminate(); resolve(false) })
@@ -853,23 +867,23 @@ it('opens a link made by the account only for the computer that made it: its tok
   expect(Object.keys(kept ?? {}).sort()).toEqual(['crv', 'kty', 'x', 'y'])
 
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
-  const page = `http://${home.address}/ticket`
+  const { page, agent } = await ticketEndpoint(home)
   const ask = async (headers: Record<string, string> = {}): Promise<{ status: number; body: Record<string, unknown> }> => {
-    const answer = await fetch(page, { method: 'POST', headers: { authorization: `Bearer ${token}`, ...headers } })
+    const answer = await pinnedPost(page, agent, { authorization: `Bearer ${token}`, ...headers })
     return { status: answer.status, body: await answer.json().catch(() => ({})) as Record<string, unknown> }
   }
   const own = await nodeKey(laptop.ctx.secrets, false)
   const homeId = home.ctx.nodes.self().id
-  const made = (claims: Record<string, unknown>): string => own?.sign('dpop+jwt', { htm: 'POST', htu: page, jti: randomBytes(12).toString('hex'), iat: Math.floor(Date.now() / 1000), aud: homeId, ...claims }) ?? ''
+  const made = (claims: Record<string, unknown>): string => own?.sign('dpop+jwt', { htm: 'POST', htu: page.href, jti: randomBytes(12).toString('hex'), iat: Math.floor(Date.now() / 1000), aud: homeId, ...claims }) ?? ''
 
   // The token alone, as someone who copied it from this computer would send it. Not 401: the link is not forgotten.
   expect(await ask()).toEqual({ status: 403, body: { error: NEEDS_KEY, proof: true } })
   // A proof signed with another key, also when it carries that key in its header as if it were the one.
   const stranger = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
-  expect((await ask({ dpop: stranger.proof({ method: 'POST', url: page, for: homeId }) })).status).toBe(403)
-  expect((await ask({ dpop: stranger.sign('dpop+jwt', { htm: 'POST', htu: page, jti: 'a-stranger', iat: Math.floor(Date.now() / 1000), aud: homeId }) })).status).toBe(403)
+  expect((await ask({ dpop: stranger.proof({ method: 'POST', url: page.href, for: homeId }) })).status).toBe(403)
+  expect((await ask({ dpop: stranger.sign('dpop+jwt', { htm: 'POST', htu: page.href, jti: 'a-stranger', iat: Math.floor(Date.now() / 1000), aud: homeId }) })).status).toBe(403)
   // The computer's own proof is taken, and only once.
-  const proof = await laptop.ctx.account.proof({ method: 'POST', url: page, for: homeId }) ?? ''
+  const proof = await laptop.ctx.account.proof({ method: 'POST', url: page.href, for: homeId }) ?? ''
   const first = await ask({ dpop: proof })
   expect(first.status).toBe(200)
   expect(typeof first.body['ticket']).toBe('string')
@@ -891,20 +905,22 @@ it('opens a link made by the account only for the computer that made it: its tok
   // one of them, or someone listening, must not be able to use it here.
   expect((await ask({ dpop: made({ aud: 'another-computer' }) })).status).toBe(403)
   expect((await ask({ dpop: made({ aud: undefined }) })).status).toBe(403)
-  expect((await ask({ dpop: await laptop.ctx.account.proof({ method: 'POST', url: page, for: 'another-computer' }) ?? '' })).status).toBe(403)
-  expect((await ask({ dpop: await laptop.ctx.account.proof({ method: 'POST', url: page }) ?? '' })).status).toBe(403)
+  expect((await ask({ dpop: await laptop.ctx.account.proof({ method: 'POST', url: page.href, for: 'another-computer' }) ?? '' })).status).toBe(403)
+  expect((await ask({ dpop: await laptop.ctx.account.proof({ method: 'POST', url: page.href }) ?? '' })).status).toBe(403)
   // The address in it may be any way this computer is reached; what counts is the page.
-  expect((await ask({ dpop: made({ htu: 'http://some-other-name:3170/ticket?x=1' }) })).status).toBe(200)
-  expect((await ask({ dpop: made({ htu: `http://${home.address}/ticket/` }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ htu: 'https://some-other-name:3171/ticket?x=1' }) })).status).toBe(200)
+  expect((await ask({ dpop: made({ htu: `http://${home.address}/ticket` }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ htu: `${page.href}/` }) })).status).toBe(403)
   expect((await ask({ dpop: made({ htu: 'not an address' }) })).status).toBe(403)
-  expect((await ask({ dpop: own?.sign('link+jwt', { htm: 'POST', htu: page, jti: 'another-kind', iat: Math.floor(Date.now() / 1000) }) ?? '' })).status).toBe(403)
+  expect((await ask({ dpop: own?.sign('link+jwt', { htm: 'POST', htu: page.href, jti: 'another-kind', iat: Math.floor(Date.now() / 1000) }) ?? '' })).status).toBe(403)
   // A minute off is a clock that is a little wrong, not a copy.
   expect((await ask({ dpop: made({ iat: Math.floor(Date.now() / 1000) - 60 }) })).status).toBe(200)
 
   // The connection itself: the token in the address or in a header opens nothing for this computer.
   expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(false)
   expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(false)
-  expect(await opens(`ws://${home.address}/ws?ticket=${String(first.body['ticket'])}`)).toBe(true)
+  expect(await opens(`ws://${home.address}/ws?ticket=${String(first.body['ticket'])}`)).toBe(false)
+  expect(await opens(`wss://${page.host}/ws?ticket=${String(first.body['ticket'])}`, undefined, agent)).toBe(true)
   // And the link is up all the while, and comes back by itself: the computer proves its key each time it connects.
   expect(laptop.ctx.nodes.list()[0]?.state).toBe('online')
   await home.remote?.disable()
@@ -965,8 +981,8 @@ it('sends each linked computer a proof made for that one alone', async () => {
   await until(() => laptop.ctx.nodes.list().every(node => node.state === 'online'))
   // One for each, including the computer linked with a code.
   expect(sent).toEqual(expect.arrayContaining([
-    { url: `http://${home.address}/ticket`, for: home.ctx.nodes.self().id },
-    { url: `http://${other.address}/ticket`, for: other.ctx.nodes.self().id },
+    { url: (await ticketEndpoint(home)).page.href, for: home.ctx.nodes.self().id },
+    { url: (await ticketEndpoint(other)).page.href, for: other.ctx.nodes.self().id },
   ]))
   expect(sent.every(each => each.for !== undefined)).toBe(true)
 })
@@ -978,14 +994,14 @@ it('remembers each computer\'s proofs apart, forgets them when they are out of t
   await linkComputers(laptop.ctx.nodes, home.remote!, true)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   const homeId = home.ctx.nodes.self().id
-  const page = `http://${home.address}/ticket`
+  const { page, agent } = await ticketEndpoint(home)
   const token = await laptop.ctx.secrets.get(`node/${homeId}`)
   const own = await nodeKey(laptop.ctx.secrets, false)
   const clock = Date.now
   let ahead = 0
   vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead)
-  const ask = async (dpop: string): Promise<number> => (await fetch(page, { method: 'POST', headers: { authorization: `Bearer ${token}`, dpop } })).status
-  const made = (iat: number, jti = randomBytes(12).toString('hex')): string => own?.sign('dpop+jwt', { htm: 'POST', htu: page, jti, iat, aud: homeId }) ?? ''
+  const ask = async (dpop: string): Promise<number> => (await pinnedPost(page, agent, { authorization: `Bearer ${token}`, dpop })).status
+  const made = (iat: number, jti = randomBytes(12).toString('hex')): string => own?.sign('dpop+jwt', { htm: 'POST', htu: page.href, jti, iat, aud: homeId }) ?? ''
   try {
     // A proof dated as far ahead as is allowed stays good the longest: it is not taken again at any moment of that.
     const late = made(Math.floor(Date.now() / 1000) + 120, 'dated-ahead')
@@ -1049,7 +1065,8 @@ it('does not serve a paused link by its token either, with a key kept or without
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
   const file = join(home.dataDir, 'devices.json')
   // A link from before keys were kept: the account's computer, with no key written down.
-  const unkeyed = (JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>).map(({ key: _key, proofRequired: _proofRequired, ...rest }) => rest)
+  const unkeyed = (JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>)
+    .map(({ key: _key, proofRequired: _proofRequired, tlsRequired: _tls, encrypted: _encrypted, ...rest }) => rest)
   writeFileSync(file, JSON.stringify(unkeyed))
   expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
   expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)

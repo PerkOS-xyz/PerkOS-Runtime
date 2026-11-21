@@ -20,6 +20,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import { symbols } from '@deepseek-ai/cordis'
 import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
+import { linkCertificate } from './link-certificate'
 import type { Log } from './log'
 import type { Secrets } from './secrets'
 
@@ -107,6 +108,10 @@ export class NodeKey {
     if (typeof x !== 'string' || typeof y !== 'string') throw new Error('This is not a P-256 key.')
     this.jwk = { kty: 'EC', crv: 'P-256', x, y }
     this.thumbprint = thumbprintOf(this.jwk)
+  }
+
+  certificate(): ReturnType<typeof linkCertificate> {
+    return linkCertificate(this.privateKey)
   }
 
   /**
