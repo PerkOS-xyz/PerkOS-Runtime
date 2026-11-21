@@ -17,6 +17,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
   ['closed', undefined, 'sparky-chat-dark'], ['closed', undefined, 'sparky-chat-light'],
+  ['closed', undefined, 'sparky-update-wait'],
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', undefined, 'task-agent-note', true, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
@@ -130,6 +131,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
         expect(host.querySelector('.kn-card-overview').textContent).toContain('several computers')
         expect(host.querySelector('.kn-facts').textContent).toContain('Test small tasks on the built-in model.')
       }
+      return
+    }
+    if (view === 'sparky-update-wait') {
+      const notice = host.querySelector('.sparky-panel .sparky-update')
+      expect(notice.querySelector('[role="status"]').textContent).toBe('Update waiting · 2 builds behind')
+      expect(notice.querySelector('button').textContent).toBe('Update now')
       return
     }
     if (view === 'project-sparky-recovery') {

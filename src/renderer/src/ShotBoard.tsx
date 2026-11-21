@@ -1,6 +1,7 @@
 import { recoveryHistory, recoveryProblem, signedOutModel } from './sparky-recovery-shot'
 import { useState } from 'react'
 import { builderIdleNotice, explainBuilderIdle } from '../../shared/builder-idle'
+import { SparkyUpdate } from './nodes/LocalUpdate'
 import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
@@ -208,11 +209,17 @@ const statusMessage: ChatMessage = {
 }
 const workloadShot = shot === 'sparky-workload' || shot === 'sparky-workload-light'
 const stopShot = shot === 'sparky-task-stop'
+const mergeStallShot = shot === 'project-merge-stall'
+const mergeStall = mergeStallShot ? {
+  at: now, since: now - 41 * 60_000,
+  text: '6 approved tasks have been waiting for the merge turn since 2026-11-21 02:07 UTC. Last merge at 2026-11-21 02:00 UTC. TASK-343 holds the merge turn.',
+} : undefined
 const recoveryShot = shot === 'project-sparky-recovery'
+const updateShot = shot === 'sparky-update-wait'
 const searchShot = shot === 'sparky-search'
 const pinnedShot = shot === 'sparky-pinned-proposal'
 const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
-const sparkyShot = workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot
+const sparkyShot = mergeStallShot || workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot || updateShot
 const projectChatShot = shot === 'desk-project-chat'
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
@@ -331,10 +338,11 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard {...(stopShot ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
+      <ProjectBoard mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
-        sparky: <SparkyPanel project={project} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+        sparky: <SparkyPanel project={project} mergeStall={mergeStall} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
+          updateNotice={updateShot && <SparkyUpdate computer={{ version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }} />}
           modelProblem={recoveryShot ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, retry: noop }} tasks={tasks} computers={2} live={undefined}
           notice={undefined} onNotice={noop} onRead={noop} />,
       } } : {})} project={project} tasks={tasks} agents={agents} crews={shotCrews} work={work} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={projectChatShot ? tasks : reviewTasks} work={[]} speaker={projectChatShot ? undefined : agents[1]!.id} answering={() => false} history={projectChatShot ? [

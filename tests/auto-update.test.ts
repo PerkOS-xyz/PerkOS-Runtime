@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
@@ -134,6 +134,38 @@ it('waits for saved Sparky drafts and an active answer to both clear', async () 
 
   answering = false
   await f.updater.check(true)
+  expect(f.relaunch).toHaveBeenCalledOnce()
+})
+
+it('relaunches after at most three minutes of waiting for Sparky', async () => {
+  const f = await setup(false, undefined, { settleMs }, { sparkyInUse: () => true })
+  await f.updater.check(true)
+  expect(f.updater.status.updateWaitReason).toBe('settling')
+
+  advanceClock(settleMs)
+  await f.updater.check(true)
+  expect(f.updater.status.updateWaitReason).toBe('sparky')
+
+  advanceClock(3 * 60_000 - 1)
+  await f.updater.check(true)
+  expect(f.updater.status.updateWaitReason).toBe('sparky')
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  advanceClock(1)
+  await f.updater.check(true)
+  expect(f.updater.status.updateWaitReason).toBe('installing')
+  expect(f.relaunch).toHaveBeenCalledOnce()
+})
+
+it('starts a waiting update immediately after the person confirms Update now', async () => {
+  const confirmSparkyRestart = vi.fn().mockResolvedValue(true)
+  const f = await setup(false, undefined, { settleMs: 0 }, { sparkyInUse: () => true, confirmSparkyRestart })
+  await f.updater.check(true)
+  expect(f.updater.status.updateWaitReason).toBe('sparky')
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  await f.updater.updateNow()
+  expect(confirmSparkyRestart).toHaveBeenCalledOnce()
   expect(f.relaunch).toHaveBeenCalledOnce()
 })
 

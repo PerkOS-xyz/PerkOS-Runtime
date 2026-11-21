@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { updateWaitLine } from '../../../shared/build-version'
+import { buildStatus, updateWaitLine } from '../../../shared/build-version'
 import type { ComputerVersion } from '../../../shared/contract'
 
 function UpdateWait({ computer }: { computer: ComputerVersion }) {
@@ -16,14 +16,29 @@ function UpdateWait({ computer }: { computer: ComputerVersion }) {
 }
 
 export function LocalUpdate({ computer, showAction = true }: { computer: ComputerVersion; showAction?: boolean }) {
-  const [updateError, setUpdateError] = useState('')
   return <>
     <UpdateWait computer={computer} />
-    {showAction && computer.keepLatest && computer.updatingTo && computer.updateWaitReason !== 'installing' && <button type="button" className="ghost" onClick={() => {
+    {showAction && computer.keepLatest && computer.updatingTo && computer.updateWaitReason !== 'installing' && <UpdateNow />}
+    {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+  </>
+}
+
+export function SparkyUpdate({ computer }: { computer: ComputerVersion }) {
+  if (!computer.keepLatest || !computer.updatingTo || computer.updateWaitReason !== 'sparky') return null
+  const lag = buildStatus(computer.version, computer.latestBuild ?? 0)
+  return <div className="sparky-update">
+    <span role="status">Update waiting · {lag}</span>
+    <UpdateNow />
+  </div>
+}
+
+function UpdateNow() {
+  const [updateError, setUpdateError] = useState('')
+  return <>
+    <button type="button" className="ghost" onClick={() => {
       setUpdateError('')
       void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
-    }}>Update now</button>}
-    {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+    }}>Update now</button>
     {updateError && <p role="alert">{updateError}</p>}
   </>
 }

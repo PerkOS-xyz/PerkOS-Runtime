@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
@@ -37,7 +37,7 @@ const PICK = 3
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, modelProblem, sparkyRecovery, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, modelProblem, sparkyRecovery, updateNotice, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -58,6 +58,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
    */
   modelProblem?: SparkyProblem | undefined
   sparkyRecovery?: SparkyRecoveryControls | undefined
+  updateNotice?: ReactNode
   history: ChatMessage[]
   live: LiveTurn | undefined
   completed?: ChatMessage | undefined
@@ -339,7 +340,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               onSend={say}
               {...(onDevice ? {} : { onSpokenSend: spokenSend })}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
-              above={alone ? undefined : starts}
+              above={<>{updateNotice}{!alone && starts}</>}
             />
           )}
         {/* The talk is out of sight while he is alone, so what went wrong in it is said here. */}

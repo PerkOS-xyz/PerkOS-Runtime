@@ -35,7 +35,7 @@ import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
-import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -126,8 +126,9 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
+  mergeStall?: MergeStall | undefined
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
@@ -498,6 +499,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
   const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
+  if (mergeStall !== undefined) {
+    attention.push({ name: 'Merge turn stalled', projectId: project.id, reason: mergeStall.text, since: mergeStall.since, action: 'open' })
+    attention.sort((a, b) => a.since - b.since)
+  }
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const states = new Map((selectedGroup === undefined ? visible : [...new Set([...visible, ...cards])]).map(task => [task.id,
     compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
@@ -530,7 +535,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     } else if (oldest.questionId !== undefined) {
       setDialog(undefined)
       setOpenQuestion({ projectId: project.id, id: oldest.questionId })
-    }
+    } else setNotificationsOpen(true)
   }
   const setAutoRun = (value: boolean): void => {
     setError(undefined)
@@ -577,7 +582,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     </div>,
     needsYou: <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
       <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={setNotificationsOpen}
-        projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
+        projectId={project.id} mergeStall={mergeStall} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
     </>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })

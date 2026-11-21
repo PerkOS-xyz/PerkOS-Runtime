@@ -5,6 +5,7 @@ import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
 
 export interface NeedsYouItem {
+  mergeStall?: true
   taskId?: string
   questionId?: string
   code?: string
