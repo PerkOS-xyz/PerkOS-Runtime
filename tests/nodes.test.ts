@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
+import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
@@ -544,6 +544,35 @@ describe('who asks, said with each call to a linked computer', () => {
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
       .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
     expect(home.ctx.bots.list().map(bot => bot.name)).toContain('Cook')
+  })
+
+  it('changes the builder limit on the linked computer only while its grant allows it', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    let setting: BuilderLimit = 'auto'
+    const setBuilderLimit = vi.fn((value: BuilderLimit) => { setting = value; return setting })
+    home.ctx.provide('work')
+    home.ctx.set('work', {
+      states: () => [],
+      builderStatus: () => ({ setting }),
+      setBuilderLimit,
+    } as never)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === true)
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [4])).resolves.toBe(4)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [9])).rejects.toThrow('Choose Auto or 1 to 8')
+    const phoneCall = createApi(laptop.ctx, paired('Phone', 'act')).handlers['nodes.call']!
+    expect(() => phoneCall(nodeId, 'nodes.setBuilderLimit', [2])).toThrow(NOT_FROM_A_DEVICE)
+    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.setBuilderLimit', [2], BY_ITSELF)).rejects.toThrow()
+
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [2])).rejects.toThrow('not allowed to change folders and settings')
+    await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === false)
+    await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
+    expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(4)
   })
 
   it('reads ten-minute load history here and through a linked computer as a paired viewer', async () => {
