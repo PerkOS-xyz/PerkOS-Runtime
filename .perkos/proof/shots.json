@@ -1,6 +1,6 @@
 [
-  {"size":"1440x960","view":"home-retro-pop","chat":"open"},
-  {"size":"1440x960","view":"board-retro-pop","chat":"closed","density":"full"},
+  {"chat":"open","size":"1440x960","view":"home-retro-pop"},
+  {"chat":"closed","density":"full","size":"1440x960","view":"board-retro-pop"},
   {"size":"1440x960","view":"themes-retro-pop"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
@@ -98,5 +98,7 @@
   {"chat":"open","size":"1440x900","view":"home-sparky-recovery"},
   {"chat":"open","size":"1280x800","view":"project-sparky-recovery"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-closed"},
-  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"}
+  {"chat":"closed","density":"full","size":"1280x800","view":"board-cycle-open"},
+  {"chat":"closed","size":"1440x900","view":"board-idle-builders"},
+  {"chat":"closed","size":"1600x950","view":"home-idle-builders"}
 ]
