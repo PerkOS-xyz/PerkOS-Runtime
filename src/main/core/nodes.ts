@@ -270,9 +270,7 @@ export class Nodes extends Service {
   }
 
   async [Service.init](): Promise<void> {
-    const key = await nodeKey(this.ctx.secrets, true, created => {
-      this.ctx.get('log')?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(created.jwk) } })
-    })
+    const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
     if (key !== undefined) this.key = key
     // Existing IDs index local and shared records. New computers use the full key hash.
     if (this.storedId === undefined) {
@@ -772,10 +770,7 @@ export class Nodes extends Service {
   private sameKey(nodeId: string, expected: PublicJwk, shown: PublicJwk | undefined): boolean {
     if (shown !== undefined && thumbprintOf(expected) === thumbprintOf(shown)) return true
     if (this.problems.get(nodeId) !== KEY_CHANGED) {
-      this.ctx.get('log')?.write('warn', 'node.key_mismatch', { data: {
-        expectedFingerprint: nodeFingerprint(expected),
-        ...(shown === undefined ? {} : { fingerprint: nodeFingerprint(shown) }),
-      } })
+      this.ctx.get('log')?.write('info', 'node.key_mismatch', { data: { fingerprint: nodeFingerprint(shown ?? expected) } })
     }
     return false
   }
